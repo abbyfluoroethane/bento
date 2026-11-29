@@ -21,16 +21,10 @@ pub(crate) type SessionOutput = Pin<Box<dyn AsyncWrite + Send>>;
 
 /// Translates bare newlines to CRLF on the way to the channel.
 ///
-/// A client that asked for a PTY puts its own terminal into raw mode, and
-/// there a bare `\n` moves down one row without returning the carriage: the
-/// output arrives as a staircase running off the right of the screen. A stock
-/// sshd never has to think about this because the kernel pty's `ONLCR` does
-/// the translation; this frontend writes to the channel itself, so it has to.
-///
-/// Everything sshfront prints spells out `\r\n` already. The command
-/// interpreter is the exception on purpose: it is transport-agnostic and
-/// writes plain `\n`, which is what a redirect to a file should get. So the
-/// translation belongs here, and only when a PTY was actually requested.
+/// A PTY client's terminal is in raw mode, where a bare `\n` staircases. A
+/// stock sshd gets `ONLCR` from the kernel pty; this frontend writes to the
+/// channel itself. The CLI writes plain `\n` (right for a redirect), so the
+/// translation happens here, only when a PTY was requested.
 struct CrlfWriter {
     inner: SessionOutput,
     /// Translated bytes not yet accepted by the channel.
@@ -153,13 +147,24 @@ pub(crate) struct PtyRequest {
 pub(crate) trait SessionExit: Send + Sync {
     async fn exit(&self, code: u32);
 
-    /// Ends a session the frontend could not join. The message is already on
-    /// stderr. Over SSH this is exit status 1; the web terminal closes with
-    /// the message instead, so the page can tell a failure from a guest exit
-    /// status (SPEC 14.6).
+    /// Ends a session the frontend could not join; the message is already on
+    /// stderr. SSH exits 1; the web terminal reports the message so the page
+    /// can tell a failure from a guest exit status (SPEC 14.6).
     async fn fail(&self, message: &str) {
         let _ = message;
         self.exit(1).await;
+    }
+}
+
+impl SessionParts {
+    /// Tells the client why the session cannot join the guest, then ends it
+    /// as failed.
+    async fn refuse(&mut self, message: String) {
+        let _ = self
+            .stderr
+            .write_all(format!("{message}\r\n").as_bytes())
+            .await;
+        self.exit.fail(&message).await;
     }
 }
 
@@ -168,15 +173,12 @@ pub(crate) struct SessionParts {
     pub(crate) raw_command: Vec<u8>,
     pub(crate) command: Vec<String>,
     pub(crate) pty: Option<PtyRequest>,
-    /// The latest window size. Only the last size matters, so a sender never
-    /// waits for a reader: a session that does not read sizes (the CLI, the
-    /// link offer, the start wait) must not stall the forwarder (SPEC 10).
+    /// The latest window size. A sender never waits, so a session that does
+    /// not read sizes (CLI, link offer) cannot stall the forwarder (SPEC 10).
     pub(crate) windows: watch::Receiver<Option<Window>>,
-    /// Fires when the client has gone: Close, or the end of its connection.
-    /// A plain EOF does not fire it, because `ssh host cmd < file` sends EOF
-    /// and still waits for the output. `None` means no such signal exists,
-    /// as with the web terminal, which drops the whole session instead
-    /// (SPEC 14.6).
+    /// Fires on Close or connection end, not on EOF: `ssh host cmd < file`
+    /// sends EOF and still wants the output. `None` for the web terminal,
+    /// which drops the whole session instead (SPEC 14.6).
     pub(crate) client_gone: Option<oneshot::Receiver<()>>,
     pub(crate) stdin: SessionInput,
     pub(crate) stdout: SessionOutput,
@@ -184,9 +186,7 @@ pub(crate) struct SessionParts {
     pub(crate) exit: Arc<dyn SessionExit>,
 }
 
-/// The narrow terminal-session seam used by dispatch. Tests provide an
-/// in-memory implementation, while the real implementation owns one russh
-/// channel and its three byte streams.
+/// The terminal-session seam used by dispatch; tests supply an in-memory one.
 trait TermSession: Send {
     fn into_parts(self: Box<Self>) -> SessionParts;
 }
@@ -213,9 +213,67 @@ impl SessionExit for RusshExit {
     }
 }
 
-/// Largest amount of input kept for a channel that has not yet asked for a
-/// shell or a command. A client that sends more is closed, not buffered.
+/// Most input kept for a channel that has not yet asked for a shell or a
+/// command. A client that sends more is closed, not buffered.
 pub(crate) const MAX_PENDING_INPUT: usize = 64 * 1024;
+
+/// What a channel has collected before its shell or command request.
+#[derive(Default)]
+struct ChannelSetup {
+    pty: Option<PtyRequest>,
+    input: Vec<Bytes>,
+    input_len: usize,
+}
+
+/// What to do after one message on a channel that has not started.
+#[derive(Debug, PartialEq, Eq)]
+enum SetupStep {
+    Wait,
+    /// The session starts with this command; empty means a shell.
+    Start(Vec<u8>),
+    Close,
+}
+
+impl ChannelSetup {
+    /// `None` is the end of the connection.
+    fn step(&mut self, message: Option<ChannelMsg>) -> SetupStep {
+        match message {
+            Some(ChannelMsg::RequestPty {
+                term,
+                col_width,
+                row_height,
+                pix_width,
+                pix_height,
+                ..
+            }) => {
+                self.pty = Some(PtyRequest {
+                    term,
+                    window: Window {
+                        col_width,
+                        row_height,
+                        pix_width,
+                        pix_height,
+                    },
+                });
+                SetupStep::Wait
+            }
+            Some(ChannelMsg::RequestShell { .. }) => SetupStep::Start(Vec::new()),
+            Some(ChannelMsg::Exec { command, .. }) => SetupStep::Start(command),
+            Some(ChannelMsg::Data { data }) => {
+                self.input_len = self.input_len.saturating_add(data.len());
+                if self.input_len > MAX_PENDING_INPUT {
+                    return SetupStep::Close;
+                }
+                self.input.push(data);
+                SetupStep::Wait
+            }
+            // The client ended the channel before asking for anything; close
+            // our side too or the channel stays open for good.
+            Some(ChannelMsg::Eof | ChannelMsg::Close) | None => SetupStep::Close,
+            Some(_) => SetupStep::Wait,
+        }
+    }
+}
 
 pub(crate) async fn process_channel(
     server: Server,
@@ -225,47 +283,15 @@ pub(crate) async fn process_channel(
     handle: Handle,
 ) {
     let channel_id = channel.id();
-    let mut pty = None;
-    let mut pending_data = Vec::new();
-    let mut pending_len = 0_usize;
-
-    let raw_command = loop {
-        match channel.wait().await {
-            Some(ChannelMsg::RequestPty {
-                term,
-                col_width,
-                row_height,
-                pix_width,
-                pix_height,
-                ..
-            }) => {
-                pty = Some(PtyRequest {
-                    term,
-                    window: Window {
-                        col_width,
-                        row_height,
-                        pix_width,
-                        pix_height,
-                    },
-                });
-            }
-            Some(ChannelMsg::RequestShell { .. }) => break Vec::new(),
-            Some(ChannelMsg::Exec { command, .. }) => break command,
-            Some(ChannelMsg::Data { data }) => {
-                pending_len = pending_len.saturating_add(data.len());
-                if pending_len > MAX_PENDING_INPUT {
-                    let _ = handle.close(channel_id).await;
-                    return;
-                }
-                pending_data.push(data);
-            }
-            // The client ended the channel before it asked for anything.
-            // Close our side too, or the channel stays open for good.
-            Some(ChannelMsg::Eof | ChannelMsg::Close) | None => {
+    let mut setup = ChannelSetup::default();
+    let (pty, pending_data, raw_command) = loop {
+        match setup.step(channel.wait().await) {
+            SetupStep::Wait => {}
+            SetupStep::Start(command) => break (setup.pty, setup.input, command),
+            SetupStep::Close => {
                 let _ = handle.close(channel_id).await;
                 return;
             }
-            _ => {}
         }
     };
 
@@ -337,11 +363,10 @@ pub(crate) async fn process_channel(
     dispatch(&server, authenticated, Box::new(term)).await;
 }
 
-/// Routes one session. An accessible instance name is forwarded; every other
-/// known-user session runs the CLI. This uniform fallback both accommodates a
-/// stock client's unavoidable local login name and reveals nothing about
-/// which instance names exist. An unknown key is always offered a link,
-/// whatever the user name says (SPEC 13).
+/// Routes one session. An accessible instance name is forwarded; any other
+/// known-user session runs the CLI, which tolerates a stock client's local
+/// login name and reveals no instance names. An unknown key is always
+/// offered a link (SPEC 13).
 async fn dispatch(server: &Server, authenticated: Authenticated, session: Box<dyn TermSession>) {
     let parts = session.into_parts();
     match authenticated {
@@ -394,11 +419,10 @@ async fn resolve_instance(server: &Server, name: &str, user_id: i64) -> Option<I
 
 /// Implements SPEC 10 steps 7-10 for one resolved connection.
 ///
-/// `user_id` is the user whose access is checked again after the wait for
-/// sshd. The wait can last minutes, and in that time the instance can be
-/// removed or unshared, and its address can pass to another instance (SPEC 10
-/// steps 5-6). The web terminal has no user id here: its caller checked the
-/// access, so only the identity is compared.
+/// `user_id` is rechecked after the sshd wait, which can last minutes while
+/// the instance is removed, unshared, or its address reused (SPEC 10 steps
+/// 5-6). The web terminal passes `None`: its caller checked access, so only
+/// the identity is compared.
 pub(crate) async fn proxy(
     server: &Server,
     instance: Instance,
@@ -413,16 +437,13 @@ pub(crate) async fn proxy(
             .write_all(format!("bento: starting {}\r\n", instance.name).as_bytes())
             .await;
         if let Err(error) = server.starter.start_instance(instance.clone()).await {
-            let message = format!(
-                "bento: starting {} failed: {}",
-                instance.name,
-                bento_types::error_chain(error.as_ref())
-            );
-            let _ = session
-                .stderr
-                .write_all(format!("{message}\r\n").as_bytes())
+            session
+                .refuse(format!(
+                    "bento: starting {} failed: {}",
+                    instance.name,
+                    bento_types::error_chain(error.as_ref())
+                ))
                 .await;
-            session.exit.fail(&message).await;
             return;
         }
     }
@@ -434,32 +455,24 @@ pub(crate) async fn proxy(
     let connection = match wait_ssh(server, &address, timeout, interval).await {
         Ok(connection) => connection,
         Err(error) => {
-            let message = format!(
-                "bento: {} did not accept an SSH connection within {}: {error}",
-                instance.name,
-                display_duration(timeout)
-            );
-            let _ = session
-                .stderr
-                .write_all(format!("{message}\r\n").as_bytes())
+            session
+                .refuse(format!(
+                    "bento: {} did not accept an SSH connection within {}: {error}",
+                    instance.name,
+                    display_duration(timeout)
+                ))
                 .await;
-            session.exit.fail(&message).await;
             return;
         }
     };
 
-    // The snapshot is old now. Read the instance again and require the same
-    // UUID and address, and the same access, before any byte goes to the
-    // guest. Otherwise a reused address could join this user to another
-    // instance. The message is the same for every cause, so it reveals
-    // nothing (SPEC 10 steps 5-6).
+    // Re-read the instance: same UUID, address, and access, or a reused
+    // address could join this user to another instance. One message for
+    // every cause (SPEC 10 steps 5-6).
     if !still_the_same(server, &instance, user_id).await {
-        let message = format!("bento: {} was not found", instance.name);
-        let _ = session
-            .stderr
-            .write_all(format!("{message}\r\n").as_bytes())
+        session
+            .refuse(format!("bento: {} was not found", instance.name))
             .await;
-        session.exit.fail(&message).await;
         return;
     }
 
@@ -467,7 +480,7 @@ pub(crate) async fn proxy(
     let _ = server.instances.touch_last_seen(&instance.uuid).await;
 
     // Steps 9 and 10 open the guest session and join both directions.
-    join(server, &instance, connection, &address, session).await;
+    join(server, &instance, connection, session).await;
 }
 
 async fn still_the_same(server: &Server, snapshot: &Instance, user_id: Option<i64>) -> bool {
@@ -526,78 +539,80 @@ async fn wait_ssh(
     }
 }
 
-async fn join(
+/// The step of joining a guest that failed (SPEC 10 steps 9-10).
+#[derive(Clone, Copy, Debug)]
+enum JoinStep {
+    Connect,
+    OpenSession,
+    RequestPty,
+    RunCommand,
+}
+
+impl JoinStep {
+    fn description(self) -> &'static str {
+        match self {
+            Self::Connect => "connecting to",
+            Self::OpenSession => "opening a session on",
+            Self::RequestPty => "pty request on",
+            Self::RunCommand => "running the command on",
+        }
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+enum JoinError {
+    #[error(transparent)]
+    Ssh(#[from] russh::Error),
+    #[error("SSH handshake timed out")]
+    HandshakeTimeout,
+    #[error("public key authentication failed")]
+    AuthRejected,
+    #[error("request rejected")]
+    RequestRejected,
+}
+
+/// Opens the guest session: handshake, key auth, optional PTY, then the
+/// shell or command, each acknowledged by the guest.
+async fn open_guest(
     server: &Server,
-    instance: &Instance,
+    pty: Option<&PtyRequest>,
+    command: &[u8],
     connection: crate::BoxedIo,
-    _address: &str,
-    mut session: SessionParts,
-) {
+) -> Result<
+    (
+        russh::client::Handle<GuestClient>,
+        Channel<russh::client::Msg>,
+    ),
+    (JoinStep, JoinError),
+> {
     let config = Arc::new(russh::client::Config::default());
-    let mut client = match tokio::time::timeout(
+    let mut client = tokio::time::timeout(
         Duration::from_secs(10),
         russh::client::connect_stream(config, connection, GuestClient),
     )
     .await
-    {
-        Ok(Ok(client)) => client,
-        Ok(Err(error)) => {
-            join_error(&mut session, instance, "connecting to", error).await;
-            return;
-        }
-        Err(_) => {
-            join_error(
-                &mut session,
-                instance,
-                "connecting to",
-                io::Error::new(io::ErrorKind::TimedOut, "SSH handshake timed out"),
-            )
-            .await;
-            return;
-        }
-    };
+    .map_err(|_| (JoinStep::Connect, JoinError::HandshakeTimeout))?
+    .map_err(|error| (JoinStep::Connect, error.into()))?;
 
-    let key: PrivateKeyWithHashAlg = match server.guest_auth_key(&client).await {
-        Ok(key) => key,
-        Err(error) => {
-            join_error(&mut session, instance, "connecting to", error).await;
-            return;
-        }
-    };
-    match client
+    let key: PrivateKeyWithHashAlg = server
+        .guest_auth_key(&client)
+        .await
+        .map_err(|error| (JoinStep::Connect, error.into()))?;
+    let auth = client
         .authenticate_publickey(server.guest_user.clone(), key)
         .await
-    {
-        Ok(result) if result.success() => {}
-        Ok(_) => {
-            join_error(
-                &mut session,
-                instance,
-                "connecting to",
-                io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    "public key authentication failed",
-                ),
-            )
-            .await;
-            return;
-        }
-        Err(error) => {
-            join_error(&mut session, instance, "connecting to", error).await;
-            return;
-        }
+        .map_err(|error| (JoinStep::Connect, error.into()))?;
+    if !auth.success() {
+        return Err((JoinStep::Connect, JoinError::AuthRejected));
     }
 
-    let mut channel = match client.channel_open_session().await {
-        Ok(channel) => channel,
-        Err(error) => {
-            join_error(&mut session, instance, "opening a session on", error).await;
-            return;
-        }
-    };
+    let mut channel = client
+        .channel_open_session()
+        .await
+        .map_err(|error| (JoinStep::OpenSession, error.into()))?;
 
-    if let Some(pty) = &session.pty
-        && let Err(error) = channel
+    if let Some(pty) = pty {
+        channel
             .request_pty(
                 true,
                 &pty.term,
@@ -608,40 +623,50 @@ async fn join(
                 &[(Pty::ECHO, 1)],
             )
             .await
-    {
-        join_error(&mut session, instance, "pty request on", error).await;
-        return;
-    }
-    if session.pty.is_some() && wait_request_reply(&mut channel).await.is_err() {
-        join_error(
-            &mut session,
-            instance,
-            "pty request on",
-            io::Error::new(io::ErrorKind::PermissionDenied, "request rejected"),
-        )
-        .await;
-        return;
+            .map_err(|error| (JoinStep::RequestPty, error.into()))?;
+        wait_request_reply(&mut channel)
+            .await
+            .map_err(|()| (JoinStep::RequestPty, JoinError::RequestRejected))?;
     }
 
-    let request = if session.raw_command.is_empty() {
+    let request = if command.is_empty() {
         channel.request_shell(true).await
     } else {
-        channel.exec(true, session.raw_command.clone()).await
+        channel.exec(true, command.to_vec()).await
     };
-    if let Err(error) = request {
-        join_error(&mut session, instance, "running the command on", error).await;
-        return;
-    }
-    if wait_request_reply(&mut channel).await.is_err() {
-        join_error(
-            &mut session,
-            instance,
-            "running the command on",
-            io::Error::new(io::ErrorKind::PermissionDenied, "request rejected"),
-        )
-        .await;
-        return;
-    }
+    request.map_err(|error| (JoinStep::RunCommand, error.into()))?;
+    wait_request_reply(&mut channel)
+        .await
+        .map_err(|()| (JoinStep::RunCommand, JoinError::RequestRejected))?;
+    Ok((client, channel))
+}
+
+async fn join(
+    server: &Server,
+    instance: &Instance,
+    connection: crate::BoxedIo,
+    mut session: SessionParts,
+) {
+    let (client, channel) = match open_guest(
+        server,
+        session.pty.as_ref(),
+        &session.raw_command,
+        connection,
+    )
+    .await
+    {
+        Ok(opened) => opened,
+        Err((step, error)) => {
+            session
+                .refuse(format!(
+                    "bento: {} {} failed: {error}",
+                    step.description(),
+                    instance.name
+                ))
+                .await;
+            return;
+        }
+    };
 
     let (mut guest_read, guest_write) = channel.split();
     let mut stdin_open = true;
@@ -748,30 +773,12 @@ async fn wait_request_reply(channel: &mut Channel<russh::client::Msg>) -> Result
     }
 }
 
-async fn join_error(
-    session: &mut SessionParts,
-    instance: &Instance,
-    operation: &str,
-    error: impl std::fmt::Display,
-) {
-    let message = format!("bento: {operation} {} failed: {error}", instance.name);
-    let _ = session
-        .stderr
-        .write_all(format!("{message}\r\n").as_bytes())
-        .await;
-    session.exit.fail(&message).await;
-}
-
 /// How often the waiting session asks whether the link has been used.
 const LINK_POLL_INTERVAL: Duration = Duration::from_secs(2);
 
-/// Runs the SPEC 13 flow for an unknown key: mint a link, print it, and
-/// wait for a browser to confirm the fingerprint.
-///
-/// Nothing is created for this key until that confirmation. The session
-/// waits rather than hanging up because the alternative is a user who has
-/// clicked the link and has no idea whether it worked; the fingerprint is
-/// printed for them to compare against the one on the page.
+/// Runs the SPEC 13 flow for an unknown key: mint a link, print it, and wait
+/// for a browser to confirm the fingerprint. Nothing is created for the key
+/// before then; the session waits so the user sees whether the click worked.
 async fn offer_link(server: &Server, request: PairingRequest, mut session: SessionParts) {
     let Some(linker) = &server.linker else {
         session.exit.exit(1).await;
@@ -838,7 +845,13 @@ async fn offer_link(server: &Server, request: PairingRequest, mut session: Sessi
         LinkOutcome::Failed(error) => {
             let _ = session
                 .stderr
-                .write_all(format!("bento: waiting for the link failed: {error}\r\n").as_bytes())
+                .write_all(
+                    format!(
+                        "bento: waiting for the link failed: {}\r\n",
+                        bento_types::error_chain(error.as_ref())
+                    )
+                    .as_bytes(),
+                )
                 .await;
             session.exit.exit(1).await;
         }
@@ -849,13 +862,11 @@ enum LinkOutcome {
     Linked(Box<User>),
     Expired,
     Cancelled,
-    Failed(String),
+    Failed(crate::BoxError),
 }
 
-/// Polls until the link is confirmed, runs out of time, or the user gives
-/// up. Under a PTY the client's terminal is in raw mode, so control-C
-/// arrives as a byte on stdin rather than a signal; reading it is what
-/// keeps the session from ignoring an interrupt for the whole window.
+/// Polls until the link is confirmed, expires, or the user gives up. Under a
+/// PTY control-C arrives as a stdin byte, so stdin is read to honor it.
 async fn wait_for_link(
     linker: &dyn KeyLinker,
     link: &PendingLink,
@@ -863,16 +874,14 @@ async fn wait_for_link(
 ) -> LinkOutcome {
     let deadline = Instant::now() + link.valid_for;
     let mut byte = [0_u8; 1];
-    // A session with no keyboard behind it -- `ssh host < /dev/null`, or any
-    // client that half-closes -- reads end-of-file at once. That is not the
-    // user giving up, and reading a closed stream in a loop would spin, so
-    // the watch is simply dropped and the wait runs on the timer alone.
+    // EOF at once (`ssh host < /dev/null`) is not the user giving up; stop
+    // reading so the loop does not spin, and wait on the timer alone.
     let mut watch_stdin = true;
     loop {
         match linker.linked_user(link.id).await {
             Ok(Some(user)) => return LinkOutcome::Linked(Box::new(user)),
             Ok(None) => {}
-            Err(error) => return LinkOutcome::Failed(error.to_string()),
+            Err(error) => return LinkOutcome::Failed(error),
         }
         let now = Instant::now();
         if now >= deadline {
@@ -885,8 +894,6 @@ async fn wait_for_link(
         }
         tokio::select! {
             () = tokio::time::sleep(pause) => {}
-            // `AsyncReadExt::read` is cancel-safe, so losing this branch to
-            // the timer drops nothing.
             read = stdin.read(&mut byte) => match read {
                 Ok(0) | Err(_) => watch_stdin = false,
                 Ok(_) if matches!(byte[0], 0x03 | 0x04) => return LinkOutcome::Cancelled,
@@ -977,13 +984,15 @@ mod tests {
     use tokio::sync::{oneshot, watch};
 
     use super::{
-        Authenticated, PtyRequest, SessionExit, SessionParts, TermSession, Window, dispatch,
-        wait_ssh,
+        Authenticated, ChannelSetup, MAX_PENDING_INPUT, PtyRequest, SessionExit, SessionParts,
+        SetupStep, TermSession, Window, dispatch, wait_ssh,
     };
     use crate::server::{
         BoxError, BoxedIo, CliRunner, Dialer, InstanceStore, KeyLinker, KeyStore, PairingRequest,
         PendingLink, Server, Starter,
     };
+    use bytes::Bytes;
+    use russh::ChannelMsg;
 
     #[derive(Default)]
     struct FakeKeys;
@@ -1887,5 +1896,56 @@ mod tests {
             assert_eq!(*fake.exit.0.lock().unwrap(), Some(1), "{label}");
             assert!(instances.touched.lock().unwrap().is_empty(), "{label}");
         }
+    }
+
+    fn data(bytes: &[u8]) -> Option<ChannelMsg> {
+        Some(ChannelMsg::Data {
+            data: Bytes::copy_from_slice(bytes),
+        })
+    }
+
+    #[test]
+    fn a_channel_waits_through_a_pty_and_input_until_a_command() {
+        let mut setup = ChannelSetup::default();
+        let pty = ChannelMsg::RequestPty {
+            want_reply: false,
+            term: "xterm".into(),
+            col_width: 80,
+            row_height: 24,
+            pix_width: 0,
+            pix_height: 0,
+            terminal_modes: Vec::new(),
+        };
+        assert_eq!(setup.step(Some(pty)), SetupStep::Wait);
+        assert_eq!(setup.step(data(b"ab")), SetupStep::Wait);
+        let exec = ChannelMsg::Exec {
+            want_reply: false,
+            command: b"ls".to_vec(),
+        };
+        assert_eq!(setup.step(Some(exec)), SetupStep::Start(b"ls".to_vec()));
+        assert_eq!(setup.pty.as_ref().map(|pty| pty.window.col_width), Some(80));
+        assert_eq!(setup.input.len(), 1);
+    }
+
+    #[test]
+    fn a_channel_closes_on_eof_end_of_connection_or_too_much_input() {
+        assert_eq!(
+            ChannelSetup::default().step(Some(ChannelMsg::Eof)),
+            SetupStep::Close
+        );
+        assert_eq!(ChannelSetup::default().step(None), SetupStep::Close);
+        let mut setup = ChannelSetup::default();
+        let chunk = vec![0_u8; MAX_PENDING_INPUT];
+        assert_eq!(setup.step(data(&chunk)), SetupStep::Wait);
+        assert_eq!(setup.step(data(b"x")), SetupStep::Close);
+    }
+
+    #[test]
+    fn a_shell_request_starts_with_an_empty_command() {
+        let shell = ChannelMsg::RequestShell { want_reply: false };
+        assert_eq!(
+            ChannelSetup::default().step(Some(shell)),
+            SetupStep::Start(Vec::new())
+        );
     }
 }

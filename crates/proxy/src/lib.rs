@@ -32,11 +32,9 @@ use tokio_util::sync::CancellationToken;
 
 pub use listen::{BoxIo, ListenFunc, Listener, listen_fn};
 
-/// The main port. A request on this port goes to the instance's default
-/// HTTP port, set with the `port` command (SPEC 9.1). The operator moves
-/// the listener with [`ProxyBuilder::with_ports`] to where the TLS
-/// terminator forwards (SPEC 8); every routing rule follows the listener,
-/// not this number.
+/// The default main port: requests go to the instance's HTTP port (SPEC 9.1).
+/// [`ProxyBuilder::with_ports`] moves it to where the TLS terminator forwards
+/// (SPEC 8); routing rules follow the listener, not this number.
 pub const DEFAULT_PORT: u16 = 443;
 
 /// The extra listener range. A request on port N goes to port N on the
@@ -45,9 +43,8 @@ pub const DEFAULT_PORT: u16 = 443;
 pub const HIGH_PORT_MIN: u16 = 3000;
 pub const HIGH_PORT_MAX: u16 = 9999;
 
-/// How often an upgraded connection, such as a WebSocket, is authorized
-/// again (SPEC 9.2, 13). The upgrade request is checked once; without this
-/// the tunnel would outlive a visibility change, a removed share, or a
+/// How often an upgraded connection, such as a WebSocket, is authorized again
+/// (SPEC 9.2, 13), so it cannot outlive a visibility change, removed share, or
 /// revoked session.
 pub const TUNNEL_REVALIDATE_INTERVAL: Duration = Duration::from_secs(30);
 
@@ -57,10 +54,9 @@ pub type BoxError = Box<dyn StdError + Send + Sync>;
 /// The streaming body type accepted and returned by proxy handlers.
 pub type ProxyBody = BoxBody<Bytes, BoxError>;
 
-/// Resolves an instance name to its current row. The address is assigned
-/// at creation (SPEC 6.2), so a lookup never waits for boot. `None` makes a
-/// name that never existed, a deleted name, and a name in release cooldown
-/// indistinguishable, allowing the uniform response required by SPEC 9.2.
+/// Resolves an instance name to its current row. `None` covers a name that
+/// never existed, a deleted one, and one in cooldown, so the response is
+/// uniform (SPEC 9.2).
 #[async_trait]
 pub trait InstanceSource: Send + Sync + 'static {
     async fn instance_by_name(&self, name: &str) -> Result<Option<Instance>, BoxError>;
@@ -79,11 +75,9 @@ pub enum Access {
     Granted,
 }
 
-/// Answers the SPEC 13 authorization question for one request. It checks
-/// both whether valid credentials are present and whether that identity
-/// owns the instance or holds a share keyed on its UUID. Authorization runs
-/// on every request, so a credential held from before a name changed hands
-/// grants nothing. The proxy never interprets credentials itself.
+/// Answers the SPEC 13 authorization question for one request: valid
+/// credentials, and an owner or share keyed on the instance UUID. The proxy
+/// never interprets credentials itself.
 #[async_trait]
 pub trait SessionChecker: Send + Sync + 'static {
     async fn access(&self, request: &Request<ProxyBody>, instance_uuid: &str) -> Access;
@@ -96,9 +90,8 @@ pub trait LastSeenRecorder: Send + Sync + 'static {
     async fn touch_last_seen(&self, uuid: &str) -> Result<(), BoxError>;
 }
 
-/// An outbound streaming HTTP transport. Production uses a pooled Hyper
-/// client with a deliberately short connection timeout; tests can inject a
-/// deterministic implementation through [`ProxyBuilder::with_transport`].
+/// An outbound streaming HTTP transport: a pooled Hyper client in production,
+/// a fake through [`ProxyBuilder::with_transport`] in tests.
 #[async_trait]
 pub trait Transport: Send + Sync + 'static {
     async fn send(&self, request: Request<ProxyBody>) -> Result<Response<ProxyBody>, BoxError>;
@@ -119,8 +112,8 @@ where
     Arc::new(move |request| Box::pin(handler(request)))
 }
 
-/// Builds a proxy while preserving the integration seams used by the
-/// control plane and tests.
+/// Collects the proxy's seams and listener layout; [`ProxyBuilder::build`]
+/// validates them.
 pub struct ProxyBuilder {
     base_domain: String,
     instance_domain: Option<String>,
@@ -137,9 +130,8 @@ pub struct ProxyBuilder {
 }
 
 impl ProxyBuilder {
-    /// Sets the domain instances publish under (SPEC 7.1). An empty value
-    /// or an absent call leaves it equal to the base domain, which is what a
-    /// single-domain deployment wants.
+    /// Sets the domain instances publish under (SPEC 7.1). Empty or unset
+    /// means the base domain.
     pub fn with_instance_domain(mut self, domain: impl Into<String>) -> Self {
         self.instance_domain = Some(domain.into());
         self
@@ -157,8 +149,7 @@ impl ProxyBuilder {
         self
     }
 
-    /// Replaces the outbound transport. Production keeps the default
-    /// short-dial Hyper client.
+    /// Replaces the outbound transport.
     pub fn with_transport(mut self, transport: Arc<dyn Transport>) -> Self {
         self.transport = Some(transport);
         self
@@ -185,23 +176,15 @@ impl ProxyBuilder {
     }
 
     /// Moves listeners off the SPEC 9.1 defaults. `main` carries the base
-    /// domain and an instance's default HTTP port; `high_min..=high_max`
-    /// are always-private extra ports. Zero leaves a setting at its default.
-    ///
-    /// The main port moves to where the TLS terminator in front of Bento
-    /// forwards (SPEC 8). Everything decided from the listener port — including the
-    /// control plane and `public` applying only to the default port — moves
-    /// with it (SPEC 9.2).
-    pub fn with_ports(mut self, main: u16, high_min: u16, high_max: u16) -> Self {
-        if main != 0 {
-            self.main_port = main;
-        }
-        if high_min != 0 {
-            self.high_min = high_min;
-        }
-        if high_max != 0 {
-            self.high_max = high_max;
-        }
+    /// domain and an instance's default HTTP port; `high` holds the
+    /// always-private extra ports. The main port follows the TLS terminator
+    /// (SPEC 8), and every rule decided from the listener port moves with it
+    /// (SPEC 9.2).
+    #[must_use]
+    pub fn with_ports(mut self, main: u16, high: std::ops::RangeInclusive<u16>) -> Self {
+        self.main_port = main;
+        self.high_min = *high.start();
+        self.high_max = *high.end();
         self
     }
 
@@ -324,13 +307,10 @@ impl Proxy {
     ) -> Response<ProxyBody> {
         let host = request_host(&request);
 
-        // The base domain is tested first because it can itself be a name
-        // under the instance domain, as `bento.foid.space` is under
-        // `foid.space`. Reversing these two would route the control plane to
-        // an instance lookup (SPEC 9).
+        // Base domain first: it can itself sit under the instance domain
+        // (`bento.foid.space` under `foid.space`) (SPEC 9).
         if host == self.base_domain {
-            // The control plane answers only on the main port. The high
-            // ports bind nothing for the base domain.
+            // The control plane answers on the main port only.
             if listener_port == self.main_port
                 && let Some(control) = &self.control
             {
@@ -363,8 +343,7 @@ impl Proxy {
             Verdict::Allowed => {}
             Verdict::NotFound => return pages::not_found(),
             Verdict::Login => return self.redirect_to_login(&request),
-            // Answer at once; never hold the request until the instance is
-            // up (SPEC 9.3).
+            // Answer at once, never wait for the instance (SPEC 9.3).
             Verdict::Unavailable => return pages::unavailable(&instance),
         }
         let target_port = if listener_port == self.main_port {
@@ -373,8 +352,8 @@ impl Proxy {
             listener_port
         };
 
-        // SPEC 12: last_seen_at records the last HTTP request. A recording
-        // failure must not take a healthy instance offline.
+        // A recording failure must not take a healthy instance offline
+        // (SPEC 12).
         if let Some(last_seen) = &self.last_seen {
             let _ = last_seen.touch_last_seen(&instance.uuid).await;
         }
@@ -391,11 +370,9 @@ impl Proxy {
         .await
     }
 
-    /// Builds the hook that authorizes an upgraded connection again, with
-    /// the headers of the request that opened it. The instance is found by
-    /// name and must still have the same UUID: the name is a label (SPEC 7.1).
-    /// A lookup failure keeps the tunnel, because a database blip is not a
-    /// revoked grant.
+    /// Builds the hook that authorizes an upgraded connection again with the
+    /// headers of the request that opened it. See [`Recheck`] for the lookup
+    /// rules.
     fn tunnel_guard(
         &self,
         request: &Request<ProxyBody>,
@@ -425,24 +402,28 @@ impl Proxy {
             let (name, uuid) = (name.clone(), uuid.clone());
             let (method, uri, headers) = (method.clone(), uri.clone(), headers.clone());
             Box::pin(async move {
-                let instance = match instances.instance_by_name(&name).await {
-                    Ok(Some(instance)) if instance.uuid == uuid => instance,
-                    Ok(_) => return false,
-                    Err(_) => return true,
+                let instance = match Recheck::of(instances.instance_by_name(&name).await, &uuid) {
+                    Recheck::Authorize(instance) => *instance,
+                    Recheck::Revoked => return TunnelStanding::Revoked,
+                    Recheck::LookupFailed => return TunnelStanding::Open,
                 };
                 let mut original = Request::new(full_body(Bytes::new()));
                 *original.method_mut() = method;
                 *original.uri_mut() = uri;
                 *original.headers_mut() = headers;
-                authorize(
+                let verdict = authorize(
                     sessions.as_ref(),
                     main_port,
                     &instance,
                     listener_port,
                     &original,
                 )
-                .await
-                    == Verdict::Allowed
+                .await;
+                if verdict == Verdict::Allowed {
+                    TunnelStanding::Open
+                } else {
+                    TunnelStanding::Revoked
+                }
             })
         }));
         guard
@@ -496,10 +477,9 @@ impl Proxy {
             guard,
             |request| {
                 *request.uri_mut() = uri;
-                // Forwarding headers are trust-boundary data. Only the TLS
-                // terminator on this machine, which reaches the proxy from
-                // loopback, may say what the client used (SPEC 8, 9). From
-                // any other peer they are client data and are replaced.
+                // Only the loopback TLS terminator may say what the client
+                // used; from any other peer these headers are replaced
+                // (SPEC 8, 9).
                 let trusted = forwarded_by_terminator(remote_addr.ip());
                 let proto = trusted
                     .then(|| forwarded_proto(request.headers()))
@@ -527,8 +507,8 @@ impl Proxy {
                     HeaderValue::from_static(proto),
                 );
                 set_forwarded_for(request.headers_mut(), chain, remote_addr.ip());
-                // Only the forwarded copy loses the credentials. The session
-                // check and the tunnel revalidation hold the originals.
+                // Only the forwarded copy loses the credentials; the session
+                // check and tunnel recheck keep the originals.
                 strip_bento_credentials(request.headers_mut());
             },
         )
@@ -540,13 +520,11 @@ impl Proxy {
     }
 }
 
-/// Sends `request` through `transport`. When the client and the upstream
-/// agree on an upgrade, such as a WebSocket, this joins the two upgraded
-/// connections. Instance traffic and the control plane both need that; the
-/// web terminal is a WebSocket on the base domain (SPEC 14.6).
-///
-/// `prepare` runs after the hop-by-hop headers are removed, so a header it
-/// sets cannot be named away by the client's `Connection` header.
+/// Sends `request` through `transport` and, when client and upstream agree
+/// on an upgrade such as a WebSocket, joins the two upgraded connections (the
+/// web terminal uses this, SPEC 14.6). `prepare` runs after hop-by-hop
+/// headers are removed, so the client's `Connection` header cannot name its
+/// headers away.
 pub async fn send_upgradable(
     transport: &dyn Transport,
     request: Request<ProxyBody>,
@@ -556,14 +534,43 @@ pub async fn send_upgradable(
 }
 
 /// The future that answers whether an upgraded connection may stay open.
-pub type Revalidate = Arc<dyn Fn() -> Pin<Box<dyn Future<Output = bool> + Send>> + Send + Sync>;
+pub type Revalidate =
+    Arc<dyn Fn() -> Pin<Box<dyn Future<Output = TunnelStanding> + Send>> + Send + Sync>;
+
+/// Whether an upgraded connection may stay open (SPEC 9.2, 13).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TunnelStanding {
+    Open,
+    Revoked,
+}
+
+/// What the instance lookup of a recheck says about the tunnel.
+#[derive(Debug)]
+enum Recheck {
+    /// Still the same instance: authorize it again.
+    Authorize(Box<Instance>),
+    /// The name is gone or now belongs to another UUID (SPEC 7.1).
+    Revoked,
+    /// A lookup failure keeps the tunnel; a database blip is not a revoked
+    /// grant.
+    LookupFailed,
+}
+
+impl Recheck {
+    fn of(lookup: Result<Option<Instance>, BoxError>, uuid: &str) -> Self {
+        match lookup {
+            Ok(Some(instance)) if instance.uuid == uuid => Self::Authorize(Box::new(instance)),
+            Ok(_) => Self::Revoked,
+            Err(_) => Self::LookupFailed,
+        }
+    }
+}
 
 /// Limits the life of an upgraded connection (SPEC 9.2, 13).
 #[derive(Clone)]
 pub struct TunnelGuard {
-    /// Called every `interval`. The tunnel ends when it answers `false`.
-    /// `None` leaves the tunnel open until a side closes it, which is the
-    /// trust model of the control plane: the handler authorized the
+    /// Called every `interval`; the tunnel ends on `Revoked`. `None` leaves
+    /// it open until a side closes it: the control plane authorized the
     /// request itself.
     pub revalidate: Option<Revalidate>,
     pub interval: Duration,
@@ -618,8 +625,8 @@ async fn run_tunnel(
         tokio::select! {
             _ = &mut copy => return,
             () = &mut shutdown => return,
-            allowed = revalidate() => {
-                if !allowed {
+            standing = revalidate() => {
+                if standing == TunnelStanding::Revoked {
                     return;
                 }
             }
@@ -701,17 +708,13 @@ async fn authorize(
     request: &Request<ProxyBody>,
 ) -> Verdict {
     if instance.visibility == Visibility::Off {
-        // A name that does not exist, a name in the release cooldown,
-        // and an instance with visibility off answer byte-identically,
-        // so a visitor cannot probe which names exist (SPEC 9.2, 7.3).
+        // Missing, cooldown, and visibility-off answer identically so names
+        // cannot be probed (SPEC 9.2, 7.3).
         return Verdict::NotFound;
     }
 
-    // Ports 3000-9999 are always private; `public` applies only to the
-    // default HTTP port (SPEC 9.2). A private request is authorized
-    // against the owner and shares on every request (SPEC 13). An
-    // authenticated user without access gets the same 404 as a missing
-    // name.
+    // High ports are always private; `public` covers only the default
+    // port (SPEC 9.2). A user without access gets the missing-name 404.
     let private = instance.visibility == Visibility::Private || listener_port != main_port;
     if private {
         let access = match sessions {
@@ -730,18 +733,14 @@ async fn authorize(
     Verdict::Allowed
 }
 
-/// Every Bento cookie name and API token starts with this. The proxy must
-/// not depend on the auth crate, so the prefix is repeated here. It is
-/// `bento_auth::TOKEN_PREFIX` and the start of `SESSION_COOKIE_NAME` and of
-/// the OIDC flow cookies (`bento_oauth_state`, `bento_oauth_nonce`,
-/// `bento_login_next`). Keep the four in step (SPEC 9.2, 13).
+/// Prefix of every Bento cookie and API token. Repeated from the auth crate
+/// (`TOKEN_PREFIX`, `SESSION_COOKIE_NAME`, the OIDC flow cookies), which the
+/// proxy does not depend on; keep them in step (SPEC 9.2, 13).
 const BENTO_CREDENTIAL_PREFIX: &str = "bento_";
 
-/// Removes what Bento issued from a request bound for a guest, so a guest
-/// app cannot read or replay a visitor's Bento session (SPEC 9.2, 13).
-/// This drops every cookie whose name starts with `bento_`, and the
-/// `Authorization` header when it carries a Bento API token. The guest's own
-/// cookies and its own `Authorization` (Basic auth, for example) pass.
+/// Drops cookies named `bento_*` and a Bento bearer token from a request
+/// bound for a guest, so the guest cannot replay a visitor's session (SPEC
+/// 9.2, 13). The guest's own cookies and `Authorization` pass.
 fn strip_bento_credentials(headers: &mut HeaderMap) {
     let mut removed = false;
     let mut kept: Vec<String> = Vec::new();
@@ -762,7 +761,7 @@ fn strip_bento_credentials(headers: &mut HeaderMap) {
                     }
                 }
             }
-            // Not text, so it cannot name a Bento cookie. Leave it be.
+            // Not text, so it cannot name a Bento cookie.
             Err(_) => opaque.push(value.clone()),
         }
     }
@@ -771,11 +770,10 @@ fn strip_bento_credentials(headers: &mut HeaderMap) {
         for value in opaque {
             headers.append(header::COOKIE, value);
         }
-        if !kept.is_empty() {
-            // Built from parts of valid header values joined by `; `.
-            if let Ok(value) = HeaderValue::from_str(&kept.join("; ")) {
-                headers.append(header::COOKIE, value);
-            }
+        if !kept.is_empty()
+            && let Ok(value) = HeaderValue::from_str(&kept.join("; "))
+        {
+            headers.append(header::COOKIE, value);
         }
     }
     let bento_token = headers
@@ -796,16 +794,15 @@ fn take_request(request: &mut Request<ProxyBody>) -> Request<ProxyBody> {
     std::mem::replace(request, replacement)
 }
 
-/// The hyper client the proxy uses by default. The control plane handler
-/// uses it too, with [`send_upgradable`].
+/// The default hyper client; the control plane handler uses it with
+/// [`send_upgradable`].
 pub fn http_transport() -> Arc<dyn Transport> {
     default_transport()
 }
 
 fn default_transport() -> Arc<dyn Transport> {
     let mut connector = HttpConnector::new();
-    // The short timeout is intentional: a dead target must answer with the
-    // 503 page quickly instead of holding the request (SPEC 9.3).
+    // Short timeout: a dead target gets the 503 page quickly (SPEC 9.3).
     connector.set_connect_timeout(Some(Duration::from_secs(3)));
     connector.set_keepalive(Some(Duration::from_secs(90)));
     let client = Client::builder(TokioExecutor::new())
@@ -833,25 +830,25 @@ impl Transport for HyperTransport {
 /// Errors produced while configuring, binding, or serving the proxy.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
-    #[error("proxy: base domain is empty")]
+    #[error("base domain is empty")]
     EmptyBaseDomain,
-    #[error("proxy: high port range {min}-{max} is empty")]
+    #[error("high port range {min}-{max} is empty")]
     EmptyHighPortRange { min: u16, max: u16 },
-    #[error("proxy: main port {main} falls inside the high port range {min}-{max}")]
+    #[error("main port {main} falls inside the high port range {min}-{max}")]
     MainPortInHighRange { main: u16, min: u16, max: u16 },
-    #[error("proxy: bind port {port}")]
+    #[error("binding port {port} failed")]
     Bind {
         port: u16,
         #[source]
         source: std::io::Error,
     },
-    #[error("proxy: serve port {port}")]
+    #[error("serving port {port} failed")]
     Serve {
         port: u16,
         #[source]
         source: std::io::Error,
     },
-    #[error("proxy: shutdown requested")]
+    #[error("shutdown requested")]
     Shutdown,
 }
 
@@ -912,9 +909,7 @@ fn format_authority(address: &str, port: u16) -> String {
     }
 }
 
-/// Whether `peer` is the TLS terminator in front of the proxy. The
-/// terminator runs on this machine and forwards to a loopback listener
-/// (SPEC 8), so only a loopback peer may supply forwarding headers.
+/// Whether `peer` is the TLS terminator: it forwards from loopback (SPEC 8).
 fn forwarded_by_terminator(peer: IpAddr) -> bool {
     match peer {
         IpAddr::V4(v4) => v4.is_loopback(),
@@ -924,9 +919,8 @@ fn forwarded_by_terminator(peer: IpAddr) -> bool {
     }
 }
 
-/// The scheme the client used, as the terminator reports it. The first
-/// entry is the hop nearest the client. Any value other than `http` or
-/// `https` counts as no report.
+/// The scheme the client used, from the first (nearest) hop; anything but
+/// `http` or `https` counts as no report.
 fn forwarded_proto(headers: &http::HeaderMap) -> Option<&'static str> {
     let first = headers
         .get("x-forwarded-proto")?

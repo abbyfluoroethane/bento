@@ -6,7 +6,7 @@ use time::macros::format_description;
 use time::{OffsetDateTime, UtcOffset};
 use tokio::sync::RwLock;
 
-use crate::{BoxError, Service, cookie_value, encode_cookie_value, random_token, store_error};
+use crate::{BoxError, Service, cookie_value, encode_cookie_value, random_token};
 
 /// The name of the base-domain session cookie.
 pub const SESSION_COOKIE_NAME: &str = "bento_session";
@@ -90,7 +90,7 @@ impl Service {
         self.sessions
             .put(session.clone())
             .await
-            .map_err(|error| store_error("store session", error))?;
+            .map_err(crate::Error::StoreSession)?;
         Ok(session)
     }
 

@@ -17,14 +17,18 @@ use tokio::net::{TcpListener, TcpStream, ToSocketAddrs};
 use crate::session::{Authenticated, process_channel};
 use crate::{DEFAULT_DIAL_INTERVAL, DEFAULT_GUEST_USER, DEFAULT_START_TIMEOUT};
 
-/// Most session channels one known user may hold open on one connection.
-/// This is the OpenSSH `MaxSessions` default, so normal multiplexing works.
+/// Most session channels one known user may hold open on one connection (the
+/// OpenSSH `MaxSessions` default).
 const MAX_SESSION_CHANNELS: usize = 10;
 
-/// How often a silent client is asked to prove that it is there. With the
-/// russh default of three missed replies, a client that vanished without a
-/// FIN is dropped after about two minutes, and its guest sessions with it.
+/// How often a silent client is probed. With russh's default of three missed
+/// replies, a vanished client is dropped after about two minutes (SPEC 10).
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(30);
+
+/// The sshd wait needs a nonzero timeout and interval.
+#[derive(Debug, thiserror::Error)]
+#[error("start timeout and dial interval must be above zero")]
+pub struct ZeroDialTiming;
 
 /// An error returned by a consumer-side operation.
 pub type BoxError = Box<dyn std::error::Error + Send + Sync>;
@@ -125,13 +129,9 @@ pub struct PendingLink {
     pub valid_for: Duration,
 }
 
-/// Mints and watches the short-lived links that attach an unknown key to
-/// an account (SPEC 13).
-///
-/// An unknown key creates one of these links and nothing else: no user
-/// row, no subnet, no network. That is what lets the frontend answer the
-/// public internet — whoever connects gets an offer to sign in, not an
-/// account.
+/// Mints and watches the short-lived links that attach an unknown key to an
+/// account (SPEC 13). An unknown key creates a link and nothing else: no
+/// user row, subnet, or network.
 #[async_trait]
 pub trait KeyLinker: Send + Sync {
     /// Records the key and returns the link to hand to the user.
@@ -180,24 +180,21 @@ pub struct Server {
     pub guest_user: String,
 
     pub dialer: Arc<dyn Dialer>,
-    /// Always above zero; [`Server::with_dial_timing`] is the only way to
-    /// change it from outside the crate.
+    /// Above zero; [`Server::with_dial_timing`] is the only outside setter.
     pub(crate) start_timeout: Duration,
-    /// Always above zero, for the same reason.
     pub(crate) dial_interval: Duration,
 }
 
 impl Server {
     /// Sets how long the sshd wait lasts and how long it pauses between
-    /// attempts. Zero means nothing for either, so it is refused instead of
-    /// replaced with a default.
+    /// attempts. Zero is refused.
     pub fn with_dial_timing(
         mut self,
         start_timeout: Duration,
         dial_interval: Duration,
-    ) -> Result<Self, String> {
+    ) -> Result<Self, ZeroDialTiming> {
         if start_timeout.is_zero() || dial_interval.is_zero() {
-            return Err("start timeout and dial interval must be above zero".to_owned());
+            return Err(ZeroDialTiming);
         }
         self.start_timeout = start_timeout;
         self.dial_interval = dial_interval;
@@ -229,9 +226,8 @@ impl Server {
     }
 
     fn ssh_config(&self) -> Arc<server::Config> {
-        // One host key is presented for every instance, so a rename or a name
-        // reuse produces no known_hosts warning. That is a consequence of the
-        // design, not a defect: the authorization check protects the instance.
+        // One host key for every instance: renames and name reuse raise no
+        // known_hosts warning; authorization protects the instance (SPEC 10).
         Arc::new(server::Config {
             keys: vec![self.host_key.as_ref().clone()],
             keepalive_interval: Some(KEEPALIVE_INTERVAL),
@@ -267,9 +263,8 @@ impl Server {
                 .ok()
                 .map(Authenticated::User),
             Err(StoreError::NotFound) if self.linker.is_some() => {
-                // A serialized public key is an authorized_keys line. It must
-                // be stored without its trailing newline because the
-                // cloud-init seed rejects a control character (SPEC 4.2).
+                // Stored without the trailing newline: the cloud-init seed
+                // rejects control characters (SPEC 4.2).
                 let public_key = public_key.to_openssh().ok()?.trim().to_owned();
                 let comment = public_key
                     .split_whitespace()
@@ -282,8 +277,7 @@ impl Server {
                     comment,
                 }))
             }
-            // A data-layer failure is not an unknown key. Reject; never fall
-            // through to the linking flow.
+            // A store failure is not an unknown key: reject, never offer a link.
             Err(_) => None,
         }
     }
@@ -313,11 +307,90 @@ impl server::Server for Server {
     fn new_client(&mut self, _peer_addr: Option<std::net::SocketAddr>) -> Self::Handler {
         ConnectionHandler {
             server: self.clone(),
-            authenticated: None,
-            user_name: String::new(),
+            state: ConnectionState::Anonymous,
             started: HashSet::new(),
-            link_offered: false,
-            open_sessions: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+}
+
+/// Where a connection stands after public-key authentication.
+enum ConnectionState {
+    /// No key accepted yet; channels are dropped unanswered.
+    Anonymous,
+    /// A known key. The count caps its open session channels.
+    Known {
+        user_name: String,
+        user: User,
+        open_sessions: Arc<AtomicUsize>,
+    },
+    /// An unknown key. It gets one link offer per connection (SPEC 13); each
+    /// offer is a `pairings` row and a polling task.
+    Unlinked {
+        user_name: String,
+        request: PairingRequest,
+        offered: bool,
+    },
+}
+
+/// The verdict on a new session channel.
+enum Admission {
+    /// No accepted key; do not answer the open.
+    Unauthenticated,
+    /// Over a limit; refuse the open.
+    Refused,
+    Open {
+        authenticated: Authenticated,
+        user_name: String,
+        /// Held by known users only; released when the channel task ends.
+        slot: Option<SessionSlot>,
+    },
+}
+
+impl ConnectionState {
+    fn authenticated(user_name: &str, authenticated: Authenticated) -> Self {
+        let user_name = user_name.to_owned();
+        match authenticated {
+            Authenticated::User(user) => Self::Known {
+                user_name,
+                user,
+                open_sessions: Arc::new(AtomicUsize::new(0)),
+            },
+            Authenticated::Unlinked(request) => Self::Unlinked {
+                user_name,
+                request,
+                offered: false,
+            },
+        }
+    }
+
+    fn admit_channel(&mut self) -> Admission {
+        match self {
+            Self::Anonymous => Admission::Unauthenticated,
+            Self::Known {
+                user_name,
+                user,
+                open_sessions,
+            } => match SessionSlot::take(open_sessions) {
+                Some(slot) => Admission::Open {
+                    authenticated: Authenticated::User(user.clone()),
+                    user_name: user_name.clone(),
+                    slot: Some(slot),
+                },
+                None => Admission::Refused,
+            },
+            Self::Unlinked { offered: true, .. } => Admission::Refused,
+            Self::Unlinked {
+                user_name,
+                request,
+                offered,
+            } => {
+                *offered = true;
+                Admission::Open {
+                    authenticated: Authenticated::Unlinked(request.clone()),
+                    user_name: user_name.clone(),
+                    slot: None,
+                }
+            }
         }
     }
 }
@@ -325,15 +398,10 @@ impl server::Server for Server {
 #[doc(hidden)]
 pub struct ConnectionHandler {
     server: Server,
-    authenticated: Option<Authenticated>,
-    user_name: String,
-    /// Channels that already got a shell or a command. A second request on
-    /// one of them is refused.
+    state: ConnectionState,
+    /// Channels that already got a shell or a command; a second request is
+    /// refused.
     started: HashSet<ChannelId>,
-    /// An unknown key gets one link offer per connection (SPEC 13). Each
-    /// offer is a `pairings` row and a polling task.
-    link_offered: bool,
-    open_sessions: Arc<AtomicUsize>,
 }
 
 /// One counted session channel of a known user. The count falls when the
@@ -373,8 +441,7 @@ impl server::Handler for ConnectionHandler {
         public_key: &PublicKey,
     ) -> Result<Auth, Self::Error> {
         if let Some(authenticated) = self.server.authenticate_key(public_key).await {
-            self.authenticated = Some(authenticated);
-            self.user_name = user.to_owned();
+            self.state = ConnectionState::authenticated(user, authenticated);
             Ok(Auth::Accept)
         } else {
             Ok(Auth::reject())
@@ -387,29 +454,22 @@ impl server::Handler for ConnectionHandler {
         reply: server::ChannelOpenHandle,
         session: &mut Session,
     ) -> Result<(), Self::Error> {
-        let Some(authenticated) = self.authenticated.clone() else {
-            drop(reply);
-            return Ok(());
-        };
-        let slot = match &authenticated {
-            Authenticated::Unlinked(_) if self.link_offered => {
+        let (authenticated, user_name, slot) = match self.state.admit_channel() {
+            Admission::Unauthenticated => {
+                drop(reply);
+                return Ok(());
+            }
+            Admission::Refused => {
                 reply.reject(ChannelOpenFailure::ResourceShortage).await;
                 return Ok(());
             }
-            Authenticated::Unlinked(_) => {
-                self.link_offered = true;
-                None
-            }
-            Authenticated::User(_) => {
-                let Some(slot) = SessionSlot::take(&self.open_sessions) else {
-                    reply.reject(ChannelOpenFailure::ResourceShortage).await;
-                    return Ok(());
-                };
-                Some(slot)
-            }
+            Admission::Open {
+                authenticated,
+                user_name,
+                slot,
+            } => (authenticated, user_name, slot),
         };
         let server = self.server.clone();
-        let user_name = self.user_name.clone();
         let handle = session.handle();
         reply.accept().await;
         tokio::spawn(async move {
@@ -499,15 +559,16 @@ impl russh::client::Handler for GuestClient {
         &mut self,
         _server_public_key: &PublicKey,
     ) -> Result<bool, Self::Error> {
-        // The frontend reached this guest over the Bento-managed bridge at a
-        // Bento-assigned address. Guest host keys are generated on first boot
-        // and are not recorded, so checking one would add no authentication.
+        // Guest host keys are generated on first boot and not recorded; the
+        // frontend reached the guest at a Bento-assigned address (SPEC 10).
         Ok(true)
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::{Admission, ConnectionState, MAX_SESSION_CHANNELS};
+    use crate::session::Authenticated;
     use std::collections::HashMap;
     use std::io;
     use std::pin::Pin;
@@ -1670,5 +1731,37 @@ mod tests {
         }
         expect_close(&mut channel, "the close").await;
         task.abort();
+    }
+
+    #[test]
+    fn channel_admission_follows_the_connection_state() {
+        let mut state = ConnectionState::Anonymous;
+        assert!(matches!(state.admit_channel(), Admission::Unauthenticated));
+
+        let mut known = ConnectionState::authenticated("riley", Authenticated::User(user()));
+        let slots: Vec<_> = (0..MAX_SESSION_CHANNELS)
+            .map(|_| match known.admit_channel() {
+                Admission::Open {
+                    slot, user_name, ..
+                } => {
+                    assert_eq!(user_name, "riley");
+                    slot.expect("a known user holds a slot")
+                }
+                _ => panic!("expected an open channel"),
+            })
+            .collect();
+        assert!(matches!(known.admit_channel(), Admission::Refused));
+        drop(slots);
+        assert!(matches!(known.admit_channel(), Admission::Open { .. }));
+
+        let mut unlinked = ConnectionState::authenticated(
+            "anyone",
+            Authenticated::Unlinked(PairingRequest::default()),
+        );
+        assert!(matches!(
+            unlinked.admit_channel(),
+            Admission::Open { slot: None, .. }
+        ));
+        assert!(matches!(unlinked.admit_channel(), Admission::Refused));
     }
 }

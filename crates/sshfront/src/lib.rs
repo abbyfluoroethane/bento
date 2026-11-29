@@ -1,12 +1,10 @@
 //! Public-key authentication, instance forwarding, key linking, and the
-//! command line session for the SSH frontend (SPEC sections 10, 13, and 15).
+//! command line session for the SSH frontend (SPEC 10, 13, 15).
 //!
-//! One server on one address answers every connection with one host key. The
-//! SSH user name field carries the instance name. A stock SSH client always
-//! sends a user name -- `ssh bento.foid.space` sends the local login name -- so
-//! the frontend cannot demand an empty one: a known key whose user name is not
-//! an instance the user can reach runs the command line interface, and an
-//! unknown key is offered a link to sign in with, whatever the user name says.
+//! One server answers every connection with one host key. The SSH user name
+//! is the instance name; a stock client always sends one, so a known key
+//! whose user name is not a reachable instance runs the CLI, and an unknown
+//! key is offered a sign-in link whatever the user name says.
 
 mod attach;
 mod server;
@@ -15,7 +13,7 @@ mod session;
 pub use attach::{Attached, Terminal, TerminalSize, WEB_TERM};
 pub use server::{
     AsyncReadWrite, BoxError, BoxedIo, CliRunner, Dialer, InstanceStore, KeyLinker, KeyStore,
-    PairingRequest, PendingLink, Server, Starter,
+    PairingRequest, PendingLink, Server, Starter, ZeroDialTiming,
 };
 
 /// How long the frontend waits for sshd in a freshly started instance

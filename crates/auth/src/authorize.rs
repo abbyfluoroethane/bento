@@ -1,18 +1,13 @@
 use http::HeaderMap;
 
-use crate::{Error, Result, SESSION_COOKIE_NAME, Service, cookie_value, store_error};
+use crate::{Error, Result, SESSION_COOKIE_NAME, Service, cookie_value};
 
 impl Service {
-    /// Resolves a session ID and checks access to one instance, identified
-    /// by UUID. This is the check the HTTP proxy runs on every request for
-    /// a private instance (SPEC 9.2, 13).
-    ///
-    /// Returns the user ID on success, [`Error::Unauthenticated`] when the
-    /// session is missing, unknown, or expired, and [`Error::Forbidden`]
-    /// when the session is valid but the user neither owns the instance
-    /// nor holds a share on its UUID. Because the check keys on the UUID,
-    /// a session held from before a name changed hands grants nothing on
-    /// the new instance.
+    /// Resolves a session ID and checks access to one instance by UUID, the
+    /// proxy's per-request check for a private instance (SPEC 9.2, 13).
+    /// Returns the user ID, [`Error::Unauthenticated`] for a missing or
+    /// expired session, or [`Error::Forbidden`] when the user neither owns
+    /// nor shares the instance.
     pub async fn authorize(&self, session_id: &str, instance_uuid: &str) -> Result<i64> {
         let session = self
             .session(session_id)
@@ -42,8 +37,9 @@ impl Service {
             .access
             .has_access(instance_uuid, user_id)
             .await
-            .map_err(|error| {
-                store_error(format!("access check for instance {instance_uuid}"), error)
+            .map_err(|source| Error::CheckAccess {
+                instance_uuid: instance_uuid.to_owned(),
+                source,
             })?;
         if !allowed {
             return Err(Error::Forbidden);
@@ -135,7 +131,7 @@ mod tests {
         access.fail();
         let session = service.new_session(7).await.unwrap();
         let error = service.authorize(&session.id, "uuid-1").await.unwrap_err();
-        assert!(matches!(error, Error::Store { .. }));
+        assert!(matches!(error, Error::CheckAccess { .. }));
     }
 
     #[tokio::test]

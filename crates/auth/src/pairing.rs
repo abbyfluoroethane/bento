@@ -1,23 +1,16 @@
 //! The SSH key-linking page (SPEC 13).
 //!
-//! An unknown key presented to the SSH frontend creates a short-lived
-//! pairing and nothing else. This module turns the link the frontend
-//! printed into a page: sign in, look at the fingerprint, confirm.
-//!
-//! The confirmation is a POST, not the click on the link. A link that
-//! bound a key by being visited would be a working attack — send yours to
-//! someone signed in and their instances are yours — and it would fire on
-//! anything that follows links, from a mail scanner to a chat preview.
-//! Making the browser send a POST means the session cookie's
-//! `SameSite=Lax` decides: a cross-site form submission arrives without
-//! it, and the request is refused for want of a session.
-//!
-//! The fingerprint is on the page and on the terminal that produced the
-//! link. They are meant to be compared.
+//! An unknown key creates a short-lived pairing; this module turns the link
+//! the SSH frontend printed into a page: sign in, compare the fingerprint,
+//! confirm. Confirming is a POST, never the visit: a link that bound a key
+//! on GET would let anyone link their key to a signed-in victim, and fire
+//! on mail scanners. A cross-site POST arrives without the `SameSite=Lax`
+//! session cookie and is refused.
 
 use async_trait::async_trait;
 use bento_types::{Pairing, User};
 use http::{HeaderMap, StatusCode};
+use time::OffsetDateTime;
 
 use crate::page::{escape, page};
 use crate::token::hash_token;
@@ -26,9 +19,8 @@ use crate::{BoxError, Service, html_response, redirect_response, text_response};
 /// The path the SSH frontend builds its link from. The token follows.
 pub const LINK_PATH_PREFIX: &str = "/link/";
 
-/// Returns a fresh link token and its hash: the first goes in the URL and
-/// is never written down, the second is all the store keeps (SPEC 13).
-/// Minting lives here so the token's shape and its hash cannot drift apart.
+/// Returns a fresh link token and its hash: the token goes in the URL, the
+/// store keeps only the hash (SPEC 13).
 pub fn new_link_token() -> (String, String) {
     let plaintext = crate::random_token();
     let hash = hash_token(&plaintext);
@@ -38,20 +30,15 @@ pub fn new_link_token() -> (String, String) {
 /// Reads and claims pending SSH key links.
 #[async_trait]
 pub trait PairingStore: Send + Sync {
-    /// Returns the pairing whose link token hashes to `token_hash`.
-    ///
-    /// Expired and already-used rows come back rather than reading as
-    /// missing: the page says something different for each, and only the
-    /// row can tell them apart.
+    /// Returns the pairing whose link token hashes to `token_hash`. Expired
+    /// and used rows come back too; the page words each differently.
     async fn pairing_by_token_hash(
         &self,
         token_hash: &str,
     ) -> std::result::Result<Option<Pairing>, BoxError>;
 
     /// Attaches the pairing's key to the user and marks the pairing used,
-    /// atomically. `Gone` means the pairing was claimed or expired first,
-    /// and `KeyTaken` means the fingerprint is already registered; in both
-    /// cases nothing was written.
+    /// atomically. Nothing is written on `Gone` or `KeyTaken`.
     async fn link_pairing(
         &self,
         id: i64,
@@ -68,6 +55,36 @@ pub enum LinkOutcome {
     Gone,
     /// The fingerprint is registered already, by any account (SPEC 13).
     KeyTaken,
+}
+
+/// Where a pairing is in its life: pending until linked or expired.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PairingState {
+    Pending,
+    Linked,
+    Expired,
+}
+
+impl PairingState {
+    /// Linked wins over expired: a used link says "used" whatever the time.
+    fn of(pairing: &Pairing, now: OffsetDateTime) -> Self {
+        if pairing.linked_user_id.is_some() {
+            Self::Linked
+        } else if pairing.expires_at <= now {
+            Self::Expired
+        } else {
+            Self::Pending
+        }
+    }
+
+    /// The page text for a pairing that can no longer be claimed.
+    fn refusal(self) -> Option<&'static str> {
+        match self {
+            Self::Pending => None,
+            Self::Linked => Some("This link has already been used."),
+            Self::Expired => Some("This link has expired. Connect over SSH again for a new one."),
+        }
+    }
 }
 
 /// What a link token resolved to, once the session and the row are known.
@@ -90,9 +107,8 @@ impl Service {
         token: &str,
     ) -> crate::HttpResponse {
         if self.session_from_headers(headers).await.is_none() {
-            // Nothing is disclosed about the token before sign-in; the
-            // round trip through the provider is what creates the account
-            // for a user who has never been here (SPEC 13).
+            // Nothing about the token shows before sign-in; the login round
+            // trip also creates a first-time user's account (SPEC 13).
             return redirect_response(&format!(
                 "{}?next={LINK_PATH_PREFIX}{}",
                 self.login_path,
@@ -134,14 +150,12 @@ impl Service {
                 );
                 html_response(StatusCode::OK, linked_page(&pairing, &user))
             }
-            // The row was live a moment ago, so this is the losing half of
-            // two confirmations, or a link that expired mid-click.
+            // Lost a race with another confirmation, or expired mid-click.
             Ok(LinkOutcome::Gone) => html_response(
                 StatusCode::GONE,
                 dead_page("This link was already used, or it ran out of time."),
             ),
-            // A second pairing for a key that is registered since: a fingerprint
-            // is unique across accounts, and the answer is 409 (SPEC 13).
+            // A fingerprint is unique across accounts (SPEC 13).
             Ok(LinkOutcome::KeyTaken) => html_response(
                 StatusCode::CONFLICT,
                 dead_page("This key is already linked to an account."),
@@ -187,18 +201,14 @@ impl Service {
                 );
             }
         };
-        if pairing.linked_user_id.is_some() {
-            return Resolved::Dead("This link has already been used.");
-        }
-        if pairing.expires_at <= (self.now)() {
-            return Resolved::Dead("This link has expired. Connect over SSH again for a new one.");
+        if let Some(reason) = PairingState::of(&pairing, (self.now)()).refusal() {
+            return Resolved::Dead(reason);
         }
         Resolved::Live(Box::new((pairing, user)))
     }
 }
 
-/// Percent-encodes a token for use in a query value. The tokens Bento
-/// mints are URL-safe base64 already; this covers whatever else arrives.
+/// Percent-encodes a token for use in a query value.
 fn urlencode(value: &str) -> String {
     const QUERY: &percent_encoding::AsciiSet = &percent_encoding::NON_ALPHANUMERIC
         .remove(b'-')
@@ -465,5 +475,18 @@ mod tests {
             created_at: TEST_EPOCH,
         };
         assert!(!confirm_page("tok", &pairing, &user).contains("Comment"));
+    }
+
+    #[test]
+    fn pairing_state_follows_link_and_expiry() {
+        let now = TEST_EPOCH;
+        let mut pairing = FakePairingStore::new().insert("tok", now + Duration::minutes(3));
+        assert_eq!(PairingState::of(&pairing, now), PairingState::Pending);
+        let at_expiry = pairing.expires_at;
+        assert_eq!(PairingState::of(&pairing, at_expiry), PairingState::Expired);
+        pairing.linked_user_id = Some(1);
+        assert_eq!(PairingState::of(&pairing, now), PairingState::Linked);
+        assert_eq!(PairingState::of(&pairing, at_expiry), PairingState::Linked);
+        assert!(PairingState::Pending.refusal().is_none());
     }
 }

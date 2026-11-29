@@ -1,11 +1,10 @@
 //! OIDC login for the dashboard, base-domain session cookies,
 //! per-request authorization against owner and shares, and API tokens
-//! (SPEC sections 9.2 and 13).
+//! (SPEC 9.2, 13).
 //!
 //! The session cookie identifies the user and nothing else. Authorization
-//! runs on every request against the owner and the shares of the instance,
-//! keyed by instance UUID. A cookie held from before a name changed hands
-//! therefore grants nothing on the new instance.
+//! runs per request against owner and shares keyed by instance UUID, so a
+//! cookie grants nothing on a name that changed hands.
 
 use std::error::Error as StdError;
 use std::sync::{Arc, PoisonError, RwLock};
@@ -47,24 +46,31 @@ pub type BoxError = Box<dyn StdError + Send + Sync + 'static>;
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     /// No valid session or token was presented.
-    #[error("auth: unauthenticated")]
+    #[error("unauthenticated")]
     Unauthenticated,
     /// The caller is authenticated but neither owns the instance nor
     /// holds a share on its UUID.
-    #[error("auth: forbidden")]
+    #[error("forbidden")]
     Forbidden,
     /// The presented API token exists but its expiry time has passed.
-    #[error("auth: token expired")]
+    #[error("token expired")]
     TokenExpired,
     /// The OIDC login succeeded but no users row has the presented
     /// subject and no provisioner is configured, so signups are closed
     /// (SPEC 13).
-    #[error("auth: no account for OIDC subject")]
+    #[error("no account for OIDC subject")]
     NoAccount,
-    /// A consumer-side persistence operation failed.
-    #[error("{operation}")]
-    Store {
-        operation: String,
+    #[error("storing an API token failed")]
+    StoreToken(#[source] BoxError),
+    #[error("looking up an API token failed")]
+    LookupToken(#[source] BoxError),
+    #[error("deleting an API token failed")]
+    DeleteToken(#[source] BoxError),
+    #[error("storing a session failed")]
+    StoreSession(#[source] BoxError),
+    #[error("access check for instance {instance_uuid} failed")]
+    CheckAccess {
+        instance_uuid: String,
         #[source]
         source: BoxError,
     },
@@ -73,8 +79,7 @@ pub enum Error {
 /// Results returned by this crate.
 pub type Result<T> = std::result::Result<T, Error>;
 
-/// Resolves an OIDC subject to a Bento user. The store package satisfies
-/// it through a thin adapter over `users.oidc_subject`.
+/// Resolves an OIDC subject to a Bento user (`users.oidc_subject`).
 #[async_trait]
 pub trait UserStore: Send + Sync {
     /// Returns the user whose `oidc_subject` column matches `subject`, or
@@ -84,8 +89,7 @@ pub trait UserStore: Send + Sync {
         subject: &str,
     ) -> std::result::Result<Option<User>, BoxError>;
 
-    /// Returns the user with the given primary key. The key-linking page
-    /// names the account the key is about to be attached to.
+    /// Returns the user with the given primary key.
     async fn user_by_id(&self, id: i64) -> std::result::Result<Option<User>, BoxError>;
 }
 
@@ -121,10 +125,9 @@ pub trait TokenStore: Send + Sync {
     async fn delete_token(&self, id: i64) -> std::result::Result<(), BoxError>;
 }
 
-/// Whether a name belongs to an instance. The post-login redirect needs
-/// this: the instance domain can hold names that point at another host, so a
-/// suffix test alone would let the login flow bounce a user off-site
-/// (SPEC 13).
+/// Whether a name belongs to an instance. The post-login redirect checks
+/// this because the instance domain can hold names that point at another
+/// host (SPEC 13).
 #[async_trait]
 pub trait InstanceNames: Send + Sync {
     /// Whether an instance of this name exists. An error reads as "no".
@@ -156,8 +159,7 @@ pub struct Service {
     provider_name: Option<String>,
 }
 
-/// The provider pair that OIDC login needs. The two are installed and
-/// read together: half of it is no more useful than none of it.
+/// The provider pair OIDC login needs; installed and read together.
 #[derive(Clone)]
 pub(crate) struct Oidc {
     pub(crate) exchanger: Arc<dyn Exchanger>,
@@ -231,14 +233,8 @@ impl Service {
         self
     }
 
-    /// Wires the provider into a service that is already serving requests.
-    ///
-    /// Discovery talks to the provider over the network, so it can fail for
-    /// reasons that have nothing to do with this host and that later fix
-    /// themselves — most often because the provider is still starting up
-    /// alongside us after a reboot. A caller that retries in the background
-    /// uses this to light login up the moment discovery succeeds, instead of
-    /// leaving it dark until someone restarts the process.
+    /// Wires the provider into a running service, so a background discovery
+    /// retry can enable login once the provider comes up.
     pub fn install_oidc(&self, exchanger: Arc<dyn Exchanger>, verifier: Arc<dyn Verifier>) {
         *self.oidc.write().unwrap_or_else(PoisonError::into_inner) = Some(Oidc {
             exchanger,
@@ -246,8 +242,7 @@ impl Service {
         });
     }
 
-    /// The provider pair, if one is wired yet. Returns a clone so no lock
-    /// guard is held across the awaits of the login flow.
+    /// A clone, so no lock guard is held across the login flow's awaits.
     pub(crate) fn oidc(&self) -> Option<Oidc> {
         self.oidc
             .read()
@@ -265,10 +260,9 @@ impl Service {
         self
     }
 
-    /// Injects the pairing store that backs the SSH key-linking page.
-    #[must_use]
     /// Sets the domain instances publish under (SPEC 7.1). An empty value
     /// leaves it equal to the base domain.
+    #[must_use]
     pub fn with_instance_domain(mut self, domain: impl Into<String>) -> Self {
         let domain = domain.into().trim_end_matches('.').to_ascii_lowercase();
         if !domain.is_empty() {
@@ -279,11 +273,14 @@ impl Service {
 
     /// Supplies the instance lookup the post-login redirect check needs
     /// (SPEC 13).
+    #[must_use]
     pub fn with_instance_names(mut self, names: Arc<dyn InstanceNames>) -> Self {
         self.instance_names = Some(names);
         self
     }
 
+    /// Injects the pairing store behind the SSH key-linking page.
+    #[must_use]
     pub fn with_pairings(mut self, pairings: Arc<dyn PairingStore>) -> Self {
         self.pairings = Some(pairings);
         self
@@ -308,9 +305,7 @@ impl Service {
 
 /// Returns a 256-bit opaque random value in URL-safe base64.
 fn random_token() -> String {
-    // Authentication cannot continue safely without cryptographic
-    // randomness; the RNG surfaces an OS entropy failure as a
-    // process-stopping panic.
+    // An OS entropy failure panics; auth cannot continue without it.
     let mut bytes = [0_u8; 32];
     rand::fill(&mut bytes);
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
@@ -387,13 +382,6 @@ fn redirect_response(location: &str) -> HttpResponse {
 
 fn append_cookie(response: &mut HttpResponse, cookie: HeaderValue) {
     response.headers_mut().append(SET_COOKIE, cookie);
-}
-
-fn store_error(operation: impl Into<String>, source: BoxError) -> Error {
-    Error::Store {
-        operation: operation.into(),
-        source,
-    }
 }
 
 #[cfg(test)]
