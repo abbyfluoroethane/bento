@@ -1,9 +1,6 @@
-use crate::Error;
+use bento_types::Arch;
 
-/// The libvirt spelling for x86-64.
-pub const ARCH_AMD64: &str = "x86_64";
-/// The libvirt spelling for 64-bit Arm.
-pub const ARCH_ARM64: &str = "aarch64";
+use crate::Error;
 
 /// Every per-instance value interpolated into the one fixed domain XML
 /// template (SPEC 4.1 and section 5).
@@ -16,7 +13,7 @@ pub struct DomainSpec {
     /// Absolute path of the qcow2 overlay used as the virtio-blk root.
     pub disk_path: String,
     /// Optional cloud-init NoCloud ISO (SPEC 5.2).
-    pub iso_path: String,
+    pub iso_path: Option<String>,
     /// The owner's libvirt network name (SPEC 6.2).
     pub network: String,
     /// Bento assigns the MAC; libvirt never generates it (SPEC 5).
@@ -25,41 +22,53 @@ pub struct DomainSpec {
     pub nested: bool,
     /// False emits `<nosharepages/>` (SPEC 5.4).
     pub ksm: bool,
-    /// Empty selects the host architecture. Bento only runs KVM guests
-    /// of the host's architecture.
-    pub arch: String,
+    /// Guest architecture. KVM runs only the host's own, so callers pass
+    /// `Arch::host()` (MULTI-NODE 12).
+    pub arch: Arch,
+}
+
+/// A [`DomainSpec`] field that cannot produce valid domain XML.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum SpecError {
+    #[error("name is empty")]
+    EmptyName,
+    #[error("uuid is empty")]
+    EmptyUuid,
+    #[error("vcpu {0} < 1")]
+    Vcpu(u32),
+    #[error("memory {0} MiB < 1")]
+    Memory(u64),
+    #[error("disk path is empty")]
+    EmptyDiskPath,
+    #[error("network is empty")]
+    EmptyNetwork,
+    #[error("mac {0:?}: invalid MAC address")]
+    Mac(String),
 }
 
 impl DomainSpec {
     /// Rejects values that cannot produce valid domain XML.
-    pub fn validate(&self) -> Result<(), Error> {
-        let invalid = |message: String| Error::Operation(format!("domain spec: {message}"));
+    pub fn validate(&self) -> Result<(), SpecError> {
         if self.name.is_empty() {
-            return Err(invalid("name is empty".to_string()));
+            return Err(SpecError::EmptyName);
         }
         if self.uuid.is_empty() {
-            return Err(invalid("uuid is empty".to_string()));
+            return Err(SpecError::EmptyUuid);
         }
         if self.vcpu < 1 {
-            return Err(invalid(format!("vcpu {} < 1", self.vcpu)));
+            return Err(SpecError::Vcpu(self.vcpu));
         }
         if self.memory_mib < 1 {
-            return Err(invalid(format!("memory {} MiB < 1", self.memory_mib)));
+            return Err(SpecError::Memory(self.memory_mib));
         }
         if self.disk_path.is_empty() {
-            return Err(invalid("disk path is empty".to_string()));
+            return Err(SpecError::EmptyDiskPath);
         }
         if self.network.is_empty() {
-            return Err(invalid("network is empty".to_string()));
+            return Err(SpecError::EmptyNetwork);
         }
         if !valid_mac(&self.mac) {
-            return Err(invalid(format!("mac {:?}: invalid MAC address", self.mac)));
-        }
-        if !matches!(self.arch.as_str(), "" | ARCH_AMD64 | ARCH_ARM64) {
-            return Err(invalid(format!(
-                "arch {:?} is not one of {ARCH_AMD64}, {ARCH_ARM64}",
-                self.arch
-            )));
+            return Err(SpecError::Mac(self.mac.clone()));
         }
         Ok(())
     }
@@ -78,15 +87,6 @@ fn valid_mac(mac: &str) -> bool {
         && parts
             .iter()
             .all(|part| part.len() == 2 && part.as_bytes().iter().all(u8::is_ascii_hexdigit))
-}
-
-/// Returns the running host architecture in libvirt's spelling.
-pub fn host_arch() -> &'static str {
-    match std::env::consts::ARCH {
-        "x86_64" => ARCH_AMD64,
-        "aarch64" => ARCH_ARM64,
-        architecture => architecture,
-    }
 }
 
 // Every string reaching the XML is hostile (SPEC 4.2). Escaping covers
@@ -115,7 +115,11 @@ fn is_xml_character(character: char) -> bool {
     matches!(character as u32, 0x20..=0xd7ff | 0xe000..=0xfffd | 0x10000..=0x10ffff)
 }
 
-pub(crate) fn domain_identity(xml: &str) -> Result<(String, String), String> {
+pub(crate) fn domain_identity(xml: &str) -> Result<(String, String), Error> {
+    parse_identity(xml).map_err(Error::InvalidDomainXml)
+}
+
+fn parse_identity(xml: &str) -> Result<(String, String), String> {
     validate_xml(xml)?;
     let root = first_start_tag(xml).ok_or_else(|| "document has no root element".to_string())?;
     if root != "domain" {
@@ -343,13 +347,9 @@ fn decode_entities(text: &str) -> Result<String, String> {
 /// The format literal is the sole domain template; every string argument
 /// is XML-escaped before interpolation.
 pub fn domain_xml(spec: &DomainSpec) -> Result<String, Error> {
-    spec.validate()?;
-    let arch = if spec.arch.is_empty() {
-        host_arch()
-    } else {
-        &spec.arch
-    };
-    let arm64 = arch == ARCH_ARM64;
+    spec.validate().map_err(Error::InvalidSpec)?;
+    let arch = spec.arch;
+    let arm64 = arch == Arch::Aarch64;
     let machine = if arm64 { "virt" } else { "q35" };
     let memory_backing = if spec.ksm {
         ""
@@ -366,9 +366,7 @@ pub fn domain_xml(spec: &DomainSpec) -> Result<String, Error> {
     } else {
         "    <apic/>"
     };
-    let iso = if spec.iso_path.is_empty() {
-        String::new()
-    } else {
+    let iso = if let Some(iso_path) = &spec.iso_path {
         let bus = if arm64 { "scsi" } else { "sata" };
         let controller = if arm64 {
             "    <!-- The aarch64 virt machine has no SATA controller, so the seed\n         CD-ROM of SPEC 5.2 hangs off virtio-scsi instead. -->\n    <controller type='scsi' index='0' model='virtio-scsi'/>\n"
@@ -377,8 +375,10 @@ pub fn domain_xml(spec: &DomainSpec) -> Result<String, Error> {
         };
         format!(
             "    <disk type='file' device='cdrom'>\n      <driver name='qemu' type='raw'/>\n      <source file='{}'/>\n      <target dev='sda' bus='{bus}'/>\n      <readonly/>\n    </disk>\n{controller}",
-            escape_xml(&spec.iso_path)
+            escape_xml(iso_path)
         )
+    } else {
+        String::new()
     };
 
     Ok(format!(
@@ -387,7 +387,7 @@ pub fn domain_xml(spec: &DomainSpec) -> Result<String, Error> {
         escape_xml(&spec.uuid),
         spec.memory_mib,
         spec.vcpu,
-        escape_xml(arch),
+        arch,
         escape_xml(&spec.disk_path),
         escape_xml(&spec.mac),
         escape_xml(&spec.network),
@@ -408,12 +408,12 @@ mod tests {
             vcpu: 2,
             memory_mib: 2048,
             disk_path: "/var/lib/bento/instances/6d1e0f1c.qcow2".to_string(),
-            iso_path: String::new(),
+            iso_path: None,
             network: "bento-user-1".to_string(),
             mac: "52:54:00:ab:cd:ef".to_string(),
             nested: false,
             ksm: true,
-            arch: ARCH_AMD64.to_string(),
+            arch: Arch::X86_64,
         }
     }
 
@@ -424,12 +424,12 @@ mod tests {
             ("nested.xml", |spec| spec.nested = true),
             ("noksm.xml", |spec| spec.ksm = false),
             ("iso.xml", |spec| {
-                spec.iso_path = "/var/lib/bento/instances/6d1e0f1c-seed.iso".to_string();
+                spec.iso_path = Some("/var/lib/bento/instances/6d1e0f1c-seed.iso".to_string());
             }),
-            ("arm64.xml", |spec| spec.arch = ARCH_ARM64.to_string()),
+            ("arm64.xml", |spec| spec.arch = Arch::Aarch64),
             ("arm64-iso.xml", |spec| {
-                spec.arch = ARCH_ARM64.to_string();
-                spec.iso_path = "/var/lib/bento/instances/6d1e0f1c-seed.iso".to_string();
+                spec.arch = Arch::Aarch64;
+                spec.iso_path = Some("/var/lib/bento/instances/6d1e0f1c-seed.iso".to_string());
             }),
         ];
         for (golden, mutate) in variants {
@@ -488,14 +488,12 @@ mod tests {
 
     #[test]
     fn domain_xml_architecture_variants() {
-        let mut native = base_spec();
-        native.arch.clear();
-        let xml = domain_xml(&native).unwrap();
-        assert!(xml.contains(&format!("arch='{}'", host_arch())));
+        let xml = domain_xml(&base_spec()).unwrap();
+        assert!(xml.contains("<type arch='x86_64' machine='q35'>hvm</type>"));
 
         let mut arm = base_spec();
-        arm.arch = ARCH_ARM64.to_string();
-        arm.iso_path = "/var/lib/bento/instances/6d1e0f1c-seed.iso".to_string();
+        arm.arch = Arch::Aarch64;
+        arm.iso_path = Some("/var/lib/bento/instances/6d1e0f1c-seed.iso".to_string());
         let xml = domain_xml(&arm).unwrap();
         for required in [
             "<type arch='aarch64' machine='virt'>hvm</type>",
@@ -509,13 +507,6 @@ mod tests {
         for banned in ["<apic/>", "bus='sata'", "machine='q35'"] {
             assert!(!xml.contains(banned), "aarch64 XML contains {banned}");
         }
-    }
-
-    #[test]
-    fn domain_spec_rejects_an_unknown_architecture() {
-        let mut spec = base_spec();
-        spec.arch = "riscv64".to_string();
-        assert!(spec.validate().is_err());
     }
 
     #[test]
@@ -578,7 +569,10 @@ mod tests {
         for (name, mutate) in cases {
             let mut spec = base_spec();
             mutate(&mut spec);
-            assert!(domain_xml(&spec).is_err(), "{name} should fail");
+            assert!(
+                matches!(domain_xml(&spec), Err(Error::InvalidSpec(_))),
+                "{name} should fail"
+            );
         }
     }
 }

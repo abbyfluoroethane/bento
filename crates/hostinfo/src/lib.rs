@@ -1,38 +1,25 @@
 //! What the host has: its identity, processor time, memory, and free
-//! space on a filesystem.
-//!
-//! Three callers read these numbers. `bentod` reads memory and the
-//! storage volume once at startup, to build the ceiling that a create or
-//! a resize is checked against (SPEC 6.1). The metrics sampler reads all
-//! of them every 30 seconds for the dashboard charts (SPEC 14.4).
-//! `bento-monitor` reads them every frame to draw the operator screen.
-//!
-//! The parsers take text so that a test can supply a host it does not
-//! have. Only the `read_*` functions and [`disk_usage`] touch the real
-//! host.
+//! space on a filesystem. `bentod` uses them for the capacity ceiling
+//! (SPEC 6.1) and the metrics sampler (SPEC 14.4); `bento-monitor` draws
+//! them. The parsers take text so tests can supply any host; only the
+//! `read_*` functions and [`disk_usage`] touch the real one.
 
 use std::ffi::CString;
 use std::io;
 use std::path::Path;
 
-/// Where systemd writes the machine ID. It is generated once, at first
-/// boot, and it stays the same across a rename, a new DHCP lease, and a
-/// reinstalled network.
+/// Where systemd writes the machine ID. It survives a rename, a new DHCP
+/// lease, and a reinstalled network.
 const MACHINE_ID_FILE: &str = "/etc/machine-id";
 
-/// The D-Bus copy. A host whose `/etc` copy is absent or still empty can
-/// have this one.
+/// The D-Bus copy, for a host whose `/etc` copy is absent or empty.
 const DBUS_MACHINE_ID_FILE: &str = "/var/lib/dbus/machine-id";
 
 /// The durable identity of this machine: 32 lowercase hexadecimal digits.
-///
-/// Bento keys the `hosts` row on this value, not on the hostname. The
-/// kernel hostname is the transient one, so NetworkManager or a DHCP
-/// lease can change it while the machine stays the same.
+/// The `hosts` row is keyed on it, not on the transient kernel hostname.
 pub fn read_machine_id() -> io::Result<String> {
     for path in [MACHINE_ID_FILE, DBUS_MACHINE_ID_FILE] {
-        // A missing file is the reason to try the next one. Any other
-        // error is the operator's to see, so it is not swallowed here.
+        // Only a missing file falls through; other errors reach the operator.
         let text = match std::fs::read_to_string(path) {
             Ok(text) => text,
             Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
@@ -49,11 +36,8 @@ pub fn read_machine_id() -> io::Result<String> {
 }
 
 /// The machine ID in the text of a machine-id file, if it holds one.
-///
-/// `systemd-machine-id-setup` leaves the file empty on a read-only or
-/// first-boot host, and an image can ship the word `uninitialized`.
-/// Neither is an identity, so both answer `None` and the caller stops
-/// rather than key a database row on a value every machine shares.
+/// An empty file or the word `uninitialized` is not an identity, so the
+/// caller stops instead of keying a row on a value every machine shares.
 pub fn parse_machine_id(text: &str) -> Option<String> {
     let id = text.trim();
     let shaped = id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit());
@@ -70,13 +54,14 @@ pub fn read_hostname() -> String {
         .unwrap_or_else(|| "localhost".to_owned())
 }
 
-/// The kernel boot ID. It is new on every boot, so a changed value means
-/// the machine restarted and lost its kernel network state. Empty when the
+/// The kernel boot ID. It changes on every boot, so a new value means the
+/// machine restarted and lost its kernel network state. `None` when the
 /// kernel does not say.
-pub fn read_boot_id() -> String {
+pub fn read_boot_id() -> Option<String> {
     std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
+        .ok()
         .map(|text| text.trim().to_owned())
-        .unwrap_or_default()
+        .filter(|id| !id.is_empty())
 }
 
 /// One reading of the aggregate processor counters of `/proc/stat`.
@@ -97,8 +82,7 @@ pub fn parse_cpu(stat: &str) -> Option<CpuTimes> {
     if fields.len() < 5 {
         return None;
     }
-    // Fields 4 and 5 are idle and iowait. A processor waiting for a disk
-    // is not doing work, so both count as idle.
+    // Idle and iowait (fields 4 and 5) both count as idle.
     Some(CpuTimes {
         total: fields.iter().sum(),
         idle: fields[3] + fields[4],
@@ -131,9 +115,8 @@ pub fn cpu_count() -> usize {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Memory {
     pub total: u64,
-    /// `MemAvailable`, the kernel's own estimate of what a new workload
-    /// can take. It is the number an overcommit decision needs, not
-    /// `MemFree`.
+    /// `MemAvailable`, the kernel's estimate of what a new workload can
+    /// take. Overcommit decisions need it, not `MemFree`.
     pub available: u64,
     pub swap_total: u64,
     pub swap_free: u64,
@@ -195,8 +178,7 @@ impl Disk {
 }
 
 /// Reads the filesystem that holds `path`. The available count is the
-/// unprivileged one, because the space a reserve holds back is not space
-/// an overlay disk can grow into.
+/// unprivileged one: reserved space is not room for an overlay disk.
 pub fn disk_usage(path: &Path) -> io::Result<Disk> {
     let c_path = CString::new(path.as_os_str().as_encoded_bytes())
         .map_err(|_| io::Error::other("path contains a NUL byte"))?;
@@ -230,9 +212,6 @@ mod tests {
 
     #[test]
     fn a_host_without_an_identity_yet_reports_none() {
-        // A first-boot or read-only host leaves the file empty, and an
-        // image can ship the word instead of a value. Keying a database
-        // row on either would give every such host the same identity.
         for text in ["", "\n", "uninitialized\n"] {
             assert_eq!(parse_machine_id(text), None, "{text:?}");
         }
@@ -267,8 +246,7 @@ mod tests {
         assert_eq!(busy_fraction(before, after), Some(0.25));
         // Two identical readings measure nothing, rather than 0 percent.
         assert_eq!(busy_fraction(after, after), None);
-        // Counters that went backwards, as they do after a suspend, are
-        // refused instead of wrapping into a huge share.
+        // Counters that went backwards (after a suspend) are refused.
         assert_eq!(busy_fraction(after, before), None);
     }
 

@@ -65,12 +65,12 @@ impl Fleet for FakeImages {
                 .join(format!("{uuid}.qcow2"))
                 .display()
                 .to_string(),
-            iso_path: String::new(),
+            iso_path: None,
             network: spec.network.clone(),
             mac: spec.instance.mac.clone(),
             nested: spec.instance.nested,
             ksm: spec.instance.ksm,
-            arch: String::new(),
+            arch: bento_types::Arch::host().expect("supported test host"),
         })?;
         bento_hypervisor::Hypervisor::create(self.hypervisor.as_ref(), &xml).await?;
         Ok(bento_types::State::Running)
@@ -135,7 +135,7 @@ impl Definer for FakeDefiner {
             .split_once("<name>")
             .and_then(|(_, rest)| rest.split_once("</name>"))
             .map(|(name, _)| name)
-            .ok_or_else(|| bento_hypervisor::Error::Operation("missing name".into()))?;
+            .ok_or_else(|| bento_hypervisor::Error::Remote("missing name".into()))?;
         let replacing = self.0.state(name).await.is_ok();
         if replacing {
             self.0.remove(name).await?;

@@ -102,12 +102,9 @@ impl Hypervisor for Fake {
     /// Parses name and UUID from the XML, which also proves the document is
     /// well formed.
     async fn create(&self, xml: &str) -> Result<(), Error> {
-        let (name, uuid) = crate::xml::domain_identity(xml)
-            .map_err(|error| Error::Operation(format!("fake create: bad domain xml: {error}")))?;
+        let (name, uuid) = crate::xml::domain_identity(xml)?;
         if name.is_empty() || uuid.is_empty() {
-            return Err(Error::Operation(
-                "fake create: domain xml missing name or uuid".to_string(),
-            ));
+            return Err(Error::InvalidDomainXml("missing name or uuid".to_string()));
         }
 
         let mut inner = self.lock();
@@ -166,9 +163,7 @@ impl Hypervisor for Fake {
             .get(name)
             .ok_or_else(|| Error::DomainNotFound(name.to_string()))?;
         if domain.state != State::Running {
-            return Err(Error::Operation(format!(
-                "fake reboot: domain {name} is not running"
-            )));
+            return Err(Error::NotRunning(name.to_string()));
         }
         Ok(())
     }
@@ -212,7 +207,9 @@ impl Hypervisor for Fake {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{ARCH_AMD64, DomainSpec, domain_xml};
+    use bento_types::Arch;
+
+    use crate::{DomainSpec, domain_xml};
 
     fn base_spec() -> DomainSpec {
         DomainSpec {
@@ -221,12 +218,12 @@ mod tests {
             vcpu: 2,
             memory_mib: 2048,
             disk_path: "/var/lib/bento/instances/6d1e0f1c.qcow2".to_string(),
-            iso_path: String::new(),
+            iso_path: None,
             network: "bento-user-1".to_string(),
             mac: "52:54:00:ab:cd:ef".to_string(),
             nested: false,
             ksm: true,
-            arch: ARCH_AMD64.to_string(),
+            arch: Arch::X86_64,
         }
     }
 
@@ -328,7 +325,7 @@ mod tests {
         let fake = fake_with_domain().await;
         fake.set_hook(|operation, name| {
             if operation == "start" && name == "bento-web" {
-                Err(Error::Operation("boom".to_string()))
+                Err(Error::Remote("boom".to_string()))
             } else {
                 Ok(())
             }

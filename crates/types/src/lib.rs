@@ -169,6 +169,82 @@ impl FromStr for Visibility {
     }
 }
 
+/// A CPU architecture, spelled as libvirt and `std::env::consts::ARCH`
+/// spell it. Bento runs KVM guests only, so a guest has the architecture
+/// of the runner that hosts it (MULTI-NODE 12).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum Arch {
+    #[serde(rename = "x86_64")]
+    X86_64,
+    #[serde(rename = "aarch64")]
+    Aarch64,
+}
+
+impl Arch {
+    /// The architecture this binary runs on, or `None` on one Bento does
+    /// not support.
+    pub fn host() -> Option<Self> {
+        std::env::consts::ARCH.parse().ok()
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Arch::X86_64 => "x86_64",
+            Arch::Aarch64 => "aarch64",
+        }
+    }
+}
+
+impl fmt::Display for Arch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for Arch {
+    type Err = ParseError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        parse_wire("architecture", s)
+    }
+}
+
+#[cfg(test)]
+mod arch_tests {
+    use super::*;
+
+    #[test]
+    fn arch_round_trips_through_text_and_json() {
+        for (arch, text) in [(Arch::X86_64, "x86_64"), (Arch::Aarch64, "aarch64")] {
+            assert_eq!(arch.to_string(), text);
+            assert_eq!(text.parse::<Arch>().unwrap(), arch);
+            assert_eq!(serde_json::to_string(&arch).unwrap(), format!("\"{text}\""));
+            assert_eq!(
+                serde_json::from_str::<Arch>(&format!("\"{text}\"")).unwrap(),
+                arch
+            );
+        }
+    }
+
+    #[test]
+    fn arch_rejects_other_spellings() {
+        for text in ["", "amd64", "arm64", "X86_64", "riscv64"] {
+            let error = text.parse::<Arch>().unwrap_err();
+            assert_eq!(error.kind, "architecture");
+        }
+    }
+
+    #[test]
+    fn host_arch_matches_the_build_target() {
+        let expected = match std::env::consts::ARCH {
+            "x86_64" => Some(Arch::X86_64),
+            "aarch64" => Some(Arch::Aarch64),
+            _ => None,
+        };
+        assert_eq!(Arch::host(), expected);
+    }
+}
+
 /// One virtual machine. One instance is one libvirt domain. The UUID is
 /// the identifier; the name is a label that can change (SPEC 7.2).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -621,22 +621,20 @@ impl Manager {
             ))
         })?;
         let network = UserNetwork::new(self.plan, index as isize).map_err(Error::caused)?;
+        let arch = bento_types::Arch::host()
+            .ok_or_else(|| Error::operation("lifecycle: host architecture is not supported"))?;
         bento_hypervisor::domain_xml(&DomainSpec {
             name: instance.name.clone(),
             uuid: instance.uuid.clone(),
             vcpu: instance.vcpu,
             memory_mib: instance.memory_mib,
             disk_path: self.overlay_path(&instance.uuid).display().to_string(),
-            iso_path: if with_iso {
-                self.seed_iso_path(&instance.uuid).display().to_string()
-            } else {
-                String::new()
-            },
+            iso_path: with_iso.then(|| self.seed_iso_path(&instance.uuid).display().to_string()),
             network: network.name,
             mac: instance.mac.clone(),
             nested: instance.nested,
             ksm: instance.ksm,
-            arch: String::new(),
+            arch,
         })
         .map_err(Error::caused)
     }

@@ -524,19 +524,17 @@ impl Fleet for TestImages {
                 .join(format!("{}.qcow2", spec.instance.uuid))
                 .display()
                 .to_string(),
-            iso_path: if spec.with_seed_iso {
+            iso_path: spec.with_seed_iso.then(|| {
                 self.storage_dir
                     .join(format!("{}-seed.iso", spec.instance.uuid))
                     .display()
                     .to_string()
-            } else {
-                String::new()
-            },
+            }),
             network: spec.network.clone(),
             mac: spec.instance.mac.clone(),
             nested: spec.instance.nested,
             ksm: spec.instance.ksm,
-            arch: String::new(),
+            arch: bento_types::Arch::host().expect("supported test host"),
         })
         .map_err(|error| boxed(&error.to_string()))?;
         if let Err(error) = bento_hypervisor::Hypervisor::create(self.fake.as_ref(), &xml).await {
@@ -781,7 +779,7 @@ impl Definer for TestDefiner {
     async fn define(&self, xml: &str) -> std::result::Result<(), HypervisorError> {
         self.xml.lock().unwrap().push(xml.into());
         if *self.fail.lock().unwrap() {
-            Err(HypervisorError::Operation("define exploded".into()))
+            Err(HypervisorError::Remote("define exploded".into()))
         } else {
             Ok(())
         }
@@ -1582,7 +1580,7 @@ async fn new_unwind() {
             "iso" => *f.iso.error.lock().unwrap() = Some("exploded".into()),
             _ => f.fake.set_hook(|operation, _| {
                 if operation == "create" {
-                    Err(HypervisorError::Operation("exploded".into()))
+                    Err(HypervisorError::Remote("exploded".into()))
                 } else {
                     Ok(())
                 }
@@ -1626,7 +1624,7 @@ async fn stop_records_desired_before_wait() {
     let instance = setup(&f).await;
     f.fake.set_hook(|operation, _| {
         if operation == "stop" {
-            Err(HypervisorError::Operation("lost".into()))
+            Err(HypervisorError::Remote("lost".into()))
         } else {
             Ok(())
         }
@@ -1941,7 +1939,7 @@ async fn copy_unwind_on_create_failure() {
     f.manager.stop(&source.uuid).await.unwrap();
     f.fake.set_hook(|operation, name| {
         if operation == "create" && name == "clone" {
-            Err(HypervisorError::Operation("create failed".into()))
+            Err(HypervisorError::Remote("create failed".into()))
         } else {
             Ok(())
         }
@@ -2966,9 +2964,7 @@ async fn two_connections_start_a_stopped_instance_without_an_error() {
             let mut starts = starts.lock().unwrap();
             *starts += 1;
             if *starts > 1 {
-                Err(HypervisorError::Operation(
-                    "domain is already running".into(),
-                ))
+                Err(HypervisorError::Remote("domain is already running".into()))
             } else {
                 Ok(())
             }
