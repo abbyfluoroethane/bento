@@ -458,11 +458,11 @@ async fn show_plan(app: &App, machine: Option<&str>) -> Result<()> {
         );
     }
     println!("\nproxy ARP and forwarding:");
-    for bridge in network.proxy_arp_bridges()? {
+    for bridge in network.proxy_arp_bridges() {
         println!("  net.ipv4.conf.{bridge}.proxy_arp = 1");
     }
     println!("\nnftables:");
-    for line in network.ruleset()?.render()?.lines() {
+    for line in network.ruleset().render()?.lines() {
         println!("  {line}");
     }
     Ok(())

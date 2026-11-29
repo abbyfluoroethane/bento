@@ -14,7 +14,7 @@ use bento_cli::Lifecycle as _;
 use bento_cloudinit::Seed;
 use bento_hypervisor::{Definer, Fake, Hypervisor};
 use bento_lifecycle::{Fleet, IsoBuilder, ProvisionSpec};
-use bento_network::{Plan, PortRange};
+use bento_network::Plan;
 use bento_proxy::InstanceSource as _;
 use bento_sshfront::KeyLinker as _;
 use bento_store::{Error as StoreError, Store};
@@ -970,7 +970,7 @@ async fn api_and_cli_changes_reload_firewall() {
         env.store.clone(),
         env.plan,
         applier.clone(),
-        PortRange { from: 0, to: 0 },
+        crate::firewall::tests::HIGH_PORTS,
         env.host_id,
     ));
     let cli = CliBackend(Backend {

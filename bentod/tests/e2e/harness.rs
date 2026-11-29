@@ -679,7 +679,7 @@ fn network_name(subnet: &str) -> String {
         .parse::<bento_config::Ipv4Prefix>()
         .expect("parse the user subnet");
     let index = plan.index(prefix).expect("locate the subnet in the plan");
-    bento_network::UserNetwork::new(plan, index as isize)
+    bento_network::UserNetwork::new(plan, index)
         .expect("build the user network")
         .name
 }

@@ -1,13 +1,13 @@
-use std::collections::{BTreeSet, HashSet};
+use std::collections::BTreeSet;
 use std::fmt::Write;
 use std::net::Ipv4Addr;
 
 use crate::slot::Slots;
-use crate::subnet::{contains, format_prefix, masked, require_slash_24};
-use crate::{Ipv4Prefix, Result, UserNetwork, invalid};
+use crate::subnet::{masked, require_slash_24};
+use crate::{Error, Ipv4Prefix, Result, UserNetwork, check_interface_name};
 
-/// An inclusive TCP port range the host may reach on an instance, such
-/// as the 3000-9999 proxy range of SPEC 9.1.
+/// An inclusive TCP port range the host may reach on an instance, such as
+/// the 3000-9999 proxy range (SPEC 9.1).
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
 )]
@@ -16,9 +16,8 @@ pub struct PortRange {
     pub to: u16,
 }
 
-/// One instance as the firewall sees it: its address and the HTTP ports
-/// the host may reach. Port 22 is always reachable from the host and
-/// need not be listed.
+/// One instance as the firewall sees it. Port 22 is always reachable from
+/// the host and need not be listed.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PublishedInstance {
     pub address: Ipv4Addr,
@@ -33,131 +32,68 @@ pub struct FirewallUser {
     pub instances: Vec<PublishedInstance>,
 }
 
-/// The complete input for the one Bento nftables table (SPEC 6.3).
-/// Bento owns every rule in that table.
+/// The complete input for the one Bento nftables table, whose rules Bento
+/// owns entirely (SPEC 6.3).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Ruleset {
-    /// The whole operator-configured private range. Egress leaving this
-    /// range is masqueraded.
+    /// The whole private range; egress leaving it is masqueraded.
     pub private_range: Ipv4Prefix,
-    /// Every user with a network. Order does not matter to the policy;
-    /// [`Ruleset::render`] sorts by bridge name so output is stable.
+    /// Every user with a network, in any order; [`Ruleset::render`] sorts
+    /// by bridge name.
     pub users: Vec<FirewallUser>,
-    /// Whether another machine runs guests for these users.
-    ///
-    /// When it does, a guest packet can reach this machine over the
-    /// underlay rather than from a local bridge, and the policy must
-    /// admit it (MULTI-NODE 8.4). Leaving this false on a single-machine
-    /// deployment keeps exactly the version-1 policy, so nothing that
-    /// arrives from outside a user bridge is ever forwarded to a guest.
-    pub underlay_peers: bool,
     /// Frontend addresses on other machines that may reach a local
-    /// instance's published ports (MULTI-NODE 8.4).
-    ///
-    /// A frontend on this machine needs no entry: it reaches a local
-    /// guest through the `output` chain. This list exists for the
-    /// machines that do not run the frontend, whose guests the frontend
-    /// reaches over the underlay.
+    /// instance's published ports (MULTI-NODE 8.4). A local frontend needs
+    /// no entry: it reaches a guest through the `output` chain.
     pub frontends: Vec<Ipv4Addr>,
     /// How each user `/24` divides into runner slots (MULTI-NODE 7.1).
     pub runner_prefix: u8,
-    /// The slots this machine does not own. Every other slot is local.
-    /// The anti-spoofing and underlay rules read slot ownership from
-    /// this list (MULTI-NODE 9).
+    /// The slots this machine does not own; every other slot is local.
+    /// Anti-spoofing and the underlay rules read ownership from here
+    /// (MULTI-NODE 9). Non-empty means guests of these users also run on
+    /// another machine, so packets can arrive over the underlay
+    /// (MULTI-NODE 8.4).
     pub remote_slots: Vec<u32>,
     /// Addresses a guest must never reach: every runner endpoint and
     /// underlay address and the controller (MULTI-NODE 11.1). They sit
-    /// outside the private range, so the egress accept alone would let a
-    /// guest through to them.
+    /// outside the private range, so the egress accept alone would pass
+    /// them.
     pub management: Vec<Ipv4Addr>,
 }
 
+/// A [`Ruleset`] after validation, with its users in bridge-name order.
+struct Checked<'a> {
+    rules: &'a Ruleset,
+    users: Vec<&'a FirewallUser>,
+    slots: Slots,
+    remote: BTreeSet<u32>,
+    management: BTreeSet<Ipv4Addr>,
+    private_range: Ipv4Prefix,
+}
+
+macro_rules! line {
+    ($out:expr, $($arg:tt)*) => {
+        writeln!($out, $($arg)*).expect("writing to a String cannot fail")
+    };
+}
+
 impl Ruleset {
-    /// Generates the full nftables ruleset text. The text deletes and
-    /// redefines the whole table in one nft transaction, so applying it
-    /// via `nft -f -` is an atomic full-table reload: a partial rule
-    /// update never leaves a period with the wrong policy (SPEC 6.3).
+    /// Renders the nftables text. It deletes and redefines the whole table
+    /// in one nft transaction, so `nft -f -` is an atomic full reload and a
+    /// partial update never leaves the wrong policy (SPEC 6.3).
     ///
-    /// The table implements the five rules of SPEC 6.3, plus guard rules
-    /// that keep a guest off the host and off the management network and
-    /// tie each guest to its own address (SPEC 6.3, MULTI-NODE 9):
+    /// The rules of SPEC 6.3 plus the guard rules of MULTI-NODE 9:
     ///
     /// 1. Host to instance on port 22 and the published HTTP ports.
     /// 2. Instance egress to the internet.
     /// 3. Drop between the bridges of two different users.
-    /// 4. Permit within a user's bridge.
+    /// 4. Permit within a user's bridge (the isolation boundary is the
+    ///    user, not the instance).
     /// 5. Masquerade instance egress behind the host address.
     ///
-    /// Rule 4 is a decision, not an oversight. A user who runs a database
-    /// instance and a web instance expects the two to communicate. The
-    /// isolation boundary in version 1 is the user, not the instance.
-    ///
-    /// The inter-user drop (rule 3) precedes the egress accept (rule 2):
-    /// the egress accept matches any traffic entering from a user bridge,
-    /// so cross-bridge traffic must be dropped before it.
+    /// Rule 3 precedes rule 2: the egress accept matches any traffic from a
+    /// user bridge, so cross-bridge traffic must be dropped first.
     pub fn render(&self) -> Result<String> {
-        if self.private_range.bits > 32 {
-            return Err(invalid(format!(
-                "ruleset private range {} is not IPv4",
-                format_prefix(self.private_range)
-            )));
-        }
-        let slots = Slots::new(self.runner_prefix)?;
-        for slot in &self.remote_slots {
-            if *slot >= slots.count() {
-                return Err(invalid(format!(
-                    "remote slot {slot} does not exist at /{}",
-                    self.runner_prefix
-                )));
-            }
-        }
-        let remote: BTreeSet<u32> = self.remote_slots.iter().copied().collect();
-        let management: BTreeSet<Ipv4Addr> = self.management.iter().copied().collect();
-        let mut users = self.users.clone();
-        users.sort_by(|left, right| left.network.bridge.cmp(&right.network.bridge));
-
-        let mut seen = HashSet::with_capacity(users.len());
-        for user in &users {
-            if !safe_interface_name(&user.network.bridge) {
-                return Err(invalid(format!(
-                    "unsafe bridge name {:?}",
-                    user.network.bridge
-                )));
-            }
-            if !seen.insert(user.network.bridge.as_str()) {
-                return Err(invalid(format!(
-                    "duplicate bridge name {:?}",
-                    user.network.bridge
-                )));
-            }
-            require_slash_24(user.network.subnet)?;
-            for instance in &user.instances {
-                if !contains(user.network.subnet, instance.address) {
-                    return Err(invalid(format!(
-                        "instance address {} is outside subnet {}",
-                        instance.address,
-                        format_prefix(user.network.subnet)
-                    )));
-                }
-                for port in &instance.http_ports {
-                    if *port == 0 {
-                        return Err(invalid(format!(
-                            "invalid port {port} for instance {}",
-                            instance.address
-                        )));
-                    }
-                }
-                for range in &instance.port_ranges {
-                    if range.from < 1 || range.from > range.to {
-                        return Err(invalid(format!(
-                            "invalid port range {}-{} for instance {}",
-                            range.from, range.to, instance.address
-                        )));
-                    }
-                }
-            }
-        }
-
+        let plan = self.validate()?;
         let mut text = String::new();
         text.push_str(
             "# Bento nftables table. Bento owns every rule here; do not edit by hand (SPEC 6.3).\n",
@@ -168,266 +104,302 @@ impl Ruleset {
         text.push_str("add table inet bento\n");
         text.push_str("delete table inet bento\n");
         text.push_str("table inet bento {\n");
+        plan.output_chain(&mut text);
+        plan.input_chain(&mut text);
+        plan.forward_chain(&mut text)?;
+        plan.postrouting_chain(&mut text);
+        text.push_str("}\n");
+        Ok(text)
+    }
 
+    fn validate(&self) -> Result<Checked<'_>> {
+        if self.private_range.bits > 32 {
+            return Err(Error::PrefixLength(self.private_range.bits));
+        }
+        let slots = Slots::new(self.runner_prefix)?;
+        if let Some(&slot) = self.remote_slots.iter().find(|&&s| s >= slots.count()) {
+            return Err(Error::NoSuchSlot {
+                slot,
+                bits: self.runner_prefix,
+            });
+        }
+        let mut users: Vec<&FirewallUser> = self.users.iter().collect();
+        users.sort_by(|left, right| left.network.bridge.cmp(&right.network.bridge));
+
+        for (index, user) in users.iter().enumerate() {
+            let bridge = &user.network.bridge;
+            check_interface_name(bridge)?;
+            if index > 0 && users[index - 1].network.bridge == *bridge {
+                return Err(Error::DuplicateBridge(bridge.clone()));
+            }
+            let subnet = user.network.subnet;
+            require_slash_24(subnet)?;
+            for instance in &user.instances {
+                let address = instance.address;
+                if !subnet.contains(address) {
+                    return Err(Error::InstanceOutsideSubnet { address, subnet });
+                }
+                if let Some(&port) = instance.http_ports.iter().find(|&&port| port == 0) {
+                    return Err(Error::Port { port, address });
+                }
+                if let Some(range) = instance
+                    .port_ranges
+                    .iter()
+                    .find(|range| range.from < 1 || range.from > range.to)
+                {
+                    return Err(Error::PortRange {
+                        from: range.from,
+                        to: range.to,
+                        address,
+                    });
+                }
+            }
+        }
+        Ok(Checked {
+            rules: self,
+            users,
+            slots,
+            remote: self.remote_slots.iter().copied().collect(),
+            management: self.management.iter().copied().collect(),
+            private_range: masked(self.private_range),
+        })
+    }
+}
+
+impl Checked<'_> {
+    /// Whether another machine runs guests for these users.
+    fn underlay_peers(&self) -> bool {
+        !self.remote.is_empty()
+    }
+
+    fn output_chain(&self, text: &mut String) {
         text.push_str("\tchain output {\n");
         text.push_str("\t\ttype filter hook output priority filter; policy accept;\n");
         text.push_str("\t\t# rule 1: host to instance on port 22 and the published HTTP ports\n");
-        for user in &users {
+        for user in &self.users {
+            let bridge = &user.network.bridge;
             for instance in &user.instances {
-                writeln!(
+                line!(
                     text,
-                    "\t\toifname {:?} ip daddr {} tcp dport {{ {} }} accept",
-                    user.network.bridge,
+                    "\t\toifname {bridge:?} ip daddr {} tcp dport {{ {} }} accept",
                     instance.address,
                     port_set(&instance.http_ports, &instance.port_ranges)
-                )
-                .expect("writing to a String cannot fail");
+                );
             }
-            writeln!(text, "\t\toifname {:?} drop", user.network.bridge)
-                .expect("writing to a String cannot fail");
+            line!(text, "\t\toifname {bridge:?} drop");
         }
         text.push_str("\t}\n");
+    }
 
-        // A guest has no DHCP and no resolver on the host (SPEC 6.2), so it
-        // needs almost nothing from the host's own addresses. ICMP is kept,
-        // for ping of the gateway and path-MTU discovery, and TCP 80 and 443
-        // for public ingress (SPEC 9.2). Everything else
-        // a guest sends to the host, such as the runner port or any
-        // service on the LAN address, is dropped (MULTI-NODE 11.1).
+    // A guest has no DHCP and no host resolver (SPEC 6.2), so it needs
+    // little from the host's own addresses: ICMP for gateway ping and path
+    // MTU, and TCP 80/443 for public ingress (SPEC 9.2). Everything else,
+    // such as the runner port, is dropped (MULTI-NODE 11.1).
+    fn input_chain(&self, text: &mut String) {
         text.push_str("\tchain input {\n");
         text.push_str("\t\ttype filter hook input priority filter; policy accept;\n");
         text.push_str("\t\tct state established,related accept\n");
         text.push_str("\t\t# rule 8: a guest cannot reach the host's own addresses\n");
-        for user in &users {
-            writeln!(
+        for user in &self.users {
+            let bridge = &user.network.bridge;
+            line!(
                 text,
-                "\t\tiifname {:?} icmp type {{ echo-request, destination-unreachable, time-exceeded }} accept",
-                user.network.bridge
-            )
-            .expect("writing to a String cannot fail");
-            // Public ingress is public anyway, and a VM that calls its own
-            // public URL reaches the host through hairpin NAT. The proxy
-            // enforces visibility per instance (SPEC 9.2).
-            writeln!(
+                "\t\tiifname {bridge:?} icmp type {{ echo-request, destination-unreachable, time-exceeded }} accept"
+            );
+            // A VM calling its own public URL reaches the host by hairpin
+            // NAT; the proxy enforces visibility per instance (SPEC 9.2).
+            line!(
                 text,
-                "\t\tiifname {:?} tcp dport {{ 80, 443 }} accept",
-                user.network.bridge
-            )
-            .expect("writing to a String cannot fail");
-            writeln!(text, "\t\tiifname {:?} drop", user.network.bridge)
-                .expect("writing to a String cannot fail");
+                "\t\tiifname {bridge:?} tcp dport {{ 80, 443 }} accept"
+            );
+            line!(text, "\t\tiifname {bridge:?} drop");
         }
         text.push_str("\t}\n");
+    }
 
+    fn forward_chain(&self, text: &mut String) -> Result<()> {
         text.push_str("\tchain forward {\n");
         text.push_str("\t\ttype filter hook forward priority filter; policy drop;\n");
         text.push_str("\t\tct state established,related accept\n");
-        // Anti-spoofing: a bridge carries only the addresses its machine
-        // owns. This precedes every accept, so no later rule can pass a
-        // claimed source from another user or another machine's slot
+        // Anti-spoofing precedes every accept, so no later rule passes a
+        // source claimed from another user or another machine's slot
         // (MULTI-NODE 9).
         text.push_str("\t\t# rule 9: a guest uses only its own source address\n");
-        for user in &users {
-            let local = local_prefixes(&slots, user.network.subnet, &remote)?;
-            writeln!(
+        for user in &self.users {
+            let local = self.local_prefixes(user.network.subnet)?;
+            line!(
                 text,
                 "\t\tiifname {:?} ip saddr != {} drop",
                 user.network.bridge,
                 prefix_set(&local)
-            )
-            .expect("writing to a String cannot fail");
+            );
         }
-        if !management.is_empty() {
+        if !self.management.is_empty() {
             text.push_str("\t\t# rule 10: a guest cannot reach a management address\n");
-            for user in &users {
-                writeln!(
+            for user in &self.users {
+                line!(
                     text,
                     "\t\tiifname {:?} ip daddr {} drop",
                     user.network.bridge,
-                    addr_set(&management)
-                )
-                .expect("writing to a String cannot fail");
+                    addr_set(&self.management)
+                );
             }
         }
         text.push_str("\t\t# rule 3: drop traffic between the bridges of two different users\n");
-        for user in &users {
-            for other in &users {
-                if user.network.bridge == other.network.bridge {
-                    continue;
+        for user in &self.users {
+            for other in &self.users {
+                if user.network.bridge != other.network.bridge {
+                    line!(
+                        text,
+                        "\t\tiifname {:?} oifname {:?} drop",
+                        user.network.bridge,
+                        other.network.bridge
+                    );
                 }
-                writeln!(
-                    text,
-                    "\t\tiifname {:?} oifname {:?} drop",
-                    user.network.bridge, other.network.bridge
-                )
-                .expect("writing to a String cannot fail");
             }
         }
-        if self.underlay_peers {
-            // A guest of this user may run on another machine. Its packets
-            // arrive over the underlay rather than from a user bridge, so
-            // the bridge-to-bridge rules below never see them
-            // (MULTI-NODE 8.4). The source must lie in a slot another
-            // machine owns, the destination in a slot this machine owns,
-            // and both in the same user network, which is what stops the
-            // underlay carrying traffic between two different users. The
-            // source address is the guest's own; no machine rewrites it.
-            //
-            // No setting names the underlay interface, so the match is on
-            // what the packet is not: it did not come from a user bridge.
-            // A bridge is already held to its own addresses by rule 9.
-            text.push_str(
-                "\t\t# rule 6: same user, different machines, arriving over the underlay\n",
-            );
-            let bridge_set = users
-                .iter()
-                .map(|user| format!("{:?}", user.network.bridge))
-                .collect::<Vec<_>>()
-                .join(", ");
-            for user in &users {
-                let local = local_prefixes(&slots, user.network.subnet, &remote)?;
-                let far = remote_prefixes(&slots, user.network.subnet, &remote)?;
-                if local.is_empty() || far.is_empty() {
-                    continue;
-                }
-                writeln!(
-                    text,
-                    "\t\tiifname != {{ {bridge_set} }} ip saddr {} ip daddr {} oifname {:?} accept",
-                    prefix_set(&far),
-                    prefix_set(&local),
-                    user.network.bridge,
-                )
-                .expect("writing to a String cannot fail");
-            }
+        if self.underlay_peers() {
+            self.underlay_ingress(text)?;
         }
-        if !self.frontends.is_empty() {
-            // The frontend runs on one machine and the guest may run on
-            // another. Reaching it is then a forwarded packet, not one
-            // this machine originates, so the `output` rule above does not
-            // cover it (MULTI-NODE 8.4). Only the named frontend
-            // addresses and only the published ports are permitted.
-            text.push_str("\t\t# rule 7: a frontend on another machine reaching an instance\n");
-            for user in &users {
-                for instance in &user.instances {
-                    for frontend in &self.frontends {
-                        writeln!(
-                            text,
-                            "\t\tip saddr {frontend} oifname {:?} ip daddr {} tcp dport {{ {} }} accept",
-                            user.network.bridge,
-                            instance.address,
-                            port_set(&instance.http_ports, &instance.port_ranges)
-                        )
-                        .expect("writing to a String cannot fail");
-                    }
-                }
-            }
+        if !self.rules.frontends.is_empty() {
+            self.frontend_access(text);
         }
         text.push_str("\t\t# rule 4: permit traffic within a user's bridge\n");
-        for user in &users {
-            writeln!(
-                text,
-                "\t\tiifname {:?} oifname {:?} accept",
-                user.network.bridge, user.network.bridge
-            )
-            .expect("writing to a String cannot fail");
+        for user in &self.users {
+            let bridge = &user.network.bridge;
+            line!(text, "\t\tiifname {bridge:?} oifname {bridge:?} accept");
         }
-        if self.underlay_peers {
-            // The slot route sends a packet for a guest on another machine
-            // out through the underlay. Only the user's own network may
-            // take that path (MULTI-NODE 9, predicate 2).
+        if self.underlay_peers() {
+            // The slot route sends a packet for a remote guest out the
+            // underlay; only the user's own network may take that path
+            // (MULTI-NODE 9, predicate 2).
             text.push_str(
                 "\t\t# rule 2b: same user, different machines, leaving over the underlay\n",
             );
-            for user in &users {
-                writeln!(
+            for user in &self.users {
+                line!(
                     text,
                     "\t\tiifname {:?} ip daddr {} accept",
                     user.network.bridge,
-                    format_prefix(user.network.subnet)
-                )
-                .expect("writing to a String cannot fail");
+                    user.network.subnet
+                );
             }
         }
-        // Egress leaves the private range. Nothing inside it is reachable
-        // except through rules 4, 2b, and 6 (MULTI-NODE 9, predicate 5).
+        // Nothing inside the private range is reachable except through
+        // rules 4, 2b, and 6 (MULTI-NODE 9, predicate 5).
         text.push_str("\t\t# rule 2: permit instance egress to the internet\n");
-        for user in &users {
-            writeln!(
+        for user in &self.users {
+            line!(
                 text,
                 "\t\tiifname {:?} ip daddr != {} accept",
                 user.network.bridge,
-                format_prefix(masked(self.private_range))
-            )
-            .expect("writing to a String cannot fail");
+                self.private_range
+            );
         }
         text.push_str("\t}\n");
+        Ok(())
+    }
 
+    // A guest of this user may run on another machine. Its packets arrive
+    // over the underlay, where the bridge-to-bridge rules never see them
+    // (MULTI-NODE 8.4). The source must lie in a remote slot and the
+    // destination in a local slot of the same user network, which keeps the
+    // underlay from carrying traffic between two users. No setting names the
+    // underlay interface, so the match is on what the packet is not: it did
+    // not come from a user bridge, and rule 9 already pins those.
+    fn underlay_ingress(&self, text: &mut String) -> Result<()> {
+        text.push_str("\t\t# rule 6: same user, different machines, arriving over the underlay\n");
+        let bridge_set = self
+            .users
+            .iter()
+            .map(|user| format!("{:?}", user.network.bridge))
+            .collect::<Vec<_>>()
+            .join(", ");
+        for user in &self.users {
+            let local = self.local_prefixes(user.network.subnet)?;
+            let far = self.remote_prefixes(user.network.subnet)?;
+            if local.is_empty() || far.is_empty() {
+                continue;
+            }
+            line!(
+                text,
+                "\t\tiifname != {{ {bridge_set} }} ip saddr {} ip daddr {} oifname {:?} accept",
+                prefix_set(&far),
+                prefix_set(&local),
+                user.network.bridge,
+            );
+        }
+        Ok(())
+    }
+
+    // A frontend on another machine reaches a guest here by a forwarded
+    // packet, which the `output` rule does not cover (MULTI-NODE 8.4). Only
+    // the named frontends and the published ports pass.
+    fn frontend_access(&self, text: &mut String) {
+        text.push_str("\t\t# rule 7: a frontend on another machine reaching an instance\n");
+        for user in &self.users {
+            for instance in &user.instances {
+                for frontend in &self.rules.frontends {
+                    line!(
+                        text,
+                        "\t\tip saddr {frontend} oifname {:?} ip daddr {} tcp dport {{ {} }} accept",
+                        user.network.bridge,
+                        instance.address,
+                        port_set(&instance.http_ports, &instance.port_ranges)
+                    );
+                }
+            }
+        }
+    }
+
+    fn postrouting_chain(&self, text: &mut String) {
         text.push_str("\tchain postrouting {\n");
         text.push_str("\t\ttype nat hook postrouting priority srcnat; policy accept;\n");
         text.push_str("\t\t# rule 5: masquerade instance egress behind the host address\n");
-        for user in &users {
-            writeln!(
+        for user in &self.users {
+            line!(
                 text,
                 "\t\tip saddr {} ip daddr != {} masquerade",
-                format_prefix(user.network.subnet),
-                format_prefix(masked(self.private_range))
-            )
-            .expect("writing to a String cannot fail");
+                user.network.subnet,
+                self.private_range
+            );
         }
         text.push_str("\t}\n");
-        text.push_str("}\n");
-        Ok(text)
+    }
+
+    /// The prefixes of a user network this machine owns; the whole network
+    /// when no slot is remote.
+    fn local_prefixes(&self, subnet: Ipv4Prefix) -> Result<Vec<Ipv4Prefix>> {
+        if self.remote.is_empty() {
+            return Ok(vec![masked(subnet)]);
+        }
+        (0..self.slots.count())
+            .filter(|slot| !self.remote.contains(slot))
+            .map(|slot| self.slots.prefix(subnet, slot))
+            .collect()
+    }
+
+    /// The prefixes of a user network that other machines own.
+    fn remote_prefixes(&self, subnet: Ipv4Prefix) -> Result<Vec<Ipv4Prefix>> {
+        self.remote
+            .iter()
+            .map(|slot| self.slots.prefix(subnet, *slot))
+            .collect()
     }
 }
 
-// Interface and chain names must be safe to interpolate into nft syntax.
-// nft has no general escaping, so reject instead (the SPEC 4.2 rationale
-// applies here too).
-fn safe_interface_name(name: &str) -> bool {
-    (1..=15).contains(&name.len())
-        && name
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b'-'))
-}
-
-// The prefixes of a user network this machine owns. With no remote slot
-// that is the whole network.
-fn local_prefixes(
-    slots: &Slots,
-    subnet: Ipv4Prefix,
-    remote: &BTreeSet<u32>,
-) -> Result<Vec<Ipv4Prefix>> {
-    if remote.is_empty() {
-        return Ok(vec![masked(subnet)]);
-    }
-    (0..slots.count())
-        .filter(|slot| !remote.contains(slot))
-        .map(|slot| slots.prefix(subnet, slot))
-        .collect()
-}
-
-// The prefixes of a user network that other machines own.
-fn remote_prefixes(
-    slots: &Slots,
-    subnet: Ipv4Prefix,
-    remote: &BTreeSet<u32>,
-) -> Result<Vec<Ipv4Prefix>> {
-    remote
-        .iter()
-        .map(|slot| slots.prefix(subnet, *slot))
-        .collect()
-}
-
-// One prefix renders bare; several render as an nft anonymous set.
+/// One prefix renders bare; several render as an nft anonymous set.
 fn prefix_set(prefixes: &[Ipv4Prefix]) -> String {
-    let parts: Vec<String> = prefixes
-        .iter()
-        .map(|prefix| format_prefix(*prefix))
-        .collect();
-    if let [one] = parts.as_slice() {
-        return one.clone();
+    match prefixes {
+        [one] => one.to_string(),
+        many => format!(
+            "{{ {} }}",
+            many.iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
     }
-    format!("{{ {} }}", parts.join(", "))
 }
 
 fn addr_set(addresses: &BTreeSet<Ipv4Addr>) -> String {
@@ -435,20 +407,17 @@ fn addr_set(addresses: &BTreeSet<Ipv4Addr>) -> String {
     format!("{{ {} }}", parts.join(", "))
 }
 
-// Renders the host-reachable ports of an instance as an nft set body:
-// port 22 plus the published HTTP ports and ranges, deduplicated and
-// sorted for stable output.
+/// The ports the host may reach: 22 plus the published HTTP ports and
+/// ranges, sorted and deduplicated for stable output.
 fn port_set(http_ports: &[u16], ranges: &[PortRange]) -> String {
-    let mut ports = BTreeSet::from([22]);
-    ports.extend(http_ports.iter().copied());
-    let mut parts: Vec<String> = ports.into_iter().map(|port| port.to_string()).collect();
-    let sorted_ranges: BTreeSet<PortRange> = ranges.iter().copied().collect();
-    parts.extend(
-        sorted_ranges
-            .into_iter()
-            .map(|range| format!("{}-{}", range.from, range.to)),
-    );
-    parts.join(", ")
+    let ports: BTreeSet<u16> = [22].into_iter().chain(http_ports.iter().copied()).collect();
+    let ranges: BTreeSet<PortRange> = ranges.iter().copied().collect();
+    ports
+        .into_iter()
+        .map(|port| port.to_string())
+        .chain(ranges.into_iter().map(|r| format!("{}-{}", r.from, r.to)))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 #[cfg(test)]
@@ -457,8 +426,7 @@ pub(crate) mod tests {
 
     pub(crate) fn two_user_ruleset() -> Ruleset {
         Ruleset {
-            private_range: "10.77.0.0/16".parse::<bento_config::Ipv4Prefix>().unwrap(),
-            underlay_peers: false,
+            private_range: "10.77.0.0/16".parse().unwrap(),
             frontends: Vec::new(),
             runner_prefix: 24,
             remote_slots: Vec::new(),
@@ -468,7 +436,7 @@ pub(crate) mod tests {
                     network: UserNetwork {
                         name: "bento-user-2".to_string(),
                         bridge: "bento2".to_string(),
-                        subnet: "10.77.2.0/24".parse::<bento_config::Ipv4Prefix>().unwrap(),
+                        subnet: "10.77.2.0/24".parse().unwrap(),
                     },
                     instances: vec![PublishedInstance {
                         address: Ipv4Addr::new(10, 77, 2, 2),
@@ -480,7 +448,7 @@ pub(crate) mod tests {
                     network: UserNetwork {
                         name: "bento-user-1".to_string(),
                         bridge: "bento1".to_string(),
-                        subnet: "10.77.1.0/24".parse::<bento_config::Ipv4Prefix>().unwrap(),
+                        subnet: "10.77.1.0/24".parse().unwrap(),
                     },
                     instances: vec![
                         PublishedInstance {
@@ -502,11 +470,10 @@ pub(crate) mod tests {
         }
     }
 
-    /// The same two users, but a second machine also runs guests for
-    /// them and the frontend lives elsewhere (MULTI-NODE 8.4).
+    /// The same two users, with a second machine running guests for them
+    /// and the frontend elsewhere (MULTI-NODE 8.4).
     fn multi_node_ruleset() -> Ruleset {
         Ruleset {
-            underlay_peers: true,
             frontends: vec![Ipv4Addr::new(10, 0, 0, 188)],
             runner_prefix: 25,
             remote_slots: vec![1],
@@ -516,9 +483,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn one_machine_alone_keeps_the_version_one_policy() {
-        // Nothing arriving from outside a user bridge may reach a guest
-        // when no other machine runs one.
+    fn one_machine_alone_admits_nothing_from_outside_a_bridge() {
         let text = two_user_ruleset().render().unwrap();
         assert!(!text.contains("rule 6"), "{text}");
         assert!(!text.contains("rule 7"), "{text}");
@@ -835,8 +800,7 @@ pub(crate) mod tests {
             },
             |rules| rules.private_range.bits = 33,
             |rules| {
-                rules.users[0].network.subnet =
-                    "10.77.0.0/16".parse::<bento_config::Ipv4Prefix>().unwrap();
+                rules.users[0].network.subnet = "10.77.0.0/16".parse().unwrap();
             },
         ];
         for mutate in mutations {

@@ -1,49 +1,44 @@
 use crate::subnet::{gateway, require_slash_24};
-use crate::{Ipv4Prefix, Plan, Result, invalid};
+use crate::{Error, Ipv4Prefix, Plan, Result, check_interface_name};
 
-/// Describes one per-user libvirt network (SPEC 6.2). Every instance of
-/// the user attaches to this network's bridge.
+/// One per-user libvirt network (SPEC 6.2). Every instance of the user
+/// attaches to its bridge.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct UserNetwork {
-    /// The libvirt network name, for example `bento-user-3`.
+    /// The libvirt network name, e.g. `bento-user-3`.
     pub name: String,
-    /// The bridge device name, for example `bento3`. Linux limits
-    /// interface names to 15 bytes.
+    /// The bridge device, e.g. `bento3`.
     pub bridge: String,
-    /// The user's `/24`.
     pub subnet: Ipv4Prefix,
 }
 
 impl UserNetwork {
-    /// Returns the network for the user at a subnet index. Both names
-    /// derive from the index, so they are deterministic and contain no
+    /// Both names derive from the subnet index, so neither carries
     /// user-controlled text.
-    pub fn new(plan: Plan, index: isize) -> Result<Self> {
-        Ok(Self {
-            name: format!("bento-user-{index}"),
-            bridge: format!("bento{index}"),
-            subnet: plan.subnet(index)?,
-        })
+    pub fn new(plan: Plan, index: u32) -> Result<Self> {
+        Ok(Self::at(index, plan.subnet(index)?))
     }
 
-    /// Renders the libvirt network definition. The forward mode is
-    /// `open`: libvirt creates the bridge and installs no firewall rules,
-    /// so Bento owns the whole policy (SPEC 6.2). There is no `dhcp`
-    /// element; Bento assigns every address statically. The `ip` element
-    /// puts the `.1` gateway address on the host side of the bridge.
+    pub(crate) fn at(index: u32, subnet: Ipv4Prefix) -> Self {
+        Self {
+            name: format!("bento-user-{index}"),
+            bridge: format!("bento{index}"),
+            subnet,
+        }
+    }
+
+    /// Renders the libvirt network definition. `forward mode="open"` makes
+    /// libvirt create the bridge and install no firewall rules, so Bento
+    /// owns the policy; there is no `dhcp` element (SPEC 6.2). The `ip`
+    /// element puts the `.1` gateway on the host side of the bridge.
     pub fn xml(&self) -> Result<String> {
         if self.name.is_empty() {
-            return Err(invalid("user network has no name"));
+            return Err(Error::EmptyName);
         }
-        if self.bridge.is_empty() || self.bridge.len() > 15 {
-            return Err(invalid(format!(
-                "bridge name {:?} is empty or longer than 15 bytes",
-                self.bridge
-            )));
-        }
+        check_interface_name(&self.bridge)?;
         require_slash_24(self.subnet)?;
-        let name = escape_xml_text(&self.name)?;
-        let bridge = escape_xml_attribute(&self.bridge)?;
+        let name = escape_xml(&self.name, false)?;
+        let bridge = escape_xml(&self.bridge, true)?;
         let address = gateway(self.subnet);
         Ok(format!(
             "<network>\n  <name>{name}</name>\n  <forward mode=\"open\"></forward>\n  \
@@ -53,17 +48,7 @@ impl UserNetwork {
     }
 }
 
-fn escape_xml_text(value: &str) -> Result<String> {
-    escape_xml(value, false)
-}
-
-fn escape_xml_attribute(value: &str) -> Result<String> {
-    escape_xml(value, true)
-}
-
-// A fixed subset of the schema is emitted here. Every interpolated value
-// is escaped so strings that reach XML are always treated as hostile
-// (SPEC 4.2).
+// Every interpolated string is treated as hostile (SPEC 4.2).
 fn escape_xml(value: &str, attribute: bool) -> Result<String> {
     let mut escaped = String::with_capacity(value.len());
     for character in value.chars() {
@@ -79,11 +64,7 @@ fn escape_xml(value: &str, attribute: bool) -> Result<String> {
             | '\u{20}'..='\u{d7ff}'
             | '\u{e000}'..='\u{fffd}'
             | '\u{10000}'..='\u{10ffff}' => escaped.push(character),
-            _ => {
-                return Err(invalid(
-                    "string contains a character that XML cannot represent",
-                ));
-            }
+            _ => return Err(Error::XmlCharacter),
         }
     }
     Ok(escaped)
@@ -92,76 +73,63 @@ fn escape_xml(value: &str, attribute: bool) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::subnet::format_prefix;
 
     fn prefix(cidr: &str) -> Ipv4Prefix {
         cidr.parse().unwrap()
     }
 
+    fn network(name: &str, bridge: &str, subnet: &str) -> UserNetwork {
+        UserNetwork {
+            name: name.to_owned(),
+            bridge: bridge.to_owned(),
+            subnet: prefix(subnet),
+        }
+    }
+
     #[test]
-    fn new_user_network() {
+    fn names_derive_from_the_subnet_index() {
         let plan = Plan::new("10.77.0.0/16").unwrap();
         let network = UserNetwork::new(plan, 3).unwrap();
         assert_eq!(network.name, "bento-user-3");
         assert_eq!(network.bridge, "bento3");
-        assert_eq!(format_prefix(network.subnet), "10.77.3.0/24");
+        assert_eq!(network.subnet.to_string(), "10.77.3.0/24");
         assert!(UserNetwork::new(plan, 256).is_err());
     }
 
     #[test]
-    fn user_network_xml_golden() {
+    fn xml_matches_golden() {
         let network = UserNetwork::new(Plan::new("10.77.0.0/16").unwrap(), 3).unwrap();
-        let got = network.xml().unwrap();
-        let want = include_str!("../testdata/user_network.xml");
-        assert_eq!(got, want, "network XML mismatch");
-    }
-
-    #[test]
-    fn user_network_xml_escapes() {
-        // SPEC 4.2: treat every string that reaches XML as hostile.
-        let network = UserNetwork {
-            name: r#"evil"/><script>alert(1)</script>"#.to_string(),
-            bridge: "bento3".to_string(),
-            subnet: prefix("10.77.3.0/24"),
-        };
-        let got = network.xml().unwrap();
-        assert!(
-            !got.contains("<script>"),
-            "XML contains unescaped markup:\n{got}"
-        );
-        assert!(
-            got.contains("&lt;script&gt;"),
-            "hostile name was not escaped:\n{got}"
+        assert_eq!(
+            network.xml().unwrap(),
+            include_str!("../testdata/user_network.xml")
         );
     }
 
     #[test]
-    fn user_network_xml_rejects_bad_input() {
-        let subnet = prefix("10.77.3.0/24");
+    fn xml_escapes_a_hostile_name() {
+        // SPEC 4.2.
+        let got = network(
+            r#"evil"/><script>alert(1)</script>"#,
+            "bento3",
+            "10.77.3.0/24",
+        )
+        .xml()
+        .unwrap();
+        assert!(!got.contains("<script>"), "{got}");
+        assert!(got.contains("&lt;script&gt;"), "{got}");
+    }
+
+    #[test]
+    fn xml_rejects_bad_input() {
+        let long = "b".repeat(16);
         let cases = [
-            UserNetwork {
-                name: String::new(),
-                bridge: "bento3".to_string(),
-                subnet,
-            },
-            UserNetwork {
-                name: "bento-user-3".to_string(),
-                bridge: String::new(),
-                subnet,
-            },
-            UserNetwork {
-                name: "n".to_string(),
-                bridge: "b".repeat(16),
-                subnet,
-            },
-            UserNetwork {
-                name: "n".to_string(),
-                bridge: "bento3".to_string(),
-                subnet: prefix("10.77.0.0/16"),
-            },
+            network("", "bento3", "10.77.3.0/24"),
+            network("bento-user-3", "", "10.77.3.0/24"),
+            network("n", &long, "10.77.3.0/24"),
+            network("n", "bento3", "10.77.0.0/16"),
         ];
         for network in cases {
-            assert!(network.xml().is_err(), "XML accepted {network:?}");
+            assert!(network.xml().is_err(), "{network:?}");
         }
     }
 }

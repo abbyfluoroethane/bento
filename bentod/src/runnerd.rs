@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use bento_hypervisor::{Client, DomainSampler, Hypervisor};
+use bento_network::InterfaceFlag;
 use bento_runner::{
     Capabilities, CpuTimeSample, Domain, DomainUsage, Fence, Health, Host, HostError, HostSample,
     ImageRequest, InstanceRef, Inventory, PROTOCOL_VERSION, RedefineRequest, Reply, Samples,
@@ -236,7 +237,7 @@ impl Host for LocalHost {
         // ARP answer without a usable route is a convincing black hole:
         // the guest gets a MAC and sends the frame, and this machine has
         // nowhere to forward it.
-        let networks = network.networks().map_err(HostError::new)?;
+        let networks = network.networks();
         for user in &networks {
             let xml = user.xml().map_err(HostError::new)?;
             crate::adapters::NetworkEnsurer::ensure_network(
@@ -253,19 +254,17 @@ impl Host for LocalHost {
             .await
             .map_err(HostError::new)?;
 
-        for bridge in network.proxy_arp_bridges().map_err(HostError::new)? {
-            // Forwarding and proxy ARP go on the user bridges only, never
-            // host-wide: answering for an address Bento does not route is
-            // the failure this avoids (MULTI-NODE 8.3).
-            for (flag, value) in [("forwarding", "1"), ("proxy_arp", "1")] {
+        for bridge in network.proxy_arp_bridges() {
+            // User bridges only, never host-wide (MULTI-NODE 8.3).
+            for flag in [InterfaceFlag::Forwarding, InterfaceFlag::ProxyArp] {
                 self.routes
-                    .set_interface_flag(&bridge, flag, value)
+                    .enable_interface_flag(&bridge, flag)
                     .await
-                    .map_err(|error| HostError::new(format!("{bridge} {flag}: {error}")))?;
+                    .map_err(|error| HostError::new(format!("{bridge} {flag:?}: {error}")))?;
             }
         }
 
-        let ruleset = network.ruleset().map_err(HostError::new)?;
+        let ruleset = network.ruleset();
         bento_network::reload(self.firewall.as_ref(), &ruleset)
             .await
             .map_err(HostError::new)?;
@@ -274,7 +273,10 @@ impl Host for LocalHost {
         // is forwarded from off-machine and another table's forward
         // policy cannot hide anything (MULTI-NODE 8.4).
         if !network.remote_slots.is_empty() {
-            match bento_network::foreign_forward_filters("").await {
+            match bento_network::NftApplier::default()
+                .foreign_forward_filters()
+                .await
+            {
                 Ok(tables) if !tables.is_empty() => tracing::warn!(
                     tables = tables.join(", "),
                     "another nftables table filters the forward hook; Bento cannot \
@@ -735,13 +737,9 @@ async fn runner_inner(app: &App) -> Result<()> {
         seeds: Arc::new(bento_cloudinit::Builder::default()),
         resizer: Arc::new(bento_lifecycle::QemuImgResizer::default()),
         firewall: Arc::new(bento_network::NftApplier::default()),
-        routes: Arc::new(bento_network::IpRouteApplier {
-            path: String::new(),
-            // Bounds what convergence may delete to Bento's own address
-            // space, so a static route the operator installed for
-            // something else is never removed (MULTI-NODE 8.2).
-            private_range: app.plan.range(),
-        }),
+        // Bounded to the private range, so convergence never deletes an
+        // operator's static route (MULTI-NODE 8.2).
+        routes: Arc::new(bento_network::IpRouteApplier::new(app.plan.range())),
     });
     let logged_machine_id = local_host.machine_id.clone();
     let router = bento_runner::server::router(fence, local_host);

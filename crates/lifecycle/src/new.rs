@@ -113,7 +113,7 @@ impl Manager {
             state: State::Provisioning,
             desired_state: DesiredState::Running,
             address: address.to_string(),
-            mac: bento_network::mac(&uuid),
+            mac: bento_network::mac(&uuid).to_string(),
             vcpu: request.vcpu,
             memory_mib: request.memory_mib,
             disk_gib: request.disk_gib,
@@ -229,7 +229,7 @@ impl Manager {
                 error = bento_types::error_chain(&error)
             ))
         })?;
-        Ok(bento_network::UserNetwork::new(self.plan, index as isize)
+        Ok(bento_network::UserNetwork::new(self.plan, index)
             .map_err(Error::caused)?
             .name)
     }

@@ -620,7 +620,7 @@ impl Manager {
                 error = bento_types::error_chain(&error)
             ))
         })?;
-        let network = UserNetwork::new(self.plan, index as isize).map_err(Error::caused)?;
+        let network = UserNetwork::new(self.plan, index).map_err(Error::caused)?;
         let arch = bento_types::Arch::host()
             .ok_or_else(|| Error::operation("lifecycle: host architecture is not supported"))?;
         bento_hypervisor::domain_xml(&DomainSpec {

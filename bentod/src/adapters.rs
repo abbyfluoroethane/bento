@@ -1466,7 +1466,7 @@ pub(crate) fn user_network(plan: Plan, subnet: &str) -> anyhow::Result<UserNetwo
         .parse::<bento_config::Ipv4Prefix>()
         .map_err(|error| anyhow::anyhow!("user subnet {subnet:?}: {error}"))?;
     let index = plan.index(prefix)?;
-    Ok(UserNetwork::new(plan, index as isize)?)
+    Ok(UserNetwork::new(plan, index)?)
 }
 
 /// Bridges the async SSH channel streams to the blocking stream interface of

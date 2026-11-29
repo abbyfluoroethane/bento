@@ -1,5 +1,5 @@
 //! Per-user libvirt networks, address allocation, MAC assignment, and
-//! the Bento nftables table (SPEC sections 6.2 and 6.3).
+//! the Bento nftables table (SPEC 6.2, 6.3, MULTI-NODE 7-9).
 
 mod apply;
 mod libvirt;
@@ -10,13 +10,15 @@ mod routes;
 mod slot;
 mod subnet;
 
-pub use apply::{Applier, NftApplier, foreign_forward_filters, reload};
+use std::net::Ipv4Addr;
+
+pub use apply::{Applier, ApplyError, NftApplier, reload};
 pub use bento_config::Ipv4Prefix;
 pub use libvirt::UserNetwork;
-pub use mac::mac;
+pub use mac::{MacAddr, mac};
 pub use machine::{MachineNetwork, MachineUser, RemoteSlot};
 pub use nftables::{FirewallUser, PortRange, PublishedInstance, Ruleset};
-pub use routes::{Converged, IpRouteApplier, Route, RouteApplier, converge};
+pub use routes::{Converged, InterfaceFlag, IpRouteApplier, Route, RouteApplier, converge};
 pub use slot::{MAX_SLOT_BITS, MIN_SLOT_BITS, Slots};
 pub use subnet::{
     AddressStore, DEFAULT_DNS, GuestNetwork, Plan, SubnetStore, allocate_address, gateway,
@@ -25,28 +27,91 @@ pub use subnet::{
 /// An error from network planning, rendering, or policy application.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
-    #[error("network: {0}")]
-    Invalid(String),
+    #[error("private range: {0}")]
+    ParseRange(String),
+    #[error("private range {0} is narrower than /24")]
+    RangeTooNarrow(Ipv4Prefix),
+    #[error("{0} is not an IPv4 /24")]
+    NotSlash24(Ipv4Prefix),
+    #[error("prefix length /{0} is not an IPv4 prefix")]
+    PrefixLength(u8),
+    #[error("subnet index {index} is outside 0..{subnets}")]
+    SubnetIndex { index: u32, subnets: u32 },
+    #[error("subnet {subnet} is outside the private range {range}")]
+    SubnetOutsideRange {
+        subnet: Ipv4Prefix,
+        range: Ipv4Prefix,
+    },
+    #[error("address {address} is outside subnet {subnet}")]
+    AddressOutsideSubnet {
+        address: Ipv4Addr,
+        subnet: Ipv4Prefix,
+    },
     /// Every `/24` in the private range is assigned to a user.
-    #[error("network: no free /24 subnet in the private range")]
+    #[error("no free /24 subnet in the private range")]
     SubnetsExhausted,
-    /// Every usable address in a user subnet is assigned to an instance.
-    #[error("network: no free address in the subnet")]
+    /// Every usable address in the slot is assigned to an instance.
+    #[error("no free address in the slot")]
     AddressesExhausted,
-    #[error("network: list used subnets")]
-    ListUsedSubnets(#[source] DynError),
-    #[error("network: list used addresses")]
-    ListUsedAddresses(#[source] DynError),
-    #[error("network: apply")]
-    Apply(#[source] DynError),
+    #[error("runner slot prefix /{0} is outside /{MIN_SLOT_BITS}-/{MAX_SLOT_BITS}")]
+    SlotPrefix(u8),
+    #[error("slot {slot} does not exist at /{bits}")]
+    NoSuchSlot { slot: u32, bits: u8 },
+    #[error("slot {0} has more than one next hop; two machines cannot own one slot")]
+    DuplicateSlot(u32),
+    #[error("{what} {address} is inside the private range {range}")]
+    InsidePrivateRange {
+        what: &'static str,
+        address: Ipv4Addr,
+        range: Ipv4Prefix,
+    },
+    #[error("route destination {0} is not a runner-slot prefix")]
+    NotSlotPrefix(Ipv4Prefix),
+    #[error("unsafe interface name {0:?}")]
+    InterfaceName(String),
+    #[error("duplicate bridge name {0:?}")]
+    DuplicateBridge(String),
+    #[error("instance address {address} is outside subnet {subnet}")]
+    InstanceOutsideSubnet {
+        address: Ipv4Addr,
+        subnet: Ipv4Prefix,
+    },
+    #[error("invalid port {port} for instance {address}")]
+    Port { port: u16, address: Ipv4Addr },
+    #[error("invalid port range {from}-{to} for instance {address}")]
+    PortRange {
+        from: u16,
+        to: u16,
+        address: Ipv4Addr,
+    },
+    #[error("network has no name")]
+    EmptyName,
+    #[error("string contains a character that XML cannot represent")]
+    XmlCharacter,
+    #[error("list used subnets")]
+    UsedSubnets(#[source] DynError),
+    #[error("list used addresses")]
+    UsedAddresses(#[source] DynError),
+    #[error(transparent)]
+    Apply(#[from] ApplyError),
 }
 
-/// The result type used throughout this crate.
 pub type Result<T> = std::result::Result<T, Error>;
 
-/// A thread-safe dynamic error returned through an injection seam.
+/// The error of a store view that a caller supplies (`SubnetStore`,
+/// `AddressStore`).
 pub type DynError = Box<dyn std::error::Error + Send + Sync + 'static>;
 
-fn invalid(message: impl Into<String>) -> Error {
-    Error::Invalid(message.into())
+/// Interface names reach nft and sysctl syntax unescaped, so only a
+/// conservative set passes. Linux limits names to 15 bytes.
+pub(crate) fn check_interface_name(name: &str) -> Result<()> {
+    let safe = (1..=15).contains(&name.len())
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b'-'));
+    if safe {
+        Ok(())
+    } else {
+        Err(Error::InterfaceName(name.to_owned()))
+    }
 }
