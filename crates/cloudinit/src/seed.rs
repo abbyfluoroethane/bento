@@ -1,25 +1,17 @@
 use std::fmt::Write as _;
 use std::net::IpAddr;
 
-use crate::builder::Error;
-
 /// The guest path of the DAMON_RECLAIM unit (SPEC 5.2).
 pub const DAMON_UNIT_PATH: &str = "/etc/systemd/system/bento-damon-reclaim.service";
 
-/// A boot-time unit that turns on DAMON_RECLAIM (SPEC 5.2, 5.3). Free
-/// page reporting returns only free guest pages to the host, and page
-/// cache is not free. DAMON_RECLAIM reclaims cold page cache, so the
-/// pages become free and free page reporting returns them. Module
-/// parameters reset at each boot and `runcmd` runs once per instance-id,
-/// so a unit must set them at every boot. It writes every parameter
-/// before `enabled`. The unit condition skips a kernel without the
-/// module, so the boot never fails. Hand-applied instances carry the
-/// same bytes; edit the file, never a copy.
+/// Turns on DAMON_RECLAIM at every boot (SPEC 5.2, 5.3): it reclaims cold
+/// page cache so free page reporting can return it to the host. Module
+/// parameters reset on boot and `runcmd` runs once per instance-id, hence a
+/// unit. Hand-applied instances carry the same bytes; edit the file, never
+/// a copy.
 pub const DAMON_UNIT: &str = include_str!("../guest/bento-damon-reclaim.service");
 
-/// The data for one NoCloud seed: hostname, one user account with the
-/// owner's public keys, and the static network configuration that Bento
-/// assigned (SPEC sections 5.2 and 6.2).
+/// The data for one NoCloud seed (SPEC 5.2, 6.2).
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Seed {
     /// Becomes the NoCloud instance-id. Use the instance UUID.
@@ -30,9 +22,7 @@ pub struct Seed {
     pub user_name: String,
     /// The public keys of the owner, one per entry.
     pub authorized_keys: Vec<String>,
-    /// The interface MAC address Bento assigned. The network
-    /// configuration matches on it, so the guest interface name does not
-    /// matter.
+    /// The interface MAC address Bento assigned.
     pub mac: String,
     /// The static instance address with prefix length, for example
     /// `10.20.3.5/24`.
@@ -43,135 +33,156 @@ pub struct Seed {
     pub dns: String,
 }
 
+/// The three NoCloud files rendered from one [`Seed`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SeedFiles {
+    pub meta_data: String,
+    pub user_data: String,
+    pub network_config: String,
+}
+
+/// A [`Seed`] field that cannot be rendered safely.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum SeedError {
+    #[error("{0} is empty")]
+    Empty(&'static str),
+    #[error("{0} contains a control character")]
+    ControlCharacter(&'static str),
+    #[error("{0} contains whitespace")]
+    Whitespace(&'static str),
+    #[error("no authorized keys; the instance would be unreachable")]
+    NoKeys,
+    #[error("invalid MAC address {value:?}: {reason}")]
+    Mac { value: String, reason: &'static str },
+    #[error("invalid address {value:?} (want address/prefix): {reason}")]
+    Address { value: String, reason: &'static str },
+    #[error("invalid gateway {value:?}: {reason}")]
+    Gateway { value: String, reason: &'static str },
+    #[error("invalid DNS server {value:?}: {reason}")]
+    Dns { value: String, reason: &'static str },
+}
+
 impl Seed {
-    /// Checks that every field is present and well formed. The renderers
-    /// call it, so a malformed seed can never reach an ISO.
-    pub fn validate(&self) -> Result<(), Error> {
-        for (name, value) in [
-            ("instance id", self.instance_id.as_str()),
-            ("hostname", self.hostname.as_str()),
-            ("user name", self.user_name.as_str()),
+    /// Checks every field. Rendering validates first, so a malformed seed
+    /// cannot reach an ISO.
+    pub fn validate(&self) -> Result<(), SeedError> {
+        self.canonical_mac().map(drop)
+    }
+
+    /// Validates, returning the MAC in canonical form.
+    fn canonical_mac(&self) -> Result<String, SeedError> {
+        for (field, value) in [
+            ("instance id", &self.instance_id),
+            ("hostname", &self.hostname),
+            ("user name", &self.user_name),
         ] {
             if value.is_empty() {
-                return Err(Error::invalid(format!("{name} is empty")));
+                return Err(SeedError::Empty(field));
             }
-            single_line(name, value)?;
+            single_line(field, value)?;
         }
-
-        if self.hostname.contains([' ', '\t']) {
-            return Err(Error::invalid(format!(
-                "hostname {:?} contains whitespace",
-                self.hostname
-            )));
-        }
-        if self.user_name.contains([' ', '\t']) {
-            return Err(Error::invalid(format!(
-                "user name {:?} contains whitespace",
-                self.user_name
-            )));
+        for (field, value) in [("hostname", &self.hostname), ("user name", &self.user_name)] {
+            if value.contains([' ', '\t']) {
+                return Err(SeedError::Whitespace(field));
+            }
         }
         if self.authorized_keys.is_empty() {
-            return Err(Error::invalid(
-                "no authorized keys; the instance would be unreachable",
-            ));
+            return Err(SeedError::NoKeys);
         }
         for key in &self.authorized_keys {
             if key.trim().is_empty() {
-                return Err(Error::invalid("empty authorized key"));
+                return Err(SeedError::Empty("authorized key"));
             }
             single_line("authorized key", key)?;
         }
 
-        parse_mac(&self.mac).map_err(|reason| {
-            Error::invalid(format!("invalid MAC address {:?}: {reason}", self.mac))
+        let mac = parse_mac(&self.mac).map_err(|reason| SeedError::Mac {
+            value: self.mac.clone(),
+            reason,
         })?;
-        parse_prefix(&self.address_cidr).map_err(|reason| {
-            Error::invalid(format!(
-                "invalid address {:?} (want address/prefix): {reason}",
-                self.address_cidr
-            ))
+        parse_prefix(&self.address_cidr).map_err(|reason| SeedError::Address {
+            value: self.address_cidr.clone(),
+            reason,
         })?;
-        parse_addr(&self.gateway).map_err(|reason| {
-            Error::invalid(format!("invalid gateway {:?}: {reason}", self.gateway))
+        parse_addr(&self.gateway).map_err(|reason| SeedError::Gateway {
+            value: self.gateway.clone(),
+            reason,
         })?;
-        parse_addr(&self.dns).map_err(|reason| {
-            Error::invalid(format!("invalid DNS server {:?}: {reason}", self.dns))
+        parse_addr(&self.dns).map_err(|reason| SeedError::Dns {
+            value: self.dns.clone(),
+            reason,
         })?;
-        Ok(())
+        Ok(mac)
     }
 
-    /// Renders the NoCloud `meta-data` file.
-    pub fn meta_data(&self) -> Result<String, Error> {
-        self.validate()?;
-        Ok(format!(
+    /// Renders `meta-data`, `user-data` and `network-config` (SPEC 5.2).
+    pub fn render(&self) -> Result<SeedFiles, SeedError> {
+        let mac = self.canonical_mac()?;
+        Ok(SeedFiles {
+            meta_data: self.meta_data(),
+            user_data: self.user_data(),
+            network_config: self.network_config(&mac),
+        })
+    }
+
+    fn meta_data(&self) -> String {
+        format!(
             "instance-id: {}\nlocal-hostname: {}\n",
             quote(&self.instance_id),
             quote(&self.hostname)
-        ))
+        )
     }
 
-    /// Renders the NoCloud `user-data` file. Per SPEC section 5.2 it
-    /// sets the host name to the instance name, creates one user account,
-    /// installs the public keys of the owner, installs and starts
-    /// `qemu-guest-agent`, and installs and enables the DAMON_RECLAIM unit.
-    /// The static network settings live in [`Seed::network_config`].
-    pub fn user_data(&self) -> Result<String, Error> {
-        self.validate()?;
-        let mut rendered = String::from("#cloud-config\n");
-        writeln!(rendered, "hostname: {}", quote(&self.hostname)).unwrap();
-        rendered.push_str("users:\n");
-        writeln!(rendered, "  - name: {}", quote(&self.user_name)).unwrap();
-        rendered.push_str("    shell: /bin/bash\n");
-        rendered.push_str("    lock_passwd: true\n");
-        rendered.push_str("    sudo: \"ALL=(ALL) NOPASSWD:ALL\"\n");
-        rendered.push_str("    ssh_authorized_keys:\n");
+    /// Host name, one sudo user with the owner's keys, qemu-guest-agent,
+    /// and the DAMON_RECLAIM unit. Network settings go in `network-config`.
+    fn user_data(&self) -> String {
+        let mut out = String::from("#cloud-config\n");
+        writeln!(out, "hostname: {}", quote(&self.hostname)).unwrap();
+        out.push_str("users:\n");
+        writeln!(out, "  - name: {}", quote(&self.user_name)).unwrap();
+        out.push_str("    shell: /bin/bash\n");
+        out.push_str("    lock_passwd: true\n");
+        out.push_str("    sudo: \"ALL=(ALL) NOPASSWD:ALL\"\n");
+        out.push_str("    ssh_authorized_keys:\n");
         for key in &self.authorized_keys {
-            writeln!(rendered, "      - {}", quote(key.trim())).unwrap();
+            writeln!(out, "      - {}", quote(key.trim())).unwrap();
         }
-        rendered.push_str("package_update: true\n");
-        rendered.push_str("packages:\n");
-        rendered.push_str("  - qemu-guest-agent\n");
-        rendered.push_str("write_files:\n");
-        write_file(&mut rendered, DAMON_UNIT_PATH, "0644", DAMON_UNIT);
-        rendered.push_str("runcmd:\n");
-        rendered.push_str("  - [systemctl, enable, --now, qemu-guest-agent]\n");
+        out.push_str("package_update: true\n");
+        out.push_str("packages:\n");
+        out.push_str("  - qemu-guest-agent\n");
+        out.push_str("write_files:\n");
+        write_file(&mut out, DAMON_UNIT_PATH, "0644", DAMON_UNIT);
+        out.push_str("runcmd:\n");
+        out.push_str("  - [systemctl, enable, --now, qemu-guest-agent]\n");
         // write_files runs after systemd loaded its units, so reload
         // before the enable (SPEC 5.2).
-        rendered.push_str("  - [systemctl, daemon-reload]\n");
-        rendered.push_str("  - [systemctl, enable, --now, bento-damon-reclaim.service]\n");
-        Ok(rendered)
+        out.push_str("  - [systemctl, daemon-reload]\n");
+        out.push_str("  - [systemctl, enable, --now, bento-damon-reclaim.service]\n");
+        out
     }
 
-    /// Renders the NoCloud `network-config` file (version 2). It sets the
-    /// static address, gateway, and DNS server that Bento assigned (SPEC
-    /// sections 5.2 and 6.2), matching the interface by the MAC address
-    /// Bento chose.
-    pub fn network_config(&self) -> Result<String, Error> {
-        self.validate()?;
-        let mac = parse_mac(&self.mac).map_err(|reason| {
-            Error::invalid(format!("invalid MAC address {:?}: {reason}", self.mac))
-        })?;
-        let mut rendered = String::from("version: 2\n");
-        rendered.push_str("ethernets:\n");
-        rendered.push_str("  primary:\n");
-        rendered.push_str("    match:\n");
-        writeln!(rendered, "      macaddress: {}", quote(&mac)).unwrap();
-        rendered.push_str("    addresses:\n");
-        writeln!(rendered, "      - {}", quote(&self.address_cidr)).unwrap();
-        rendered.push_str("    routes:\n");
-        rendered.push_str("      - to: \"0.0.0.0/0\"\n");
-        writeln!(rendered, "        via: {}", quote(&self.gateway)).unwrap();
-        rendered.push_str("    nameservers:\n");
-        rendered.push_str("      addresses:\n");
-        writeln!(rendered, "        - {}", quote(&self.dns)).unwrap();
-        Ok(rendered)
+    /// Netplan v2: the assigned static address, gateway and DNS, matched by
+    /// MAC so the guest interface name does not matter (SPEC 5.2, 6.2).
+    fn network_config(&self, mac: &str) -> String {
+        let mut out = String::from("version: 2\n");
+        out.push_str("ethernets:\n");
+        out.push_str("  primary:\n");
+        out.push_str("    match:\n");
+        writeln!(out, "      macaddress: {}", quote(mac)).unwrap();
+        out.push_str("    addresses:\n");
+        writeln!(out, "      - {}", quote(&self.address_cidr)).unwrap();
+        out.push_str("    routes:\n");
+        out.push_str("      - to: \"0.0.0.0/0\"\n");
+        writeln!(out, "        via: {}", quote(&self.gateway)).unwrap();
+        out.push_str("    nameservers:\n");
+        out.push_str("      addresses:\n");
+        writeln!(out, "        - {}", quote(&self.dns)).unwrap();
+        out
     }
 }
 
-/// Renders one `write_files` entry owned by root. A literal block keeps
-/// quotes, `$`, backslashes, and `#` verbatim, and its clip chomping keeps
-/// exactly one final newline (SPEC 5.2). The tests check that each file
-/// survives the round trip.
+/// One root-owned `write_files` entry. A literal block keeps quotes, `$`,
+/// backslashes and `#` verbatim, and clip chomping keeps one final newline.
 fn write_file(rendered: &mut String, path: &str, permissions: &str, content: &str) {
     writeln!(rendered, "  - path: {}", quote(path)).unwrap();
     rendered.push_str("    owner: \"root:root\"\n");
@@ -186,21 +197,15 @@ fn write_file(rendered: &mut String, path: &str, permissions: &str, content: &st
     }
 }
 
-fn single_line(name: &str, value: &str) -> Result<(), Error> {
-    if value
-        .chars()
-        .any(|character| character < ' ' || character == '\u{7f}')
-    {
-        return Err(Error::invalid(format!(
-            "{name} contains a control character"
-        )));
+fn single_line(field: &'static str, value: &str) -> Result<(), SeedError> {
+    if value.chars().any(|c| c < ' ' || c == '\u{7f}') {
+        return Err(SeedError::ControlCharacter(field));
     }
     Ok(())
 }
 
-/// Renders a string as a double-quoted YAML scalar. Validation has
-/// already rejected control characters, so escaping backslash and quote
-/// is sufficient.
+/// A double-quoted YAML scalar. Validation rejected control characters, so
+/// escaping backslash and quote is enough.
 fn quote(value: &str) -> String {
     let mut quoted = String::with_capacity(value.len() + 2);
     quoted.push('"');
@@ -243,9 +248,8 @@ fn parse_addr(value: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
-// Accept the IEEE 802 and InfiniBand forms understood by the host
-// networking stack and return the canonical lower-case, colon-separated
-// representation.
+/// Accepts the IEEE 802 and InfiniBand forms and returns the lower-case,
+/// colon-separated form.
 fn parse_mac(value: &str) -> Result<String, &'static str> {
     let bytes = if value.as_bytes().get(4) == Some(&b'.') {
         let groups: Vec<_> = value.split('.').collect();
@@ -315,25 +319,16 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn render_golden() {
-        let seed = test_seed();
-        let cases = [
-            ("meta-data", seed.meta_data().unwrap(), "meta-data.golden"),
-            ("user-data", seed.user_data().unwrap(), "user-data.golden"),
-            (
-                "network-config",
-                seed.network_config().unwrap(),
-                "network-config.golden",
-            ),
-        ];
-        for (name, rendered, golden_file) in cases {
-            assert_eq!(rendered, golden(golden_file), "{name} mismatch");
-        }
+    fn rendered_files_match_golden() {
+        let files = test_seed().render().unwrap();
+        assert_eq!(files.meta_data, golden("meta-data.golden"));
+        assert_eq!(files.user_data, golden("user-data.golden"));
+        assert_eq!(files.network_config, golden("network-config.golden"));
     }
 
     #[test]
     fn user_data_starts_with_cloud_config_header() {
-        let rendered = test_seed().user_data().unwrap();
+        let rendered = test_seed().render().unwrap().user_data;
         assert!(rendered.starts_with("#cloud-config\n"));
     }
 
@@ -374,7 +369,7 @@ pub(crate) mod tests {
 
     #[test]
     fn user_data_installs_damon_reclaim() {
-        let rendered = test_seed().user_data().unwrap();
+        let rendered = test_seed().render().unwrap().user_data;
         let header = format!(
             "  - path: \"{DAMON_UNIT_PATH}\"\n    owner: \"root:root\"\n    permissions: \"0644\"\n    content: |\n"
         );
@@ -425,76 +420,81 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn validate() {
-        type ValidationCase = (&'static str, fn(&mut Seed), Option<&'static str>);
-        let cases: &[ValidationCase] = &[
-            ("valid", |_| {}, None),
+    fn validate_names_the_bad_field() {
+        type Mutate = fn(&mut Seed);
+        let cases: &[(&str, Mutate, SeedError)] = &[
             (
                 "empty instance id",
                 |s| s.instance_id.clear(),
-                Some("instance id"),
+                SeedError::Empty("instance id"),
             ),
-            ("empty hostname", |s| s.hostname.clear(), Some("hostname")),
+            (
+                "empty hostname",
+                |s| s.hostname.clear(),
+                SeedError::Empty("hostname"),
+            ),
             (
                 "hostname with space",
                 |s| s.hostname = "web 1".into(),
-                Some("whitespace"),
+                SeedError::Whitespace("hostname"),
             ),
             (
                 "hostname with newline",
                 |s| s.hostname = "web\n1".into(),
-                Some("control character"),
+                SeedError::ControlCharacter("hostname"),
             ),
-            ("empty user", |s| s.user_name.clear(), Some("user name")),
+            (
+                "empty user",
+                |s| s.user_name.clear(),
+                SeedError::Empty("user name"),
+            ),
             (
                 "user with space",
                 |s| s.user_name = "a b".into(),
-                Some("whitespace"),
+                SeedError::Whitespace("user name"),
             ),
-            (
-                "no keys",
-                |s| s.authorized_keys.clear(),
-                Some("no authorized keys"),
-            ),
+            ("no keys", |s| s.authorized_keys.clear(), SeedError::NoKeys),
             (
                 "blank key",
                 |s| s.authorized_keys = vec!["  ".into()],
-                Some("empty authorized key"),
+                SeedError::Empty("authorized key"),
             ),
             (
                 "key with newline injection",
                 |s| s.authorized_keys = vec!["ssh-ed25519 AAAA x\nusers:".into()],
-                Some("control character"),
+                SeedError::ControlCharacter("authorized key"),
             ),
-            ("bad mac", |s| s.mac = "not-a-mac".into(), Some("MAC")),
-            (
-                "address without prefix",
-                |s| s.address_cidr = "10.20.3.5".into(),
-                Some("address"),
-            ),
-            (
-                "bad gateway",
-                |s| s.gateway = "10.20.3.999".into(),
-                Some("gateway"),
-            ),
-            ("bad dns", |s| s.dns.clear(), Some("DNS")),
         ];
-
         for (name, mutate, expected) in cases {
             let mut seed = test_seed();
             mutate(&mut seed);
-            let result = seed.validate();
-            match expected {
-                None => assert!(result.is_ok(), "{name}: {result:?}"),
-                Some(expected) => {
-                    let error = result.expect_err(name);
-                    assert!(
-                        error.to_string().contains(expected),
-                        "error {error:?} does not mention {expected:?}"
-                    );
-                }
-            }
+            assert_eq!(seed.validate().expect_err(name), *expected, "{name}");
         }
+    }
+
+    #[test]
+    fn validate_rejects_bad_network_values() {
+        type Mutate = fn(&mut Seed);
+        let cases: &[(&str, Mutate)] = &[
+            ("mac", |s| s.mac = "not-a-mac".into()),
+            ("address", |s| s.address_cidr = "10.20.3.5".into()),
+            ("gateway", |s| s.gateway = "10.20.3.999".into()),
+            ("dns", |s| s.dns.clear()),
+        ];
+        for (name, mutate) in cases {
+            let mut seed = test_seed();
+            mutate(&mut seed);
+            let error = seed.validate().expect_err(name);
+            let matched = matches!(
+                (*name, &error),
+                ("mac", SeedError::Mac { .. })
+                    | ("address", SeedError::Address { .. })
+                    | ("gateway", SeedError::Gateway { .. })
+                    | ("dns", SeedError::Dns { .. })
+            );
+            assert!(matched, "{name}: {error:?}");
+        }
+        test_seed().validate().unwrap();
     }
 
     #[test]
