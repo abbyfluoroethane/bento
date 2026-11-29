@@ -99,7 +99,7 @@ impl Manager {
             state: State::Provisioning,
             desired_state: DesiredState::Running,
             address: address.to_string(),
-            mac: bento_network::mac(&uuid),
+            mac: bento_network::mac(&uuid).to_string(),
             vcpu: request.vcpu,
             memory_mib: request.memory_mib,
             disk_gib: request.disk_gib,
