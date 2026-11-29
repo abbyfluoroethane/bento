@@ -1,5 +1,7 @@
 use std::io;
 
+use crate::SpecError;
+
 /// libvirt's numeric `VIR_ERR_NO_DOMAIN` value.
 pub const ERR_NO_DOMAIN: i32 = 42;
 /// libvirt's numeric `VIR_ERR_NO_NETWORK` value.
@@ -21,10 +23,12 @@ pub struct LibvirtError {
 /// An error from the hypervisor layer.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
-    #[error("hypervisor: domain not found: {0}")]
+    #[error("domain not found: {0}")]
     DomainNotFound(String),
-    #[error("hypervisor: domain already exists: {0}")]
+    #[error("domain already exists: {0}")]
     DomainExists(String),
+    #[error("domain {0} is not running")]
+    NotRunning(String),
     #[error("{operation}")]
     Libvirt {
         operation: String,
@@ -37,10 +41,23 @@ pub enum Error {
         #[source]
         source: io::Error,
     },
-    #[error("hypervisor protocol: {0}")]
-    Protocol(String),
+    #[error("{operation}: protocol error: {message}")]
+    Protocol { operation: String, message: String },
+    #[error("invalid domain spec: {0}")]
+    InvalidSpec(SpecError),
+    #[error("invalid domain xml: {0}")]
+    InvalidDomainXml(String),
+    /// A start failed and the cleanup that follows it failed too, so the
+    /// domain may still exist.
+    #[error("{start}; cleanup failed ({})", .cleanup.join("; "))]
+    StartCleanupFailed {
+        start: Box<Error>,
+        cleanup: Vec<String>,
+    },
+    /// A hypervisor reached through another machine failed. Implementors
+    /// outside this crate use it; the text is the remote failure.
     #[error("{0}")]
-    Operation(String),
+    Remote(String),
 }
 
 impl Error {
@@ -65,6 +82,6 @@ pub(crate) fn operation_error(operation: impl Into<String>, source: ApiError) ->
     match source {
         ApiError::Libvirt(source) => Error::Libvirt { operation, source },
         ApiError::Io(source) => Error::Io { operation, source },
-        ApiError::Protocol(message) => Error::Protocol(format!("{operation}: {message}")),
+        ApiError::Protocol(message) => Error::Protocol { operation, message },
     }
 }

@@ -62,19 +62,17 @@ impl LocalHost {
             vcpu: facts.vcpu,
             memory_mib: facts.memory_mib,
             disk_path: self.overlay_path(uuid).display().to_string(),
-            iso_path: if facts.with_seed_iso {
-                self.seed_iso_path(uuid).display().to_string()
-            } else {
-                String::new()
-            },
+            iso_path: facts
+                .with_seed_iso
+                .then(|| self.seed_iso_path(uuid).display().to_string()),
             network: facts.network.to_owned(),
             mac: facts.mac.to_owned(),
             nested: facts.nested,
             ksm: facts.ksm,
-            // Empty selects this machine's architecture. The controller
-            // never names one: it places only onto a machine of the right
+            // The controller places only onto a machine of the right
             // architecture (MULTI-NODE 12).
-            arch: String::new(),
+            arch: bento_types::Arch::host()
+                .ok_or_else(|| HostError::new("host architecture is not supported"))?,
         })
         .map_err(|error| HostError::new(format!("domain xml for {uuid}: {error}")))
     }
@@ -101,7 +99,7 @@ impl Host for LocalHost {
             machine_id: self.machine_id.clone(),
             hostname: self.hostname.clone(),
             accepted_epoch,
-            boot_id: bento_hostinfo::read_boot_id(),
+            boot_id: bento_hostinfo::read_boot_id().unwrap_or_default(),
         })
     }
 
@@ -835,9 +833,7 @@ mod tests {
             };
             let name = field("name");
             if self.refuse == Some(name.as_str()) {
-                return Err(bento_hypervisor::Error::Operation(format!(
-                    "refused {name}"
-                )));
+                return Err(bento_hypervisor::Error::Remote(format!("refused {name}")));
             }
             self.fake.set_domain(bento_hypervisor::FakeDomain {
                 name,

@@ -425,16 +425,12 @@ impl RunnerFleet {
                 vcpu: spec.instance.vcpu,
                 memory_mib: spec.instance.memory_mib,
                 disk_path: overlay.display().to_string(),
-                iso_path: if spec.with_seed_iso {
-                    seed_iso.display().to_string()
-                } else {
-                    String::new()
-                },
+                iso_path: spec.with_seed_iso.then(|| seed_iso.display().to_string()),
                 network: spec.network.clone(),
                 mac: spec.instance.mac.clone(),
                 nested: spec.instance.nested,
                 ksm: spec.instance.ksm,
-                arch: String::new(),
+                arch: bento_types::Arch::host().context("host architecture is not supported")?,
             })?;
             if spec.start {
                 bento_hypervisor::Hypervisor::create(self.hypervisor.as_ref(), &xml).await?;

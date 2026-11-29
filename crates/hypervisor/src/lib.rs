@@ -19,7 +19,7 @@ pub use client::{
 };
 pub use error::{ERR_NO_DOMAIN, ERR_NO_NETWORK, Error, LibvirtError};
 pub use fake::{Fake, FakeDomain};
-pub use xml::{ARCH_AMD64, ARCH_ARM64, DomainSpec, domain_xml, host_arch};
+pub use xml::{DomainSpec, SpecError, domain_xml};
 
 /// The traditional local socket for the `qemu:///system` connection.
 pub const DEFAULT_SOCKET_PATH: &str = "/var/run/libvirt/libvirt-sock";

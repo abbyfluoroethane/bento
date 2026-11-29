@@ -785,7 +785,7 @@ impl RunnerHypervisor {
         self.sync
             .change(&self.host, op(instance))
             .await
-            .map_err(|error| bento_hypervisor::Error::Operation(error.to_string()))
+            .map_err(|error| bento_hypervisor::Error::Remote(error.to_string()))
     }
 }
 
@@ -795,7 +795,7 @@ impl bento_hypervisor::Hypervisor for RunnerHypervisor {
         // Building an instance on another machine sends facts, not XML:
         // the machine renders its own paths (MULTI-NODE 11.2). That is
         // `Fleet::provision`, and nothing reaches this.
-        Err(bento_hypervisor::Error::Operation(
+        Err(bento_hypervisor::Error::Remote(
             "a domain on another machine is defined by provisioning it, not by XML".into(),
         ))
     }
@@ -849,7 +849,7 @@ impl bento_hypervisor::Hypervisor for RunnerHypervisor {
             .sync
             .read(&self.host, Operation::Inventory)
             .await
-            .map_err(|error| bento_hypervisor::Error::Operation(error.to_string()))?;
+            .map_err(|error| bento_hypervisor::Error::Remote(error.to_string()))?;
         match reply {
             Reply::Inventory(inventory) => Ok(inventory
                 .domains
@@ -860,7 +860,7 @@ impl bento_hypervisor::Hypervisor for RunnerHypervisor {
                     state: domain.state,
                 })
                 .collect()),
-            other => Err(bento_hypervisor::Error::Operation(format!(
+            other => Err(bento_hypervisor::Error::Remote(format!(
                 "machine answered {other:?} to an inventory request"
             ))),
         }
