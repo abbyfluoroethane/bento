@@ -86,7 +86,7 @@ mod tests {
         Image {
             name: name.into(),
             url: String::new(),
-            kind: Default::default(),
+            retired: false,
             pinned_checksum: None,
             current_checksum: checksum.map(str::to_owned),
         }

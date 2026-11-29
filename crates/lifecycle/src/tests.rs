@@ -13,8 +13,8 @@ use bento_hypervisor::{
 };
 use bento_network::Plan;
 use bento_types::{
-    Capacity, Deployment, DesiredState, Image, ImageKind, ImageVersion, Instance, Placing, Slot,
-    SlotState, State, User,
+    Capacity, Deployment, DesiredState, Image, ImageVersion, Instance, Placing, Slot, SlotState,
+    State, User,
 };
 use tempfile::TempDir;
 use time::macros::datetime;
@@ -108,16 +108,13 @@ impl TestStore {
         user
     }
     fn add_image(&self, checksum: Option<&str>) {
-        self.add_image_kind(checksum, ImageKind::Qcow2);
-    }
-    fn add_image_kind(&self, checksum: Option<&str>, kind: ImageKind) {
         let mut data = self.data();
         data.images.insert(
             "debian-13".into(),
             Image {
                 name: "debian-13".into(),
                 url: "https://example.test/debian".into(),
-                kind,
+                retired: false,
                 pinned_checksum: None,
                 current_checksum: checksum.map(str::to_string),
             },
@@ -130,8 +127,6 @@ impl TestStore {
                     image_name: "debian-13".into(),
                     path: format!("/images/{checksum}.qcow2"),
                     size: 1,
-                    kind,
-                    source_digest: None,
                     fetched_at: datetime!(2026-08-10 12:00 UTC),
                 },
             );
@@ -508,9 +503,7 @@ impl Fleet for TestImages {
             release.notified().await;
         }
         tokio::fs::write(&overlay, b"overlay").await?;
-        if spec.with_seed_iso
-            && let Err(error) = self.iso.build(&spec.seed, &seed_iso).await
-        {
+        if let Err(error) = self.iso.build(&spec.seed, &seed_iso).await {
             self.unwind(&spec.instance.uuid).await;
             return Err(error);
         }
@@ -524,12 +517,12 @@ impl Fleet for TestImages {
                 .join(format!("{}.qcow2", spec.instance.uuid))
                 .display()
                 .to_string(),
-            iso_path: spec.with_seed_iso.then(|| {
+            iso_path: Some(
                 self.storage_dir
                     .join(format!("{}-seed.iso", spec.instance.uuid))
                     .display()
-                    .to_string()
-            }),
+                    .to_string(),
+            ),
             network: spec.network.clone(),
             mac: spec.instance.mac.clone(),
             nested: spec.instance.nested,
@@ -1394,18 +1387,14 @@ async fn a_draining_slot_takes_no_new_address() {
 }
 
 #[tokio::test]
-async fn new_uses_immutable_version_kind_not_mutable_allowlist_kind() {
+async fn new_from_a_retired_image_is_refused() {
     let f = fixture(false, false);
     let owner = f.store.add_user(1, "amber", "10.77.0.0/24");
-    f.store.add_image_kind(Some("bootc-disk"), ImageKind::Oci);
-    f.store.data().images.get_mut("debian-13").unwrap().kind = ImageKind::Qcow2;
+    f.store.add_image(Some("aa"));
+    f.store.data().images.get_mut("debian-13").unwrap().retired = true;
 
-    let instance = f.manager.create(request(owner, "bootc")).await.unwrap();
-    let seed = f.iso.seeds.lock().unwrap()[&f.manager.seed_iso_path(&instance.uuid)].clone();
-    assert!(
-        !seed.install_guest_agent,
-        "bootc disks must not mutate /usr"
-    );
+    let error = f.manager.create(request(owner, "web")).await.unwrap_err();
+    assert!(matches!(error, Error::ImageRetired(_)), "{error:?}");
 }
 
 #[tokio::test]
@@ -1867,7 +1856,8 @@ async fn copy_instance() {
     let source = setup(&f).await;
     f.manager.stop(&source.uuid).await.unwrap();
     let owner = f.store.user_by_id(1).await.unwrap();
-    f.store.data().images.get_mut("debian-13").unwrap().kind = ImageKind::Oci;
+    // A retired image still backs the instances that already use it.
+    f.store.data().images.get_mut("debian-13").unwrap().retired = true;
     let clone = f
         .manager
         .copy(&source.uuid, copy_request(owner, "clone"))
@@ -1884,10 +1874,6 @@ async fn copy_instance() {
     let seed = f.iso.seeds.lock().unwrap()[&f.manager.seed_iso_path(&clone.uuid)].clone();
     assert_eq!(seed.instance_id, clone.uuid);
     assert_eq!(seed.hostname, "clone");
-    assert!(
-        seed.install_guest_agent,
-        "copy must retain the source version's qcow2 behavior"
-    );
 }
 
 #[tokio::test]

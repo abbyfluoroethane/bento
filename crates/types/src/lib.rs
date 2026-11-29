@@ -560,38 +560,15 @@ impl Deployment {
 }
 
 /// A named entry in the operator allowlist (SPEC 5.1).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum ImageKind {
-    #[default]
-    Qcow2,
-    Oci,
-}
-
-impl ImageKind {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Qcow2 => "qcow2",
-            Self::Oci => "oci",
-        }
-    }
-}
-
-impl std::str::FromStr for ImageKind {
-    type Err = String;
-
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
-        parse_wire("image kind", value).map_err(|_| format!("unknown image kind {value:?}"))
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Image {
     pub name: String,
-    /// Download URL for qcow2 entries, or an OCI image reference for bootc.
+    /// qcow2 download URL.
     pub url: String,
+    /// A bootc image that instances still use. It is never fetched and
+    /// cannot back a new instance (SPEC 5.1).
     #[serde(default)]
-    pub kind: ImageKind,
+    pub retired: bool,
     /// When set, a download whose checksum differs is rejected. `None`
     /// means trust on first use.
     pub pinned_checksum: Option<String>,
@@ -606,12 +583,6 @@ pub struct ImageVersion {
     pub image_name: String,
     pub path: String,
     pub size: u64,
-    /// How this immutable disk version was produced.
-    #[serde(default)]
-    pub kind: ImageKind,
-    /// Digest of the OCI image used to build this disk, when applicable.
-    #[serde(default)]
-    pub source_digest: Option<String>,
     #[serde(with = "time::serde::rfc3339")]
     pub fetched_at: OffsetDateTime,
 }
@@ -792,10 +763,6 @@ mod tests {
         for v in [SlotState::Active, SlotState::Draining, SlotState::Moving] {
             check(&v, v.as_str());
             assert_eq!(v.as_str().parse::<SlotState>().unwrap(), v);
-        }
-        for v in [ImageKind::Qcow2, ImageKind::Oci] {
-            check(&v, v.as_str());
-            assert_eq!(v.as_str().parse::<ImageKind>().unwrap(), v);
         }
     }
 

@@ -218,9 +218,6 @@ pub struct ProvisionRequest {
     /// It carries the address, the gateway, and the owner's keys, so the
     /// machine needs no user table to build it.
     pub seed: bento_cloudinit::Seed,
-    /// A bootc image bakes its packages in, so it takes no seed ISO
-    /// drive for the guest agent (SPEC 5.2).
-    pub with_seed_iso: bool,
     /// Whether to start the domain once it is defined.
     pub start: bool,
 }

@@ -326,11 +326,8 @@ impl FakeProbe {
             .insert(bento_config::defaults::STORAGE_DIR.into(), Vec::new());
         probe
             .dirs
-            .insert(bento_config::defaults::CONTAINER_STORAGE.into(), Vec::new());
-        probe
-            .dirs
             .insert("/sys/class/net".into(), vec!["lo".into(), "eth0".into()]);
-        for binary in ["qemu-img", "xorriso", "nft", "podman"] {
+        for binary in ["qemu-img", "xorriso", "nft"] {
             probe.binaries.insert(binary.to_string());
         }
         probe

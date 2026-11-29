@@ -1,6 +1,6 @@
 use bento_hypervisor::Error as HypervisorError;
 use bento_network::GuestNetwork;
-use bento_types::{DesiredState, ImageKind, Instance, State, Visibility};
+use bento_types::{DesiredState, Instance, State, Visibility};
 
 use crate::fs::copy_file;
 use crate::new::seed;
@@ -16,11 +16,6 @@ impl Manager {
         // start of the source cannot tear the copy (SPEC 15).
         let (_source_guard, source) = self.locked_instance(source_uuid).await?;
         Self::refuse_provisioning(&source)?;
-        let source_version = self
-            .store
-            .image_version(&source.base_checksum)
-            .await
-            .map_err(crate::actions::external)?;
         if request.name.is_empty() {
             return Err(Error::operation("lifecycle: cp needs a target name"));
         }
@@ -142,12 +137,7 @@ impl Manager {
                 return Err(self.unwind_copy(&instance, Box::new(error)).await);
             }
         };
-        let cloud_seed = seed(
-            &instance,
-            &request,
-            &guest,
-            source_version.kind != ImageKind::Oci,
-        );
+        let cloud_seed = seed(&instance, &request, &guest);
         if let Err(error) = self
             .iso
             .build(&cloud_seed, &self.seed_iso_path(&uuid))

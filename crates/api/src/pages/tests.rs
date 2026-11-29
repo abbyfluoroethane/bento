@@ -523,15 +523,7 @@ async fn operator_settings_pages() {
     assert_eq!(response.status, StatusCode::OK);
     let body = text(&response);
     assert!(body.contains("bento.db"), "{body}");
-    assert!(body.contains("Add bootc OCI image"));
-    let response = post(
-        &fx.pages,
-        "/settings/images",
-        "name=web-os&reference=quay.io/example/web-os",
-    )
-    .await;
-    assert_eq!(response.status, StatusCode::SEE_OTHER);
-    assert_eq!(fx.image_admin.0.lock().unwrap().len(), 1);
+    assert!(!body.contains("OCI"));
     // Bob is not an operator.
     fx.auth.0.lock().unwrap().replace(fx.bob.clone());
     let response = get(&fx.pages, "/settings").await;
@@ -545,13 +537,6 @@ async fn operator_settings_pages() {
     let body = text(&get(&fx.pages, "/settings/account").await);
     assert!(body.contains("bob@example.com"));
     assert!(!body.contains("href=\"/settings/configuration\""));
-    assert_eq!(
-        post(&fx.pages, "/settings/images", "name=x&reference=y")
-            .await
-            .status,
-        StatusCode::FORBIDDEN
-    );
-    assert_eq!(fx.image_admin.0.lock().unwrap().len(), 1);
 }
 
 #[tokio::test]
@@ -645,7 +630,7 @@ async fn dump_pages_for_preview() {
             url:
                 "https://cloud.debian.org/images/cloud/trixie/latest/debian-13-generic-amd64.qcow2"
                     .to_string(),
-            kind: bento_types::ImageKind::Qcow2,
+            retired: false,
             pinned_checksum: Some("sha256-3b9a1c0d7e2f".to_string()),
             current_checksum: Some("sha256-3b9a1c0d7e2f".to_string()),
         });
@@ -709,14 +694,14 @@ async fn dev_server() {
             url:
                 "https://cloud.debian.org/images/cloud/trixie/latest/debian-13-generic-amd64.qcow2"
                     .to_string(),
-            kind: bento_types::ImageKind::Qcow2,
+            retired: false,
             pinned_checksum: Some("sha256-3b9a1c0d7e2f".to_string()),
             current_checksum: Some("sha256-3b9a1c0d7e2f".to_string()),
         });
         data.images.push(bento_types::Image {
             name: "web-os".to_string(),
-            url: "quay.io/example/web-os@sha256:9f1c2e8d44aa".to_string(),
-            kind: bento_types::ImageKind::Oci,
+            url: "https://example.org/web-os.qcow2".to_string(),
+            retired: true,
             pinned_checksum: None,
             current_checksum: Some("sha256-9f1c2e8d44aa".to_string()),
         });

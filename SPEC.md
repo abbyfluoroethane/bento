@@ -45,7 +45,7 @@ Version 1 runs the control plane and `libvirtd` on the same machine.
 
 Bento does not implement virtualization. QEMU and KVM do this. libvirt manages them.
 
-Bento does not run application containers. It uses Podman only to convert an operator-approved bootc operating-system image into a static VM disk.
+Bento does not run application containers or build images. The only image source is a qcow2 file.
 
 Bento does not place instances across hosts. Version 1 has one host.
 
@@ -87,7 +87,6 @@ Bento generates domain XML from a Go template. Keep one template. Do not build a
 5. Check that both directories are writable.
 6. Read `/sys/kernel/mm/ksm/run`. Warn if the value is 0. See section 5.4.
 7. Read the nested virtualization module parameter. Warn if the parameter is off and any instance requests nested virtualization.
-8. Check for Podman and writable rootful container storage. Refuse to start if either is unavailable when the static allowlist contains an OCI image. Warn otherwise, because an operator can add an OCI image at runtime.
 
 Run `bentod` as a user in the `libvirt` group. This group can create and control any domain on the host. Treat every string that reaches the domain XML as hostile. Escape every value that Bento writes into XML.
 
@@ -123,14 +122,11 @@ A `qcow2` overlay records the absolute path of its backing file inside the overl
 
 Never move the image directory after the first instance exists. Never write to a stored image version.
 
-The durable operator allowlist is stored in SQLite. Configuration entries are merged into it, and an operator may append a bootc OCI entry at runtime from the dashboard or SSH CLI. A name cannot be reused for a different runtime source.
+The durable operator allowlist is stored in SQLite. Configuration entries are merged into it. An image source is a qcow2 download URL and an optional pinned checksum.
 
-An image has one of two source kinds:
+A bootc image from an earlier version stays in the database as a retired image while an instance uses it. A retired image is never fetched and cannot back a new instance. Its instances start, stop, copy, and are removed as before. A configuration entry with the same name makes the image live again. The migration deletes bootc images that no instance uses.
 
-- `qcow2`: a download URL and an optional pinned checksum.
-- `oci`: a bootc-compatible operating-system image reference. This is not an arbitrary OCI application container.
-
-For a `qcow2` source, the `fetch-images` command does the following:
+The `fetch-images` command does the following:
 
 1. Download the file from the URL.
 2. Compute the checksum.
@@ -141,10 +137,6 @@ For a `qcow2` source, the `fetch-images` command does the following:
 7. Mark the new row as the current version of that image.
 
 An unpinned image is trusted on first use. Bento stores a later version under its own checksum and marks it current. Bento then logs a warning that names both checksums. A change is not an error, because a distribution republishes a cloud image as normal practice. Pin the checksum for any image where a change is not acceptable.
-
-For an `oci` source, Bento accepts only an option-safe registry reference and does not accept a local container transport. It pulls the source with rootful Podman, records the resolved source digest, checks the bootc file contract without privileges or host mounts, and runs a digest-pinned image-builder container privileged to produce a qcow2 artifact. It computes the output checksum and then uses steps 4-7 above. A separate source mapping lets more than one allowlist name select the same content-addressed disk. A previously successful build of the same image name and source digest is reused.
-
-One cross-process lock covers the complete OCI pull, validation, and build pipeline because Podman and image-builder share writable rootful container storage. This lock is separate from the image-version lock, so a long build does not stop an overlay creation. Each Podman operation has an operator-configured timeout. Runtime addition performs the work in a server task: the SSH or HTTP request waits for the result, but a disconnected client does not cancel the build or its final file-and-database commit. If the first build fails, Bento removes the unbuilt allowlist row so the operator can correct and reuse the name.
 
 **Never delete an image version while an overlay depends on it.** A new instance uses the current version. An existing instance keeps the version that Bento built it from. Delete an image version only when no row in `instances` carries its checksum. The `fetch-images` command runs this collection at the end. This deletion is safe because the condition is exact. Compare the reconciliation in section 6.1, where the condition is not exact.
 
@@ -166,8 +158,8 @@ Bento configures the first boot with `cloud-init` and the NoCloud data source. B
 - Create one user account.
 - Install the public keys of the owner.
 - Set the static address, the gateway, and the DNS server. See section 6.2.
-- Install and start `qemu-guest-agent` for a traditional cloud image. A bootc image must already contain the package because its `/usr` is immutable; first boot only enables it.
-- Write the unit `/etc/systemd/system/bento-damon-reclaim.service` and enable it. At each boot, the unit turns on the DAMON_RECLAIM kernel module. This applies to both image kinds, because `/etc` is writable in a bootc image.
+- Install and start `qemu-guest-agent`.
+- Write the unit `/etc/systemd/system/bento-damon-reclaim.service` and enable it. At each boot, the unit turns on the DAMON_RECLAIM kernel module.
 
 DAMON_RECLAIM finds cold pages in the guest and reclaims them. Free page reporting (section 5.3) returns only free pages to the host. Page cache is not free. Without DAMON_RECLAIM, the host keeps the page cache of each guest in memory and later swaps it. With DAMON_RECLAIM, cold page cache becomes free, and free page reporting returns it to the host. This gives the overcommit ratio in section 5.3 real memory to use.
 
@@ -184,8 +176,6 @@ The kernel resets the parameters at each boot, and `runcmd` runs only once for e
 This feature is best effort. It operates only when the guest kernel has DAMON_RECLAIM, and only from Linux 6.17. If the kernel does not have the module, the unit condition is false, and systemd skips the unit. The boot does not fail.
 
 Before Linux 6.17, the module drops its own scheme when it starts, so it reclaims nothing (upstream fix fed48693bdfe). The Fedora 44 image has a correct kernel. The Debian 13 image does not, so the unit runs there but does nothing.
-
-A bootc OCI image must contain a kernel, `cloud-init` with the NoCloud data source, and `qemu-guest-agent`. Bento checks the required files before the privileged build. This is a useful preflight, not proof that the resulting guest boots. Bento uses the same cloud-init seed and instance lifecycle after conversion; there is no separate boot path. The source kind is stored on each immutable image version, and instance creation and copy use the kind of the exact backing checksum rather than the mutable allowlist row.
 
 Detach and delete the ISO after the first successful boot. The ISO holds the public keys of the owner. The ISO does not need to stay attached.
 
@@ -388,7 +378,7 @@ A wildcard certificate also makes `rename` cheap. A per-instance certificate nee
 
 The TLS terminator needs write access to the DNS zone. Use an API token that is limited to the `_acme-challenge` records, if the DNS provider supports such a limit.
 
-**Old keys.** The configuration keys `listen.tls = "off"` and `[acme]` are from the earlier version. Bento loads a file that has `listen.tls = "off"`, with or without `[acme]`, and ignores them. Each process logs a warning at startup that asks the operator to remove them. Any other value of `listen.tls` stops startup, because that file expects TLS from Bento. An `[acme]` table without `listen.tls = "off"` also stops startup: the earlier default of `listen.tls` was `acme`, so that file also expects TLS from Bento.
+**Old keys.** The configuration keys `listen.tls = "off"`, `[acme]`, and `[bootc]` are from earlier versions. Bento loads a file that has `listen.tls = "off"`, with or without `[acme]`, and ignores them. Each process logs a warning at startup that asks the operator to remove them. An `[[images]]` entry with `oci` stops startup, because bootc images are no longer supported. Any other value of `listen.tls` stops startup, because that file expects TLS from Bento. An `[acme]` table without `listen.tls = "off"` also stops startup: the earlier default of `listen.tls` was `acme`, so that file also expects TLS from Bento.
 
 ## 9. HTTP proxy
 
@@ -541,9 +531,8 @@ Use SQLite with write-ahead logging.
 | `ssh_keys` | `id`, `user_id`, `public_key`, `fingerprint`, `comment`, `created_at` |
 | `pairings` | `id`, `token_hash`, `public_key`, `fingerprint`, `comment`, `created_at`, `expires_at`, `linked_user_id` |
 | `hosts` | `id`, `machine_id`, `name`, `libvirt_uri`, `endpoint`, `underlay`, `enabled`, `placement`, `created_at` |
-| `images` | `name`, `url`, `kind`, `pinned_checksum`, `current_checksum` |
-| `image_versions` | `checksum`, `image_name`, `path`, `size`, `kind`, `source_digest`, `fetched_at` |
-| `image_source_versions` | `image_name`, `source_digest`, `checksum` |
+| `images` | `name`, `url`, `kind` (`oci` marks a retired image), `pinned_checksum`, `current_checksum` |
+| `image_versions` | `checksum`, `image_name`, `path`, `size`, `fetched_at`; `kind` and `source_digest` remain, unused |
 | `instances` | `uuid`, `name`, `owner_id`, `host_id`, `slot`, `image_name`, `base_checksum`, `state`, `desired_state`, `address`, `mac`, `vcpu`, `memory`, `disk`, `nested`, `ksm`, `http_port`, `visibility`, `created_at`, `last_seen_at` |
 | `shares` | `instance_uuid`, `user_id`, `created_at` |
 | `released_names` | `name`, `previous_owner_id`, `released_at` |
@@ -810,8 +799,7 @@ The interface runs over SSH. The form is `ssh bento.foid.space <command> [argume
 | `port <name> <port>` | Set the default HTTP port. |
 | `visibility <name> <off\|private\|public>` | Set the visibility value. |
 | `share <name> <user>` | Grant or revoke access for a second user. |
-| `images` | List the images, their source kinds, current checksums, and how many instances hold an older version. |
-| `images add <name> <oci-reference>` | Operator only. Append and immediately build a bootc OCI image. |
+| `images` | List the images, their current checksums, and how many instances hold an older version. |
 | `ssh-key` | Add, list, or remove an SSH key. |
 | `whoami` | Show the account of the user: the name, the email address, and the subnet. |
 
@@ -860,27 +848,9 @@ evacuation, and the maintenance required to change the runner count.
 
 This list is ordered. Do the first item first.
 
-### 18.1 bootc images, version 1.1 (implemented)
+### 18.1 bootc images (removed)
 
-Support a base image published as a bootc-compatible registry image.
-
-A bootc image is an OCI image that holds a full operating system and a kernel. The image-builder tool converts it to a `qcow2` file. Section 5.1 already stores a `qcow2` file by checksum. Section 5.2 already creates an overlay from such a file. The work is a build pipeline, not a new instance path.
-
-The steps are:
-
-1. Let the operator name a registry image in the configuration or append one at runtime.
-2. Run image-builder for `qcow2`. This tool runs privileged under `podman`.
-3. Compute the checksum of the output and store it as an image version.
-4. Record the source image digest next to the checksum.
-
-The implementation answers the two design questions as follows:
-
-- **First boot.** The image contract requires `cloud-init`, NoCloud, and `qemu-guest-agent` in the OCI image.
-- **Size and time.** Builds happen in `fetch-images` or synchronously when an operator appends a runtime entry, never in `new`.
-
-An OCI build uses a privileged container with writable access to the host's rootful container storage. Therefore, permission to append an OCI image is equivalent to host-root trust: an operator controls the content supplied to that privileged workflow. Deployments must grant `operators` accordingly.
-
-The bootc update model applies a new image in place from a registry. That model is out of scope. Bento treats a bootc output as a static image version.
+Bento no longer builds bootc images. Section 5.1 describes how an existing bootc image is retired.
 
 ### 18.2 virtio-mem for live memory change
 
@@ -918,7 +888,7 @@ A separate public address for each instance removes the user name method in sect
 
 **Running a registry image as a virtual machine.** A user names `docker.io/library/nginx` and gets a virtual machine. This needs an unpacked image on a partition. It also needs a kernel and an initrd that Bento supplies. The initrd mounts the root filesystem, pivots, and runs the entry point. An OCI application image has no `sshd`, no user accounts, and often no init system. Bento must inject all three.
 
-This is a different requirement from section 18.1. Section 18.1 defines a base image with a Containerfile. This item runs an arbitrary registry image. Do not confuse the two. Do not build this one without a user who wants it.
+Do not build this one without a user who wants it.
 
 **Converting an OCI image with a container runtime.** Incus converts an OCI image to an application container with `umoci` and `skopeo`. The result has no kernel. This path does not produce a virtual machine. This entry exists so that nobody checks the same path twice.
 

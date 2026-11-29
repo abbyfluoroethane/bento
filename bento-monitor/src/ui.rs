@@ -721,19 +721,13 @@ fn config_lines(config: &Config) -> Vec<Line<'static>> {
         field("oidc secret", present(&config.oidc.client_secret)),
         field("oidc signup", config.oidc.allow_signup.to_string()),
     ];
-    if let Some(builder) = &config.bootc.builder_image {
-        lines.push(field("bootc builder", builder.clone()));
-    }
     lines.push(Line::from(""));
     lines.push(Line::from(Span::styled(
         format!(" allowlist ({})", config.images.len()),
         Style::new().add_modifier(Modifier::BOLD),
     )));
     for image in &config.images {
-        let source = match &image.source {
-            bento_config::ImageSource::Url(url) => url.clone(),
-            bento_config::ImageSource::Oci(oci) => format!("oci {oci}"),
-        };
+        let source = &image.url;
         let pin = match &image.pinned_checksum {
             Some(_) => " (pinned)",
             None => "",

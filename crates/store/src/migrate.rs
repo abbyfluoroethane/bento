@@ -114,6 +114,12 @@ const MIGRATIONS: &[Migration] = &[
         run: host_network_result,
         foreign_keys_off: false,
     },
+    Migration {
+        version: 12,
+        name: "retire_oci_images",
+        run: retire_oci_images,
+        foreign_keys_off: false,
+    },
 ];
 
 /// Records which migrations a database has. Created before any of them
@@ -274,10 +280,37 @@ fn image_source_columns(tx: &Transaction<'_>) -> rusqlite::Result<()> {
              UPDATE image_versions SET kind = 'oci' WHERE source_digest IS NOT NULL;",
         )?;
     }
+    Ok(())
+}
+
+/// Ends bootc support (SPEC 5.1). OCI images no instance uses are deleted
+/// with their versions. An OCI image an instance still uses stays as a
+/// retired image, with its versions, so the overlay's backing file stays
+/// valid; the store reports it as `retired`. The `kind` columns stay in
+/// place because dropping them needs a table rebuild.
+fn retire_oci_images(tx: &Transaction<'_>) -> rusqlite::Result<()> {
+    tx.execute_batch("DROP TABLE IF EXISTS image_source_versions;")?;
+    let any: bool = tx.query_row(
+        "SELECT EXISTS (SELECT 1 FROM images WHERE kind = 'oci')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !any {
+        return Ok(());
+    }
     tx.execute_batch(
-        "INSERT OR IGNORE INTO image_source_versions (image_name, source_digest, checksum) \
-         SELECT image_name, source_digest, checksum FROM image_versions \
-         WHERE source_digest IS NOT NULL;",
+        "CREATE TEMP TABLE doomed_images AS \
+           SELECT name FROM images WHERE kind = 'oci' \
+             AND NOT EXISTS (SELECT 1 FROM instances i WHERE i.image_name = images.name) \
+             AND NOT EXISTS (SELECT 1 FROM instances i \
+                             JOIN image_versions v ON v.checksum = i.base_checksum \
+                             WHERE v.image_name = images.name); \
+         UPDATE images SET current_checksum = NULL \
+           WHERE name IN (SELECT name FROM doomed_images); \
+         DELETE FROM host_images WHERE image_name IN (SELECT name FROM doomed_images); \
+         DELETE FROM image_versions WHERE image_name IN (SELECT name FROM doomed_images); \
+         DELETE FROM images WHERE name IN (SELECT name FROM doomed_images); \
+         DROP TABLE doomed_images;",
     )?;
     Ok(())
 }
@@ -1247,7 +1280,10 @@ mod tests {
             )
             .unwrap();
         assert_eq!(sql_after_first, sql_after_second);
-        assert_eq!(current_version(&conn).unwrap(), 11);
+        assert_eq!(
+            current_version(&conn).unwrap(),
+            MIGRATIONS.last().unwrap().version
+        );
 
         // A database that has the new CHECK but no record of version 10
         // only records it: the rows keep their rowid order and the
@@ -1257,7 +1293,10 @@ mod tests {
         let marker = "CREATE TRIGGER marker AFTER DELETE ON instances BEGIN SELECT 1; END;";
         conn.execute_batch(marker).unwrap();
         apply(&mut conn, clock()).unwrap();
-        assert_eq!(current_version(&conn).unwrap(), 11);
+        assert_eq!(
+            current_version(&conn).unwrap(),
+            MIGRATIONS.last().unwrap().version
+        );
         // A rebuild would have kept the trigger too, so check the table
         // SQL is byte for byte the same as before.
         let sql_after_third: String = conn
@@ -1318,6 +1357,9 @@ mod tests {
         conn.execute("DELETE FROM schema_migrations WHERE version = 11", [])
             .unwrap();
         apply(&mut conn, clock()).unwrap();
-        assert_eq!(current_version(&conn).unwrap(), 11);
+        assert_eq!(
+            current_version(&conn).unwrap(),
+            MIGRATIONS.last().unwrap().version
+        );
     }
 }

@@ -323,9 +323,7 @@ impl Host for LocalHost {
             .await
             .map_err(|error| HostError::new(format!("overlay for {uuid}: {error}")))?;
 
-        if request.with_seed_iso
-            && let Err(error) = self.seeds.build(&request.seed, &seed_iso).await
-        {
+        if let Err(error) = self.seeds.build(&request.seed, &seed_iso).await {
             self.unwind_provision(&overlay, None).await;
             return Err(HostError::new(format!("seed image for {uuid}: {error}")));
         }
@@ -338,13 +336,12 @@ impl Host for LocalHost {
             ksm: request.ksm,
             network: &request.network,
             mac: &request.mac,
-            with_seed_iso: request.with_seed_iso,
+            with_seed_iso: true,
         });
         let xml = match xml {
             Ok(xml) => xml,
             Err(error) => {
-                self.unwind_provision(&overlay, request.with_seed_iso.then_some(&seed_iso))
-                    .await;
+                self.unwind_provision(&overlay, Some(&seed_iso)).await;
                 return Err(error);
             }
         };
@@ -358,8 +355,7 @@ impl Host for LocalHost {
             bento_hypervisor::Definer::define(self.hypervisor.as_ref(), &xml).await
         };
         if let Err(error) = defined {
-            self.unwind_provision(&overlay, request.with_seed_iso.then_some(&seed_iso))
-                .await;
+            self.unwind_provision(&overlay, Some(&seed_iso)).await;
             return Err(HostError::new(format!("define {uuid}: {error}")));
         }
 

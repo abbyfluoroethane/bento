@@ -2,26 +2,19 @@
 {% block content %}
 {% include "partials/settings_tabs.html" %}
 
-{% if error %}
-<div class="alert" data-variant="destructive" role="alert">
-  <h2>Not added</h2>
-  <section><p>{{ error }}</p></section>
-</div>
-{% endif %}
 <section class="section">
   <header><h2>Images</h2></header>
   {% if images %}
   <div class="table-container">
     <table class="table">
-      <thead><tr><th>Name</th><th>Kind</th><th>Source</th><th>Current checksum</th><th>Pinned</th><th>On older versions</th></tr></thead>
+      <thead><tr><th>Name</th><th>URL</th><th>Current checksum</th><th>Pinned</th><th>On older versions</th></tr></thead>
       <tbody>
         {% for image in images %}
         <tr>
-          <td class="mono">{{ image.name }}</td>
-          <td>{{ image.kind }}</td>
-          <td class="mono" title="{{ image.source }}">{{ image.source|truncate(48) }}</td>
+          <td class="mono">{{ image.name }}{% if image.retired %} <span class="muted">(retired)</span>{% endif %}</td>
+          <td class="mono" title="{{ image.url }}">{{ image.url|truncate(48) }}</td>
           <td class="mono" title="{{ image.current_checksum }}">{{ image.current_checksum|truncate(14) }}</td>
-          <td>{% if image.kind == "oci" %}<span class="muted">source digest tracked</span>{% elif image.pinned_checksum %}<span class="mono" title="{{ image.pinned_checksum }}">{{ image.pinned_checksum|truncate(14) }}</span>{% else %}<span class="muted">no (trust on first use)</span>{% endif %}</td>
+          <td>{% if image.pinned_checksum %}<span class="mono" title="{{ image.pinned_checksum }}">{{ image.pinned_checksum|truncate(14) }}</span>{% else %}<span class="muted">no (trust on first use)</span>{% endif %}</td>
           <td>{{ image.instances_on_older_versions }}</td>
         </tr>
         {% endfor %}
@@ -30,16 +23,6 @@
   </div>
   {% else %}
   <p class="hint">No images yet.</p>
-  {% endif %}
-  {% if image_admin %}
-  <form class="panel" method="post" action="/settings/images">
-    <div><h3>Add bootc OCI image</h3><p class="hint">Pulls the image and builds a disk. Takes a few minutes.</p></div>
-    <div class="fields inline">
-      <div class="field"><label for="oci-name">Allowed image name</label><input class="input mono" id="oci-name" name="name" required pattern="[a-z0-9](?:[a-z0-9\-]{0,61}[a-z0-9])?" placeholder="web-os"></div>
-      <div class="field"><label for="oci-reference">OCI reference</label><input class="input mono" id="oci-reference" name="reference" required placeholder="quay.io/example/web-os@sha256:…"></div>
-      <button type="submit" class="btn">Add image</button>
-    </div>
-  </form>
   {% endif %}
 </section>
 <section class="section">

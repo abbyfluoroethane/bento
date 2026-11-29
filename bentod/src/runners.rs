@@ -83,7 +83,13 @@ impl ImageSync {
     /// Syncs the allowlist to one runner without changing its current version.
     async fn sync_host(&self, host: &Host) -> Result<()> {
         let held = self.store.host_images(host.id).await?;
-        for image in self.store.images().await? {
+        for image in self
+            .store
+            .images()
+            .await?
+            .into_iter()
+            .filter(|image| !image.retired)
+        {
             let have = preferred_version(&image, &held);
             if let Err(error) = self.ensure(host, &image, have).await {
                 tracing::warn!(
@@ -561,7 +567,6 @@ impl InstanceSync {
             network: spec.network.clone(),
             mac: spec.instance.mac.clone(),
             seed: spec.seed.clone(),
-            with_seed_iso: spec.with_seed_iso,
             start: spec.start,
         };
         let current = self.lease.lease().await?;
@@ -1512,7 +1517,7 @@ mod tests {
             .upsert_image(Image {
                 name: "debian-13".into(),
                 url: "https://example.org/image".into(),
-                kind: Default::default(),
+                retired: false,
                 pinned_checksum: None,
                 current_checksum: None,
             })
@@ -1524,8 +1529,6 @@ mod tests {
                 image_name: "debian-13".into(),
                 path: "/images/aa11".into(),
                 size: 1,
-                kind: Default::default(),
-                source_digest: None,
                 fetched_at: OffsetDateTime::now_utc(),
             })
             .await
@@ -1747,9 +1750,7 @@ mod tests {
                 address_cidr: "10.100.0.129/24".into(),
                 gateway: "10.100.0.1".into(),
                 dns: "1.1.1.1".into(),
-                install_guest_agent: true,
             },
-            with_seed_iso: true,
             start: true,
         }
     }
@@ -2026,7 +2027,7 @@ mod tests {
             .upsert_image(Image {
                 name: "debian-13".into(),
                 url: "https://images.example.org/debian-13.qcow2".into(),
-                kind: bento_types::ImageKind::Qcow2,
+                retired: false,
                 pinned_checksum: None,
                 current_checksum: None,
             })

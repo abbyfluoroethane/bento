@@ -29,13 +29,10 @@ impl App {
     /// documented path printed at control-plane startup.
     pub(crate) async fn new(config_path: &Path) -> Result<Self> {
         let cfg = Config::load(config_path)?;
-        // Bento no longer terminates TLS (SPEC 8). These keys still load so
-        // that an upgrade does not stop a running deployment.
+        // Retired keys still load so that an upgrade does not stop a running
+        // deployment (SPEC 8).
         for key in &cfg.retired_keys {
-            tracing::warn!(
-                key,
-                "retired configuration key has no effect: Bento does not terminate TLS (SPEC 8); remove it"
-            );
+            tracing::warn!(key, "retired configuration key has no effect; remove it");
         }
         let plan = Plan::from_prefix(cfg.private_range)?;
         let store = Store::open(&cfg.db_path)
@@ -65,13 +62,10 @@ impl App {
 
     /// Returns the content-addressed image store over the database (SPEC 5.1).
     pub(crate) fn image_store(&self) -> Arc<ImageStore> {
-        Arc::new(
-            ImageStore::new(&self.cfg.image_dir, ImageDb(self.store.clone()))
-                .with_builder_image(self.cfg.bootc.builder_image.as_deref().unwrap_or_default())
-                .with_bootc_rootfs(&self.cfg.bootc.rootfs)
-                .with_container_storage(&self.cfg.bootc.container_storage)
-                .with_build_timeout(self.cfg.bootc.build_timeout.std()),
-        )
+        Arc::new(ImageStore::new(
+            &self.cfg.image_dir,
+            ImageDb(self.store.clone()),
+        ))
     }
 
     /// Builds the lifecycle manager over the given hypervisor connection.
@@ -153,8 +147,6 @@ pub(crate) async fn host_checks(app: &App) -> Result<()> {
             socket_path: socket_path(&app.cfg.libvirt_uri),
             image_dir: PathBuf::from(&app.cfg.image_dir),
             storage_dir: PathBuf::from(&app.cfg.storage_dir),
-            container_storage: PathBuf::from(&app.cfg.bootc.container_storage),
-            podman_required: app.cfg.images.iter().any(|image| image.source.is_oci()),
             nested_wanted,
             ..Default::default()
         },

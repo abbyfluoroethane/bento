@@ -21,20 +21,8 @@ On Fedora, `libvirt-daemon-kvm`, `qemu-img`, `xorriso`, and `nftables`
 cover it. KSM is a warning, not a requirement; enable it or run
 `ksmtuned` if you want the SPEC 5.4 memory sharing.
 
-Bootc OCI images additionally need rootful Podman. Bento pulls the OCI
-image into `/var/lib/containers/storage` and runs the configured
-image-builder container with `--privileged`, so budget substantial disk
-space in that filesystem and the image directory. Bento refuses an OCI
-configuration unless `bootc.builder_image` is pinned with an
-`@sha256:<digest>` reference, and pulls that exact builder before each
-build. `serve` checks Podman and writable container storage as fatal
-requirements when a static OCI entry is configured; without one, failures
-of those checks are warnings.
-
-**Treat every name in `operators` as host root.** An operator chooses the
-OCI image that Bento supplies to a privileged container with host container
-storage mounted read-write. This is an inherent trust boundary of the
-image-builder workflow, not ordinary image-view permission.
+Treat every name in `operators` as host root: an operator can download the
+database.
 
 Bento needs root: it runs `nft`, and by default binds port 22.
 Bento does not terminate TLS. A TLS terminator such as Caddy goes in
@@ -270,50 +258,15 @@ row alone is not enough, the image needs a fetched version.
 `bentod images` lists what is stored, with the current checksum of each
 allowlist entry and how many instances still run an older one.
 
-### Bootc OCI images
+### Upgrading from bootc images
 
-A static allowlist entry uses `oci` in place of `url`:
-
-```toml
-[bootc]
-builder_image = "ghcr.io/osbuild/image-builder-cli@sha256:<digest>"
-rootfs = "ext4"
-container_storage = "/var/lib/containers/storage"
-build_timeout = "30m"
-
-[[images]]
-name = "fedora-bootc"
-oci = "quay.io/fedora/fedora-bootc:latest"
-```
-
-`bentod fetch-images` accepts registry references (not local Podman
-transports), pulls the source, resolves its registry digest, and converts it
-to qcow2. A moving tag is rebuilt only when that source digest changes. The
-output then follows the same content-addressed storage and overlay path as
-downloaded qcow2 images. OCI builds are serialized across Bento processes
-because Podman and image-builder share rootful container storage.
-
-Names in `operators` may append an OCI entry without editing TOML or
-restarting a process. Use the Images dashboard or:
-
-```
-ssh bento.example.org images add fedora-bootc quay.io/fedora/fedora-bootc:latest
-```
-
-The request waits for the build, which can take several minutes. Closing the
-SSH session or browser does not cancel the server-side task; each Podman
-operation is bounded by `bootc.build_timeout`. A failed first build removes
-the new allowlist row, so the same name can be corrected and retried.
-Reusing a successfully built name for a different source is rejected.
-
-Only bootc-compatible operating-system images are accepted. They must
-contain a kernel plus `cloud-init` with the NoCloud data source and must
-bake in `qemu-guest-agent`; Bento cannot install packages into immutable
-`/usr` during first boot. Before invoking privileged image-builder, Bento
-runs the source without privileges or host mounts and checks for those
-files. This catches the common contract errors, but it cannot prove that a
-guest will boot correctly. Ordinary OCI application images do not satisfy
-this contract.
+Bento no longer builds bootc images. Remove the `[bootc]` table and every
+`oci` image entry from the configuration: `bentod` warns about a leftover
+`[bootc]` table, and an `oci` entry stops startup. The database migration
+deletes bootc images that no instance uses. A bootc image that an instance
+still uses stays as a retired image: the instance runs, stops, copies, and
+is removed as before, but the image is never fetched and no new instance can
+use it.
 
 ## 5. The TLS terminator
 
