@@ -5,4 +5,4 @@ mod builder;
 mod seed;
 
 pub use builder::{Builder, CommandError, Error, Runner, delete};
-pub use seed::Seed;
+pub use seed::{Seed, SeedError, SeedFiles};
