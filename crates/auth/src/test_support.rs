@@ -7,8 +7,9 @@ use bento_types::{Pairing, Token, User};
 use time::{Duration, OffsetDateTime, macros::datetime};
 
 use crate::{
-    AccessStore, BoxError, Claims, Exchanger, InstanceNames, LinkOutcome, NewAccount, PairingStore,
-    Provisioner, Service, TokenLookup, TokenStore, UserStore, Verifier,
+    AccessStore, BackendError, Claims, Exchanger, InstanceNames, LinkOutcome, NewAccount,
+    PairingStore, ProviderError, Provisioner, Service, TokenFault, TokenLookup, TokenStore,
+    UserStore, Verifier,
 };
 
 pub(crate) const TEST_EPOCH: OffsetDateTime = datetime!(2026-08-10 12:00 UTC);
@@ -64,16 +65,16 @@ impl UserStore for FakeUserStore {
     async fn user_by_oidc_subject(
         &self,
         subject: &str,
-    ) -> std::result::Result<Option<User>, BoxError> {
+    ) -> std::result::Result<Option<User>, BackendError> {
         if *self.failed.lock().unwrap() {
-            return Err(Box::new(io::Error::other("db is on fire")));
+            return Err(BackendError(Box::new(io::Error::other("db is on fire"))));
         }
         Ok(self.users.lock().unwrap().get(subject).cloned())
     }
 
-    async fn user_by_id(&self, id: i64) -> std::result::Result<Option<User>, BoxError> {
+    async fn user_by_id(&self, id: i64) -> std::result::Result<Option<User>, BackendError> {
         if *self.failed.lock().unwrap() {
-            return Err(Box::new(io::Error::other("db is on fire")));
+            return Err(BackendError(Box::new(io::Error::other("db is on fire"))));
         }
         Ok(self
             .users
@@ -112,9 +113,9 @@ impl FakeProvisioner {
 
 #[async_trait]
 impl Provisioner for FakeProvisioner {
-    async fn provision(&self, account: NewAccount) -> std::result::Result<User, BoxError> {
+    async fn provision(&self, account: NewAccount) -> std::result::Result<User, BackendError> {
         if *self.fail.lock().unwrap() {
-            return Err(Box::new(io::Error::other("no subnets left")));
+            return Err(BackendError(Box::new(io::Error::other("no subnets left"))));
         }
         let id = 100 + self.created.lock().unwrap().len() as i64;
         self.created.lock().unwrap().push(account.clone());
@@ -178,7 +179,7 @@ impl PairingStore for FakePairingStore {
     async fn pairing_by_token_hash(
         &self,
         token_hash: &str,
-    ) -> std::result::Result<Option<Pairing>, BoxError> {
+    ) -> std::result::Result<Option<Pairing>, BackendError> {
         Ok(self.pairings.lock().unwrap().get(token_hash).cloned())
     }
 
@@ -186,7 +187,7 @@ impl PairingStore for FakePairingStore {
         &self,
         id: i64,
         user_id: i64,
-    ) -> std::result::Result<LinkOutcome, BoxError> {
+    ) -> std::result::Result<LinkOutcome, BackendError> {
         let mut pairings = self.pairings.lock().unwrap();
         let Some(pairing) = pairings.values_mut().find(|pairing| pairing.id == id) else {
             return Ok(LinkOutcome::Gone);
@@ -246,9 +247,9 @@ impl AccessStore for FakeAccessStore {
         &self,
         instance_uuid: &str,
         user_id: i64,
-    ) -> std::result::Result<bool, BoxError> {
+    ) -> std::result::Result<bool, BackendError> {
         if *self.failed.lock().unwrap() {
-            return Err(Box::new(io::Error::other("db is on fire")));
+            return Err(BackendError(Box::new(io::Error::other("db is on fire"))));
         }
         Ok(self
             .allowed
@@ -289,7 +290,7 @@ impl TokenStore for FakeTokenStore {
         user_id: i64,
         hash: &str,
         expires_at: Option<OffsetDateTime>,
-    ) -> std::result::Result<Token, BoxError> {
+    ) -> std::result::Result<Token, BackendError> {
         let mut state = self.state.lock().unwrap();
         state.next_id += 1;
         let token = Token {
@@ -303,7 +304,7 @@ impl TokenStore for FakeTokenStore {
         Ok(token)
     }
 
-    async fn token_by_hash(&self, hash: &str) -> std::result::Result<TokenLookup, BoxError> {
+    async fn token_by_hash(&self, hash: &str) -> std::result::Result<TokenLookup, BackendError> {
         let state = self.state.lock().unwrap();
         Ok(match state.by_hash.get(hash).cloned() {
             Some(token) => TokenLookup::Found(token),
@@ -311,13 +312,13 @@ impl TokenStore for FakeTokenStore {
         })
     }
 
-    async fn delete_token(&self, id: i64) -> std::result::Result<(), BoxError> {
+    async fn delete_token(&self, id: i64) -> std::result::Result<(), BackendError> {
         let mut state = self.state.lock().unwrap();
         let hash = state
             .by_hash
             .iter()
             .find_map(|(hash, token)| (token.id == id).then(|| hash.clone()))
-            .ok_or_else(|| Box::new(io::Error::other("no such token")) as BoxError)?;
+            .ok_or_else(|| BackendError(Box::new(io::Error::other("no such token"))))?;
         state.by_hash.remove(&hash);
         Ok(())
     }
@@ -334,7 +335,7 @@ pub(crate) fn new_test_service(
     let users = Arc::new(FakeUserStore::new());
     let access = Arc::new(FakeAccessStore::new());
     let tokens = Arc::new(FakeTokenStore::new());
-    let service = Service::new(
+    let service = Service::for_test(
         "bento.example.org",
         users.clone(),
         access.clone(),
@@ -368,11 +369,11 @@ impl Exchanger for FakeExchanger {
         format!("https://id.example.org/authorize?state={state}")
     }
 
-    async fn exchange(&self, code: &str) -> std::result::Result<String, BoxError> {
+    async fn exchange(&self, code: &str) -> std::result::Result<String, ProviderError> {
         if code == "good-code" {
             Ok("raw-token".into())
         } else {
-            Err(Box::new(io::Error::other("unknown code")))
+            Err(ProviderError::NoIdToken)
         }
     }
 }
@@ -399,13 +400,13 @@ impl FakeVerifier {
 
 #[async_trait]
 impl Verifier for FakeVerifier {
-    async fn verify(&self, raw_id_token: &str) -> std::result::Result<Claims, BoxError> {
+    async fn verify(&self, raw_id_token: &str) -> std::result::Result<Claims, ProviderError> {
         self.claims
             .lock()
             .unwrap()
             .get(raw_id_token)
             .cloned()
-            .ok_or_else(|| Box::new(io::Error::other("bad token")) as BoxError)
+            .ok_or_else(|| ProviderError::IdToken(TokenFault::Unverified))
     }
 }
 

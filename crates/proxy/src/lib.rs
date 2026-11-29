@@ -33,7 +33,7 @@ use tokio_util::sync::CancellationToken;
 pub use listen::{BoxIo, ListenFunc, Listener, listen_fn};
 
 /// The default main port: requests go to the instance's HTTP port (SPEC 9.1).
-/// [`ProxyBuilder::with_ports`] moves it to where the TLS terminator forwards
+/// [`ProxyConfig::main_port`] moves it to where the TLS terminator forwards
 /// (SPEC 8); routing rules follow the listener, not this number.
 pub const DEFAULT_PORT: u16 = 443;
 
@@ -48,8 +48,19 @@ pub const HIGH_PORT_MAX: u16 = 9999;
 /// revoked session.
 pub const TUNNEL_REVALIDATE_INTERVAL: Duration = Duration::from_secs(30);
 
-/// An error that can cross a proxy integration seam.
+/// A source error carried inside a seam error variant, and the error type of
+/// streaming bodies.
 pub type BoxError = Box<dyn StdError + Send + Sync>;
+
+/// An instance lookup or last-seen write failed in the store behind the proxy.
+#[derive(Debug, thiserror::Error)]
+#[error("instance store failed")]
+pub struct StoreError(#[source] pub BoxError);
+
+/// The outbound request failed before a response arrived.
+#[derive(Debug, thiserror::Error)]
+#[error("upstream request failed")]
+pub struct TransportError(#[source] pub BoxError);
 
 /// The streaming body type accepted and returned by proxy handlers.
 pub type ProxyBody = BoxBody<Bytes, BoxError>;
@@ -59,7 +70,7 @@ pub type ProxyBody = BoxBody<Bytes, BoxError>;
 /// uniform (SPEC 9.2).
 #[async_trait]
 pub trait InstanceSource: Send + Sync + 'static {
-    async fn instance_by_name(&self, name: &str) -> Result<Option<Instance>, BoxError>;
+    async fn instance_by_name(&self, name: &str) -> Result<Option<Instance>, StoreError>;
 }
 
 /// One request's authorization standing on one instance.
@@ -87,14 +98,17 @@ pub trait SessionChecker: Send + Sync + 'static {
 /// (SPEC 12: the column records the last SSH connection or HTTP request).
 #[async_trait]
 pub trait LastSeenRecorder: Send + Sync + 'static {
-    async fn touch_last_seen(&self, uuid: &str) -> Result<(), BoxError>;
+    async fn touch_last_seen(&self, uuid: &str) -> Result<(), StoreError>;
 }
 
 /// An outbound streaming HTTP transport: a pooled Hyper client in production,
-/// a fake through [`ProxyBuilder::with_transport`] in tests.
+/// a fake in tests.
 #[async_trait]
 pub trait Transport: Send + Sync + 'static {
-    async fn send(&self, request: Request<ProxyBody>) -> Result<Response<ProxyBody>, BoxError>;
+    async fn send(
+        &self,
+        request: Request<ProxyBody>,
+    ) -> Result<Response<ProxyBody>, TransportError>;
 }
 
 /// Future returned by a control-plane handler.
@@ -112,127 +126,34 @@ where
     Arc::new(move |request| Box::pin(handler(request)))
 }
 
-/// Collects the proxy's seams and listener layout; [`ProxyBuilder::build`]
-/// validates them.
-pub struct ProxyBuilder {
-    base_domain: String,
-    instance_domain: Option<String>,
-    instances: Arc<dyn InstanceSource>,
-    sessions: Option<Arc<dyn SessionChecker>>,
-    control: Option<ControlHandler>,
-    login_url: Option<String>,
-    transport: Option<Arc<dyn Transport>>,
-    last_seen: Option<Arc<dyn LastSeenRecorder>>,
-    tunnel_interval: Duration,
-    main_port: u16,
-    high_min: u16,
-    high_max: u16,
-}
-
-impl ProxyBuilder {
-    /// Sets the domain instances publish under (SPEC 7.1). Empty or unset
-    /// means the base domain.
-    pub fn with_instance_domain(mut self, domain: impl Into<String>) -> Self {
-        self.instance_domain = Some(domain.into());
-        self
-    }
-
-    /// Supplies the per-request authorization implementation.
-    pub fn with_sessions(mut self, sessions: Arc<dyn SessionChecker>) -> Self {
-        self.sessions = Some(sessions);
-        self
-    }
-
-    /// Supplies the dashboard and OIDC handler for the base domain.
-    pub fn with_control(mut self, control: ControlHandler) -> Self {
-        self.control = Some(control);
-        self
-    }
-
-    /// Replaces the outbound transport.
-    pub fn with_transport(mut self, transport: Arc<dyn Transport>) -> Self {
-        self.transport = Some(transport);
-        self
-    }
-
-    /// Replaces the dashboard login URL. The default is
+/// Everything a [`Proxy`] needs; [`Proxy::new`] validates it.
+pub struct ProxyConfig {
+    /// Requests for this host go to `control` (SPEC 9).
+    pub base_domain: String,
+    /// The domain instances publish under (SPEC 7.1); `None` means the base
+    /// domain.
+    pub instance_domain: Option<String>,
+    pub instances: Arc<dyn InstanceSource>,
+    /// Per-request authorization. `None` treats every caller as
+    /// unauthenticated.
+    pub sessions: Option<Arc<dyn SessionChecker>>,
+    /// The dashboard and OIDC handler for the base domain.
+    pub control: Option<ControlHandler>,
+    /// Where private instances send an unauthenticated caller; `None` means
     /// `https://<base domain>/login`.
-    pub fn with_login_url(mut self, login_url: impl Into<String>) -> Self {
-        self.login_url = Some(login_url.into());
-        self
-    }
-
+    pub login_url: Option<String>,
+    pub transport: Arc<dyn Transport>,
     /// Records every forwarded request against the instance (SPEC 12).
-    pub fn with_last_seen(mut self, recorder: Arc<dyn LastSeenRecorder>) -> Self {
-        self.last_seen = Some(recorder);
-        self
-    }
-
-    /// Sets how often an upgraded connection is authorized again. The
-    /// default is [`TUNNEL_REVALIDATE_INTERVAL`].
-    pub fn with_tunnel_revalidation(mut self, interval: Duration) -> Self {
-        self.tunnel_interval = interval;
-        self
-    }
-
-    /// Moves listeners off the SPEC 9.1 defaults. `main` carries the base
-    /// domain and an instance's default HTTP port; `high` holds the
-    /// always-private extra ports. The main port follows the TLS terminator
-    /// (SPEC 8), and every rule decided from the listener port moves with it
-    /// (SPEC 9.2).
-    #[must_use]
-    pub fn with_ports(mut self, main: u16, high: std::ops::RangeInclusive<u16>) -> Self {
-        self.main_port = main;
-        self.high_min = *high.start();
-        self.high_max = *high.end();
-        self
-    }
-
-    /// Validates the listener layout and creates the proxy.
-    pub fn build(self) -> Result<Proxy, Error> {
-        let base_domain = self
-            .base_domain
-            .to_ascii_lowercase()
-            .trim_end_matches('.')
-            .to_owned();
-        if base_domain.is_empty() {
-            return Err(Error::EmptyBaseDomain);
-        }
-        if self.high_min > self.high_max {
-            return Err(Error::EmptyHighPortRange {
-                min: self.high_min,
-                max: self.high_max,
-            });
-        }
-        if (self.high_min..=self.high_max).contains(&self.main_port) {
-            return Err(Error::MainPortInHighRange {
-                main: self.main_port,
-                min: self.high_min,
-                max: self.high_max,
-            });
-        }
-        let login_url = self
-            .login_url
-            .unwrap_or_else(|| format!("https://{base_domain}/login"));
-        let instance_domain = self
-            .instance_domain
-            .filter(|domain| !domain.is_empty())
-            .unwrap_or_else(|| base_domain.clone());
-        Ok(Proxy {
-            base_domain,
-            instance_domain,
-            instances: self.instances,
-            sessions: self.sessions,
-            control: self.control,
-            login_url,
-            transport: self.transport.unwrap_or_else(default_transport),
-            last_seen: self.last_seen,
-            tunnel_interval: self.tunnel_interval,
-            main_port: self.main_port,
-            high_min: self.high_min,
-            high_max: self.high_max,
-        })
-    }
+    pub last_seen: Option<Arc<dyn LastSeenRecorder>>,
+    /// How often an upgraded connection is authorized again
+    /// ([`TUNNEL_REVALIDATE_INTERVAL`] by default).
+    pub tunnel_interval: Duration,
+    /// Carries the base domain and an instance's default HTTP port. It follows
+    /// the TLS terminator (SPEC 8), and every rule decided from the listener
+    /// port moves with it (SPEC 9.2). [`DEFAULT_PORT`] by default.
+    pub main_port: u16,
+    /// The always-private extra ports (SPEC 9.1).
+    pub high_ports: std::ops::RangeInclusive<u16>,
 }
 
 /// Hostname router and streaming reverse proxy.
@@ -252,27 +173,50 @@ pub struct Proxy {
 }
 
 impl Proxy {
-    /// Starts a builder. Requests for `base_domain` go to the configured
-    /// control handler; `<name>.<instance domain>` resolves through
-    /// `instances`. The instance domain defaults to `base_domain`.
-    pub fn builder(
-        base_domain: impl Into<String>,
-        instances: Arc<dyn InstanceSource>,
-    ) -> ProxyBuilder {
-        ProxyBuilder {
-            base_domain: base_domain.into(),
-            instance_domain: None,
-            instances,
-            sessions: None,
-            control: None,
-            login_url: None,
-            transport: None,
-            last_seen: None,
-            tunnel_interval: TUNNEL_REVALIDATE_INTERVAL,
-            main_port: DEFAULT_PORT,
-            high_min: HIGH_PORT_MIN,
-            high_max: HIGH_PORT_MAX,
+    /// Validates the listener layout and creates the proxy.
+    pub fn new(config: ProxyConfig) -> Result<Self, Error> {
+        let base_domain = config
+            .base_domain
+            .to_ascii_lowercase()
+            .trim_end_matches('.')
+            .to_owned();
+        if base_domain.is_empty() {
+            return Err(Error::EmptyBaseDomain);
         }
+        let (high_min, high_max) = (*config.high_ports.start(), *config.high_ports.end());
+        if high_min > high_max {
+            return Err(Error::EmptyHighPortRange {
+                min: high_min,
+                max: high_max,
+            });
+        }
+        if config.high_ports.contains(&config.main_port) {
+            return Err(Error::MainPortInHighRange {
+                main: config.main_port,
+                min: high_min,
+                max: high_max,
+            });
+        }
+        let login_url = config
+            .login_url
+            .unwrap_or_else(|| format!("https://{base_domain}/login"));
+        let instance_domain = config
+            .instance_domain
+            .unwrap_or_else(|| base_domain.clone());
+        Ok(Self {
+            base_domain,
+            instance_domain,
+            instances: config.instances,
+            sessions: config.sessions,
+            control: config.control,
+            login_url,
+            transport: config.transport,
+            last_seen: config.last_seen,
+            tunnel_interval: config.tunnel_interval,
+            main_port: config.main_port,
+            high_min,
+            high_max,
+        })
     }
 
     /// Every port bound by [`Proxy::serve`]: the main port followed by the
@@ -529,7 +473,7 @@ pub async fn send_upgradable(
     transport: &dyn Transport,
     request: Request<ProxyBody>,
     prepare: impl FnOnce(&mut Request<ProxyBody>),
-) -> Result<Response<ProxyBody>, BoxError> {
+) -> Result<Response<ProxyBody>, TransportError> {
     send_guarded(transport, request, TunnelGuard::default(), prepare).await
 }
 
@@ -557,7 +501,7 @@ enum Recheck {
 }
 
 impl Recheck {
-    fn of(lookup: Result<Option<Instance>, BoxError>, uuid: &str) -> Self {
+    fn of(lookup: Result<Option<Instance>, StoreError>, uuid: &str) -> Self {
         match lookup {
             Ok(Some(instance)) if instance.uuid == uuid => Self::Authorize(Box::new(instance)),
             Ok(_) => Self::Revoked,
@@ -639,7 +583,7 @@ async fn send_guarded(
     mut request: Request<ProxyBody>,
     guard: TunnelGuard,
     prepare: impl FnOnce(&mut Request<ProxyBody>),
-) -> Result<Response<ProxyBody>, BoxError> {
+) -> Result<Response<ProxyBody>, TransportError> {
     let requested_upgrade = upgrade_protocol(request.headers()).cloned();
     remove_hop_by_hop_headers(request.headers_mut());
     if let Some(protocol) = &requested_upgrade {
@@ -818,8 +762,15 @@ struct HyperTransport {
 
 #[async_trait]
 impl Transport for HyperTransport {
-    async fn send(&self, request: Request<ProxyBody>) -> Result<Response<ProxyBody>, BoxError> {
-        let response = self.client.request(request).await?;
+    async fn send(
+        &self,
+        request: Request<ProxyBody>,
+    ) -> Result<Response<ProxyBody>, TransportError> {
+        let response = self
+            .client
+            .request(request)
+            .await
+            .map_err(|error| TransportError(Box::new(error)))?;
         Ok(response.map(|body| {
             body.map_err(|error| -> BoxError { Box::new(error) })
                 .boxed()

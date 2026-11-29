@@ -11,14 +11,14 @@ use std::time::Duration;
 use anyhow::Context as _;
 use async_trait::async_trait;
 use bento_api::{BoxError as ApiError, StatusError as ApiStatusError, StoreError as ApiStoreError};
-use bento_auth::{BoxError as AuthError, TokenLookup};
+use bento_auth::{BackendError, TokenLookup};
 use bento_cli::{BoxError as CliError, ReadWrite};
 use bento_hypervisor::{Hypervisor, NetworkManager, StopResult};
 use bento_images::{DB, DynError as ImagesError, ReportSource};
 use bento_lifecycle::{DynError as LifecycleError, Manager, NewRequest};
 use bento_network::{Plan, UserNetwork};
-use bento_proxy::{Access, BoxError as ProxyError, ProxyBody};
-use bento_sshfront::{BoxError as SshError, PairingRequest, PendingLink};
+use bento_proxy::{Access, ProxyBody, StoreError as ProxyStoreError};
+use bento_sshfront::{PairingRequest, PendingLink, StartError};
 use bento_store::{Error as StoreError, Store};
 use bento_types::{
     Capacity, DesiredState, Image, ImageVersion, Instance, Share, SshKey, State, Token, User,
@@ -979,22 +979,22 @@ pub(crate) struct AuthUsers(pub(crate) Store);
 
 #[async_trait]
 impl bento_auth::UserStore for AuthUsers {
-    async fn user_by_oidc_subject(&self, subject: &str) -> Result<Option<User>, AuthError> {
+    async fn user_by_oidc_subject(&self, subject: &str) -> Result<Option<User>, BackendError> {
         if subject.is_empty() {
             return Ok(None);
         }
         match self.0.user_by_oidc_subject(subject).await {
             Ok(user) => Ok(Some(user)),
             Err(StoreError::NotFound) => Ok(None),
-            Err(error) => Err(Box::new(error)),
+            Err(error) => Err(backend(error)),
         }
     }
 
-    async fn user_by_id(&self, id: i64) -> Result<Option<User>, AuthError> {
+    async fn user_by_id(&self, id: i64) -> Result<Option<User>, BackendError> {
         match self.0.user_by_id(id).await {
             Ok(user) => Ok(Some(user)),
             Err(StoreError::NotFound) => Ok(None),
-            Err(error) => Err(Box::new(error)),
+            Err(error) => Err(backend(error)),
         }
     }
 }
@@ -1006,11 +1006,11 @@ impl bento_auth::PairingStore for AuthPairings {
     async fn pairing_by_token_hash(
         &self,
         token_hash: &str,
-    ) -> Result<Option<bento_types::Pairing>, AuthError> {
+    ) -> Result<Option<bento_types::Pairing>, BackendError> {
         match self.0.pairing_by_token_hash(token_hash).await {
             Ok(pairing) => Ok(Some(pairing)),
             Err(StoreError::NotFound) => Ok(None),
-            Err(error) => Err(Box::new(error)),
+            Err(error) => Err(backend(error)),
         }
     }
 
@@ -1018,7 +1018,7 @@ impl bento_auth::PairingStore for AuthPairings {
         &self,
         id: i64,
         user_id: i64,
-    ) -> Result<bento_auth::LinkOutcome, AuthError> {
+    ) -> Result<bento_auth::LinkOutcome, BackendError> {
         use bento_auth::LinkOutcome;
         match self.0.link_pairing(id, user_id).await {
             Ok(_) => Ok(LinkOutcome::Linked),
@@ -1027,7 +1027,7 @@ impl bento_auth::PairingStore for AuthPairings {
             Err(StoreError::NotFound) => Ok(LinkOutcome::Gone),
             // The key was registered after this pairing began (SPEC 13).
             Err(StoreError::SshKeyTaken) => Ok(LinkOutcome::KeyTaken),
-            Err(error) => Err(Box::new(error)),
+            Err(error) => Err(backend(error)),
         }
     }
 }
@@ -1036,8 +1036,8 @@ pub(crate) struct AuthAccess(pub(crate) Store);
 
 #[async_trait]
 impl bento_auth::AccessStore for AuthAccess {
-    async fn has_access(&self, uuid: &str, user_id: i64) -> Result<bool, AuthError> {
-        Ok(self.0.has_access(uuid, user_id).await?)
+    async fn has_access(&self, uuid: &str, user_id: i64) -> Result<bool, BackendError> {
+        self.0.has_access(uuid, user_id).await.map_err(backend)
     }
 }
 
@@ -1050,8 +1050,12 @@ impl bento_auth::TokenStore for AuthTokens {
         user_id: i64,
         hash: &str,
         expires_at: Option<OffsetDateTime>,
-    ) -> Result<Token, AuthError> {
-        let id = self.0.create_token(user_id, hash, expires_at).await?;
+    ) -> Result<Token, BackendError> {
+        let id = self
+            .0
+            .create_token(user_id, hash, expires_at)
+            .await
+            .map_err(backend)?;
         Ok(Token {
             id,
             user_id,
@@ -1059,19 +1063,23 @@ impl bento_auth::TokenStore for AuthTokens {
             expires_at,
         })
     }
-    async fn token_by_hash(&self, hash: &str) -> Result<TokenLookup, AuthError> {
+    async fn token_by_hash(&self, hash: &str) -> Result<TokenLookup, BackendError> {
         match self.0.token_by_hash(hash).await {
             Ok(token) => Ok(TokenLookup::Found(token)),
             Err(StoreError::NotFound) => Ok(TokenLookup::NotFound),
-            Err(error) => Err(Box::new(error)),
+            Err(error) => Err(backend(error)),
         }
     }
-    async fn delete_token(&self, id: i64) -> Result<(), AuthError> {
+    async fn delete_token(&self, id: i64) -> Result<(), BackendError> {
         match self.0.delete_token_by_id(id).await {
             Ok(()) | Err(StoreError::NotFound) => Ok(()),
-            Err(error) => Err(Box::new(error)),
+            Err(error) => Err(backend(error)),
         }
     }
+}
+
+fn backend(error: impl std::error::Error + Send + Sync + 'static) -> BackendError {
+    BackendError(Box::new(error))
 }
 
 pub(crate) struct Authenticator {
@@ -1125,19 +1133,22 @@ pub(crate) struct ProxySource(pub(crate) Store);
 
 #[async_trait]
 impl bento_proxy::InstanceSource for ProxySource {
-    async fn instance_by_name(&self, name: &str) -> Result<Option<Instance>, ProxyError> {
+    async fn instance_by_name(&self, name: &str) -> Result<Option<Instance>, ProxyStoreError> {
         match self.0.instance_by_name(name).await {
             Ok(instance) => Ok(Some(instance)),
             Err(StoreError::NotFound) => Ok(None),
-            Err(error) => Err(Box::new(error)),
+            Err(error) => Err(ProxyStoreError(Box::new(error))),
         }
     }
 }
 
 #[async_trait]
 impl bento_proxy::LastSeenRecorder for ProxySource {
-    async fn touch_last_seen(&self, uuid: &str) -> Result<(), ProxyError> {
-        Ok(self.0.touch_last_seen(uuid).await?)
+    async fn touch_last_seen(&self, uuid: &str) -> Result<(), ProxyStoreError> {
+        self.0
+            .touch_last_seen(uuid)
+            .await
+            .map_err(|error| ProxyStoreError(Box::new(error)))
     }
 }
 
@@ -1177,8 +1188,11 @@ pub(crate) struct Starter(pub(crate) Arc<bento_lifecycle::Manager>);
 
 #[async_trait]
 impl bento_sshfront::Starter for Starter {
-    async fn start_instance(&self, instance: Instance) -> Result<(), SshError> {
-        Ok(self.0.start_for_connection(&instance.uuid).await?)
+    async fn start_instance(&self, instance: Instance) -> Result<(), StartError> {
+        self.0
+            .start_for_connection(&instance.uuid)
+            .await
+            .map_err(|error| StartError(Box::new(error)))
     }
 }
 
@@ -1271,7 +1285,7 @@ pub(crate) struct AccountProvisioner {
 
 #[async_trait]
 impl bento_auth::Provisioner for AccountProvisioner {
-    async fn provision(&self, account: bento_auth::NewAccount) -> Result<User, AuthError> {
+    async fn provision(&self, account: bento_auth::NewAccount) -> Result<User, BackendError> {
         // The name comes from claims the provider chose, so a collision is
         // ordinary rather than exceptional; the store suffixes it.
         let user = self
@@ -1283,7 +1297,7 @@ impl bento_auth::Provisioner for AccountProvisioner {
                 self.plan.range(),
             )
             .await
-            .map_err(|error| Box::new(error) as AuthError)?;
+            .map_err(backend)?;
         self.settle(&user).await;
         Ok(user)
     }
@@ -1345,7 +1359,7 @@ pub(crate) struct Linker {
 
 #[async_trait]
 impl bento_sshfront::KeyLinker for Linker {
-    async fn begin(&self, request: PairingRequest) -> Result<PendingLink, SshError> {
+    async fn begin(&self, request: PairingRequest) -> Result<PendingLink, StoreError> {
         let (token, token_hash) = bento_auth::new_link_token();
         let expires_at =
             OffsetDateTime::now_utc() + time::Duration::seconds(LINK_TTL.as_secs() as i64);
@@ -1374,19 +1388,19 @@ impl bento_sshfront::KeyLinker for Linker {
         })
     }
 
-    async fn linked_user(&self, id: i64) -> Result<Option<User>, SshError> {
+    async fn linked_user(&self, id: i64) -> Result<Option<User>, StoreError> {
         let pairing = match self.store.pairing(id).await {
             Ok(pairing) => pairing,
             // The sweep in `create_pairing` can remove an expired row out
             // from under a waiting session; that is the same answer as
             // "still pending" until the session's own deadline passes.
             Err(StoreError::NotFound) => return Ok(None),
-            Err(error) => return Err(Box::new(error)),
+            Err(error) => return Err(error),
         };
         let Some(user_id) = pairing.linked_user_id else {
             return Ok(None);
         };
-        Ok(Some(self.store.user_by_id(user_id).await?))
+        self.store.user_by_id(user_id).await.map(Some)
     }
 }
 

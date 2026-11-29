@@ -16,8 +16,9 @@ use bento_types::{Instance, State};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{mpsc, oneshot, watch};
 
-use crate::server::{CliRunner, InstanceStore, KeyStore, Server, Starter};
+use crate::server::{CliRunner, InstanceStore, KeyStore, Server, ServerConfig, Starter, TcpDialer};
 use crate::session::{self, PtyRequest, SessionExit, SessionOutput, SessionParts, Window};
+use crate::{DEFAULT_DIAL_INTERVAL, DEFAULT_START_TIMEOUT};
 
 /// The terminal type the guest PTY gets. ghostty-web answers as xterm does.
 pub const WEB_TERM: &str = "xterm-256color";
@@ -68,15 +69,22 @@ impl Server {
         instances: Arc<dyn InstanceStore>,
         starter: Arc<dyn Starter>,
         guest_key: Arc<russh::keys::PrivateKey>,
+        guest_user: String,
     ) -> Self {
-        Self::new(
-            Arc::new(NoKeys),
+        Self::new(ServerConfig {
+            keys: Arc::new(NoKeys),
             instances,
             starter,
-            Arc::new(NoCli),
-            Arc::clone(&guest_key),
+            cli: Arc::new(NoCli),
+            linker: None,
+            host_key: Arc::clone(&guest_key),
             guest_key,
-        )
+            guest_user,
+            dialer: Arc::new(TcpDialer),
+            start_timeout: DEFAULT_START_TIMEOUT,
+            dial_interval: DEFAULT_DIAL_INTERVAL,
+        })
+        .expect("the default dial timing is above zero")
     }
 
     /// Joins `terminal` to a shell in `instance`. This is SPEC 10 steps 7

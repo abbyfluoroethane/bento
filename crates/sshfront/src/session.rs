@@ -441,7 +441,7 @@ pub(crate) async fn proxy(
                 .refuse(format!(
                     "bento: starting {} failed: {}",
                     instance.name,
-                    bento_types::error_chain(error.as_ref())
+                    bento_types::error_chain(&error)
                 ))
                 .await;
             return;
@@ -848,7 +848,7 @@ async fn offer_link(server: &Server, request: PairingRequest, mut session: Sessi
                 .write_all(
                     format!(
                         "bento: waiting for the link failed: {}\r\n",
-                        bento_types::error_chain(error.as_ref())
+                        bento_types::error_chain(&error)
                     )
                     .as_bytes(),
                 )
@@ -862,7 +862,7 @@ enum LinkOutcome {
     Linked(Box<User>),
     Expired,
     Cancelled,
-    Failed(crate::BoxError),
+    Failed(bento_store::Error),
 }
 
 /// Polls until the link is confirmed, expires, or the user gives up. Under a
@@ -975,6 +975,7 @@ mod tests {
     use std::task::{Context, Poll};
     use std::time::Duration;
 
+    use crate::StartError;
     use async_trait::async_trait;
     use bento_store::Error as StoreError;
     use bento_types::{DesiredState, Instance, SshKey, State, User, Visibility};
@@ -988,7 +989,7 @@ mod tests {
         SetupStep, TermSession, Window, dispatch, wait_ssh,
     };
     use crate::server::{
-        BoxError, BoxedIo, CliRunner, Dialer, InstanceStore, KeyLinker, KeyStore, PairingRequest,
+        BoxedIo, CliRunner, Dialer, InstanceStore, KeyLinker, KeyStore, PairingRequest,
         PendingLink, Server, Starter,
     };
     use bytes::Bytes;
@@ -1049,9 +1050,9 @@ mod tests {
 
     #[async_trait]
     impl Starter for FakeStarter {
-        async fn start_instance(&self, instance: Instance) -> Result<(), BoxError> {
+        async fn start_instance(&self, instance: Instance) -> Result<(), StartError> {
             if let Some(error) = self.error.lock().unwrap().clone() {
-                return Err(error.into());
+                return Err(StartError(error.into()));
             }
             self.started.lock().unwrap().push(instance.name);
             Ok(())
@@ -1110,9 +1111,9 @@ mod tests {
 
     #[async_trait]
     impl KeyLinker for FakeLinker {
-        async fn begin(&self, request: PairingRequest) -> Result<PendingLink, BoxError> {
+        async fn begin(&self, request: PairingRequest) -> Result<PendingLink, StoreError> {
             if let Some(error) = self.begin_error.lock().unwrap().clone() {
-                return Err(error.into());
+                return Err(StoreError::NoPlacement { reasons: error });
             }
             *self.got.lock().unwrap() = Some(request);
             Ok(PendingLink {
@@ -1122,10 +1123,10 @@ mod tests {
             })
         }
 
-        async fn linked_user(&self, id: i64) -> Result<Option<User>, BoxError> {
+        async fn linked_user(&self, id: i64) -> Result<Option<User>, StoreError> {
             assert_eq!(id, 7);
             if let Some(error) = self.poll_error.lock().unwrap().clone() {
-                return Err(error.into());
+                return Err(StoreError::NoPlacement { reasons: error });
             }
             let seen = self.polls.fetch_add(1, Ordering::SeqCst);
             if seen < *self.pending_polls.lock().unwrap() {
@@ -1291,7 +1292,7 @@ mod tests {
         starter: Arc<FakeStarter>,
         cli: Arc<FakeCli>,
     ) -> Server {
-        let mut server = Server::new(
+        let mut server = Server::for_test(
             Arc::new(FakeKeys),
             instances,
             starter,

@@ -14,8 +14,8 @@ use bento_types::{User, error_chain};
 
 use crate::session::host_cookie;
 use crate::{
-    BoxError, Service, append_cookie, cookie_value, query_value, random_token, redirect_response,
-    text_response,
+    BackendError, Service, append_cookie, cookie_value, query_value, random_token,
+    redirect_response, text_response,
 };
 
 /// The ID token claims Bento uses. The subject maps to the
@@ -28,9 +28,8 @@ pub struct Claims {
     pub email: String,
     #[serde(default)]
     pub nonce: String,
-    /// The account name the provider suggests. Pocket ID sends this;
-    /// providers that do not are covered by the fallbacks in
-    /// [`account_name_from`].
+    /// The account name the provider suggests; [`account_name_from`] falls
+    /// back to the email and display name.
     #[serde(default)]
     pub preferred_username: String,
     /// The display name. Only a fallback source for the account name.
@@ -48,35 +47,28 @@ pub struct NewAccount {
     pub oidc_subject: String,
 }
 
-/// Creates the Bento account behind an OIDC identity (SPEC 13): the users
-/// row, the subnet, and the libvirt network.
-///
-/// Wiring one makes the identity provider the gate on who has an account.
-/// Leaving it unwired closes signups: a verified login for an unknown
-/// subject is then refused.
+/// Creates the account behind an OIDC identity (SPEC 13): the users row, the
+/// subnet, and the libvirt network. Without one, signups are closed.
 #[async_trait]
 pub trait Provisioner: Send + Sync {
-    async fn provision(&self, account: NewAccount) -> std::result::Result<User, BoxError>;
+    async fn provision(&self, account: NewAccount) -> std::result::Result<User, BackendError>;
 }
 
-/// Checks a raw ID token and returns its claims. Tests use a fake and do
-/// not contact an identity provider.
+/// Checks a raw ID token and returns its claims.
 #[async_trait]
 pub trait Verifier: Send + Sync {
-    async fn verify(&self, raw_id_token: &str) -> std::result::Result<Claims, BoxError>;
+    async fn verify(&self, raw_id_token: &str) -> std::result::Result<Claims, ProviderError>;
 }
 
-/// Drives the OAuth2 authorization code flow. Tests use a fake and do not
-/// contact an identity provider.
+/// Drives the OAuth2 authorization code flow.
 #[async_trait]
 pub trait Exchanger: Send + Sync {
     /// Returns the provider URL to redirect the browser to.
     fn auth_code_url(&self, state: &str, nonce: &str) -> String;
 
-    /// The same URL with `prompt=none`, for the silent single-sign-on
-    /// probe on the landing page. The provider must answer without
-    /// showing anything: either a code, if the visitor already has a
-    /// session there, or an `error=login_required` redirect.
+    /// The same URL with `prompt=none`, for the landing page's silent
+    /// single-sign-on probe: the provider answers with a code or
+    /// `error=login_required`, never a page.
     fn auth_code_url_silent(&self, state: &str, nonce: &str) -> String {
         let url = self.auth_code_url(state, nonce);
         let separator = if url.contains('?') { '&' } else { '?' };
@@ -85,7 +77,7 @@ pub trait Exchanger: Send + Sync {
 
     /// Redeems the authorization code and returns the raw ID token from
     /// the token response.
-    async fn exchange(&self, code: &str) -> std::result::Result<String, BoxError>;
+    async fn exchange(&self, code: &str) -> std::result::Result<String, ProviderError>;
 }
 
 /// An OIDC discovery, exchange, key-set, or verification failure.
@@ -372,7 +364,7 @@ impl Exchanger for ProviderClient {
         url.into()
     }
 
-    async fn exchange(&self, code: &str) -> std::result::Result<String, BoxError> {
+    async fn exchange(&self, code: &str) -> std::result::Result<String, ProviderError> {
         // Providers disagree on Basic auth versus form-body credentials;
         // try the standard header first, then the body.
         let response = match self.exchange_request(code, true).await {
@@ -380,7 +372,7 @@ impl Exchanger for ProviderClient {
             Err(_) => self.exchange_request(code, false).await?,
         };
         if response.id_token.is_empty() {
-            return Err(ProviderError::NoIdToken.into());
+            return Err(ProviderError::NoIdToken);
         }
         Ok(response.id_token)
     }
@@ -388,7 +380,7 @@ impl Exchanger for ProviderClient {
 
 #[async_trait]
 impl Verifier for ProviderClient {
-    async fn verify(&self, raw_id_token: &str) -> std::result::Result<Claims, BoxError> {
+    async fn verify(&self, raw_id_token: &str) -> std::result::Result<Claims, ProviderError> {
         let (keys, was_cached) = self.cached_or_fetch_jwks().await?;
         let fault = match self.verify_with_jwks(raw_id_token, &keys) {
             VerifyAttempt::Verified(claims) => return Ok(claims),
@@ -401,22 +393,17 @@ impl Verifier for ProviderClient {
             }
             VerifyAttempt::Refresh(fault) | VerifyAttempt::Final(fault) => fault,
         };
-        Err(ProviderError::IdToken(fault).into())
+        Err(ProviderError::IdToken(fault))
     }
 }
 
-/// The longest account name a provisioned user gets. The column allows 32;
-/// the slack leaves room for the `-2`, `-3` suffix the store appends when
-/// the name is taken.
+/// Leaves room under the 32-character column for the `-2` suffix the store
+/// appends when a name is taken.
 const MAX_DERIVED_NAME: usize = 28;
 
-/// Derives an account name from an identity provider's claims.
-///
-/// Nothing about a claim is guaranteed to be a legal account name — a
-/// display name has spaces and capitals, an email has an `@` — so each
-/// candidate is reduced to the lowercase-digit-hyphen grammar and the
-/// first that survives wins. `user` is the floor, because a nameless
-/// account is worse than a dull one; the store makes it unique.
+/// Derives an account name from claims. Each candidate is reduced to the
+/// lowercase-digit-hyphen grammar and the first that survives wins; `user`
+/// is the floor, and the store makes it unique.
 fn account_name_from(claims: &Claims) -> String {
     let email_local = claims.email.split('@').next().unwrap_or_default();
     [
@@ -439,8 +426,7 @@ fn sanitize_account_name(value: &str) -> String {
         if lowered.is_ascii_lowercase() || lowered.is_ascii_digit() {
             name.push(lowered);
         } else if !name.ends_with('-') && !name.is_empty() {
-            // Runs of punctuation collapse to one hyphen, and a leading
-            // one never starts.
+            // Punctuation runs collapse to one hyphen, never leading.
             name.push('-');
         }
         if name.len() >= MAX_DERIVED_NAME {
@@ -457,12 +443,20 @@ enum LoginRefusal {
     Provider(String),
     MissingState,
     StateMismatch,
-    Exchange(BoxError),
-    IdToken(BoxError),
-    NonceMismatch { cookie_present: bool },
-    UserLookup(BoxError),
-    Provision { subject: String, source: BoxError },
-    SignupsClosed { subject: String, email: String },
+    Exchange(ProviderError),
+    IdToken(ProviderError),
+    NonceMismatch {
+        cookie_present: bool,
+    },
+    UserLookup(BackendError),
+    Provision {
+        subject: String,
+        source: BackendError,
+    },
+    SignupsClosed {
+        subject: String,
+        email: String,
+    },
     Session(crate::Error),
 }
 
@@ -491,11 +485,11 @@ impl LoginRefusal {
                 text_response(StatusCode::BAD_REQUEST, "state mismatch\n")
             }
             Self::Exchange(error) => {
-                tracing::error!(error = %error_chain(error.as_ref()), "login rejected: code exchange failed");
+                tracing::error!(error = %error_chain(&error), "login rejected: code exchange failed");
                 text_response(StatusCode::BAD_GATEWAY, "code exchange failed\n")
             }
             Self::IdToken(error) => {
-                tracing::error!(error = %error_chain(error.as_ref()), "login rejected: ID token did not verify");
+                tracing::error!(error = %error_chain(&error), "login rejected: ID token did not verify");
                 text_response(StatusCode::UNAUTHORIZED, "invalid ID token\n")
             }
             Self::NonceMismatch { cookie_present } => {
@@ -503,12 +497,12 @@ impl LoginRefusal {
                 text_response(StatusCode::BAD_REQUEST, "nonce mismatch\n")
             }
             Self::UserLookup(error) => {
-                tracing::error!(error = %error_chain(error.as_ref()), "login rejected: user lookup failed");
+                tracing::error!(error = %error_chain(&error), "login rejected: user lookup failed");
                 text_response(StatusCode::INTERNAL_SERVER_ERROR, "user lookup failed\n")
             }
             Self::Provision { subject, source } => {
                 tracing::error!(
-                    error = %error_chain(source.as_ref()),
+                    error = %error_chain(&source),
                     %subject,
                     "login rejected: account creation failed"
                 );
@@ -706,11 +700,9 @@ impl Service {
     }
 
     /// Returns `next` when it is a same-site relative path or an absolute
-    /// HTTPS URL on the base domain or one of its subdomains, otherwise
-    /// `/`. The subdomain form is what the HTTP proxy sends when a private
-    /// instance redirects to login (SPEC 9.2, 13): the session cookie is
-    /// valid for every subdomain, so the flow can return there. Everything
-    /// else stops open redirects through the login flow.
+    /// HTTPS URL on the base domain or a subdomain, otherwise `/`. The
+    /// subdomain form is what the proxy sends for a private instance
+    /// (SPEC 9.2, 13).
     fn safe_next(&self, next: &str) -> String {
         if next.is_empty() {
             return "/".into();
@@ -745,10 +737,9 @@ impl Service {
         }
     }
 
-    /// The post-login redirect. `safe_next` settles the shape; this also
-    /// requires that a host under the instance domain names a real instance.
-    /// The instance domain can hold names that point at another host, so the
-    /// suffix test alone would leave an open redirect (SPEC 13).
+    /// The post-login redirect: `safe_next` settles the shape, and a host
+    /// under the instance domain must name a real instance, since the suffix
+    /// alone would leave an open redirect (SPEC 13).
     async fn checked_next(&self, next: &str) -> String {
         let next = self.safe_next(next);
         if next.starts_with('/') {

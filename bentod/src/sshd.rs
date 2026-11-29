@@ -95,21 +95,24 @@ async fn sshd_inner(app: &App) -> Result<()> {
             ..Default::default()
         },
     ));
-    let mut server = bento_sshfront::Server::new(
-        Arc::new(app.store.clone()),
-        Arc::new(app.store.clone()),
-        Arc::new(Starter(manager.clone())),
-        Arc::new(CliRunner(cli)),
-        host_key,
-        frontend_key,
-    );
     // An unknown key gets a link to sign in with, not an account: nothing
     // here writes a users row, a subnet, or a network (SPEC 13).
-    server.linker = Some(Arc::new(Linker {
-        store: app.store.clone(),
-        base_domain: app.cfg.base_domain.clone(),
-    }));
-    server.guest_user = bento_lifecycle::GUEST_USER.to_owned();
+    let server = bento_sshfront::Server::new(bento_sshfront::ServerConfig {
+        keys: Arc::new(app.store.clone()),
+        instances: Arc::new(app.store.clone()),
+        starter: Arc::new(Starter(manager.clone())),
+        cli: Arc::new(CliRunner(cli)),
+        linker: Some(Arc::new(Linker {
+            store: app.store.clone(),
+            base_domain: app.cfg.base_domain.clone(),
+        })),
+        host_key,
+        guest_key: frontend_key,
+        guest_user: bento_lifecycle::GUEST_USER.to_owned(),
+        dialer: Arc::new(bento_sshfront::TcpDialer),
+        start_timeout: bento_sshfront::DEFAULT_START_TIMEOUT,
+        dial_interval: bento_sshfront::DEFAULT_DIAL_INTERVAL,
+    })?;
 
     let address =
         bento_config::resolve_listen_addr(&app.cfg.listen.ssh).map_err(anyhow::Error::msg)?;
