@@ -49,8 +49,7 @@ async fn proxy_inner(app: &App) -> Result<()> {
             .with_control(control_proxy(&control)?)
             .with_ports(
                 main_port(&app.cfg.listen.https),
-                app.cfg.listen.proxy_port_min,
-                app.cfg.listen.proxy_port_max,
+                app.cfg.listen.proxy_port_min..=app.cfg.listen.proxy_port_max,
             )
             .build()?,
     );

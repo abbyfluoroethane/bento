@@ -979,7 +979,7 @@ async fn routing_uses_the_listener_port_and_follows_a_moved_main_port() {
     let control = control_handler(|_| async { Response::new(full_body("control")) });
     let proxy = builder(FakeSource::empty())
         .with_control(control)
-        .with_ports(10443, 3000, 9999)
+        .with_ports(10443, 3000..=9999)
         .build()
         .unwrap();
     let request_with_misleading_header_port = request(&format!("{TEST_BASE}:3456"));
@@ -1014,26 +1014,27 @@ fn ports_cover_the_spec_range() {
 }
 
 #[test]
+#[allow(clippy::reversed_empty_ranges)]
 fn with_ports_moves_and_validates_the_listener_layout() {
     let proxy = builder(FakeSource::empty())
-        .with_ports(10443, 3000, 3002)
+        .with_ports(10443, 3000..=3002)
         .build()
         .unwrap();
     assert_eq!(proxy.ports(), [10443, 3000, 3001, 3002]);
     let proxy = builder(FakeSource::empty())
-        .with_ports(0, 3000, 3001)
+        .with_ports(DEFAULT_PORT, 3000..=3001)
         .build()
         .unwrap();
     assert_eq!(proxy.ports()[0], DEFAULT_PORT);
     assert!(matches!(
         builder(FakeSource::empty())
-            .with_ports(3500, 3000, 9999)
+            .with_ports(3500, 3000..=9999)
             .build(),
         Err(Error::MainPortInHighRange { .. })
     ));
     assert!(matches!(
         builder(FakeSource::empty())
-            .with_ports(0, 9999, 3000)
+            .with_ports(DEFAULT_PORT, 9999..=3000)
             .build(),
         Err(Error::EmptyHighPortRange { .. })
     ));
@@ -1107,7 +1108,7 @@ async fn listen_all_failure_closes_every_bound_listener() {
 async fn serve_stops_when_shutdown_is_cancelled() {
     let proxy = Arc::new(
         builder(FakeSource::empty())
-            .with_ports(10443, 13000, 13002)
+            .with_ports(10443, 13000..=13002)
             .build()
             .unwrap(),
     );
@@ -1343,4 +1344,23 @@ async fn tunnel_ends_on_shutdown() {
         .await
         .expect("shutdown ends the tunnel")
         .unwrap();
+}
+
+#[test]
+fn a_recheck_revokes_a_missing_or_replaced_instance_and_tolerates_a_lookup_failure() {
+    let current = instance_at("127.0.0.1:1".parse().unwrap(), Visibility::Public);
+    let uuid = current.uuid.clone();
+    assert!(matches!(
+        Recheck::of(Ok(Some(current.clone())), &uuid),
+        Recheck::Authorize(_)
+    ));
+    assert!(matches!(
+        Recheck::of(Ok(Some(current)), "uuid-other"),
+        Recheck::Revoked
+    ));
+    assert!(matches!(Recheck::of(Ok(None), &uuid), Recheck::Revoked));
+    assert!(matches!(
+        Recheck::of(Err("database is locked".into()), &uuid),
+        Recheck::LookupFailed
+    ));
 }

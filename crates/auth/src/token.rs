@@ -4,7 +4,7 @@ use http::header::AUTHORIZATION;
 use sha2::{Digest, Sha256};
 use time::Duration;
 
-use crate::{Error, Result, Service, random_token, store_error};
+use crate::{Error, Result, Service, random_token};
 
 /// Every Bento API token starts with this prefix. It makes a leaked token
 /// recognizable in logs and secret scanners.
@@ -48,7 +48,7 @@ impl Service {
             .tokens
             .create_token(user_id, &hash_token(&plaintext), expires_at)
             .await
-            .map_err(|error| store_error("store token", error))?;
+            .map_err(Error::StoreToken)?;
         Ok((plaintext, token))
     }
 
@@ -64,7 +64,7 @@ impl Service {
             .tokens
             .token_by_hash(&hash_token(plaintext))
             .await
-            .map_err(|error| store_error("token lookup", error))?;
+            .map_err(Error::LookupToken)?;
         let token = match lookup {
             TokenLookup::Found(token) => token,
             TokenLookup::NotFound => return Err(Error::Unauthenticated),
@@ -80,7 +80,7 @@ impl Service {
         self.tokens
             .delete_token(id)
             .await
-            .map_err(|error| store_error("delete token", error))
+            .map_err(Error::DeleteToken)
     }
 }
 
