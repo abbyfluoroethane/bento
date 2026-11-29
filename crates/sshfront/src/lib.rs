@@ -12,8 +12,8 @@ mod session;
 
 pub use attach::{Attached, Terminal, TerminalSize, WEB_TERM};
 pub use server::{
-    AsyncReadWrite, BoxError, BoxedIo, CliRunner, Dialer, InstanceStore, KeyLinker, KeyStore,
-    PairingRequest, PendingLink, Server, Starter, ZeroDialTiming,
+    AsyncReadWrite, BoxedIo, CliRunner, Dialer, InstanceStore, KeyLinker, KeyStore, PairingRequest,
+    PendingLink, Server, ServerConfig, StartError, Starter, TcpDialer, ZeroDialTiming,
 };
 
 /// How long the frontend waits for sshd in a freshly started instance

@@ -720,20 +720,17 @@ async fn a_first_time_user_gets_an_account_from_oidc_and_a_key_from_the_link() {
     };
     let exchanger = Arc::new(FakeExchanger::default());
     let verifier = Arc::new(FakeVerifier::default());
-    let service = bento_auth::Service::new(
-        "bento.example.org",
-        Arc::new(AuthUsers(env.store.clone())),
-        Arc::new(AuthAccess(env.store.clone())),
-        Arc::new(AuthTokens(env.store.clone())),
-    )
-    .with_pairings(Arc::new(AuthPairings(env.store.clone())))
-    .with_provisioner(Arc::new(AccountProvisioner {
-        store: env.store.clone(),
-        plan: env.plan,
-        networks: Some(networks.clone()),
-        firewall: None,
-    }))
-    .with_oidc(exchanger.clone(), verifier.clone());
+    let service = bento_auth::Service::new(bento_auth::ServiceConfig {
+        pairings: Some(Arc::new(AuthPairings(env.store.clone()))),
+        provisioner: Some(Arc::new(AccountProvisioner {
+            store: env.store.clone(),
+            plan: env.plan,
+            networks: Some(networks.clone()),
+            firewall: None,
+        })),
+        oidc: Some((exchanger.clone(), verifier.clone())),
+        ..auth_config(&env.store)
+    });
 
     // 1. The frontend meets an unknown key and mints a link. No account
     //    exists yet, and none is created by this.
@@ -848,11 +845,11 @@ impl bento_auth::Exchanger for FakeExchanger {
         format!("https://id.example.org/authorize?state={state}")
     }
 
-    async fn exchange(&self, code: &str) -> Result<String, bento_auth::BoxError> {
+    async fn exchange(&self, code: &str) -> Result<String, bento_auth::ProviderError> {
         if code == "good-code" {
             Ok("raw-token".into())
         } else {
-            Err("unknown code".into())
+            Err(bento_auth::ProviderError::NoIdToken)
         }
     }
 }
@@ -868,12 +865,12 @@ impl FakeVerifier {
 
 #[async_trait]
 impl bento_auth::Verifier for FakeVerifier {
-    async fn verify(&self, _raw: &str) -> Result<bento_auth::Claims, bento_auth::BoxError> {
+    async fn verify(&self, _raw: &str) -> Result<bento_auth::Claims, bento_auth::ProviderError> {
         self.0
             .lock()
             .unwrap()
             .clone()
-            .ok_or_else(|| "no claims allowed".into())
+            .ok_or_else(|| bento_auth::ProviderError::IdToken(bento_auth::TokenFault::Unverified))
     }
 }
 
@@ -897,6 +894,25 @@ fn cookie_header(cookies: &[String]) -> http::HeaderMap {
     headers
 }
 
+/// The auth service over `store` with nothing optional wired.
+fn auth_config(store: &Store) -> bento_auth::ServiceConfig {
+    bento_auth::ServiceConfig {
+        base_domain: "bento.example.org".to_owned(),
+        instance_domain: None,
+        users: Arc::new(AuthUsers(store.clone())),
+        access: Arc::new(AuthAccess(store.clone())),
+        tokens: Arc::new(AuthTokens(store.clone())),
+        sessions: Arc::new(bento_auth::MemorySessionStore::new()),
+        instance_names: None,
+        provisioner: None,
+        pairings: None,
+        oidc: None,
+        session_ttl: bento_auth::DEFAULT_SESSION_TTL,
+        login_path: "/login".to_owned(),
+        provider_name: None,
+    }
+}
+
 #[tokio::test]
 async fn auth_adapters_round_trip_and_access() {
     let env = Env::new().await;
@@ -904,12 +920,7 @@ async fn auth_adapters_round_trip_and_access() {
     let other = env.add_user("blair").await;
     env.add_image().await;
     let instance = env.create(&env.backend(""), &owner, "web").await;
-    let service = bento_auth::Service::new(
-        "bento.example.org",
-        Arc::new(AuthUsers(env.store.clone())),
-        Arc::new(AuthAccess(env.store.clone())),
-        Arc::new(AuthTokens(env.store.clone())),
-    );
+    let service = bento_auth::Service::new(auth_config(&env.store));
     let (owner_plaintext, _) = service
         .mint_token(owner.id, time::Duration::ZERO)
         .await
@@ -1326,15 +1337,10 @@ async fn a_bearer_token_wins_over_a_session_cookie_everywhere() {
     env.add_image().await;
     let instance = env.create(&env.backend(""), &owner, "web").await;
     let sessions = Arc::new(bento_auth::MemorySessionStore::new());
-    let service = Arc::new(
-        bento_auth::Service::new(
-            "bento.example.org",
-            Arc::new(AuthUsers(env.store.clone())),
-            Arc::new(AuthAccess(env.store.clone())),
-            Arc::new(AuthTokens(env.store.clone())),
-        )
-        .with_session_store(sessions.clone()),
-    );
+    let service = Arc::new(bento_auth::Service::new(bento_auth::ServiceConfig {
+        sessions: sessions.clone(),
+        ..auth_config(&env.store)
+    }));
     // The owner has a live session; the token belongs to another user.
     let session = bento_auth::Session {
         id: "session-of-owner".into(),

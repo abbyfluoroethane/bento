@@ -1,19 +1,19 @@
-//! Serves the dashboard's static assets (SPEC 14).
+//! Static assets for the dashboard (SPEC 14): the Basecoat stylesheet and
+//! scripts, HTMX, uPlot, the self-hosted IBM Plex fonts (SPEC 14.3), and the
+//! branding. `bento_api::pages` renders the pages that link to them.
 //!
-//! The pages themselves are rendered by `bento_api::pages`; this crate
-//! carries what they link to: the Basecoat stylesheet and scripts, HTMX,
-//! uPlot, the self-hosted IBM Plex fonts (SPEC 14.3), and the branding.
-//! Everything is embedded at compile time, so the deployed artifact stays
-//! one binary with no Node runtime and no build step (SPEC 14.1).
-//!
-//! The control plane mounts this router beside the pages and `/api/`. The
-//! sign-in gate skips paths that look like files, so these are served to
-//! anyone; none of them carries session meaning.
+//! The tree is embedded at compile time, so the deployed artifact stays one
+//! binary with no Node runtime (SPEC 14.1). The sign-in gate skips paths that
+//! look like files, so anyone can fetch these; none carries session meaning.
+
+use std::borrow::Cow;
+use std::sync::Arc;
 
 use axum::Router;
 use axum::body::Body;
 use axum::http::{HeaderValue, Method, Request, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
+use axum::routing::get;
 use rust_embed::RustEmbed;
 
 /// The asset tree, checked in under `crates/dashboard/assets`.
@@ -21,11 +21,11 @@ use rust_embed::RustEmbed;
 #[folder = "assets"]
 struct Dist;
 
-/// An asset source. The embedded tree satisfies it; tests substitute an
-/// in-memory map so the routing rules are exercised on their own.
+/// A source of asset bytes. Tests substitute an in-memory map so the routing
+/// rules run without the embedded tree.
 pub trait Assets: Send + Sync + 'static {
     /// The bytes of `path`, or `None` when no such file exists.
-    fn get(&self, path: &str) -> Option<Vec<u8>>;
+    fn get(&self, path: &str) -> Option<Cow<'static, [u8]>>;
 }
 
 /// The asset tree embedded in this binary.
@@ -33,55 +33,45 @@ pub trait Assets: Send + Sync + 'static {
 pub struct Embedded;
 
 impl Assets for Embedded {
-    fn get(&self, path: &str) -> Option<Vec<u8>> {
-        Dist::get(path).map(|f| f.data.into_owned())
+    fn get(&self, path: &str) -> Option<Cow<'static, [u8]>> {
+        Dist::get(path).map(|file| file.data)
     }
 }
 
 /// The URL prefix every asset lives under.
 pub const PREFIX: &str = "/assets/";
 
+/// Browsers ask for `/favicon.ico` whatever the link tags say.
+const FAVICON: &str = "branding/favicon.png";
+
 /// Serves the embedded assets under [`PREFIX`].
 pub fn router() -> Router {
     router_from(Embedded)
 }
 
-/// Serves an asset tree from any [`Assets`]. Assets are not content
-/// hashed, so each answer carries an entity tag derived from its bytes
-/// and is revalidated on every load: a new deploy takes effect at once,
-/// and an unchanged file costs one small round trip.
+/// Serves an asset tree from any [`Assets`]. Assets are not content hashed,
+/// so each answer carries an entity tag over its bytes and is revalidated on
+/// every load: a new deploy takes effect at once, and an unchanged file costs
+/// one small round trip.
 pub fn router_from(assets: impl Assets) -> Router {
-    let assets = std::sync::Arc::new(assets);
-    let for_icon = assets.clone();
+    let assets = Arc::new(assets);
+    let for_icon = Arc::clone(&assets);
     Router::new()
-        // Browsers and tools ask for this regardless of the link tags.
         .route(
             "/favicon.ico",
-            axum::routing::get(move |req: Request<Body>| {
-                let assets = for_icon.clone();
-                async move {
-                    let uri: Uri = "/assets/branding/favicon.png".parse().expect("static uri");
-                    serve(assets.as_ref(), req.method(), &uri, req.headers())
-                }
+            get(move |request: Request<Body>| async move {
+                respond(for_icon.as_ref(), &request, Some(FAVICON.to_owned()))
             }),
         )
-        .fallback(move |req: Request<Body>| {
-            let assets = assets.clone();
-            async move { serve(assets.as_ref(), req.method(), req.uri(), req.headers()) }
+        .fallback(move |request: Request<Body>| async move {
+            let path = asset_path(request.uri());
+            respond(assets.as_ref(), &request, path)
         })
 }
 
-/// The content type for a path, from its extension.
-fn content_type(path: &str) -> HeaderValue {
-    let guess = mime_guess::from_path(path).first_or_octet_stream();
-    HeaderValue::from_str(guess.as_ref())
-        .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream"))
-}
-
-/// Normalizes a request path to an asset path: the prefix and leading
-/// slash removed, `.` and `..` segments resolved away so nothing can
-/// escape the asset tree.
-fn clean_path(uri: &Uri) -> Option<String> {
+/// The asset path a request names: the prefix removed and `.` and `..`
+/// segments resolved, so nothing escapes the tree. `None` means no file.
+fn asset_path(uri: &Uri) -> Option<String> {
     let rest = uri.path().strip_prefix(PREFIX)?;
     let mut parts: Vec<&str> = Vec::new();
     for segment in rest.split('/') {
@@ -93,81 +83,74 @@ fn clean_path(uri: &Uri) -> Option<String> {
             other => parts.push(other),
         }
     }
-    if parts.is_empty() {
-        return None;
-    }
-    Some(parts.join("/"))
+    (!parts.is_empty()).then(|| parts.join("/"))
 }
 
-/// A weak entity tag over the bytes: FNV-1a, which is plenty for
-/// distinguishing deploys and needs no dependency.
-fn etag(bytes: &[u8]) -> HeaderValue {
-    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
-    for byte in bytes {
-        hash ^= u64::from(*byte);
-        hash = hash.wrapping_mul(0x0100_0000_01b3);
-    }
-    HeaderValue::from_str(&format!("W/\"{hash:016x}\"")).expect("hex is a valid header")
-}
-
-fn serve(assets: &dyn Assets, method: &Method, uri: &Uri, headers: &header::HeaderMap) -> Response {
-    if method != Method::GET && method != Method::HEAD {
+fn respond(assets: &dyn Assets, request: &Request<Body>, path: Option<String>) -> Response {
+    if request.method() != Method::GET && request.method() != Method::HEAD {
         return (StatusCode::METHOD_NOT_ALLOWED, "method not allowed").into_response();
     }
-    let Some(path) = clean_path(uri) else {
+    let Some(path) = path else {
         return (StatusCode::NOT_FOUND, "not found").into_response();
     };
     let Some(body) = assets.get(&path) else {
         return (StatusCode::NOT_FOUND, "not found").into_response();
     };
     let tag = etag(&body);
-    if headers
+    let no_cache = (header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    if request
+        .headers()
         .get(header::IF_NONE_MATCH)
         .is_some_and(|value| value == tag)
     {
-        return (
-            StatusCode::NOT_MODIFIED,
-            [
-                (header::ETAG, tag),
-                (header::CACHE_CONTROL, HeaderValue::from_static("no-cache")),
-            ],
-        )
-            .into_response();
+        return (StatusCode::NOT_MODIFIED, [(header::ETAG, tag), no_cache]).into_response();
     }
+    let content_type = mime_guess::from_path(&path).first_or_octet_stream();
+    let content_type = HeaderValue::from_str(content_type.as_ref())
+        .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream"));
     (
         StatusCode::OK,
         [
-            (header::CONTENT_TYPE, content_type(&path)),
-            (header::CACHE_CONTROL, HeaderValue::from_static("no-cache")),
+            (header::CONTENT_TYPE, content_type),
+            no_cache,
             (header::ETAG, tag),
         ],
-        body,
+        body.into_owned(),
     )
         .into_response()
+}
+
+/// A weak entity tag over the bytes: FNV-1a, enough to tell deploys apart.
+fn etag(bytes: &[u8]) -> HeaderValue {
+    let hash = bytes.iter().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+        (hash ^ u64::from(*byte)).wrapping_mul(0x0100_0000_01b3)
+    });
+    HeaderValue::from_str(&format!("W/\"{hash:016x}\"")).expect("hex is a valid header")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use axum::body::to_bytes;
+    use axum::http::HeaderMap;
     use std::collections::HashMap;
     use tower::ServiceExt;
 
-    struct Fake(HashMap<String, Vec<u8>>);
+    struct Fake(HashMap<String, Cow<'static, [u8]>>);
 
     impl Fake {
         fn new(files: &[(&str, &str)]) -> Self {
             Fake(
                 files
                     .iter()
-                    .map(|(p, b)| (p.to_string(), b.as_bytes().to_vec()))
+                    .map(|(p, b)| ((*p).to_owned(), Cow::Owned(b.as_bytes().to_vec())))
                     .collect(),
             )
         }
     }
 
     impl Assets for Fake {
-        fn get(&self, path: &str) -> Option<Vec<u8>> {
+        fn get(&self, path: &str) -> Option<Cow<'static, [u8]>> {
             self.0.get(path).cloned()
         }
     }
@@ -199,8 +182,6 @@ mod tests {
         let body = to_bytes(res.into_body(), usize::MAX).await.unwrap();
         (status, headers, String::from_utf8_lossy(&body).into_owned())
     }
-
-    use axum::http::HeaderMap;
 
     #[tokio::test]
     async fn serves_files_with_type_and_etag() {

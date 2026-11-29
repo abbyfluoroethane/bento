@@ -14,7 +14,7 @@ use time::OffsetDateTime;
 
 use crate::page::{escape, page};
 use crate::token::hash_token;
-use crate::{BoxError, Service, html_response, redirect_response, text_response};
+use crate::{BackendError, Service, html_response, redirect_response, text_response};
 
 /// The path the SSH frontend builds its link from. The token follows.
 pub const LINK_PATH_PREFIX: &str = "/link/";
@@ -35,7 +35,7 @@ pub trait PairingStore: Send + Sync {
     async fn pairing_by_token_hash(
         &self,
         token_hash: &str,
-    ) -> std::result::Result<Option<Pairing>, BoxError>;
+    ) -> std::result::Result<Option<Pairing>, BackendError>;
 
     /// Attaches the pairing's key to the user and marks the pairing used,
     /// atomically. Nothing is written on `Gone` or `KeyTaken`.
@@ -43,7 +43,7 @@ pub trait PairingStore: Send + Sync {
         &self,
         id: i64,
         user_id: i64,
-    ) -> std::result::Result<LinkOutcome, BoxError>;
+    ) -> std::result::Result<LinkOutcome, BackendError>;
 }
 
 /// How an attempt to claim a pairing ended.

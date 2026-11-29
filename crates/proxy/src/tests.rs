@@ -46,9 +46,9 @@ impl FakeSource {
 
 #[async_trait]
 impl InstanceSource for FakeSource {
-    async fn instance_by_name(&self, name: &str) -> Result<Option<Instance>, BoxError> {
+    async fn instance_by_name(&self, name: &str) -> Result<Option<Instance>, StoreError> {
         if self.error {
-            return Err(io::Error::other("db locked").into());
+            return Err(StoreError(io::Error::other("db locked").into()));
         }
         Ok(self.instances.get(name).cloned())
     }
@@ -90,12 +90,15 @@ struct FakeTransport {
 
 #[async_trait]
 impl Transport for FakeTransport {
-    async fn send(&self, request: Request<ProxyBody>) -> Result<Response<ProxyBody>, BoxError> {
+    async fn send(
+        &self,
+        request: Request<ProxyBody>,
+    ) -> Result<Response<ProxyBody>, TransportError> {
         assert!(!self.panic_if_called, "transport must not be called");
         if self.error {
-            return Err(
+            return Err(TransportError(
                 io::Error::new(io::ErrorKind::ConnectionRefused, "connection refused").into(),
-            );
+            ));
         }
         self.seen.lock().unwrap().push(SeenRequest {
             uri: request.uri().clone(),
@@ -133,8 +136,69 @@ fn panic_transport() -> Arc<dyn Transport> {
     })
 }
 
+/// Test-only chain over [`ProxyConfig`] with the usual defaults.
+struct ProxyBuilder(ProxyConfig);
+
+impl ProxyBuilder {
+    fn new(base_domain: &str, instances: Arc<dyn InstanceSource>) -> Self {
+        Self(ProxyConfig {
+            base_domain: base_domain.to_owned(),
+            instance_domain: None,
+            instances,
+            sessions: None,
+            control: None,
+            login_url: None,
+            transport: http_transport(),
+            last_seen: None,
+            tunnel_interval: TUNNEL_REVALIDATE_INTERVAL,
+            main_port: DEFAULT_PORT,
+            high_ports: HIGH_PORT_MIN..=HIGH_PORT_MAX,
+        })
+    }
+
+    fn with_instance_domain(mut self, domain: &str) -> Self {
+        self.0.instance_domain = Some(domain.to_owned());
+        self
+    }
+
+    fn with_sessions(mut self, sessions: Arc<dyn SessionChecker>) -> Self {
+        self.0.sessions = Some(sessions);
+        self
+    }
+
+    fn with_control(mut self, control: ControlHandler) -> Self {
+        self.0.control = Some(control);
+        self
+    }
+
+    fn with_transport(mut self, transport: Arc<dyn Transport>) -> Self {
+        self.0.transport = transport;
+        self
+    }
+
+    fn with_last_seen(mut self, recorder: Arc<dyn LastSeenRecorder>) -> Self {
+        self.0.last_seen = Some(recorder);
+        self
+    }
+
+    fn with_tunnel_revalidation(mut self, interval: Duration) -> Self {
+        self.0.tunnel_interval = interval;
+        self
+    }
+
+    fn with_ports(mut self, main: u16, high: std::ops::RangeInclusive<u16>) -> Self {
+        self.0.main_port = main;
+        self.0.high_ports = high;
+        self
+    }
+
+    fn build(self) -> Result<Proxy, Error> {
+        Proxy::new(self.0)
+    }
+}
+
 fn builder(source: Arc<dyn InstanceSource>) -> ProxyBuilder {
-    Proxy::builder(TEST_BASE, source)
+    ProxyBuilder::new(TEST_BASE, source)
 }
 
 fn request(host: &str) -> Request<ProxyBody> {
@@ -211,7 +275,7 @@ async fn split_control_and_instance_domains() {
     });
     let control = control_handler(|_| async { Response::new(full_body("control")) });
     let (transport, _seen) = ok_transport();
-    let proxy = Proxy::builder("bento.foid.space", source)
+    let proxy = ProxyBuilder::new("bento.foid.space", source)
         .with_instance_domain("foid.space")
         .with_control(control)
         .with_transport(transport)
@@ -877,7 +941,7 @@ struct FakeLastSeen(Mutex<Vec<String>>);
 
 #[async_trait]
 impl LastSeenRecorder for FakeLastSeen {
-    async fn touch_last_seen(&self, uuid: &str) -> Result<(), BoxError> {
+    async fn touch_last_seen(&self, uuid: &str) -> Result<(), StoreError> {
         self.0.lock().unwrap().push(uuid.to_owned());
         Ok(())
     }
@@ -994,10 +1058,10 @@ async fn routing_uses_the_listener_port_and_follows_a_moved_main_port() {
 #[test]
 fn builder_validation_and_normalization() {
     assert!(matches!(
-        Proxy::builder("", FakeSource::empty()).build(),
+        ProxyBuilder::new("", FakeSource::empty()).build(),
         Err(Error::EmptyBaseDomain)
     ));
-    let proxy = Proxy::builder("Bento.Example.Org.", FakeSource::empty())
+    let proxy = ProxyBuilder::new("Bento.Example.Org.", FakeSource::empty())
         .build()
         .unwrap();
     assert_eq!(proxy.base_domain, TEST_BASE);
@@ -1138,7 +1202,7 @@ struct SwitchSource(Mutex<Instance>);
 
 #[async_trait]
 impl InstanceSource for SwitchSource {
-    async fn instance_by_name(&self, name: &str) -> Result<Option<Instance>, BoxError> {
+    async fn instance_by_name(&self, name: &str) -> Result<Option<Instance>, StoreError> {
         let instance = self.0.lock().unwrap().clone();
         Ok((instance.name == name).then_some(instance))
     }
@@ -1360,7 +1424,7 @@ fn a_recheck_revokes_a_missing_or_replaced_instance_and_tolerates_a_lookup_failu
     ));
     assert!(matches!(Recheck::of(Ok(None), &uuid), Recheck::Revoked));
     assert!(matches!(
-        Recheck::of(Err("database is locked".into()), &uuid),
+        Recheck::of(Err(StoreError("database is locked".into())), &uuid),
         Recheck::LookupFailed
     ));
 }

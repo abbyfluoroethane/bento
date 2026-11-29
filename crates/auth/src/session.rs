@@ -6,7 +6,7 @@ use time::macros::format_description;
 use time::{OffsetDateTime, UtcOffset};
 use tokio::sync::RwLock;
 
-use crate::{BoxError, Service, cookie_value, encode_cookie_value, random_token};
+use crate::{BackendError, Service, cookie_value, encode_cookie_value, random_token};
 
 /// The name of the base-domain session cookie.
 pub const SESSION_COOKIE_NAME: &str = "bento_session";
@@ -27,7 +27,7 @@ pub struct Session {
 #[async_trait]
 pub trait SessionStore: Send + Sync {
     /// Stores or replaces a session.
-    async fn put(&self, session: Session) -> std::result::Result<(), BoxError>;
+    async fn put(&self, session: Session) -> std::result::Result<(), BackendError>;
     /// Returns the session with the given ID.
     async fn get(&self, id: &str) -> Option<Session>;
     /// Removes the session with the given ID. Deleting a missing session
@@ -60,7 +60,7 @@ impl MemorySessionStore {
 
 #[async_trait]
 impl SessionStore for MemorySessionStore {
-    async fn put(&self, session: Session) -> std::result::Result<(), BoxError> {
+    async fn put(&self, session: Session) -> std::result::Result<(), BackendError> {
         self.sessions
             .write()
             .await

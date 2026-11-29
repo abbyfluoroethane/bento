@@ -15,7 +15,6 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{TcpListener, TcpStream, ToSocketAddrs};
 
 use crate::session::{Authenticated, process_channel};
-use crate::{DEFAULT_DIAL_INTERVAL, DEFAULT_GUEST_USER, DEFAULT_START_TIMEOUT};
 
 /// Most session channels one known user may hold open on one connection (the
 /// OpenSSH `MaxSessions` default).
@@ -30,8 +29,11 @@ const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(30);
 #[error("start timeout and dial interval must be above zero")]
 pub struct ZeroDialTiming;
 
-/// An error returned by a consumer-side operation.
-pub type BoxError = Box<dyn std::error::Error + Send + Sync>;
+/// Why [`Starter::start_instance`] failed; the message reaches the user's
+/// terminal as it is.
+#[derive(Debug, thiserror::Error)]
+#[error(transparent)]
+pub struct StartError(pub Box<dyn std::error::Error + Send + Sync>);
 
 /// A bidirectional byte stream returned by [`Dialer`].
 pub type BoxedIo = Pin<Box<dyn AsyncReadWrite + Send>>;
@@ -91,7 +93,7 @@ impl InstanceStore for bento_store::Store {
 /// later host reboot returns the instance to what the user last asked for.
 #[async_trait]
 pub trait Starter: Send + Sync {
-    async fn start_instance(&self, instance: Instance) -> Result<(), BoxError>;
+    async fn start_instance(&self, instance: Instance) -> Result<(), StartError>;
 }
 
 /// Runs one command line session (SPEC 15). The three streams are owned for
@@ -135,10 +137,10 @@ pub struct PendingLink {
 #[async_trait]
 pub trait KeyLinker: Send + Sync {
     /// Records the key and returns the link to hand to the user.
-    async fn begin(&self, request: PairingRequest) -> Result<PendingLink, BoxError>;
+    async fn begin(&self, request: PairingRequest) -> Result<PendingLink, StoreError>;
 
     /// The user who confirmed the link, or `None` while it is pending.
-    async fn linked_user(&self, id: i64) -> Result<Option<User>, BoxError>;
+    async fn linked_user(&self, id: i64) -> Result<Option<User>, StoreError>;
 }
 
 /// Dials the internal address of an instance. Tests inject a fake; production
@@ -148,8 +150,9 @@ pub trait Dialer: Send + Sync {
     async fn dial(&self, address: &str) -> io::Result<BoxedIo>;
 }
 
+/// Dials with a plain TCP connection.
 #[derive(Debug)]
-struct TcpDialer;
+pub struct TcpDialer;
 
 #[async_trait]
 impl Dialer for TcpDialer {
@@ -161,48 +164,65 @@ impl Dialer for TcpDialer {
     }
 }
 
-/// The SSH frontend. Construct it with [`Server::new`], adjust the public
-/// runtime seams if needed, then call [`Server::listen_and_serve`] or
-/// [`Server::serve`].
-#[derive(Clone)]
-pub struct Server {
+/// Everything a [`Server`] needs; [`Server::new`] validates it.
+pub struct ServerConfig {
     pub keys: Arc<dyn KeyStore>,
     pub instances: Arc<dyn InstanceStore>,
     pub starter: Arc<dyn Starter>,
     pub cli: Arc<dyn CliRunner>,
     /// `None` rejects unknown keys outright, with no link offered.
     pub linker: Option<Arc<dyn KeyLinker>>,
-
     /// The one host key every frontend connection sees (SPEC 10).
     pub host_key: Arc<PrivateKey>,
     /// The frontend key installed in every guest by cloud-init (SPEC 10 step 9).
     pub guest_key: Arc<PrivateKey>,
     pub guest_user: String,
-
     pub dialer: Arc<dyn Dialer>,
-    /// Above zero; [`Server::with_dial_timing`] is the only outside setter.
+    /// How long the sshd wait lasts ([`crate::DEFAULT_START_TIMEOUT`]); above zero.
+    pub start_timeout: Duration,
+    /// The pause between attempts ([`crate::DEFAULT_DIAL_INTERVAL`]); above zero.
+    pub dial_interval: Duration,
+}
+
+/// The SSH frontend. Build it with [`Server::new`], then call
+/// [`Server::listen_and_serve`] or [`Server::serve`].
+#[derive(Clone)]
+pub struct Server {
+    pub(crate) keys: Arc<dyn KeyStore>,
+    pub(crate) instances: Arc<dyn InstanceStore>,
+    pub(crate) starter: Arc<dyn Starter>,
+    pub(crate) cli: Arc<dyn CliRunner>,
+    pub(crate) linker: Option<Arc<dyn KeyLinker>>,
+    pub(crate) host_key: Arc<PrivateKey>,
+    pub(crate) guest_key: Arc<PrivateKey>,
+    pub(crate) guest_user: String,
+    pub(crate) dialer: Arc<dyn Dialer>,
     pub(crate) start_timeout: Duration,
     pub(crate) dial_interval: Duration,
 }
 
 impl Server {
-    /// Sets how long the sshd wait lasts and how long it pauses between
-    /// attempts. Zero is refused.
-    pub fn with_dial_timing(
-        mut self,
-        start_timeout: Duration,
-        dial_interval: Duration,
-    ) -> Result<Self, ZeroDialTiming> {
-        if start_timeout.is_zero() || dial_interval.is_zero() {
+    pub fn new(config: ServerConfig) -> Result<Self, ZeroDialTiming> {
+        if config.start_timeout.is_zero() || config.dial_interval.is_zero() {
             return Err(ZeroDialTiming);
         }
-        self.start_timeout = start_timeout;
-        self.dial_interval = dial_interval;
-        Ok(self)
+        Ok(Self {
+            keys: config.keys,
+            instances: config.instances,
+            starter: config.starter,
+            cli: config.cli,
+            linker: config.linker,
+            host_key: config.host_key,
+            guest_key: config.guest_key,
+            guest_user: config.guest_user,
+            dialer: config.dialer,
+            start_timeout: config.start_timeout,
+            dial_interval: config.dial_interval,
+        })
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub fn new(
+    #[cfg(test)]
+    pub(crate) fn for_test(
         keys: Arc<dyn KeyStore>,
         instances: Arc<dyn InstanceStore>,
         starter: Arc<dyn Starter>,
@@ -210,7 +230,7 @@ impl Server {
         host_key: Arc<PrivateKey>,
         guest_key: Arc<PrivateKey>,
     ) -> Self {
-        Self {
+        Self::new(ServerConfig {
             keys,
             instances,
             starter,
@@ -218,11 +238,12 @@ impl Server {
             linker: None,
             host_key,
             guest_key,
-            guest_user: DEFAULT_GUEST_USER.to_owned(),
+            guest_user: crate::DEFAULT_GUEST_USER.to_owned(),
             dialer: Arc::new(TcpDialer),
-            start_timeout: DEFAULT_START_TIMEOUT,
-            dial_interval: DEFAULT_DIAL_INTERVAL,
-        }
+            start_timeout: crate::DEFAULT_START_TIMEOUT,
+            dial_interval: crate::DEFAULT_DIAL_INTERVAL,
+        })
+        .unwrap()
     }
 
     fn ssh_config(&self) -> Arc<server::Config> {
@@ -569,6 +590,7 @@ impl russh::client::Handler for GuestClient {
 mod tests {
     use super::{Admission, ConnectionState, MAX_SESSION_CHANNELS};
     use crate::session::Authenticated;
+    use crate::{DEFAULT_GUEST_USER, ServerConfig, StartError, TcpDialer};
     use std::collections::HashMap;
     use std::io;
     use std::pin::Pin;
@@ -588,7 +610,7 @@ mod tests {
     use tokio::net::{TcpListener, TcpStream};
 
     use super::{
-        BoxError, BoxedIo, CliRunner, Dialer, InstanceStore, KeyLinker, KeyStore, PairingRequest,
+        BoxedIo, CliRunner, Dialer, InstanceStore, KeyLinker, KeyStore, PairingRequest,
         PendingLink, Server, Starter,
     };
 
@@ -660,7 +682,7 @@ mod tests {
 
     #[async_trait]
     impl Starter for FakeStarter {
-        async fn start_instance(&self, _instance: Instance) -> Result<(), BoxError> {
+        async fn start_instance(&self, _instance: Instance) -> Result<(), StartError> {
             Ok(())
         }
     }
@@ -692,11 +714,11 @@ mod tests {
 
     #[async_trait]
     impl KeyLinker for FakeLinker {
-        async fn begin(&self, _request: PairingRequest) -> Result<PendingLink, BoxError> {
+        async fn begin(&self, _request: PairingRequest) -> Result<PendingLink, StoreError> {
             unreachable!()
         }
 
-        async fn linked_user(&self, _id: i64) -> Result<Option<User>, BoxError> {
+        async fn linked_user(&self, _id: i64) -> Result<Option<User>, StoreError> {
             unreachable!()
         }
     }
@@ -780,7 +802,7 @@ mod tests {
         instances: Arc<FakeInstances>,
         cli: Arc<FakeCli>,
     ) -> Server {
-        Server::new(
+        Server::for_test(
             keys_for(client_key),
             instances,
             Arc::new(FakeStarter),
@@ -797,7 +819,7 @@ mod tests {
         let host = private_key();
         let guest = private_key();
         let keys = keys_for(&known);
-        let mut server = Server::new(
+        let mut server = Server::for_test(
             keys.clone(),
             Arc::new(FakeInstances::default()),
             Arc::new(FakeStarter),
@@ -1357,8 +1379,12 @@ mod tests {
             .lock()
             .unwrap()
             .insert("web".to_owned(), instance());
-        let mut frontend =
-            Server::for_guests(instances.clone(), Arc::new(FakeStarter), private_key());
+        let mut frontend = Server::for_guests(
+            instances.clone(),
+            Arc::new(FakeStarter),
+            private_key(),
+            DEFAULT_GUEST_USER.to_owned(),
+        );
         frontend.dialer = Arc::new(RewriteDialer(guest_address));
 
         let (terminal, resizes, _keyboard, mut screen) = web_terminal(false);
@@ -1395,6 +1421,7 @@ mod tests {
             Arc::new(FakeInstances::default()),
             Arc::new(FakeStarter),
             private_key(),
+            DEFAULT_GUEST_USER.to_owned(),
         );
         let mut stopped = instance();
         stopped.state = State::Stopped;
@@ -1407,25 +1434,23 @@ mod tests {
 
     #[test]
     fn dial_timing_refuses_zero() {
-        let new = || {
-            Server::for_guests(
-                Arc::new(FakeInstances::default()),
-                Arc::new(FakeStarter),
-                private_key(),
-            )
+        let config = |start_timeout, dial_interval| ServerConfig {
+            keys: keys_for(&private_key()),
+            instances: Arc::new(FakeInstances::default()),
+            starter: Arc::new(FakeStarter),
+            cli: Arc::new(FakeCli::default()),
+            linker: None,
+            host_key: private_key(),
+            guest_key: private_key(),
+            guest_user: DEFAULT_GUEST_USER.to_owned(),
+            dialer: Arc::new(TcpDialer),
+            start_timeout,
+            dial_interval,
         };
         let one = std::time::Duration::from_secs(1);
-        assert!(
-            new()
-                .with_dial_timing(std::time::Duration::ZERO, one)
-                .is_err()
-        );
-        assert!(
-            new()
-                .with_dial_timing(one, std::time::Duration::ZERO)
-                .is_err()
-        );
-        assert_eq!(new().with_dial_timing(one, one).unwrap().start_timeout, one);
+        assert!(Server::new(config(std::time::Duration::ZERO, one)).is_err());
+        assert!(Server::new(config(one, std::time::Duration::ZERO)).is_err());
+        assert_eq!(Server::new(config(one, one)).unwrap().start_timeout, one);
     }
 
     #[tokio::test]
@@ -1440,6 +1465,7 @@ mod tests {
             Arc::new(FakeInstances::default()),
             Arc::new(FakeStarter),
             private_key(),
+            DEFAULT_GUEST_USER.to_owned(),
         );
         frontend.dialer = Arc::new(RewriteDialer(address));
         frontend.start_timeout = std::time::Duration::from_millis(50);
@@ -1614,7 +1640,7 @@ mod tests {
 
     #[async_trait]
     impl KeyLinker for CountingLinker {
-        async fn begin(&self, _request: PairingRequest) -> Result<PendingLink, BoxError> {
+        async fn begin(&self, _request: PairingRequest) -> Result<PendingLink, StoreError> {
             self.begins
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             Ok(PendingLink {
@@ -1624,7 +1650,7 @@ mod tests {
             })
         }
 
-        async fn linked_user(&self, _id: i64) -> Result<Option<User>, BoxError> {
+        async fn linked_user(&self, _id: i64) -> Result<Option<User>, StoreError> {
             Ok(None)
         }
     }

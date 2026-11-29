@@ -521,32 +521,36 @@ async fn control_plane_router(
     // session only when its cookie comes back (SPEC 13).
 ) -> Result<(Router, Arc<bento_auth::MemorySessionStore>)> {
     let sessions = Arc::new(bento_auth::MemorySessionStore::new());
-    let mut auth = bento_auth::Service::new(
-        &app.cfg.base_domain,
-        Arc::new(AuthUsers(app.store.clone())),
-        Arc::new(AuthAccess(app.store.clone())),
-        Arc::new(AuthTokens(app.store.clone())),
-    )
-    .with_session_store(sessions.clone())
-    .with_pairings(Arc::new(AuthPairings(app.store.clone())))
-    .with_instance_domain(&app.cfg.instance_domain)
-    .with_instance_names(Arc::new(AuthInstanceNames(app.store.clone())))
-    .with_provider_name(provider_name(
-        app.cfg.oidc.issuer.as_deref().unwrap_or_default(),
-    ));
-    if app.cfg.oidc.allow_signup {
-        // Wiring the provisioner is what opens signups: without it a login
-        // for an unknown identity is refused (SPEC 13).
-        auth = auth.with_provisioner(Arc::new(AccountProvisioner {
+    // The provisioner is what opens signups: without it a login for an
+    // unknown identity is refused (SPEC 13).
+    let provisioner: Option<Arc<dyn bento_auth::Provisioner>> = if app.cfg.oidc.allow_signup {
+        Some(Arc::new(AccountProvisioner {
             store: app.store.clone(),
             plan: app.plan,
             networks: Some(hypervisor.clone()),
             firewall: Some(firewall.clone()),
-        }));
+        }))
     } else {
         tracing::warn!("signups are off; only existing accounts can log in");
-    }
-    let auth = Arc::new(auth);
+        None
+    };
+    let auth = Arc::new(bento_auth::Service::new(bento_auth::ServiceConfig {
+        base_domain: app.cfg.base_domain.clone(),
+        instance_domain: Some(app.cfg.instance_domain.clone()),
+        users: Arc::new(AuthUsers(app.store.clone())),
+        access: Arc::new(AuthAccess(app.store.clone())),
+        tokens: Arc::new(AuthTokens(app.store.clone())),
+        sessions: sessions.clone(),
+        instance_names: Some(Arc::new(AuthInstanceNames(app.store.clone()))),
+        provisioner,
+        pairings: Some(Arc::new(AuthPairings(app.store.clone()))),
+        oidc: None,
+        session_ttl: bento_auth::DEFAULT_SESSION_TTL,
+        login_path: "/login".to_owned(),
+        provider_name: Some(provider_name(
+            app.cfg.oidc.issuer.as_deref().unwrap_or_default(),
+        )),
+    }));
     if let Some(issuer) = &app.cfg.oidc.issuer {
         spawn_oidc_discovery(
             auth.clone(),
@@ -561,12 +565,12 @@ async fn control_plane_router(
     let frontend_public = authorized_key_line(frontend_key.public_key(), "bento-frontend")?;
     // This process already holds the frontend key, so the web terminal
     // needs no new secret (SPEC 14.6).
-    let mut guests = bento_sshfront::Server::for_guests(
+    let guests = bento_sshfront::Server::for_guests(
         Arc::new(app.store.clone()),
         Arc::new(Starter(manager.clone())),
         frontend_key,
+        bento_lifecycle::GUEST_USER.to_owned(),
     );
-    guests.guest_user = bento_lifecycle::GUEST_USER.to_owned();
     let operators = Arc::new(operator_predicate(&app.cfg.operators));
     let http = Arc::new(bento_api::Config {
         store: Arc::new(ApiStore(app.store.clone())),

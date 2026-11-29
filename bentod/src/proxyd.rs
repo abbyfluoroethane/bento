@@ -41,18 +41,19 @@ async fn proxy_inner(app: &App) -> Result<()> {
             .timeout(Duration::from_secs(5))
             .build()?,
     });
-    let proxy = Arc::new(
-        bento_proxy::Proxy::builder(&app.cfg.base_domain, source.clone())
-            .with_instance_domain(&app.cfg.instance_domain)
-            .with_sessions(sessions)
-            .with_last_seen(source)
-            .with_control(control_proxy(&control)?)
-            .with_ports(
-                main_port(&app.cfg.listen.https),
-                app.cfg.listen.proxy_port_min..=app.cfg.listen.proxy_port_max,
-            )
-            .build()?,
-    );
+    let proxy = Arc::new(bento_proxy::Proxy::new(bento_proxy::ProxyConfig {
+        base_domain: app.cfg.base_domain.clone(),
+        instance_domain: Some(app.cfg.instance_domain.clone()).filter(|domain| !domain.is_empty()),
+        instances: source.clone(),
+        sessions: Some(sessions),
+        control: Some(control_proxy(&control)?),
+        login_url: None,
+        transport: bento_proxy::http_transport(),
+        last_seen: Some(source),
+        tunnel_interval: bento_proxy::TUNNEL_REVALIDATE_INTERVAL,
+        main_port: main_port(&app.cfg.listen.https),
+        high_ports: app.cfg.listen.proxy_port_min..=app.cfg.listen.proxy_port_max,
+    })?);
     let ports = proxy.ports();
     tracing::info!(
         bind = %bind_host(&app.cfg.listen.https),
