@@ -2,7 +2,10 @@ use std::ops::Deref;
 use std::sync::{Arc, Mutex};
 
 use bento_config::Ipv4Prefix;
-use bento_types::{DesiredState, Host, Image, ImageVersion, Instance, State, User, Visibility};
+use bento_types::{
+    Arch, Checksum, DesiredState, Host, Image, ImageSource, ImageVersion, Instance, State, User,
+    Visibility,
+};
 use rusqlite::Connection;
 use time::macros::datetime;
 use time::{Duration, OffsetDateTime};
@@ -86,26 +89,33 @@ pub(crate) async fn seed_store(store: &Store) -> (User, Host) {
         .await
         .unwrap();
     store
-        .upsert_image(Image {
+        .sync_allowlist(vec![Image {
             name: "debian-13".into(),
-            url: "https://example.org/d13.qcow2".into(),
-            retired: false,
-            pinned_checksum: None,
-            current_checksum: None,
-        })
+            sources: vec![ImageSource {
+                arch: Arch::X86_64,
+                url: "https://example.org/d13.qcow2".into(),
+                pinned: None,
+            }],
+        }])
         .await
         .unwrap();
     store
-        .add_image_version(ImageVersion {
-            checksum: "sha256-aa".into(),
-            image_name: "debian-13".into(),
-            path: "/var/lib/bento/images/sha256-aa.qcow2".into(),
-            size: 1,
-            fetched_at: datetime!(2026-01-01 0:00 UTC),
-        })
+        .record_host_image(host.id, test_version(), true)
         .await
         .unwrap();
     (user, host)
+}
+
+/// The version `seed_store` gives its machine and `test_instance` uses.
+pub(crate) fn test_version() -> ImageVersion {
+    ImageVersion {
+        checksum: Checksum::filled(0xaa),
+        image_name: "debian-13".into(),
+        arch: Arch::X86_64,
+        size: 1,
+        virtual_size: Some(10 << 30),
+        fetched_at: datetime!(2026-01-01 0:00 UTC),
+    }
 }
 
 pub(crate) fn test_instance(number: usize, name: &str, owner: &User, host: &Host) -> Instance {
@@ -115,7 +125,8 @@ pub(crate) fn test_instance(number: usize, name: &str, owner: &User, host: &Host
         owner_id: owner.id,
         host_id: host.id,
         image_name: "debian-13".into(),
-        base_checksum: "sha256-aa".into(),
+        base_checksum: Checksum::filled(0xaa),
+        arch: Arch::X86_64,
         state: State::Stopped,
         desired_state: DesiredState::Running,
         address: format!("10.100.0.{}", number + 2),
@@ -249,122 +260,6 @@ async fn shares_cascade_on_instance_delete() {
         .query_row("SELECT COUNT(*) FROM shares", [], |row| row.get(0))
         .unwrap();
     assert_eq!(count, 0);
-}
-
-#[tokio::test]
-async fn opens_and_migrates_a_pre_oci_database() {
-    let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("legacy.db");
-    let connection = Connection::open(&path).unwrap();
-    connection
-        .execute_batch(
-            "CREATE TABLE images (
-                name TEXT PRIMARY KEY,
-                url TEXT NOT NULL,
-                pinned_checksum TEXT,
-                current_checksum TEXT REFERENCES image_versions(checksum)
-             );
-             CREATE TABLE image_versions (
-                checksum TEXT PRIMARY KEY,
-                image_name TEXT NOT NULL REFERENCES images(name),
-                path TEXT NOT NULL UNIQUE,
-                size INTEGER NOT NULL,
-                fetched_at TEXT NOT NULL
-             );
-             INSERT INTO images (name, url) VALUES ('legacy', 'https://example/legacy.qcow2');",
-        )
-        .unwrap();
-    drop(connection);
-
-    let store = Store::open(&path).await.unwrap();
-    let image = store.image("legacy").await.unwrap();
-    assert!(!image.retired);
-    store
-        .add_image_version(ImageVersion {
-            checksum: "legacy-checksum".into(),
-            image_name: "legacy".into(),
-            path: "/tmp/legacy-checksum.qcow2".into(),
-            size: 1,
-            fetched_at: datetime!(2026-01-01 0:00 UTC),
-        })
-        .await
-        .unwrap();
-    assert_eq!(store.image_versions("legacy").await.unwrap().len(), 1);
-}
-
-#[tokio::test]
-async fn retiring_bootc_images_keeps_only_those_an_instance_uses() {
-    let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("bootc.db");
-    let store = Store::open(&path).await.unwrap();
-    let (owner, host) = seed_store(&store).await;
-
-    // Rewind to the schema before migration 12: two OCI images, one in use,
-    // and the source-digest table.
-    let raw = Connection::open(&path).unwrap();
-    raw.execute_batch(
-        "INSERT INTO images (name, url, kind) VALUES
-             ('used', 'quay.io/example/used:1', 'oci'),
-             ('unused', 'quay.io/example/unused:1', 'oci');
-         INSERT INTO image_versions (checksum, image_name, path, size, kind, fetched_at) VALUES
-             ('sha256-used', 'used', '/images/used.qcow2', 1, 'oci', '2026-01-01T00:00:00Z'),
-             ('sha256-unused', 'unused', '/images/unused.qcow2', 1, 'oci', '2026-01-01T00:00:00Z');
-         UPDATE images SET current_checksum = 'sha256-used' WHERE name = 'used';
-         UPDATE images SET current_checksum = 'sha256-unused' WHERE name = 'unused';
-         INSERT INTO host_images (host_id, image_name, checksum, verified_at) VALUES
-             (1, 'unused', 'sha256-unused', '2026-01-01T00:00:00Z');
-         CREATE TABLE image_source_versions (
-             image_name TEXT NOT NULL REFERENCES images(name) ON DELETE CASCADE,
-             source_digest TEXT NOT NULL,
-             checksum TEXT NOT NULL REFERENCES image_versions(checksum) ON DELETE CASCADE,
-             PRIMARY KEY (image_name, source_digest));
-         INSERT INTO image_source_versions VALUES ('used', 'sha256:a', 'sha256-used');
-         DELETE FROM schema_migrations WHERE version = 12;",
-    )
-    .unwrap();
-    let mut instance = test_instance(1, "web", &owner, &host);
-    instance.image_name = "used".into();
-    instance.base_checksum = "sha256-used".into();
-    store
-        .create_instance(
-            instance,
-            std::time::Duration::ZERO,
-            bento_types::Capacity::unbounded(),
-        )
-        .await
-        .unwrap();
-    drop(raw);
-    drop(store);
-
-    let store = Store::open(&path).await.unwrap();
-    let used = store.image("used").await.unwrap();
-    assert!(used.retired);
-    assert_eq!(used.current_checksum.as_deref(), Some("sha256-used"));
-    assert!(store.image_version("sha256-used").await.is_ok());
-    assert!(matches!(
-        store.image("unused").await,
-        Err(crate::Error::NotFound)
-    ));
-    assert!(store.image_version("sha256-unused").await.is_err());
-    assert!(!store.image("debian-13").await.unwrap().retired);
-
-    let raw = Connection::open(&path).unwrap();
-    let source_table: bool = raw
-        .query_row(
-            "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE name = 'image_source_versions')",
-            [],
-            |row| row.get(0),
-        )
-        .unwrap();
-    assert!(!source_table);
-    let stale: i64 = raw
-        .query_row(
-            "SELECT COUNT(*) FROM host_images WHERE image_name = 'unused'",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap();
-    assert_eq!(stale, 0);
 }
 
 #[tokio::test]

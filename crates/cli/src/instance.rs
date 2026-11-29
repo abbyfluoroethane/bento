@@ -13,14 +13,15 @@ impl Cli {
     pub(crate) async fn new_command(&self, env: &mut Env<'_>) -> i32 {
         let flags = match parse_flags(
             env.args,
-            &["image", "memory", "cpu", "disk"],
+            &["image", "arch", "memory", "cpu", "disk"],
             &["nested", "no-ksm"],
         ) {
             Ok(flags) => flags,
             Err(error) => return flag_error(env, error),
         };
         if flags.positionals.len() != 1 {
-            return env.usage("new <name> [--image --memory --cpu --disk --nested --no-ksm]");
+            return env
+                .usage("new <name> [--image --arch --memory --cpu --disk --nested --no-ksm]");
         }
         let name = &flags.positionals[0];
         if let Err(error) = validate_name(name, &self.options.reserved_names) {
@@ -33,6 +34,15 @@ impl Cli {
             .cloned()
         else {
             return env.usage("new: --image is required (no default image is configured)");
+        };
+        let arch = match flags.values.get("arch") {
+            Some(value) => match value.parse::<bento_types::Arch>() {
+                Ok(arch) => Some(arch),
+                Err(_) => {
+                    return env.usage("new: --arch must be x86_64 or aarch64");
+                }
+            },
+            None => None,
         };
         let cpu = match flags.values.get("cpu") {
             Some(value) => match value.parse::<u32>() {
@@ -63,6 +73,7 @@ impl Cli {
             owner_id: env.user.id,
             name: name.clone(),
             image,
+            arch,
             vcpu,
             memory_mib,
             disk_gib,
@@ -75,9 +86,10 @@ impl Cli {
         };
         let _ = writeln!(
             env.out,
-            "created {}: image {}, {} vCPU, {} MiB memory, {} GiB disk",
+            "created {}: image {} ({}), {} vCPU, {} MiB memory, {} GiB disk",
             instance.name,
             instance.image_name,
+            instance.arch,
             instance.vcpu,
             instance.memory_mib,
             instance.disk_gib
@@ -255,6 +267,8 @@ impl Cli {
             owner_id: env.user.id,
             name: target,
             image: source.image_name.clone(),
+            // The copy stays on the source's architecture (SPEC 5.1).
+            arch: Some(source.arch),
             vcpu: source.vcpu,
             memory_mib: source.memory_mib,
             disk_gib: source.disk_gib,

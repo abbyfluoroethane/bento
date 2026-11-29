@@ -69,7 +69,7 @@ impl Host for FakeHost {
     }
     async fn capabilities(&self) -> Result<Capabilities, HostError> {
         Ok(Capabilities {
-            arch: "aarch64".into(),
+            arch: bento_types::Arch::Aarch64,
             cpu_count: 8,
             memory_total_mib: 7549,
             storage_total_gib: 165,
@@ -105,7 +105,9 @@ impl Host for FakeHost {
     async fn ensure_image(&self, _: &crate::ImageRequest) -> Result<crate::Reply, HostError> {
         Ok(crate::Reply::ImageReady {
             name: "debian-13".into(),
-            checksum: "sha256-00".into(),
+            arch: bento_types::Arch::Aarch64,
+            checksum: bento_types::Checksum::filled(0),
+            virtual_size: None,
             already_present: true,
             size: 0,
         })
@@ -434,7 +436,7 @@ async fn a_permitted_request_reaches_the_host() {
     let Outcome::Done(Reply::Capabilities(capabilities)) = outcome else {
         panic!("expected capabilities, got {outcome:?}");
     };
-    assert_eq!(capabilities.arch, "aarch64");
+    assert_eq!(capabilities.arch, bento_types::Arch::Aarch64);
     assert_eq!(capabilities.storage_available_gib, 154);
 }
 

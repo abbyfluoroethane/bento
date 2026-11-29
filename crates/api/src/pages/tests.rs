@@ -625,15 +625,7 @@ async fn dump_pages_for_preview() {
     let fx = fixture();
     {
         let mut data = fx.store.data.lock().unwrap();
-        data.images.push(bento_types::Image {
-            name: "debian-13".to_string(),
-            url:
-                "https://cloud.debian.org/images/cloud/trixie/latest/debian-13-generic-amd64.qcow2"
-                    .to_string(),
-            retired: false,
-            pinned_checksum: Some("sha256-3b9a1c0d7e2f".to_string()),
-            current_checksum: Some("sha256-3b9a1c0d7e2f".to_string()),
-        });
+        seed_images(&mut data);
         data.keys.insert(
             fx.alice.id,
             vec![bento_types::SshKey {
@@ -689,22 +681,7 @@ async fn dev_server() {
     }
     {
         let mut data = fx.store.data.lock().unwrap();
-        data.images.push(bento_types::Image {
-            name: "debian-13".to_string(),
-            url:
-                "https://cloud.debian.org/images/cloud/trixie/latest/debian-13-generic-amd64.qcow2"
-                    .to_string(),
-            retired: false,
-            pinned_checksum: Some("sha256-3b9a1c0d7e2f".to_string()),
-            current_checksum: Some("sha256-3b9a1c0d7e2f".to_string()),
-        });
-        data.images.push(bento_types::Image {
-            name: "web-os".to_string(),
-            url: "https://example.org/web-os.qcow2".to_string(),
-            retired: true,
-            pinned_checksum: None,
-            current_checksum: Some("sha256-9f1c2e8d44aa".to_string()),
-        });
+        seed_images(&mut data);
         data.keys.insert(
             fx.alice.id,
             vec![bento_types::SshKey {
@@ -1053,4 +1030,122 @@ mod terminal_socket {
             .collect();
         assert_eq!(starts, [false, true]);
     }
+}
+
+/// An image with two architectures and a retired one, for the pages that
+/// list images.
+fn seed_images(data: &mut crate::tests::FakeData) {
+    use bento_types::{Arch, ArchStatus, Checksum, Image, ImageHolder, ImageSource, ImageStatus};
+    let sources = [
+        (Arch::X86_64, "https://example.org/debian-13-amd64.qcow2"),
+        (Arch::Aarch64, "https://example.org/debian-13-arm64.qcow2"),
+    ];
+    data.images.push(Image {
+        name: "debian-13".to_string(),
+        sources: sources
+            .iter()
+            .map(|(arch, url)| ImageSource {
+                arch: *arch,
+                url: url.to_string(),
+                pinned: None,
+            })
+            .collect(),
+    });
+    data.images.push(Image {
+        name: "web-os".to_string(),
+        sources: Vec::new(),
+    });
+    data.statuses = vec![
+        ImageStatus {
+            name: "debian-13".to_string(),
+            arches: vec![
+                ArchStatus {
+                    arch: Arch::X86_64,
+                    url: sources[0].1.to_string(),
+                    pinned: Some(Checksum::filled(0x3b)),
+                    holders: vec![ImageHolder {
+                        host: "runner-a.example.org".to_string(),
+                        checksum: Checksum::filled(0x3b),
+                    }],
+                    older_instances: 1,
+                },
+                ArchStatus {
+                    arch: Arch::Aarch64,
+                    url: sources[1].1.to_string(),
+                    pinned: None,
+                    holders: Vec::new(),
+                    older_instances: 0,
+                },
+            ],
+        },
+        ImageStatus {
+            name: "web-os".to_string(),
+            arches: Vec::new(),
+        },
+    ];
+}
+
+#[tokio::test]
+async fn new_form_offers_arch_only_for_a_mixed_fleet() {
+    let fx = fixture();
+    seed_images(&mut fx.store.data.lock().unwrap());
+    let body = text(&get(&fx.pages, "/new").await);
+    assert!(!body.contains("arch-select"), "one architecture: no select");
+    assert!(body.contains("debian-13"));
+    assert!(!body.contains("web-os"), "retired images are not offered");
+
+    fx.store.data.lock().unwrap().fleet_arches =
+        vec![bento_types::Arch::X86_64, bento_types::Arch::Aarch64];
+    let body = text(&get(&fx.pages, "/new").await);
+    assert!(body.contains("arch-select"));
+    assert!(body.contains("data-value=\"aarch64\""));
+    assert!(body.contains("name=\"arch\""));
+
+    let response = post(
+        &fx.pages,
+        "/new",
+        "name=arm&image=debian-13&arch=aarch64&vcpu=1&memory_gib=1&disk_gib=10",
+    )
+    .await;
+    assert_eq!(
+        response.status,
+        StatusCode::SEE_OTHER,
+        "{}",
+        text(&response)
+    );
+    let response = post(
+        &fx.pages,
+        "/new",
+        "name=anyarch&image=debian-13&arch=&vcpu=1&memory_gib=1&disk_gib=10",
+    )
+    .await;
+    assert_eq!(
+        response.status,
+        StatusCode::SEE_OTHER,
+        "{}",
+        text(&response)
+    );
+    let response = post(
+        &fx.pages,
+        "/new",
+        "name=odd&image=debian-13&arch=sparc&vcpu=1&memory_gib=1&disk_gib=10",
+    )
+    .await;
+    assert_eq!(response.status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        *fx.lifecycle.created_arches.lock().unwrap(),
+        vec![Some(bento_types::Arch::Aarch64), None]
+    );
+}
+
+#[tokio::test]
+async fn configuration_lists_images_per_architecture() {
+    let fx = fixture();
+    seed_images(&mut fx.store.data.lock().unwrap());
+    let body = text(&get(&fx.pages, "/settings/configuration").await);
+    assert!(body.contains("aarch64"));
+    assert!(body.contains("debian-13-arm64.qcow2"));
+    assert!(body.contains("runner-a.example.org"));
+    assert!(body.contains("no (trust on first use)"));
+    assert!(body.contains("(retired)"));
 }

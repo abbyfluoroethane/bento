@@ -122,25 +122,22 @@ A `qcow2` overlay records the absolute path of its backing file inside the overl
 
 Never move the image directory after the first instance exists. Never write to a stored image version.
 
-The durable operator allowlist is stored in SQLite. Configuration entries are merged into it. An image source is a qcow2 download URL and an optional pinned checksum.
+An image name has one source for each architecture. A source is a qcow2 download URL and an optional pinned checksum. The configuration is the whole allowlist: at startup the store takes its sources from it, removes a source that is no longer configured, and keeps an image that is no longer configured as a retired image with no source. A retired image is never fetched and cannot back a new instance. Its instances start, stop, copy, and are removed as before. Versions and instances are never deleted by this sync.
 
-A bootc image from an earlier version stays in the database as a retired image while an instance uses it. A retired image is never fetched and cannot back a new instance. Its instances start, stop, copy, and are removed as before. A configuration entry with the same name makes the image live again. The migration deletes bootc images that no instance uses.
-
-The `fetch-images` command does the following:
+**Each machine fetches the source for its own architecture.** A guest runs KVM, so it has the architecture of the machine that hosts it. The `fetch-images` command, and the runner when the controller asks, do the following for each image that has a source for this machine's architecture. An image without one is skipped.
 
 1. Download the file from the URL.
 2. Compute the checksum.
-3. Reject the file if the allowlist pins a checksum and the two do not match.
-4. If a version with that checksum already exists, repair a missing stored file if necessary and mark the version current.
-5. Store the file at the content addressed path.
-6. Insert a row in `image_versions`.
-7. Mark the new row as the current version of that image.
+3. Reject the file if the source pins a checksum and the two do not match.
+4. Store the file at the content addressed path, unless a complete file is already there.
+5. Read the virtual size with `qemu-img info`.
+6. Record the version for this machine and mark it that machine's current version of the image.
 
-An unpinned image is trusted on first use. Bento stores a later version under its own checksum and marks it current. Bento then logs a warning that names both checksums. A change is not an error, because a distribution republishes a cloud image as normal practice. Pin the checksum for any image where a change is not acceptable.
+Fetching is a sync: the machine takes what the URL serves now. An unpinned source is trusted on first use. A later build is stored under its own checksum and becomes current, and Bento logs a warning that names both checksums. Pin the checksum for any image where a change is not acceptable.
 
-**Never delete an image version while an overlay depends on it.** A new instance uses the current version. An existing instance keeps the version that Bento built it from. Delete an image version only when no row in `instances` carries its checksum. The `fetch-images` command runs this collection at the end. This deletion is safe because the condition is exact. Compare the reconciliation in section 6.1, where the condition is not exact.
+**Never delete an image version while an overlay depends on it.** A new instance is placed on a machine that holds a current version of the image, and is backed by that machine's current version. It records the architecture of that version. An existing instance keeps the version that Bento built it from. A machine deletes a version only when it is not current there and no instance on that machine carries its checksum. The `fetch-images` command runs this collection at the end. This deletion is safe because the condition is exact. Compare the reconciliation in section 6.1, where the condition is not exact.
 
-The `images` command shows each image name and its current checksum. The command also shows the number of instances that hold an older version.
+The `images` command shows each image and architecture with the machines that hold a current version and the number of instances that hold an older one. A create whose disk is smaller than the version's virtual size fails with `disk must be at least N GiB for IMAGE`.
 
 **Durability.** Sync a stored image file to disk before it gets its final name. When a file for a known checksum has a size that is different from the download, replace it. After the version row is written, keep the file, also when a later step fails.
 
@@ -531,9 +528,11 @@ Use SQLite with write-ahead logging.
 | `ssh_keys` | `id`, `user_id`, `public_key`, `fingerprint`, `comment`, `created_at` |
 | `pairings` | `id`, `token_hash`, `public_key`, `fingerprint`, `comment`, `created_at`, `expires_at`, `linked_user_id` |
 | `hosts` | `id`, `machine_id`, `name`, `libvirt_uri`, `endpoint`, `underlay`, `enabled`, `placement`, `created_at` |
-| `images` | `name`, `url`, `kind` (`oci` marks a retired image), `pinned_checksum`, `current_checksum` |
-| `image_versions` | `checksum`, `image_name`, `path`, `size`, `fetched_at`; `kind` and `source_digest` remain, unused |
-| `instances` | `uuid`, `name`, `owner_id`, `host_id`, `slot`, `image_name`, `base_checksum`, `state`, `desired_state`, `address`, `mac`, `vcpu`, `memory`, `disk`, `nested`, `ksm`, `http_port`, `visibility`, `created_at`, `last_seen_at` |
+| `images` | `name` |
+| `image_sources` | `image_name`, `arch`, `url`, `pinned_checksum` |
+| `image_versions` | `checksum`, `image_name`, `arch`, `size`, `virtual_size`, `fetched_at` |
+| `host_images` | `host_id`, `image_name`, `checksum`, `verified_at`, `current` |
+| `instances` | `uuid`, `name`, `owner_id`, `host_id`, `slot`, `image_name`, `base_checksum`, `arch`, `state`, `desired_state`, `address`, `mac`, `vcpu`, `memory`, `disk`, `nested`, `ksm`, `http_port`, `visibility`, `created_at`, `last_seen_at` |
 | `shares` | `instance_uuid`, `user_id`, `created_at` |
 | `released_names` | `name`, `previous_owner_id`, `released_at` |
 | `tokens` | `id`, `user_id`, `hash`, `expires_at` |
@@ -569,6 +568,8 @@ The `last_seen_at` column records the last SSH connection or HTTP request. Bento
 Poll `virConnectListAllDomains` every 30 seconds and update the `state` column. Subscribe to libvirt lifecycle events as well. A poll misses a short transition.
 
 **Rules for stored state.** The poll records a local row that has no libvirt domain as `stopped`. A database whose recorded schema version is higher than the last migration of this build is refused at open. The controller claims a host row that has no machine ID only when that row has no runner endpoint.
+
+**Migration 13.** It rebuilds the image tables for per-architecture sources and per-machine versions. Existing versions take the architecture observed on a machine that holds them, else the architecture of the controller that runs the migration; the old URL becomes the source for that architecture. Checksums are stored as bare lowercase hex.
 
 **Migrations 10 and 11.** Migration 10 lets `instances.state` hold `provisioning`. It builds the table again with foreign keys off, and keeps the rows, the indexes, and the triggers. Migration 11 adds `network_error` and `network_checked_at` to `host_observations`.
 
@@ -799,11 +800,11 @@ The interface runs over SSH. The form is `ssh bento.foid.space <command> [argume
 | `port <name> <port>` | Set the default HTTP port. |
 | `visibility <name> <off\|private\|public>` | Set the visibility value. |
 | `share <name> <user>` | Grant or revoke access for a second user. |
-| `images` | List the images, their current checksums, and how many instances hold an older version. |
+| `images` | List each image by architecture, the machines that hold it, and how many instances hold an older version. |
 | `ssh-key` | Add, list, or remove an SSH key. |
 | `whoami` | Show the account of the user: the name, the email address, and the subnet. |
 
-The `new` command accepts `--image`, `--memory`, `--cpu`, `--disk`, `--nested`, and `--no-ksm`.
+The `new` command accepts `--image`, `--arch`, `--memory`, `--cpu`, `--disk`, `--nested`, and `--no-ksm`.
 
 The operator runs `bentod dump-db`, `bentod fetch-images`, and `bentod reconcile`.
 

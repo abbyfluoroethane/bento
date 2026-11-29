@@ -120,6 +120,12 @@ const MIGRATIONS: &[Migration] = &[
         run: retire_oci_images,
         foreign_keys_off: false,
     },
+    Migration {
+        version: 13,
+        name: "image_architectures",
+        run: image_architectures,
+        foreign_keys_off: true,
+    },
 ];
 
 /// Records which migrations a database has. Created before any of them
@@ -290,6 +296,9 @@ fn image_source_columns(tx: &Transaction<'_>) -> rusqlite::Result<()> {
 /// place because dropping them needs a table rebuild.
 fn retire_oci_images(tx: &Transaction<'_>) -> rusqlite::Result<()> {
     tx.execute_batch("DROP TABLE IF EXISTS image_source_versions;")?;
+    if !has_column(tx, "images", "kind")? {
+        return Ok(());
+    }
     let any: bool = tx.query_row(
         "SELECT EXISTS (SELECT 1 FROM images WHERE kind = 'oci')",
         [],
@@ -693,6 +702,183 @@ fn host_network_result(tx: &Transaction<'_>) -> rusqlite::Result<()> {
     Ok(())
 }
 
+/// Gives every image one source per architecture and every version, current
+/// pointer, and instance an architecture (SPEC 5.1, MULTI-NODE 12).
+///
+/// Until now each version was fetched for the controller's architecture:
+/// the fleet gate made every machine hold the same checksum. So a version
+/// takes the architecture observed on a machine that holds it, else the
+/// architecture of the controller that runs this migration. The old
+/// `images.url` becomes the source for that architecture, and the old
+/// `current_checksum` becomes `current` on each machine that holds it (a
+/// machine that holds only other versions gets its newest). Checksums are
+/// stored as bare lowercase hex. A database that already has
+/// `image_sources` only records the version.
+fn image_architectures(tx: &Transaction<'_>) -> rusqlite::Result<()> {
+    let done: bool = tx.query_row(
+        "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'image_sources')",
+        [],
+        |row| row.get(0),
+    )?;
+    if done {
+        return Ok(());
+    }
+    let fallback = bento_types::Arch::host().unwrap_or(bento_types::Arch::X86_64);
+    let broken_before = broken_image_references(tx)?;
+    let has_current = has_column(tx, "images", "current_checksum")?;
+    let has_pin = has_column(tx, "images", "pinned_checksum")?;
+    let has_kind = has_column(tx, "images", "kind")?;
+
+    // `norm` is how every checksum column is rewritten.
+    let norm = |column: &str| {
+        format!(
+            "lower(CASE WHEN {column} LIKE 'sha256-%' OR {column} LIKE 'sha256:%' \
+             THEN substr({column}, 8) ELSE {column} END)"
+        )
+    };
+    let version_arch = format!(
+        "COALESCE((SELECT o.arch FROM host_images hi \
+              JOIN host_observations o ON o.host_id = hi.host_id \
+              WHERE ({hi}) = ({v}) AND o.arch IN ('x86_64', 'aarch64') \
+              ORDER BY hi.verified_at DESC LIMIT 1), '{fallback}')",
+        hi = norm("hi.checksum"),
+        v = norm("v.checksum"),
+    );
+    tx.execute_batch(&format!(
+        "CREATE TABLE images_new (name TEXT PRIMARY KEY);
+         INSERT INTO images_new (name) SELECT name FROM images;
+
+         CREATE TABLE image_versions_new (
+             checksum     TEXT PRIMARY KEY,
+             image_name   TEXT NOT NULL REFERENCES images(name),
+             arch         TEXT NOT NULL CHECK (arch IN ('x86_64', 'aarch64')),
+             size         INTEGER NOT NULL,
+             virtual_size INTEGER,
+             fetched_at   TEXT NOT NULL
+         );
+         INSERT OR IGNORE INTO image_versions_new
+             (checksum, image_name, arch, size, fetched_at)
+             SELECT {checksum}, v.image_name, {version_arch}, v.size, v.fetched_at
+             FROM image_versions v ORDER BY v.fetched_at;
+
+         CREATE TABLE host_images_new (
+             host_id     INTEGER NOT NULL REFERENCES hosts(id) ON DELETE CASCADE,
+             image_name  TEXT    NOT NULL,
+             checksum    TEXT    NOT NULL REFERENCES image_versions(checksum),
+             verified_at TEXT    NOT NULL,
+             current     INTEGER NOT NULL DEFAULT 0,
+             PRIMARY KEY (host_id, checksum)
+         );
+         INSERT OR IGNORE INTO host_images_new (host_id, image_name, checksum, verified_at)
+             SELECT hi.host_id, v.image_name, v.checksum, hi.verified_at
+             FROM host_images hi JOIN image_versions_new v ON v.checksum = ({hi})
+             ORDER BY hi.verified_at DESC;",
+        checksum = norm("v.checksum"),
+        hi = norm("hi.checksum"),
+    ))?;
+    if has_current {
+        tx.execute_batch(&format!(
+            "UPDATE host_images_new SET current = 1 WHERE checksum IN \
+               (SELECT {c} FROM images WHERE current_checksum IS NOT NULL);",
+            c = norm("current_checksum"),
+        ))?;
+    }
+    tx.execute_batch(
+        "UPDATE host_images_new SET current = 1 WHERE rowid IN (
+             SELECT h.rowid FROM host_images_new h
+             WHERE NOT EXISTS (SELECT 1 FROM host_images_new c
+                               WHERE c.host_id = h.host_id AND c.image_name = h.image_name
+                                 AND c.current = 1)
+               AND h.rowid = (SELECT m.rowid FROM host_images_new m
+                              WHERE m.host_id = h.host_id AND m.image_name = h.image_name
+                              ORDER BY m.verified_at DESC, m.checksum LIMIT 1));",
+    )?;
+
+    let live = if has_kind { "kind <> 'oci' AND " } else { "" };
+    let pin = if has_pin {
+        format!(
+            "CASE WHEN pinned_checksum IS NULL OR pinned_checksum = '' THEN NULL ELSE {} END",
+            norm("pinned_checksum")
+        )
+    } else {
+        "NULL".to_owned()
+    };
+    tx.execute_batch(&format!(
+        "CREATE TABLE image_sources (
+             image_name      TEXT NOT NULL REFERENCES images(name) ON DELETE CASCADE,
+             arch            TEXT NOT NULL CHECK (arch IN ('x86_64', 'aarch64')),
+             url             TEXT NOT NULL,
+             pinned_checksum TEXT,
+             PRIMARY KEY (image_name, arch)
+         );
+         INSERT INTO image_sources (image_name, arch, url, pinned_checksum)
+             SELECT name,
+                    COALESCE((SELECT arch FROM image_versions_new v
+                              WHERE v.image_name = images.name \
+                              ORDER BY v.fetched_at DESC LIMIT 1), '{fallback}'),
+                    url, {pin}
+             FROM images WHERE {live}url <> '';
+
+         DROP TABLE host_images;
+         DROP TABLE image_versions;
+         DROP TABLE images;
+         ALTER TABLE images_new RENAME TO images;
+         ALTER TABLE image_versions_new RENAME TO image_versions;
+         ALTER TABLE host_images_new RENAME TO host_images;
+         CREATE UNIQUE INDEX idx_host_images_current
+             ON host_images(host_id, image_name) WHERE current = 1;",
+    ))?;
+
+    // Instances keep their table: the new column takes the architecture of
+    // the base version.
+    if !has_column(tx, "instances", "arch")? {
+        tx.execute_batch(&format!(
+            "ALTER TABLE instances ADD COLUMN arch TEXT NOT NULL DEFAULT '{fallback}' \
+             CHECK (arch IN ('x86_64', 'aarch64'));"
+        ))?;
+        if has_column(tx, "instances", "base_checksum")? {
+            tx.execute_batch(&format!(
+                "UPDATE instances SET base_checksum = {b};
+                 UPDATE instances SET arch = COALESCE(
+                     (SELECT arch FROM image_versions v WHERE v.checksum = instances.base_checksum),
+                     arch);",
+                b = norm("base_checksum"),
+            ))?;
+        }
+    }
+
+    // Foreign keys were off, so nothing checked the copy.
+    let broken = broken_image_references(tx)?.saturating_sub(broken_before);
+    if broken > 0 {
+        return Err(rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CONSTRAINT_FOREIGNKEY),
+            Some(format!(
+                "rebuilding the image tables left {broken} rows that break a foreign key"
+            )),
+        ));
+    }
+    Ok(())
+}
+
+fn broken_image_references(tx: &Transaction<'_>) -> rusqlite::Result<i64> {
+    let mut total = 0;
+    for table in ["images", "image_versions", "host_images", "instances"] {
+        let exists: bool = tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?)",
+            [table],
+            |row| row.get(0),
+        )?;
+        if exists {
+            total += tx.query_row(
+                &format!("SELECT COUNT(*) FROM pragma_foreign_key_check('{table}')"),
+                [],
+                |row| row.get::<_, i64>(0),
+            )?;
+        }
+    }
+    Ok(total)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -778,9 +964,8 @@ mod tests {
         apply(&mut conn, clock()).unwrap();
 
         let tx = conn.transaction().unwrap();
-        assert!(has_column(&tx, "images", "kind").unwrap());
-        assert!(has_column(&tx, "image_versions", "source_digest").unwrap());
-        assert!(has_column(&tx, "image_versions", "kind").unwrap());
+        assert!(has_column(&tx, "image_versions", "arch").unwrap());
+        assert!(has_column(&tx, "instances", "arch").unwrap());
         assert!(has_column(&tx, "hosts", "machine_id").unwrap());
         drop(tx);
         assert_eq!(
@@ -842,9 +1027,9 @@ mod tests {
              INSERT INTO runner_slots (slot, owner_host_id) VALUES (0, 1), (1, 2);
              INSERT INTO users (id, name, email, subnet, created_at) VALUES
                  (1, 'alice', 'alice@example.org', '10.100.0.0/24', 'x');
-             INSERT INTO images (name, url) VALUES ('debian-13', 'https://example.org/d.qcow2');
-             INSERT INTO image_versions (checksum, image_name, path, size, fetched_at) VALUES
-                 ('sha256-a', 'debian-13', '/img/a', 1, 'x');",
+             INSERT INTO images (name) VALUES ('debian-13');
+             INSERT INTO image_versions (checksum, image_name, arch, size, fetched_at) VALUES
+                 ('aa', 'debian-13', 'x86_64', 1, 'x');",
         )
         .unwrap();
 
@@ -852,7 +1037,7 @@ mod tests {
             conn.execute(
                 "INSERT INTO instances (uuid, name, owner_id, host_id, image_name, \
                  base_checksum, address, mac, vcpu, memory, disk, created_at, slot) \
-                 VALUES (?, ?, 1, ?, 'debian-13', 'sha256-a', ?, ?, 1, 512, 10, 'x', ?)",
+                 VALUES (?, ?, 1, ?, 'debian-13', 'aa', ?, ?, 1, 512, 10, 'x', ?)",
                 rusqlite::params![uuid, uuid, host_id, address, mac, slot],
             )
         };
@@ -1091,12 +1276,12 @@ mod tests {
                  (2, 'bob', 'bob@example.org', '10.100.1.0/24', 'x');
              INSERT INTO images (name, url) VALUES ('debian-13', 'https://example.org/d.qcow2');
              INSERT INTO image_versions (checksum, image_name, path, size, fetched_at) VALUES
-                 ('sha256-a', 'debian-13', '/img/a', 1, 'x');
+                 ('aa', 'debian-13', '/img/a', 1, 'x');
              INSERT INTO instances (uuid, name, owner_id, host_id, image_name, base_checksum,
                  state, address, mac, vcpu, memory, disk, created_at, slot) VALUES
-                 ('web', 'web', 1, 1, 'debian-13', 'sha256-a', 'running',
+                 ('web', 'web', 1, 1, 'debian-13', 'aa', 'running',
                   '10.100.0.2', '52:54:00:00:00:01', 1, 512, 10, 'x', 0),
-                 ('db', 'db', 1, 2, 'debian-13', 'sha256-a', 'stopped',
+                 ('db', 'db', 1, 2, 'debian-13', 'aa', 'stopped',
                   '10.100.0.66', '52:54:00:00:00:02', 2, 1024, 20, 'x', 1);
              INSERT INTO shares (instance_uuid, user_id, created_at) VALUES ('web', 2, 'x');",
         )
@@ -1108,7 +1293,7 @@ mod tests {
         conn.execute(
             "INSERT INTO instances (uuid, name, owner_id, host_id, image_name, base_checksum, \
              state, address, mac, vcpu, memory, disk, created_at, slot) \
-             VALUES ('new', 'new', 1, 1, 'debian-13', 'sha256-a', ?, '10.100.0.3', \
+             VALUES ('new', 'new', 1, 1, 'debian-13', 'aa', ?, '10.100.0.3', \
              '52:54:00:00:00:03', 1, 512, 10, 'x', 0)",
             [state],
         )
@@ -1178,7 +1363,9 @@ mod tests {
                 .map(|r| r.unwrap())
                 .collect::<Vec<_>>()
         };
-        assert_eq!(columns_after, columns_before);
+        let mut expected = columns_before;
+        expected.push("arch".to_owned());
+        assert_eq!(columns_after, expected, "migration 13 adds the arch column");
         // The cascade did not run: the share survived the drop.
         let shares: i64 = conn
             .query_row("SELECT COUNT(*) FROM shares", [], |r| r.get(0))
@@ -1225,7 +1412,7 @@ mod tests {
             .execute(
                 "INSERT INTO instances (uuid, name, owner_id, host_id, image_name, \
                  base_checksum, address, mac, vcpu, memory, disk, created_at, slot) \
-                 VALUES ('x', 'x', 1, 1, 'debian-13', 'sha256-a', '10.100.0.9', \
+                 VALUES ('x', 'x', 1, 1, 'debian-13', 'aa', '10.100.0.9', \
                  '52:54:00:00:00:09', 1, 512, 10, 'x', 1)",
                 [],
             )
@@ -1361,5 +1548,181 @@ mod tests {
             current_version(&conn).unwrap(),
             MIGRATIONS.last().unwrap().version
         );
+    }
+
+    fn at_version(version: i64) -> Connection {
+        let mut conn = baseline();
+        let known = MIGRATIONS
+            .iter()
+            .take_while(|m| m.version <= version)
+            .count();
+        apply_list(&mut conn, &MIGRATIONS[..known], clock()).unwrap();
+        conn
+    }
+
+    const OLD: &str = "11111111111111111111111111111111111111111111111111111111111111aa";
+    const NEW: &str = "22222222222222222222222222222222222222222222222222222222222222bb";
+
+    #[test]
+    fn image_architectures_split_a_single_architecture_database() {
+        let mut conn = at_version(12);
+        // The old tables point at each other, so load them unchecked.
+        conn.pragma_update(None, "foreign_keys", false).unwrap();
+        conn.execute_batch(&format!(
+            "INSERT INTO users (id, name, email, subnet, created_at)
+                 VALUES (1, 'alice', 'alice@example.org', '10.100.1.0/24', 'x');
+             INSERT INTO hosts (id, name, libvirt_uri, created_at) VALUES
+                 (1, 'konata', 'qemu:///system', 'x'), (2, 'tsukasa', 'qemu:///system', 'x');
+             INSERT INTO host_observations (host_id, health, arch) VALUES
+                 (1, 'ok', 'aarch64'), (2, 'ok', NULL);
+             INSERT INTO images (name, url, pinned_checksum, current_checksum) VALUES
+                 ('debian-13', 'https://images.example.org/d13.qcow2', 'sha256:{NEW_UPPER}', 'sha256-{NEW}'),
+                 ('gone', '', NULL, NULL);
+             INSERT INTO image_versions (checksum, image_name, path, size, fetched_at) VALUES
+                 ('{OLD}', 'debian-13', '/i/old', 1, '2026-01-01T00:00:00Z'),
+                 ('sha256-{NEW}', 'debian-13', '/i/new', 2, '2026-02-01T00:00:00Z');
+             INSERT INTO host_images (host_id, image_name, checksum, verified_at) VALUES
+                 (1, 'debian-13', '{NEW}', '2026-02-02T00:00:00Z'),
+                 (2, 'debian-13', '{OLD}', '2026-01-03T00:00:00Z');
+             INSERT INTO instances (uuid, name, owner_id, host_id, image_name, base_checksum,
+                                    address, mac, vcpu, memory, disk, created_at) VALUES
+                 ('a', 'web', 1, 1, 'debian-13', '{OLD}', '10.100.1.2', 'm1', 1, 512, 10, 'x'),
+                 ('b', 'db', 1, 1, 'debian-13', 'sha256-{NEW}', '10.100.1.3', 'm2', 1, 512, 10, 'x');",
+            NEW_UPPER = NEW.to_uppercase()
+        ))
+        .unwrap();
+
+        apply(&mut conn, clock()).unwrap();
+
+        let host_arch = bento_types::Arch::host().unwrap_or(bento_types::Arch::X86_64);
+        let versions: Vec<(String, String)> = conn
+            .prepare("SELECT checksum, arch FROM image_versions ORDER BY fetched_at")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        // OLD is held only by a machine of unknown architecture; NEW is held
+        // by one observed as aarch64.
+        assert_eq!(
+            versions,
+            vec![
+                (OLD.to_owned(), host_arch.to_string()),
+                (NEW.to_owned(), "aarch64".to_owned())
+            ]
+        );
+        let sources: Vec<(String, String, String, Option<String>)> = conn
+            .prepare("SELECT image_name, arch, url, pinned_checksum FROM image_sources")
+            .unwrap()
+            .query_map([], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(
+            sources,
+            vec![(
+                "debian-13".to_owned(),
+                "aarch64".to_owned(),
+                "https://images.example.org/d13.qcow2".to_owned(),
+                Some(NEW.to_owned())
+            )],
+            "an image with no URL has no source"
+        );
+        let current: Vec<(i64, String)> = conn
+            .prepare("SELECT host_id, checksum FROM host_images WHERE current = 1 ORDER BY host_id")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        // Konata holds the old current version; tsukasa holds only the old
+        // one, so its newest becomes current.
+        assert_eq!(current, vec![(1, NEW.to_owned()), (2, OLD.to_owned())]);
+        let arches: Vec<(String, String, String)> = conn
+            .prepare("SELECT uuid, base_checksum, arch FROM instances ORDER BY uuid")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(
+            arches,
+            vec![
+                ("a".to_owned(), OLD.to_owned(), host_arch.to_string()),
+                ("b".to_owned(), NEW.to_owned(), "aarch64".to_owned())
+            ]
+        );
+        let broken: i64 = conn
+            .query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(broken, 0);
+        // A host has at most one current version of an image.
+        let second_current = conn.execute(
+            "INSERT INTO host_images (host_id, image_name, checksum, verified_at, current) \
+             VALUES (1, 'debian-13', ?, 'x', 1)",
+            [OLD],
+        );
+        assert!(second_current.is_err());
+    }
+
+    #[test]
+    fn image_architectures_run_once_and_skip_a_migrated_database() {
+        let mut conn = at_version(13);
+        conn.execute_batch("INSERT INTO images (name) VALUES ('debian-13');")
+            .unwrap();
+        let tx = conn.transaction().unwrap();
+        image_architectures(&tx).unwrap();
+        tx.commit().unwrap();
+        let rows: i64 = conn
+            .query_row("SELECT COUNT(*) FROM images", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(rows, 1);
+    }
+
+    #[test]
+    fn a_retired_bootc_image_keeps_its_versions_and_has_no_source() {
+        let mut conn = at_version(11);
+        conn.pragma_update(None, "foreign_keys", false).unwrap();
+        conn.execute_batch(&format!(
+            "INSERT INTO users (id, name, email, subnet, created_at)
+                 VALUES (1, 'alice', 'alice@example.org', '10.100.1.0/24', 'x');
+             INSERT INTO hosts (id, name, libvirt_uri, created_at)
+                 VALUES (1, 'konata', 'qemu:///system', 'x');
+             INSERT INTO images (name, url, kind, current_checksum) VALUES
+                 ('used', 'quay.io/example/used:1', 'oci', '{OLD}'),
+                 ('unused', 'quay.io/example/unused:1', 'oci', '{NEW}');
+             INSERT INTO image_versions (checksum, image_name, path, size, kind, fetched_at) VALUES
+                 ('{OLD}', 'used', '/i/used', 1, 'oci', '2026-01-01T00:00:00Z'),
+                 ('{NEW}', 'unused', '/i/unused', 1, 'oci', '2026-01-01T00:00:00Z');
+             INSERT INTO host_images (host_id, image_name, checksum, verified_at) VALUES
+                 (1, 'used', '{OLD}', 'x'), (1, 'unused', '{NEW}', 'x');
+             INSERT INTO instances (uuid, name, owner_id, host_id, image_name, base_checksum,
+                                    address, mac, vcpu, memory, disk, created_at)
+                 VALUES ('a', 'web', 1, 1, 'used', '{OLD}', '10.100.1.2', 'm1', 1, 512, 10, 'x');"
+        ))
+        .unwrap();
+
+        apply(&mut conn, clock()).unwrap();
+
+        let images: Vec<String> = conn
+            .prepare("SELECT name FROM images")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(images, vec!["used".to_owned()]);
+        let sources: i64 = conn
+            .query_row("SELECT COUNT(*) FROM image_sources", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(sources, 0);
+        let versions: i64 = conn
+            .query_row("SELECT COUNT(*) FROM image_versions", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(versions, 1);
     }
 }

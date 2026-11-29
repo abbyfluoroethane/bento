@@ -6,7 +6,10 @@ use std::time::Duration;
 use async_trait::async_trait;
 use bento_hypervisor::StopResult;
 use bento_store::Error as StoreError;
-use bento_types::{DesiredState, Image, Instance, Share, SshKey, State, User, Visibility};
+use bento_types::{
+    Arch, ArchStatus, Checksum, DesiredState, ImageHolder, ImageStatus, Instance, Share, SshKey,
+    State, User, Visibility,
+};
 use russh::keys::ssh_key::{HashAlg, PublicKey};
 use time::OffsetDateTime;
 
@@ -20,7 +23,7 @@ struct StoreData {
     access: HashMap<String, Vec<i64>>,
     shares: HashMap<String, Vec<Share>>,
     keys: Vec<SshKey>,
-    images: Vec<Image>,
+    images: Vec<ImageStatus>,
     added_shares: Vec<(String, i64)>,
     removed_shares: Vec<(String, i64)>,
     added_keys: Vec<SshKey>,
@@ -171,7 +174,7 @@ impl Store for FakeStore {
         }
     }
 
-    async fn images(&self) -> Result<Vec<Image>, BoxError> {
+    async fn image_status(&self) -> Result<Vec<ImageStatus>, BoxError> {
         Ok(self.0.lock().unwrap().images.clone())
     }
 }
@@ -383,7 +386,8 @@ fn instance(
         owner_id,
         host_id: 1,
         image_name: "debian-13".into(),
-        base_checksum: "aaa".into(),
+        arch: Arch::X86_64,
+        base_checksum: Checksum::filled(0xaa),
         state,
         desired_state: if state == State::Stopped {
             DesiredState::Stopped
@@ -431,7 +435,8 @@ fn fixture() -> (Arc<FakeStore>, Arc<FakeLifecycle>, Cli) {
         40,
         Visibility::Public,
     );
-    db.base_checksum = "bbb".into();
+    db.base_checksum = Checksum::filled(0xbb);
+    db.arch = Arch::Aarch64;
     let theirs = instance(
         "uuid-theirs",
         "theirs",
@@ -489,6 +494,7 @@ async fn new_flags_and_defaults() {
                 owner_id: 1,
                 name: "box".into(),
                 image: "debian-13".into(),
+                arch: None,
                 vcpu: 2,
                 memory_mib: 2048,
                 disk_gib: 20,
@@ -501,6 +507,8 @@ async fn new_flags_and_defaults() {
                 "new",
                 "--image",
                 "ubuntu-lts",
+                "--arch",
+                "aarch64",
                 "--memory",
                 "4G",
                 "--cpu",
@@ -515,6 +523,7 @@ async fn new_flags_and_defaults() {
                 owner_id: 1,
                 name: "box".into(),
                 image: "ubuntu-lts".into(),
+                arch: Some(Arch::Aarch64),
                 vcpu: 8,
                 memory_mib: 4096,
                 disk_gib: 50,
@@ -539,6 +548,11 @@ async fn new_rejects_bad_input() {
         (vec!["new", "bento"], 1, "reserved"),
         (vec!["new", "--memory", "lots", "box"], 1, "memory"),
         (vec!["new", "--cpu", "0", "box"], 1, "--cpu"),
+        (
+            vec!["new", "--arch", "arm", "box"],
+            2,
+            "--arch must be x86_64 or aarch64",
+        ),
     ] {
         let (_, lifecycle, cli) = fixture();
         let (code, _, error) = run(&cli, user(1, "alice"), "", &args).await;
@@ -712,6 +726,7 @@ async fn copy_requires_stopped_source() {
     assert_eq!(code, 0, "{error}");
     let copied = lifecycle.0.lock().unwrap().copied.clone();
     assert_eq!(copied[0].name, "db2");
+    assert_eq!(copied[0].arch, Some(Arch::Aarch64));
     assert_eq!(
         (copied[0].vcpu, copied[0].memory_mib, copied[0].disk_gib),
         (4, 4096, 40)
@@ -789,9 +804,9 @@ async fn ls_output() {
     assert_eq!(code, 0, "{error}");
     assert_eq!(
         output,
-        "NAME  STATE    ADDRESS     IMAGE      VISIBILITY  LAST USE\n\
-db    stopped  10.100.0.3  debian-13  public      never\n\
-web   running  10.100.0.2  debian-13  off         3h ago\n\
+        "NAME  STATE    ADDRESS     IMAGE      ARCH     VISIBILITY  LAST USE\n\
+db    stopped  10.100.0.3  debian-13  aarch64  public      never\n\
+web   running  10.100.0.2  debian-13  x86_64   off         3h ago\n\
 \nshared with you:\n\
 NAME    STATE    ADDRESS     OWNER  LAST USE\n\
 theirs  stopped  10.100.1.2  bob    never\n"
@@ -802,28 +817,47 @@ theirs  stopped  10.100.1.2  bob    never\n"
 async fn images_output() {
     let (store, _, cli) = fixture();
     store.0.lock().unwrap().images = vec![
-        Image {
+        ImageStatus {
             name: "ubuntu-lts".into(),
-            url: "https://example.org/u".into(),
-            retired: true,
-            pinned_checksum: None,
-            current_checksum: Some("ccc".into()),
+            arches: Vec::new(),
         },
-        Image {
+        ImageStatus {
             name: "debian-13".into(),
-            url: "https://example.org/d".into(),
-            retired: false,
-            pinned_checksum: None,
-            current_checksum: Some("aaa".into()),
+            arches: vec![
+                ArchStatus {
+                    arch: Arch::X86_64,
+                    url: "https://example.org/d-amd64".into(),
+                    pinned: None,
+                    holders: vec![
+                        ImageHolder {
+                            host: "alpha".into(),
+                            checksum: Checksum::filled(0xaa),
+                        },
+                        ImageHolder {
+                            host: "beta".into(),
+                            checksum: Checksum::filled(0xaa),
+                        },
+                    ],
+                    older_instances: 1,
+                },
+                ArchStatus {
+                    arch: Arch::Aarch64,
+                    url: "https://example.org/d-arm64".into(),
+                    pinned: Some(Checksum::filled(0xcc)),
+                    holders: Vec::new(),
+                    older_instances: 0,
+                },
+            ],
         },
     ];
     let (code, output, error) = run(&cli, user(1, "alice"), "", &["images"]).await;
     assert_eq!(code, 0, "{error}");
     assert_eq!(
         output,
-        "NAME                  URL                    CURRENT CHECKSUM  ON OLDER VERSIONS\n\
-debian-13             https://example.org/d  aaa               1\n\
-ubuntu-lts (retired)  https://example.org/u  ccc               0\n"
+        "IMAGE       ARCH     SOURCE                       PIN             HOLDERS                                    OLDER\n\
+debian-13   x86_64   https://example.org/d-amd64  no              alpha sha256-aaaaaaa, beta sha256-aaaaaaa  1\n\
+debian-13   aarch64  https://example.org/d-arm64  sha256-ccccccc  none                                       0\n\
+ubuntu-lts  -        retired                      -               -                                          -\n"
     );
 }
 
@@ -1053,7 +1087,8 @@ async fn help_lines_up_in_one_column() {
         let Some(description) = line.get(column..).filter(|rest| !rest.is_empty()) else {
             continue;
         };
-        if line[..column].trim().len() <= width {
+        // A usage wider than the column sits alone on its line and has no gap.
+        if line[..column].trim().len() <= width && line.trim_start().contains("  ") {
             assert!(
                 !description.starts_with(' '),
                 "description is not flush at column {column}: {line:?}"

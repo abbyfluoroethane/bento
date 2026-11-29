@@ -97,7 +97,7 @@ mod tests {
 
         async fn capabilities(&self) -> Result<Capabilities, HostError> {
             Ok(Capabilities {
-                arch: "aarch64".into(),
+                arch: bento_types::Arch::Aarch64,
                 cpu_count: 8,
                 memory_total_mib: 8192,
                 storage_total_gib: 160,
@@ -123,7 +123,9 @@ mod tests {
         async fn ensure_image(&self, _: &crate::ImageRequest) -> Result<crate::Reply, HostError> {
             Ok(crate::Reply::ImageReady {
                 name: "debian-13".into(),
-                checksum: "sha256-00".into(),
+                arch: bento_types::Arch::Aarch64,
+                checksum: bento_types::Checksum::filled(0),
+                virtual_size: None,
                 already_present: true,
                 size: 0,
             })

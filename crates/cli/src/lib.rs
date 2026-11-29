@@ -80,7 +80,7 @@ impl Default for Options {
 const HELP_COMMANDS: [(&str, &str); 16] = [
     ("ls", "list your instances"),
     (
-        "new <name> [--image --memory --cpu --disk --nested --no-ksm]",
+        "new <name> [--image --arch --memory --cpu --disk --nested --no-ksm]",
         "create an instance",
     ),
     ("rm <name> [--force]", "delete an instance"),

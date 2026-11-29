@@ -7,7 +7,7 @@ use std::process::Stdio;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use bento_types::{Image, ImageVersion};
+use bento_types::{Arch, Checksum, Image, ImageVersion};
 use reqwest::{Request, Response};
 use tokio::sync::{Mutex, OwnedMutexGuard};
 
@@ -18,28 +18,57 @@ const LOCK_FILE_NAME: &str = ".lock";
 /// A thread-safe dynamic error returned through an injection seam.
 pub type DynError = Box<dyn std::error::Error + Send + Sync + 'static>;
 
-/// Any failure from image fetching, storage, reporting, or overlay creation.
+/// Any failure from image fetching, storage, or overlay creation.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
-    #[error("images: invalid sha256 checksum {0:?}")]
-    InvalidChecksum(String),
-    #[error("images: {context}")]
+    #[error("{context}")]
     Io {
         context: String,
         #[source]
         source: io::Error,
     },
-    #[error("images: {context}")]
+    #[error("{context}")]
     Dependency {
         context: String,
         #[source]
         source: DynError,
     },
-    #[error("images: {0}")]
-    Invalid(String),
-    #[error("images: {0}")]
-    Http(String),
-    #[error("images: {context}: {output}")]
+    #[error("no image named {0:?} is on the allowlist")]
+    UnknownImage(String),
+    #[error("image {image} has no {arch} source")]
+    NoSource { image: String, arch: Arch },
+    #[error("download {url}: the server answered {status}")]
+    BadStatus { url: String, status: u16 },
+    #[error("{url} is not a valid address")]
+    BadUrl {
+        url: String,
+        #[source]
+        source: DynError,
+    },
+    #[error("download {url}")]
+    Download {
+        url: String,
+        #[source]
+        source: DynError,
+    },
+    #[error("the download hashed to {downloaded} but the allowlist pins {pinned}")]
+    PinMismatch {
+        pinned: Checksum,
+        downloaded: Checksum,
+    },
+    #[error("fetch {image}")]
+    Fetch {
+        image: String,
+        #[source]
+        source: Box<Error>,
+    },
+    #[error("overlay disk size must be positive")]
+    EmptyOverlay,
+    #[error("image version {checksum} is not in the store (expected {})", path.display())]
+    MissingBacking { checksum: Checksum, path: PathBuf },
+    #[error("a background task failed")]
+    Task(#[source] tokio::task::JoinError),
+    #[error("{context}: {output}")]
     Command {
         context: &'static str,
         #[source]
@@ -226,121 +255,88 @@ async fn read_command_output(file: File) -> io::Result<Vec<u8>> {
     Ok(output)
 }
 
-/// The consumer-side view of the queries the image store needs. The
-/// real store package implements it.
+/// What the image store needs from the database about this machine. The
+/// real store implements it for one host row (SPEC 5.1, MULTI-NODE 13.2).
 #[async_trait]
 pub trait DB: Send + Sync {
-    /// Inserts or updates one persistent allowlist entry.
-    async fn upsert_image(&self, image: Image) -> std::result::Result<(), DynError>;
-    /// Returns the operator allowlist with current checksums.
+    /// The operator allowlist.
     async fn images(&self) -> std::result::Result<Vec<Image>, DynError>;
-    /// Reports whether a version with the checksum exists.
-    async fn has_image_version(&self, checksum: &str) -> std::result::Result<bool, DynError>;
-    /// Inserts one image_versions row.
-    async fn insert_image_version(
-        &self,
-        version: ImageVersion,
-    ) -> std::result::Result<(), DynError>;
-    /// Marks a version as the current one of an image.
-    async fn set_current_checksum(
+    /// The version this machine uses for new instances of an image.
+    async fn current(
         &self,
         image_name: &str,
-        checksum: &str,
+    ) -> std::result::Result<Option<ImageVersion>, DynError>;
+    /// Records that this machine holds a version, and with `current`
+    /// makes it the one new instances use.
+    async fn record(
+        &self,
+        version: ImageVersion,
+        current: bool,
     ) -> std::result::Result<(), DynError>;
-    /// Returns every image_versions row.
-    async fn image_versions(&self) -> std::result::Result<Vec<ImageVersion>, DynError>;
-    /// Deletes one image_versions row.
-    async fn delete_image_version(&self, checksum: &str) -> std::result::Result<(), DynError>;
-    /// Reports whether any instances row carries the checksum in
-    /// base_checksum (SPEC sections 5.1 and 12).
-    async fn checksum_in_use(&self, checksum: &str) -> std::result::Result<bool, DynError>;
+    /// Versions this machine holds that are neither current nor the base
+    /// of one of its instances.
+    async fn unused(&self) -> std::result::Result<Vec<ImageVersion>, DynError>;
+    /// Records that this machine deleted a version's file.
+    async fn release(&self, checksum: &Checksum) -> std::result::Result<(), DynError>;
 }
 
-/// The database of a machine that has none (MULTI-NODE 11.2).
-///
-/// A runner knows its own machine, not the deployment, so it never reads
-/// the allowlist. Every method here refuses with the same sentence, which
-/// is a clearer failure than a store that appears to hold no images.
+/// The database of a machine that has none (MULTI-NODE 11.2). A runner
+/// knows its own machine, not the deployment, so it never reads the
+/// allowlist; it fetches what the controller names and makes overlays.
 struct NoDatabase;
 
 fn no_database<T>() -> std::result::Result<T, DynError> {
-    Err(Box::new(Error::Invalid(
-        "this machine has no image database; it can make overlays and \
-         nothing else (MULTI-NODE 11.2)"
-            .to_owned(),
+    Err(Box::new(io::Error::other(
+        "this machine has no image database (MULTI-NODE 11.2)",
     )))
 }
 
 #[async_trait]
 impl DB for NoDatabase {
-    async fn upsert_image(&self, _: Image) -> std::result::Result<(), DynError> {
-        no_database()
-    }
     async fn images(&self) -> std::result::Result<Vec<Image>, DynError> {
         no_database()
     }
-    async fn has_image_version(&self, _: &str) -> std::result::Result<bool, DynError> {
+    async fn current(&self, _: &str) -> std::result::Result<Option<ImageVersion>, DynError> {
         no_database()
     }
-    async fn insert_image_version(&self, _: ImageVersion) -> std::result::Result<(), DynError> {
+    async fn record(&self, _: ImageVersion, _: bool) -> std::result::Result<(), DynError> {
         no_database()
     }
-    async fn set_current_checksum(&self, _: &str, _: &str) -> std::result::Result<(), DynError> {
+    async fn unused(&self) -> std::result::Result<Vec<ImageVersion>, DynError> {
         no_database()
     }
-    async fn image_versions(&self) -> std::result::Result<Vec<ImageVersion>, DynError> {
-        no_database()
-    }
-    async fn delete_image_version(&self, _: &str) -> std::result::Result<(), DynError> {
-        no_database()
-    }
-    async fn checksum_in_use(&self, _: &str) -> std::result::Result<bool, DynError> {
+    async fn release(&self, _: &Checksum) -> std::result::Result<(), DynError> {
         no_database()
     }
 }
 
 #[async_trait]
 impl<T: DB + ?Sized> DB for Arc<T> {
-    async fn upsert_image(&self, image: Image) -> std::result::Result<(), DynError> {
-        (**self).upsert_image(image).await
-    }
     async fn images(&self) -> std::result::Result<Vec<Image>, DynError> {
         (**self).images().await
     }
-
-    async fn has_image_version(&self, checksum: &str) -> std::result::Result<bool, DynError> {
-        (**self).has_image_version(checksum).await
-    }
-
-    async fn insert_image_version(
-        &self,
-        version: ImageVersion,
-    ) -> std::result::Result<(), DynError> {
-        (**self).insert_image_version(version).await
-    }
-
-    async fn set_current_checksum(
+    async fn current(
         &self,
         image_name: &str,
-        checksum: &str,
+    ) -> std::result::Result<Option<ImageVersion>, DynError> {
+        (**self).current(image_name).await
+    }
+    async fn record(
+        &self,
+        version: ImageVersion,
+        current: bool,
     ) -> std::result::Result<(), DynError> {
-        (**self).set_current_checksum(image_name, checksum).await
+        (**self).record(version, current).await
     }
-
-    async fn image_versions(&self) -> std::result::Result<Vec<ImageVersion>, DynError> {
-        (**self).image_versions().await
+    async fn unused(&self) -> std::result::Result<Vec<ImageVersion>, DynError> {
+        (**self).unused().await
     }
-
-    async fn delete_image_version(&self, checksum: &str) -> std::result::Result<(), DynError> {
-        (**self).delete_image_version(checksum).await
-    }
-
-    async fn checksum_in_use(&self, checksum: &str) -> std::result::Result<bool, DynError> {
-        (**self).checksum_in_use(checksum).await
+    async fn release(&self, checksum: &Checksum) -> std::result::Result<(), DynError> {
+        (**self).release(checksum).await
     }
 }
 
-/// The content-addressed image store. One version lives at
+/// The content-addressed image store of one machine. One version lives at
 /// `dir()/sha256-<hex>.qcow2`; the path never changes, and the path never
 /// holds different content.
 #[derive(Clone)]
@@ -374,17 +370,9 @@ impl Store {
         }
     }
 
-    /// Returns a store that can make overlays but cannot read or write
-    /// the allowlist.
-    ///
-    /// A runner has no controller database and must not open one
-    /// (MULTI-NODE 11.2): it knows its own machine, not the deployment.
-    /// It still has to make an overlay when it is told to provision an
-    /// instance, and that work needs only the image directory and
-    /// `qemu-img`. Every database method on this store returns an error
-    /// naming the reason, so a call that needs the allowlist fails with a
-    /// sentence rather than reading something that is not there.
-    pub fn for_overlays(dir: impl Into<PathBuf>) -> Self {
+    /// Returns a store with no database: it fetches what it is told and
+    /// makes overlays, which is all a runner needs (MULTI-NODE 11.2).
+    pub fn standalone(dir: impl Into<PathBuf>) -> Self {
         Self::new(dir, NoDatabase)
     }
 
@@ -411,21 +399,9 @@ impl Store {
         &self.dir
     }
 
-    /// Returns the content-addressed path for a checksum:
-    /// `<dir>/sha256-<hex>.qcow2`. The checksum may carry a `sha256:` or
-    /// `sha256-` prefix and any letter case.
-    pub fn path(&self, checksum: &str) -> Result<PathBuf> {
-        Ok(self.path_normalized(&normalize_checksum(checksum)?))
-    }
-
-    /// Returns the content-addressed path an overlay with the given base
-    /// checksum is backed by. It is the same derivation as [`Store::path`].
-    pub fn backing_path(&self, checksum: &str) -> Result<PathBuf> {
-        self.path(checksum)
-    }
-
-    pub(crate) fn path_normalized(&self, checksum: &str) -> PathBuf {
-        self.dir.join(format!("sha256-{checksum}.qcow2"))
+    /// The content-addressed path of a version in this directory.
+    pub fn path(&self, checksum: &Checksum) -> PathBuf {
+        self.dir.join(checksum.file_name())
     }
 
     /// Takes the in-process mutex and then an exclusive flock on the lock
@@ -450,20 +426,8 @@ impl Store {
             })
         })
         .await
-        .map_err(|error| Error::Invalid(format!("lock task failed: {error}")))?
+        .map_err(Error::Task)?
     }
-}
-
-pub(crate) fn normalize_checksum(checksum: &str) -> Result<String> {
-    let lowercase = checksum.trim().to_ascii_lowercase();
-    let bare = lowercase
-        .strip_prefix("sha256:")
-        .or_else(|| lowercase.strip_prefix("sha256-"))
-        .unwrap_or(&lowercase);
-    if bare.len() != 64 || !bare.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        return Err(Error::InvalidChecksum(checksum.to_owned()));
-    }
-    Ok(bare.to_owned())
 }
 
 pub(crate) struct StoreLock {
@@ -483,39 +447,15 @@ mod tests {
     use crate::test_support::FakeDb;
 
     #[test]
-    fn path_derivation() {
-        let checksum = "ab".repeat(32);
-        let cases = [
-            ("bare hex", checksum.clone(), false),
-            ("sha256 colon prefix", format!("sha256:{checksum}"), false),
-            ("sha256 dash prefix", format!("sha256-{checksum}"), false),
-            ("uppercase", checksum.to_uppercase(), false),
-            ("too short", checksum[..10].to_owned(), true),
-            ("not hex", "zz".repeat(32), true),
-            ("empty", String::new(), true),
-            ("path traversal", "../../etc/passwd".to_owned(), true),
-        ];
+    fn a_version_lives_at_its_content_address() {
+        let checksum = Checksum::filled(0xab);
         let store = Store::new("/var/lib/bento/images", FakeDb::new());
-        let expected = PathBuf::from(format!("/var/lib/bento/images/sha256-{checksum}.qcow2"));
-        for (name, input, want_error) in cases {
-            let result = store.path(&input);
-            assert_eq!(result.is_err(), want_error, "{name}: {result:?}");
-            if !want_error {
-                assert_eq!(result.expect(name), expected, "{name}");
-            }
-        }
-    }
-
-    #[test]
-    fn backing_path_matches_path() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let checksum = "cd".repeat(32);
-        let store = Store::new(temp.path(), FakeDb::new());
-        let path = store.path(&checksum).expect("path");
-        assert_eq!(store.backing_path(&checksum).expect("backing path"), path);
         assert_eq!(
-            path.file_name().and_then(|name| name.to_str()),
-            Some(format!("sha256-{checksum}.qcow2").as_str())
+            store.path(&checksum),
+            PathBuf::from(format!(
+                "/var/lib/bento/images/sha256-{}.qcow2",
+                "ab".repeat(32)
+            ))
         );
     }
 

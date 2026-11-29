@@ -386,6 +386,8 @@ pub(crate) fn window_from(params: &std::collections::HashMap<String, String>) ->
 struct NewData<'a> {
     title: &'static str,
     images: Vec<String>,
+    /// Offered only when the fleet mixes architectures.
+    arches: Vec<String>,
     form: NewForm,
     error: Option<&'a str>,
 }
@@ -397,6 +399,9 @@ pub(crate) struct NewForm {
     pub(crate) name: String,
     #[serde(default)]
     pub(crate) image: String,
+    /// Empty means any architecture.
+    #[serde(default)]
+    pub(crate) arch: String,
     #[serde(default)]
     pub(crate) vcpu: u32,
     /// Memory in GiB, as the form shows it; halves are allowed.
@@ -418,6 +423,7 @@ impl NewForm {
         Self {
             name: String::new(),
             image: String::new(),
+            arch: String::new(),
             vcpu: defaults.vcpu,
             memory_gib: defaults.memory_mib as f64 / 1024.0,
             disk_gib: defaults.disk_gib,
@@ -435,9 +441,18 @@ async fn image_names(state: &AppState) -> Result<Vec<String>, crate::BoxError> {
         .images()
         .await?
         .into_iter()
-        .filter(|image| !image.retired)
+        .filter(|image| !image.is_retired())
         .map(|image| image.name)
         .collect())
+}
+
+async fn arch_choices(state: &AppState) -> Result<Vec<String>, crate::BoxError> {
+    let arches = state.0.store.fleet_arches().await?;
+    Ok(if arches.len() > 1 {
+        arches.iter().map(ToString::to_string).collect()
+    } else {
+        Vec::new()
+    })
 }
 
 async fn render_new(
@@ -452,6 +467,7 @@ async fn render_new(
         let data = NewData {
             title: "New VM",
             images: image_names(state).await?,
+            arches: arch_choices(state).await?,
             form,
             error,
         };
@@ -502,9 +518,24 @@ pub(crate) async fn create(
         )
         .await;
     }
+    let arch = match form.arch.parse::<bento_types::Arch>() {
+        Ok(arch) => Some(arch),
+        Err(_) if form.arch.is_empty() => None,
+        Err(_) => {
+            return render_new(
+                &state,
+                &user,
+                form,
+                StatusCode::BAD_REQUEST,
+                Some("architecture must be x86_64 or aarch64"),
+            )
+            .await;
+        }
+    };
     let spec = CreateSpec {
         name,
         image: form.image.clone(),
+        arch,
         vcpu: form.vcpu,
         memory_mib: bento_types::mib_from_gib(form.memory_gib),
         disk_gib: form.disk_gib,

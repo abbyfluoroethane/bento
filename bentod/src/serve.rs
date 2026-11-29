@@ -204,17 +204,7 @@ async fn serve_inner(
     // The machine ID is the key and the hostname is a label. Reading the
     // transient kernel hostname as the key gave one machine a second row
     // every time NetworkManager renamed it (MULTI-NODE 16).
-    let machine_id = bento_hostinfo::read_machine_id()
-        .map_err(|error| anyhow::anyhow!("machine identity: {error}"))?;
-    let host = app
-        .store
-        .ensure_host(
-            machine_id,
-            bento_hostinfo::read_hostname(),
-            &app.cfg.libvirt_uri,
-        )
-        .await
-        .map_err(|error| anyhow::anyhow!("hosts row: {error}"))?;
+    let host = app.local_host().await?;
     for runner in &app.cfg.runners {
         // The configuration validated this address at startup, so the
         // only reachable failure here would be a code change that let an
@@ -237,23 +227,6 @@ async fn serve_inner(
     let instances = crate::runners::InstanceSync::new(app.store.clone(), lease.clone());
     let manager = app.manager_with_runners(hypervisor.clone(), host.id, Some(instances.clone()))?;
     sync_image_allowlist(app).await?;
-
-    // The controller fetches images to its own image directory, so the
-    // versions it knows about are files on this machine. Recording them
-    // is what lets the fleet gate pass on a deployment that has only ever
-    // had one host (MULTI-NODE 13.2).
-    let recorded = app
-        .store
-        .record_local_image_versions(host.id)
-        .await
-        .map_err(|error| anyhow::anyhow!("record local image versions: {error}"))?;
-    if recorded > 0 {
-        tracing::info!(
-            host = %host.name,
-            versions = recorded,
-            "recorded the image versions this machine holds"
-        );
-    }
 
     // Per-user networks and one whole-table nftables reload (SPEC 6.2, 6.3).
     let firewall = Arc::new(Firewall::for_config(

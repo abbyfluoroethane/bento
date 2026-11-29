@@ -1,14 +1,17 @@
 use bento_cloudinit::Seed;
 use bento_network::GuestNetwork;
-use bento_types::{DesiredState, Instance, Placing, State, User, Visibility};
+use bento_types::{Arch, DesiredState, Instance, Placing, State, User, Visibility};
 
 use crate::fs::remove_file;
+use crate::manager::Placed;
 use crate::{Error, Manager, Result};
 use bento_network::Ipv4Prefix;
 
 /// The one account cloud-init creates in every instance (SPEC 5.2). A fixed
 /// name lets the SSH frontend authenticate to every guest (SPEC 10 step 9).
 pub const GUEST_USER: &str = "bento";
+
+const GIB: u64 = 1 << 30;
 
 /// Everything the frontend resolved for a new instance.
 #[derive(Debug, Clone)]
@@ -24,6 +27,9 @@ pub struct NewRequest {
     /// Owner public keys installed by cloud-init (SPEC 5.2).
     pub ssh_keys: Vec<String>,
     pub image_name: String,
+    /// The architecture the user asked for. `None` takes whatever the
+    /// chosen machine runs (MULTI-NODE 12).
+    pub arch: Option<Arch>,
     pub vcpu: u32,
     pub memory_mib: u64,
     pub disk_gib: u64,
@@ -40,14 +46,14 @@ impl Manager {
     /// all partial work so retry starts clean.
     pub async fn create(&self, request: NewRequest) -> Result<Instance> {
         if request.name.is_empty() {
-            return Err(Error::operation("lifecycle: new needs a name"));
+            return Err(Error::Invalid("a new instance needs a name"));
         }
         if request.image_name.is_empty() {
-            return Err(Error::operation("lifecycle: new needs an image"));
+            return Err(Error::Invalid("a new instance needs an image"));
         }
         if request.vcpu == 0 || request.memory_mib == 0 || request.disk_gib == 0 {
-            return Err(Error::operation(
-                "lifecycle: new needs positive vcpu, memory, and disk",
+            return Err(Error::Invalid(
+                "a new instance needs positive vcpu, memory, and disk",
             ));
         }
         if request.nested {
@@ -57,31 +63,9 @@ impl Manager {
             .store
             .image(&request.image_name)
             .await
-            .map_err(|error| {
-                Error::operation(format!(
-                    "lifecycle: image {:?}: {error}",
-                    request.image_name,
-                    error = bento_types::error_chain(&*error)
-                ))
-            })?;
-        if image.retired {
-            return Err(Error::ImageRetired(request.image_name.clone()));
-        }
-        let checksum = image
-            .current_checksum
-            .filter(|value| !value.is_empty())
-            .ok_or_else(|| Error::NoImageVersion(request.image_name.clone()))?;
-        let missing = self
-            .store
-            .hosts_missing_image(&request.image_name, &checksum)
-            .await
             .map_err(Error::caused)?;
-        if !missing.is_empty() {
-            let verb = if missing.len() == 1 { "is" } else { "are" };
-            return Err(Error::FleetImageNotReady {
-                image_name: request.image_name.clone(),
-                missing: format!("{} {verb} not ready", missing.join(", ")),
-            });
+        if image.is_retired() {
+            return Err(Error::ImageRetired(request.image_name.clone()));
         }
         let subnet = request
             .owner
@@ -93,7 +77,17 @@ impl Manager {
                     request.owner.name, request.owner.subnet
                 ))
             })?;
-        let host_id = self.place(&request).await?;
+        let placed = self.place(&request).await?;
+        let host_id = placed.host_id;
+        // The overlay cannot be smaller than the image it is backed by.
+        if let Some(virtual_size) = placed.version.virtual_size
+            && request.disk_gib.saturating_mul(GIB) < virtual_size
+        {
+            return Err(Error::DiskTooSmall {
+                image_name: request.image_name.clone(),
+                min_gib: virtual_size.div_ceil(GIB),
+            });
+        }
         let (address, slot) =
             crate::manager::allocate_in_owned_slot(&self.store, host_id, subnet).await?;
         let uuid = (self.new_uuid)();
@@ -103,7 +97,8 @@ impl Manager {
             owner_id: request.owner.id,
             host_id,
             image_name: request.image_name.clone(),
-            base_checksum: checksum.clone(),
+            base_checksum: placed.version.checksum.clone(),
+            arch: placed.version.arch,
             // The row exists before the domain does. `provisioning` keeps
             // the poll and restore away from it until this create ends
             // (SPEC 11.2).
@@ -173,29 +168,36 @@ impl Manager {
         Ok(instance)
     }
 
-    /// Chooses the machine for a new instance (MULTI-NODE 12).
+    /// Chooses the machine for a new instance and the version of the image
+    /// that machine backs it with (MULTI-NODE 12).
     ///
-    /// A deployment with one machine that can take an instance keeps
-    /// using it, which is what version 1 did and what a single-machine
-    /// deployment still is. Placement would otherwise make every create
-    /// depend on a health poll such a deployment need not run.
-    async fn place(&self, request: &NewRequest) -> Result<i64> {
+    /// A deployment with one machine that can take an instance keeps using
+    /// it, so a single-machine deployment needs no health poll to create.
+    async fn place(&self, request: &NewRequest) -> Result<Placed> {
         let placeable = self.store.placeable_hosts().await.map_err(Error::caused)?;
         if placeable <= 1 {
-            return Ok(request.host_id);
+            let version = self
+                .store
+                .host_current_version(request.host_id, &request.image_name)
+                .await
+                .map_err(Error::caused)?
+                .filter(|version| request.arch.is_none_or(|arch| arch == version.arch))
+                .ok_or_else(|| Error::NoImageOnHost {
+                    image_name: request.image_name.clone(),
+                    arch: request.arch,
+                })?;
+            return Ok(Placed {
+                host_id: request.host_id,
+                version,
+            });
         }
         self.store
             .choose_host(Placing {
                 vcpu: request.vcpu,
                 memory_mib: request.memory_mib,
                 disk_gib: request.disk_gib,
-                // An image version carries no architecture of its own:
-                // the allowlist URL names one build, and the controller
-                // fetched it for the architecture it runs. Bento runs
-                // only KVM guests of the host's architecture, so a
-                // machine that does not match cannot boot this image
-                // whatever room it has (MULTI-NODE 12).
-                arch: Some(std::env::consts::ARCH.to_owned()),
+                image_name: request.image_name.clone(),
+                arch: request.arch,
             })
             .await
             .map_err(Error::caused)

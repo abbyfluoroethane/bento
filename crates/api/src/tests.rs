@@ -3,7 +3,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::http::{HeaderMap, Method};
-use bento_types::{DesiredState, Image, State as InstanceState};
+use bento_types::{
+    Arch, ArchStatus, Checksum, DesiredState, Image, ImageHolder, ImageStatus,
+    State as InstanceState,
+};
 use tower::ServiceExt;
 
 use super::*;
@@ -15,6 +18,8 @@ pub(crate) struct FakeData {
     pub(crate) shares: HashMap<String, Vec<Share>>,
     pub(crate) keys: HashMap<i64, Vec<SshKey>>,
     pub(crate) images: Vec<Image>,
+    pub(crate) statuses: Vec<ImageStatus>,
+    pub(crate) fleet_arches: Vec<Arch>,
     pub(crate) next_key_id: i64,
 }
 
@@ -26,7 +31,10 @@ pub(crate) struct FakeStore {
 impl Default for FakeStore {
     fn default() -> Self {
         Self {
-            data: Mutex::new(FakeData::default()),
+            data: Mutex::new(FakeData {
+                fleet_arches: vec![Arch::X86_64],
+                ..FakeData::default()
+            }),
             dump_bytes: b"SQLite format 3\0fake".to_vec(),
         }
     }
@@ -165,6 +173,14 @@ impl Store for FakeStore {
         Ok(self.data.lock().unwrap().images.clone())
     }
 
+    async fn image_status(&self) -> Result<Vec<ImageStatus>, BoxError> {
+        Ok(self.data.lock().unwrap().statuses.clone())
+    }
+
+    async fn fleet_arches(&self) -> Result<Vec<Arch>, BoxError> {
+        Ok(self.data.lock().unwrap().fleet_arches.clone())
+    }
+
     async fn add_ssh_key(
         &self,
         user_id: i64,
@@ -234,6 +250,8 @@ pub(crate) enum Failure {
 pub(crate) struct FakeLifecycle {
     store: Arc<FakeStore>,
     pub(crate) calls: Mutex<Vec<String>>,
+    /// The architecture each create asked for.
+    pub(crate) created_arches: Mutex<Vec<Option<Arch>>>,
     pub(crate) failure: Mutex<Option<Failure>>,
 }
 
@@ -242,6 +260,7 @@ impl FakeLifecycle {
         Self {
             store,
             calls: Mutex::new(Vec::new()),
+            created_arches: Mutex::new(Vec::new()),
             failure: Mutex::new(None),
         }
     }
@@ -278,6 +297,7 @@ impl FakeLifecycle {
 impl Lifecycle for FakeLifecycle {
     async fn create(&self, owner: User, spec: CreateSpec) -> Result<Instance, BoxError> {
         self.record(format!("create {}", spec.name));
+        self.created_arches.lock().unwrap().push(spec.arch);
         if let Some(error) = self.error() {
             return Err(error);
         }
@@ -287,7 +307,8 @@ impl Lifecycle for FakeLifecycle {
             owner_id: owner.id,
             host_id: 1,
             image_name: spec.image,
-            base_checksum: String::new(),
+            arch: spec.arch.unwrap_or(Arch::X86_64),
+            base_checksum: Checksum::filled(0xaa),
             state: InstanceState::Starting,
             desired_state: DesiredState::Running,
             address: String::new(),
@@ -442,7 +463,8 @@ pub(crate) fn instance(
         owner_id,
         host_id: 1,
         image_name: "debian-13".to_string(),
-        base_checksum: "aaa".to_string(),
+        arch: Arch::X86_64,
+        base_checksum: Checksum::filled(0xaa),
         state,
         desired_state,
         address: if name == "web" {
@@ -1130,22 +1152,34 @@ async fn shares_can_be_added_listed_and_removed_only_by_the_owner() {
 }
 
 #[tokio::test]
-async fn images_count_instances_on_old_versions() {
+async fn images_list_each_architecture() {
     let fixture = fixture();
-    fixture.store.data.lock().unwrap().images = vec![
-        Image {
+    fixture.store.data.lock().unwrap().statuses = vec![
+        ImageStatus {
             name: "debian-13".to_string(),
-            url: "https://example.com/d13.qcow2".to_string(),
-            retired: false,
-            pinned_checksum: None,
-            current_checksum: Some("bbb".to_string()),
+            arches: vec![
+                ArchStatus {
+                    arch: Arch::X86_64,
+                    url: "https://example.org/d13-amd64.qcow2".to_string(),
+                    pinned: None,
+                    holders: vec![ImageHolder {
+                        host: "runner-a.example.org".to_string(),
+                        checksum: Checksum::filled(0xbb),
+                    }],
+                    older_instances: 2,
+                },
+                ArchStatus {
+                    arch: Arch::Aarch64,
+                    url: "https://example.org/d13-arm64.qcow2".to_string(),
+                    pinned: Some(Checksum::filled(0xcc)),
+                    holders: Vec::new(),
+                    older_instances: 0,
+                },
+            ],
         },
-        Image {
+        ImageStatus {
             name: "fedora-42".to_string(),
-            url: "https://example.com/f42.qcow2".to_string(),
-            retired: false,
-            pinned_checksum: Some("ccc".to_string()),
-            current_checksum: Some("ccc".to_string()),
+            arches: Vec::new(),
         },
     ];
     let response = request(&fixture.app, Method::GET, "/api/images", "").await;
@@ -1155,11 +1189,62 @@ async fn images_count_instances_on_old_versions() {
         .into_iter()
         .map(|image| (image.name.clone(), image))
         .collect();
-    assert_eq!(by_name["debian-13"].instances_on_older_versions, 2);
-    assert_eq!(by_name["fedora-42"].instances_on_older_versions, 0);
-    assert_eq!(by_name["debian-13"].pinned_checksum, "");
-    assert_eq!(by_name["debian-13"].url, "https://example.com/d13.qcow2");
-    assert!(!by_name["debian-13"].retired);
+    let debian = &by_name["debian-13"];
+    assert!(!debian.retired);
+    assert_eq!(debian.arches.len(), 2);
+    assert_eq!(debian.arches[0].arch, Arch::X86_64);
+    assert_eq!(debian.arches[0].older_instances, 2);
+    assert_eq!(debian.arches[0].holders[0].host, "runner-a.example.org");
+    assert_eq!(debian.arches[1].pinned, Some(Checksum::filled(0xcc)));
+    assert!(by_name["fedora-42"].retired);
+    assert!(by_name["fedora-42"].arches.is_empty());
+
+    let body: serde_json::Value = decode(&response);
+    assert_eq!(
+        body[0]["arches"][0]["holders"][0]["checksum"],
+        Checksum::filled(0xbb).to_string()
+    );
+}
+
+#[tokio::test]
+async fn create_parses_arch() {
+    let fixture = fixture();
+    for (body, arch) in [
+        (r#"{"name":"a1","image":"debian-13"}"#, None),
+        (
+            r#"{"name":"a2","image":"debian-13","arch":"aarch64"}"#,
+            Some(Arch::Aarch64),
+        ),
+        (
+            r#"{"name":"a3","image":"debian-13","arch":"x86_64"}"#,
+            Some(Arch::X86_64),
+        ),
+    ] {
+        let response = request(&fixture.app, Method::POST, "/api/instances", body).await;
+        assert_eq!(response.status, StatusCode::CREATED, "{body}");
+        let instance: InstanceJson = decode(&response);
+        assert_eq!(instance.arch, arch.unwrap_or(Arch::X86_64).to_string());
+        assert_eq!(
+            instance.base_checksum,
+            format!("sha256-{}", "aa".repeat(32))
+        );
+    }
+    assert_eq!(
+        *fixture.lifecycle.created_arches.lock().unwrap(),
+        vec![None, Some(Arch::Aarch64), Some(Arch::X86_64)]
+    );
+
+    let response = request(
+        &fixture.app,
+        Method::POST,
+        "/api/instances",
+        r#"{"name":"bad","image":"debian-13","arch":"riscv"}"#,
+    )
+    .await;
+    assert_eq!(response.status, StatusCode::BAD_REQUEST);
+    let body: ErrorBody = decode(&response);
+    assert!(body.error.contains("x86_64 or aarch64"), "{}", body.error);
+    assert_eq!(fixture.lifecycle.created_arches.lock().unwrap().len(), 3);
 }
 
 const TEST_PUBLIC_KEY: &str = concat!(

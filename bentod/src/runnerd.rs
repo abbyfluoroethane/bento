@@ -12,7 +12,7 @@ use bento_runner::{
     ImageRequest, InstanceRef, Inventory, PROTOCOL_VERSION, RedefineRequest, Reply, Samples,
     SqliteFence,
 };
-use bento_types::State;
+use bento_types::{ImageSource, State};
 
 use crate::setup::{App, host_checks, shutdown_signal};
 
@@ -26,15 +26,14 @@ struct LocalHost {
     machine_id: String,
     hostname: String,
     storage_dir: PathBuf,
-    image_dir: PathBuf,
     /// Applies the whole nftables table in one transaction (SPEC 6.3).
     firewall: Arc<dyn bento_network::Applier>,
     /// Applies guest routes and the proxy ARP flag (MULTI-NODE 8.2, 8.3).
     routes: Arc<dyn bento_network::RouteApplier>,
-    /// Makes overlays from the image versions this machine holds. It has
-    /// no allowlist: a runner knows its own machine, not the deployment
+    /// Fetches image versions and makes overlays from them. It has no
+    /// allowlist: a runner knows its own machine, not the deployment
     /// (MULTI-NODE 11.2).
-    overlays: Arc<bento_images::Store>,
+    images: Arc<bento_images::Store>,
     /// Writes the cloud-init seed image (SPEC 5.2).
     seeds: Arc<bento_cloudinit::Builder>,
     /// Grows an overlay with `qemu-img` (SPEC 11.1).
@@ -70,12 +69,22 @@ impl LocalHost {
             mac: facts.mac.to_owned(),
             nested: facts.nested,
             ksm: facts.ksm,
-            // The controller places only onto a machine of the right
-            // architecture (MULTI-NODE 12).
-            arch: bento_types::Arch::host()
-                .ok_or_else(|| HostError::new("host architecture is not supported"))?,
+            arch: facts.arch,
         })
         .map_err(|error| HostError::new(format!("domain xml for {uuid}: {error}")))
+    }
+}
+
+/// A runner builds only guests of its own architecture (MULTI-NODE 12).
+fn check_arch(requested: bento_types::Arch) -> Result<(), HostError> {
+    match bento_types::Arch::host() {
+        Some(host) if host == requested => Ok(()),
+        Some(host) => Err(HostError::new(format!(
+            "this machine is {host}, the request is for {requested}"
+        ))),
+        None => Err(HostError::new(
+            "this machine's architecture is not supported",
+        )),
     }
 }
 
@@ -88,6 +97,7 @@ struct DomainFacts<'a> {
     ksm: bool,
     network: &'a str,
     mac: &'a str,
+    arch: bento_types::Arch,
     with_seed_iso: bool,
 }
 
@@ -114,7 +124,8 @@ impl Host for LocalHost {
             ))
         })?;
         Ok(Capabilities {
-            arch: std::env::consts::ARCH.to_owned(),
+            arch: bento_types::Arch::host()
+                .ok_or_else(|| HostError::new("this machine's architecture is not supported"))?,
             cpu_count: u64::try_from(bento_hostinfo::cpu_count())
                 .map_err(|error| HostError::new(format!("read processor count: {error}")))?,
             memory_total_mib: memory.total / MIB,
@@ -188,36 +199,27 @@ impl Host for LocalHost {
     }
 
     async fn ensure_image(&self, image: &ImageRequest) -> Result<Reply, HostError> {
-        // A version this machine already holds is kept. Its overlays are
-        // backed by it, so it may not be replaced by a newer build
-        // (SPEC 5.1).
-        if let Some(have) = &image.have {
-            let hex = sha256_hex(have)?;
-            let path = self.image_dir.join(format!("sha256-{hex}.qcow2"));
-            // The name is a content address, and this runner only writes
-            // that name after checking the content, so its presence is
-            // the whole check.
-            if let Ok(metadata) = tokio::fs::metadata(&path).await
-                && metadata.is_file()
-            {
-                return Ok(Reply::ImageReady {
-                    name: image.name.clone(),
-                    checksum: format!("sha256-{hex}"),
-                    already_present: true,
-                    size: metadata.len(),
-                });
-            }
-        }
-
-        // Otherwise fetch what the URL serves now. The runner names the
-        // result by what it hashed to, not by what anybody expected, so
-        // a newer build lands beside the older one rather than over it.
-        let (checksum, size) = fetch_into(&image.url, &self.image_dir).await?;
+        check_arch(image.arch)?;
+        // A held version is kept: overlays are backed by it (SPEC 5.1).
+        // Otherwise the source is fetched as it is now, and a new build
+        // lands beside the old one.
+        let source = ImageSource {
+            arch: image.arch,
+            url: image.url.clone(),
+            pinned: image.pinned.clone(),
+        };
+        let fetched = self
+            .images
+            .ensure(&source, image.have.as_ref())
+            .await
+            .map_err(|error| HostError::new(bento_types::error_chain(&error)))?;
         Ok(Reply::ImageReady {
             name: image.name.clone(),
-            checksum,
-            already_present: false,
-            size,
+            arch: image.arch,
+            checksum: fetched.checksum,
+            already_present: fetched.already_present,
+            size: fetched.size,
+            virtual_size: fetched.virtual_size,
         })
     }
 
@@ -310,6 +312,7 @@ impl Host for LocalHost {
         &self,
         request: &bento_runner::ProvisionRequest,
     ) -> Result<Reply, HostError> {
+        check_arch(request.arch)?;
         let uuid = &request.instance.uuid;
         let overlay = self.overlay_path(uuid);
         let seed_iso = self.seed_iso_path(uuid);
@@ -318,7 +321,7 @@ impl Host for LocalHost {
         // controller's own machine (SPEC 11.1): each step undoes what the
         // ones before it made, so a failure leaves no half-built instance
         // for the next attempt to trip over.
-        self.overlays
+        self.images
             .create_overlay(&request.base_checksum, &overlay, request.disk_gib)
             .await
             .map_err(|error| HostError::new(format!("overlay for {uuid}: {error}")))?;
@@ -336,6 +339,7 @@ impl Host for LocalHost {
             ksm: request.ksm,
             network: &request.network,
             mac: &request.mac,
+            arch: request.arch,
             with_seed_iso: true,
         });
         let xml = match xml {
@@ -416,6 +420,7 @@ impl Host for LocalHost {
     }
 
     async fn redefine(&self, request: &RedefineRequest) -> Result<State, HostError> {
+        check_arch(request.arch)?;
         let uuid = &request.instance.uuid;
         // The seed image stays until the first boot finishes (SPEC 5.2).
         // It is on this machine, so this machine decides whether the
@@ -431,6 +436,7 @@ impl Host for LocalHost {
             ksm: request.ksm,
             network: &request.network,
             mac: &request.mac,
+            arch: request.arch,
             with_seed_iso,
         };
         let xml = self.render(&facts(&request.instance))?;
@@ -528,20 +534,6 @@ fn overlay_bytes(path: &Path) -> u64 {
     std::fs::metadata(path).map_or(0, |meta| meta.blocks() * 512)
 }
 
-fn sha256_hex(checksum: &str) -> Result<String, HostError> {
-    let hex = checksum
-        .strip_prefix("sha256-")
-        .or_else(|| checksum.strip_prefix("sha256:"))
-        .unwrap_or(checksum)
-        .to_ascii_lowercase();
-    if hex.len() != 64 || !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        return Err(HostError::new(format!(
-            "image checksum {checksum:?} is not a sha256 content address"
-        )));
-    }
-    Ok(hex)
-}
-
 /// Removes a domain and then its files, and can be run again after any
 /// part of it failed (MULTI-NODE 14.2).
 ///
@@ -577,117 +569,14 @@ async fn remove_instance(
     }
 }
 
-/// A temporary download that goes away with its owner.
-struct PartialFile(Option<PathBuf>);
-
-impl Drop for PartialFile {
-    fn drop(&mut self) {
-        if let Some(path) = self.0.take() {
-            let _ = std::fs::remove_file(path);
-        }
-    }
-}
-
-/// Removes the temporary downloads that a crash left behind.
-///
-/// One runner process owns the image directory, so at start no fetch is
-/// in flight and every `fetch-*.partial` is an orphan (MULTI-NODE 14.2).
-/// Returns how many files went.
+/// Removes the temporary downloads that a crash left behind. One runner
+/// process owns the image directory, so at start none is in flight
+/// (MULTI-NODE 14.2). Returns how many files went.
 fn sweep_partial_fetches(directory: &Path) -> usize {
-    let Ok(entries) = std::fs::read_dir(directory) else {
-        return 0;
-    };
-    entries
-        .flatten()
-        .filter(|entry| {
-            let name = entry.file_name();
-            let name = name.to_string_lossy();
-            name.starts_with("fetch-") && name.ends_with(".partial")
-        })
-        .filter(|entry| std::fs::remove_file(entry.path()).is_ok())
+    bento_images::stale_downloads(directory)
+        .into_iter()
+        .filter(|path| std::fs::remove_file(path).is_ok())
         .count()
-}
-
-/// Fetches `url` into `directory` and names the result by its content.
-///
-/// The order here is the whole point. The download lands on a temporary
-/// name, its digest is taken, and only then does it move to the name that
-/// digest gives it. A file carrying a content-addressed name must contain
-/// what that name says, because every later reader treats the name as
-/// proof (SPEC 5.1). A failure removes the temporary file and leaves no
-/// content-addressed name behind.
-async fn fetch_into(url: &str, directory: &Path) -> Result<(String, u64), HostError> {
-    use sha2::Digest;
-    use tokio::io::AsyncWriteExt;
-
-    tokio::fs::create_dir_all(directory)
-        .await
-        .map_err(|error| HostError::new(format!("create image directory: {error}")))?;
-    // One temporary name for each fetch in flight, so two fetches into
-    // the same directory cannot write over each other.
-    let partial = directory.join(format!("fetch-{}.partial", bento_lifecycle::random_uuid()));
-    // The guard removes the file on every way out, also when this future
-    // is dropped half-way (MULTI-NODE 14.2).
-    let mut guard = PartialFile(Some(partial.clone()));
-    let mut response = reqwest::Client::new()
-        .get(url)
-        .send()
-        .await
-        .map_err(|error| HostError::new(format!("fetch {url}: {error}")))?
-        .error_for_status()
-        .map_err(|error| HostError::new(format!("fetch {url}: {error}")))?;
-
-    let mut file = tokio::fs::File::create(&partial)
-        .await
-        .map_err(|error| HostError::new(format!("create {}: {error}", partial.display())))?;
-    let mut hasher = sha2::Sha256::new();
-    let mut size: u64 = 0;
-    let outcome = async {
-        while let Some(chunk) = response
-            .chunk()
-            .await
-            .map_err(|error| HostError::new(format!("read {url}: {error}")))?
-        {
-            hasher.update(&chunk);
-            size = size.saturating_add(u64::try_from(chunk.len()).unwrap_or(u64::MAX));
-            file.write_all(&chunk)
-                .await
-                .map_err(|error| HostError::new(format!("write image: {error}")))?;
-        }
-        file.flush()
-            .await
-            .map_err(|error| HostError::new(format!("flush image: {error}")))?;
-        // The file must be on the disk before the rename, or a power cut
-        // leaves a complete name over incomplete content.
-        file.sync_all()
-            .await
-            .map_err(|error| HostError::new(format!("sync image: {error}")))?;
-        Ok::<_, HostError>(())
-    }
-    .await;
-    drop(file);
-    outcome?;
-
-    let digest = hex_digest(&hasher.finalize());
-    let destination = directory.join(format!("sha256-{digest}.qcow2"));
-    tokio::fs::rename(&partial, &destination)
-        .await
-        .map_err(|error| {
-            HostError::new(format!(
-                "move image into {}: {error}",
-                destination.display()
-            ))
-        })?;
-    guard.0 = None;
-    Ok((format!("sha256-{digest}"), size))
-}
-
-fn hex_digest(bytes: &[u8]) -> String {
-    bytes.iter().fold(String::new(), |mut text, byte| {
-        use std::fmt::Write;
-        let _ = write!(text, "{byte:02x}");
-        text
-    })
 }
 
 pub(crate) async fn run_runner(config: &Path, _args: &[OsString]) -> Result<()> {
@@ -728,8 +617,7 @@ async fn runner_inner(app: &App) -> Result<()> {
         machine_id,
         hostname,
         storage_dir: PathBuf::from(&app.cfg.storage_dir),
-        image_dir: PathBuf::from(&app.cfg.image_dir),
-        overlays: Arc::new(bento_images::Store::for_overlays(&app.cfg.image_dir)),
+        images: Arc::new(bento_images::Store::standalone(&app.cfg.image_dir)),
         seeds: Arc::new(bento_cloudinit::Builder::default()),
         resizer: Arc::new(bento_lifecycle::QemuImgResizer::default()),
         firewall: Arc::new(bento_network::NftApplier::default()),
@@ -897,7 +785,7 @@ mod tests {
     #[test]
     fn the_start_sweep_removes_only_partial_downloads() {
         let directory = tempfile::tempdir().unwrap();
-        let orphan = directory.path().join("fetch-1234.partial");
+        let orphan = directory.path().join("download-1234");
         let image = directory.path().join("sha256-00.qcow2");
         std::fs::write(&orphan, b"half").unwrap();
         std::fs::write(&image, b"whole").unwrap();
@@ -908,35 +796,6 @@ mod tests {
         assert!(image.exists());
         // A directory that is not there is not an error.
         assert_eq!(sweep_partial_fetches(&directory.path().join("none")), 0);
-    }
-
-    #[tokio::test]
-    async fn a_dropped_download_leaves_no_partial_file() {
-        // The server sends a header and then stalls, so the fetch is cut
-        // off while the partial file exists.
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let _server = tokio::spawn(async move {
-            use tokio::io::{AsyncReadExt, AsyncWriteExt};
-            let (mut stream, _) = listener.accept().await.unwrap();
-            let mut scratch = [0_u8; 1024];
-            let _ = stream.read(&mut scratch).await;
-            let _ = stream
-                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nabc")
-                .await;
-            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
-        });
-        install_provider();
-        let directory = tempfile::tempdir().unwrap();
-
-        let cut = tokio::time::timeout(
-            std::time::Duration::from_millis(500),
-            fetch_into(&format!("http://{address}/image.qcow2"), directory.path()),
-        )
-        .await;
-
-        assert!(cut.is_err(), "the fetch must still be waiting");
-        assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 0);
     }
 
     #[tokio::test]
@@ -997,80 +856,5 @@ mod tests {
 
         assert!(fake.domain("web").is_some());
         assert!(fake.domain("api").is_none());
-    }
-
-    /// Serves fixed bytes on loopback, so the fetch path is tested with
-    /// no network beyond this machine.
-    async fn serve(body: &'static [u8]) -> (String, tokio::task::JoinHandle<()>) {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let handle = tokio::spawn(async move {
-            if let Ok((mut stream, _)) = listener.accept().await {
-                use tokio::io::{AsyncReadExt, AsyncWriteExt};
-                let mut scratch = [0_u8; 1024];
-                let _ = stream.read(&mut scratch).await;
-                let header = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len());
-                let _ = stream.write_all(header.as_bytes()).await;
-                let _ = stream.write_all(body).await;
-                let _ = stream.flush().await;
-            }
-        });
-        (format!("http://{address}/image.qcow2"), handle)
-    }
-
-    /// `main` installs this for the real binary. A test builds its own
-    /// client, so it installs the same one (CLAUDE.md: every TLS user is
-    /// `ring`).
-    fn install_provider() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
-    }
-
-    const BODY: &[u8] = b"bento test image";
-
-    fn body_digest() -> String {
-        use sha2::Digest;
-        hex_digest(&sha2::Sha256::digest(BODY))
-    }
-
-    #[tokio::test]
-    async fn a_fetch_is_named_by_what_it_contains() {
-        // The bug this test exists for: the file was renamed into place
-        // and only then hashed, so the bytes could land under a name that
-        // promised different content, and every later reader believed the
-        // name.
-        let directory = tempfile::tempdir().unwrap();
-        install_provider();
-        let (url, server) = serve(BODY).await;
-
-        let (checksum, size) = fetch_into(&url, directory.path()).await.unwrap();
-        assert_eq!(checksum, format!("sha256-{}", body_digest()));
-        assert_eq!(size, u64::try_from(BODY.len()).unwrap());
-
-        let landed = directory.path().join(format!("{checksum}.qcow2"));
-        assert_eq!(std::fs::read(&landed).unwrap(), BODY);
-
-        // Only the content-addressed name is left; no partial file.
-        let left: Vec<_> = std::fs::read_dir(directory.path())
-            .unwrap()
-            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
-            .collect();
-        assert_eq!(left, vec![format!("{checksum}.qcow2")]);
-        server.abort();
-    }
-
-    #[tokio::test]
-    async fn a_fetch_that_fails_leaves_no_content_addressed_name() {
-        let directory = tempfile::tempdir().unwrap();
-        install_provider();
-        // Nothing listens here, so the fetch cannot succeed.
-        let error = fetch_into("http://127.0.0.1:1/image.qcow2", directory.path())
-            .await
-            .expect_err("an unreachable URL must fail");
-        assert!(error.to_string().contains("fetch"), "{error}");
-        assert_eq!(
-            std::fs::read_dir(directory.path()).unwrap().count(),
-            0,
-            "a failed fetch left a file behind"
-        );
     }
 }

@@ -90,6 +90,7 @@ impl Manager {
             host_id: request.host_id,
             image_name: source.image_name.clone(),
             base_checksum: source.base_checksum.clone(),
+            arch: source.arch,
             // Owned by this copy until it ends (SPEC 11.2).
             state: State::Provisioning,
             desired_state: DesiredState::Running,

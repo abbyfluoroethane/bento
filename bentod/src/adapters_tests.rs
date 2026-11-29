@@ -18,7 +18,7 @@ use bento_network::Plan;
 use bento_proxy::InstanceSource as _;
 use bento_sshfront::KeyLinker as _;
 use bento_store::{Error as StoreError, Store};
-use bento_types::{DesiredState, Image, ImageVersion, State, Visibility};
+use bento_types::{DesiredState, State, Visibility};
 use time::OffsetDateTime;
 
 use crate::adapters::{
@@ -239,36 +239,7 @@ impl Env {
     }
 
     async fn add_image(&self) {
-        self.store
-            .upsert_image(Image {
-                name: "debian-13".into(),
-                url: "https://images.example.org/debian-13".into(),
-                retired: false,
-                pinned_checksum: None,
-                current_checksum: None,
-            })
-            .await
-            .unwrap();
-        self.store
-            .add_image_version(ImageVersion {
-                checksum: "aa11".into(),
-                image_name: "debian-13".into(),
-                path: "/var/lib/bento/images/sha256-aa11.qcow2".into(),
-                size: 1,
-                fetched_at: OffsetDateTime::now_utc(),
-            })
-            .await
-            .unwrap();
-        self.store
-            .set_current_checksum("debian-13", "aa11")
-            .await
-            .unwrap();
-        // This fixture has one active host. Its local image store holds the
-        // current version, so create can pass the fleet gate (MULTI-NODE 13.2).
-        self.store
-            .record_host_image(self.host_id, "debian-13", "aa11")
-            .await
-            .unwrap();
+        crate::test_fixtures::seed_image(&self.store, self.host_id).await;
     }
 
     fn backend(&self, frontend_key: &str) -> CliBackend {
@@ -297,24 +268,11 @@ impl Env {
                 disk_gib: 20,
                 nested: false,
                 ksm: true,
+                arch: None,
             })
             .await
             .unwrap()
     }
-}
-
-#[test]
-fn the_fleet_image_gate_maps_to_conflict() {
-    let error = api_lifecycle_error(bento_lifecycle::Error::FleetImageNotReady {
-        image_name: "debian-13".into(),
-        missing: "runner-b.example.org is not ready".into(),
-    });
-    let status = error
-        .downcast_ref::<bento_api::StatusError>()
-        .expect("the API adapter assigns a status");
-
-    assert_eq!(status.http_status(), http::StatusCode::CONFLICT);
-    assert!(status.to_string().contains("runner-b.example.org"));
 }
 
 #[test]
@@ -338,8 +296,18 @@ fn client_refusals_from_lifecycle_are_not_server_errors() {
             http::StatusCode::CONFLICT,
         ),
         (
-            E::NoImageVersion("debian-13".into()),
+            E::NoImageOnHost {
+                image_name: "debian-13".into(),
+                arch: None,
+            },
             http::StatusCode::CONFLICT,
+        ),
+        (
+            E::DiskTooSmall {
+                image_name: "debian-13".into(),
+                min_gib: 3,
+            },
+            http::StatusCode::BAD_REQUEST,
         ),
         (E::ImageRetired("old-os".into()), http::StatusCode::CONFLICT),
         (
@@ -409,6 +377,7 @@ async fn placement_adapter_passes_the_configured_overcommit_ratio() {
         .await
         .unwrap();
     env.store.claim_slot(0, host.id).await.unwrap();
+    crate::test_fixtures::seed_image(&env.store, host.id).await;
     env.store
         .observe_host(
             host.id,
@@ -434,9 +403,10 @@ async fn placement_adapter_passes_the_configured_overcommit_ratio() {
         vcpu: 2,
         memory_mib: 6144,
         disk_gib: 20,
+        image_name: "debian-13".into(),
         arch: None,
     };
-    assert_eq!(adapter.choose_host(want).await.unwrap(), host.id);
+    assert_eq!(adapter.choose_host(want).await.unwrap().host_id, host.id);
     assert_eq!(
         adapter.host_capacity(host.id).await.unwrap().memory_mib,
         bento_types::Ceiling::Limit(6144)
@@ -612,11 +582,12 @@ async fn cli_backend_copy_and_remove() {
                 disk_gib: 20,
                 nested: false,
                 ksm: true,
+                arch: None,
             },
         )
         .await
         .unwrap();
-    assert_eq!(clone.base_checksum, "aa11");
+    assert_eq!(clone.base_checksum, crate::test_fixtures::seeded_checksum());
     backend.remove(clone.clone()).await.unwrap();
     assert!(matches!(
         env.store.instance(&clone.uuid).await,
@@ -638,7 +609,8 @@ async fn cli_backend_console_unavailable() {
                 owner_id: 0,
                 host_id: 0,
                 image_name: String::new(),
-                base_checksum: String::new(),
+                base_checksum: bento_types::Checksum::filled(0),
+                arch: crate::test_fixtures::host_arch(),
                 state: State::Stopped,
                 desired_state: DesiredState::Stopped,
                 address: String::new(),
@@ -1146,7 +1118,8 @@ async fn the_sampler_charts_a_machine_and_a_guest_it_cannot_see_locally() {
                 owner_id: owner.id,
                 host_id: other.id,
                 image_name: "debian-13".into(),
-                base_checksum: "aa11".into(),
+                base_checksum: crate::test_fixtures::seeded_checksum(),
+                arch: crate::test_fixtures::host_arch(),
                 state: State::Running,
                 desired_state: DesiredState::Running,
                 address: "10.100.0.2".into(),

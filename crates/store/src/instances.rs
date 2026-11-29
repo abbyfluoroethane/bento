@@ -11,7 +11,7 @@ use crate::{Error, Result, Store, format_time, get_opt_u64, get_u64, parse_time,
 
 const INSTANCE_COLUMNS: &str = "uuid, name, owner_id, host_id, image_name, base_checksum, \
      state, desired_state, address, mac, vcpu, memory, disk, nested, ksm, \
-     http_port, visibility, created_at, last_seen_at, slot";
+     http_port, visibility, created_at, last_seen_at, slot, arch";
 
 impl Store {
     /// Inserts an instance after checking name cooldown (SPEC 7.2) and
@@ -44,15 +44,15 @@ impl Store {
                 "INSERT INTO instances \
                  (uuid, name, owner_id, host_id, image_name, base_checksum, \
                   state, desired_state, address, mac, vcpu, memory, disk, \
-                  nested, ksm, http_port, visibility, created_at, slot) \
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                  nested, ksm, http_port, visibility, created_at, slot, arch) \
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 params![
                     instance.uuid,
                     instance.name,
                     instance.owner_id,
                     instance.host_id,
                     instance.image_name,
-                    instance.base_checksum,
+                    instance.base_checksum.hex(),
                     instance.state.as_str(),
                     instance.desired_state.as_str(),
                     instance.address,
@@ -65,7 +65,8 @@ impl Store {
                     instance.http_port,
                     instance.visibility.as_str(),
                     format_time(created_at)?,
-                    instance.slot.map(to_sql_int).transpose()?
+                    instance.slot.map(to_sql_int).transpose()?,
+                    instance.arch.as_str(),
                 ],
             )?;
             Ok(())
@@ -470,7 +471,8 @@ pub(crate) fn scan_instance(row: &rusqlite::Row<'_>) -> rusqlite::Result<Instanc
         owner_id: row.get(2)?,
         host_id: row.get(3)?,
         image_name: row.get(4)?,
-        base_checksum: row.get(5)?,
+        base_checksum: parse_enum(5, &row.get::<_, String>(5)?)?,
+        arch: parse_enum(20, &row.get::<_, String>(20)?)?,
         state: parse_enum(6, &state_text)?,
         desired_state: parse_enum(7, &desired_text)?,
         address: row.get(8)?,

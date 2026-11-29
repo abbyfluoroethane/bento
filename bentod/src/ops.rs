@@ -6,31 +6,45 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use bento_types::Image;
+use bento_types::{Image, ImageSource};
 use time::macros::format_description;
 use tokio::sync::watch;
 use tokio::task::JoinSet;
 
-use crate::adapters::ImageReport;
 use crate::runners::ImageSync;
 use crate::setup::{App, shutdown_signal};
 
 const IMAGE_SYNC_LEASE_TTL: Duration = Duration::from_secs(31 * 60);
 
+/// Makes the stored allowlist equal the configured one (SPEC 5.1).
 pub(crate) async fn sync_image_allowlist(app: &App) -> Result<()> {
-    for image in &app.cfg.images {
-        app.store
-            .upsert_image(Image {
-                name: image.name.clone(),
-                url: image.url.clone(),
-                retired: false,
-                pinned_checksum: image.pinned_checksum.clone(),
-                current_checksum: None,
-            })
-            .await
-            .map_err(|error| anyhow::anyhow!("image allowlist {}: {error}", image.name))?;
+    for entry in app.cfg.images.iter().filter(|entry| entry.legacy_form) {
+        tracing::warn!(
+            image = %entry.name,
+            "images: url and pinned_checksum on the entry are deprecated; move them under [[images.sources]] with an arch"
+        );
     }
-    Ok(())
+    let images = app
+        .cfg
+        .images
+        .iter()
+        .map(|entry| Image {
+            name: entry.name.clone(),
+            sources: entry
+                .sources
+                .iter()
+                .map(|source| ImageSource {
+                    arch: source.arch,
+                    url: source.url.clone(),
+                    pinned: source.pinned.clone(),
+                })
+                .collect(),
+        })
+        .collect();
+    app.store
+        .sync_allowlist(images)
+        .await
+        .context("sync the image allowlist")
 }
 
 /// Downloads, verifies, and stores each allowlisted image, then collects
@@ -39,9 +53,12 @@ pub(crate) async fn run_fetch_images(config: &Path, _args: &[OsString]) -> Resul
     let app = App::new(config).await?;
     let result = async {
         sync_image_allowlist(&app).await?;
-        let images = app.image_store();
+        let host = app.local_host().await?;
+        let arch =
+            bento_types::Arch::host().context("this machine's architecture is not supported")?;
+        let images = app.image_store(host.id);
         tokio::select! {
-            result = images.fetch_images() => Ok(result?),
+            result = images.fetch_images(arch) => Ok(result?),
             () = shutdown_signal() => Ok(()),
         }
     }
@@ -99,34 +116,25 @@ async fn sync_images_with_lease(
         .hosts()
         .await?
         .into_iter()
-        .filter(|host| host.enabled)
+        .filter(|host| host.enabled && host.endpoint.is_some())
         .collect::<Vec<_>>();
-    let images = app
-        .store
-        .images()
-        .await?
-        .into_iter()
-        .filter(|image| !image.retired)
-        .collect::<Vec<_>>();
+    let images = app.store.images().await?;
     let sync = ImageSync::new(app.store.clone(), lease);
     let mut tasks = JoinSet::new();
     for image in &images {
         for host in &hosts {
-            let sync = sync.clone();
-            let image = image.clone();
-            let host = host.clone();
+            let (sync, image, host) = (sync.clone(), image.clone(), host.clone());
             tasks.spawn(async move {
-                let image_name = image.name.clone();
-                let host_name = host.name.clone();
-                // `None` makes the runner fetch the trusted source again.
-                // This is the operator's update action (MULTI-NODE 13.2).
+                // `None` makes the runner fetch the source again. This is
+                // the operator's update action (MULTI-NODE 13.2).
                 let result = sync.ensure(&host, &image, None).await;
-                (image_name, host_name, result)
+                (image.name, host.name, result)
             });
         }
     }
 
-    let mut reports = BTreeMap::<String, BTreeMap<String, String>>::new();
+    // Image, then machine, to what it answered.
+    let mut reports = BTreeMap::<String, BTreeMap<String, Option<bento_types::Checksum>>>::new();
     let mut failures = Vec::new();
     while let Some(task) = tasks.join_next().await {
         match task {
@@ -134,7 +142,7 @@ async fn sync_images_with_lease(
                 reports
                     .entry(image_name)
                     .or_default()
-                    .insert(host_name, report.checksum);
+                    .insert(host_name, report.map(|report| report.checksum));
             }
             Ok((image_name, host_name, Err(error))) => {
                 failures.push(format!("{image_name} on {host_name}: {error}"));
@@ -145,25 +153,21 @@ async fn sync_images_with_lease(
 
     for image in &images {
         println!("{}", image.name);
-        let versions = reports.get(&image.name);
+        let answers = reports.get(&image.name);
         for host in &hosts {
-            let checksum = versions
-                .and_then(|rows| rows.get(&host.name))
-                .map(String::as_str)
-                .unwrap_or("(not ready)");
-            println!("  {}  {checksum}", host.name);
+            let arch = app
+                .store
+                .host_observation(host.id)
+                .await?
+                .and_then(|seen| seen.arch)
+                .map_or_else(|| "unknown arch".to_owned(), |arch| arch.to_string());
+            let answer = match answers.and_then(|rows| rows.get(&host.name)) {
+                Some(Some(checksum)) => checksum.to_string(),
+                Some(None) => "(no source for this architecture)".to_owned(),
+                None => "(not ready)".to_owned(),
+            };
+            println!("  {}  {arch}  {answer}", host.name);
         }
-        let distinct = versions
-            .into_iter()
-            .flat_map(|rows| rows.values())
-            .collect::<BTreeSet<_>>();
-        let converged = !hosts.is_empty()
-            && versions.is_some_and(|rows| rows.len() == hosts.len())
-            && distinct.len() == 1;
-        println!(
-            "  fleet converged: {}",
-            if converged { "yes" } else { "no" }
-        );
     }
 
     if !failures.is_empty() {
@@ -172,42 +176,58 @@ async fn sync_images_with_lease(
     Ok(())
 }
 
-/// Lists images, current checksums, and stale instance counts (SPEC 15).
+/// Lists each image by architecture with the versions machines hold and
+/// the instances on an older one (SPEC 15).
 pub(crate) async fn run_images(config: &Path, _args: &[OsString]) -> Result<()> {
     let app = App::new(config).await?;
     let result = async {
         sync_image_allowlist(&app).await?;
-        let statuses = bento_images::report(&ImageReport(app.store.clone())).await?;
-        let rows = statuses
-            .into_iter()
-            .map(|status| {
-                (
-                    status.name,
-                    status
-                        .current_checksum
-                        .unwrap_or_else(|| "(not fetched; run bentod fetch-images)".to_owned()),
-                    status.older_instances.to_string(),
-                )
-            })
-            .collect::<Vec<_>>();
-        let image_width = rows
-            .iter()
-            .map(|row| row.0.len())
-            .max()
-            .unwrap_or(0)
-            .max("IMAGE".len());
-        let checksum_width = rows
-            .iter()
-            .map(|row| row.1.len())
-            .max()
-            .unwrap_or(0)
-            .max("CURRENT CHECKSUM".len());
-        println!(
-            "{:<image_width$}  {:<checksum_width$}  OLDER INSTANCES",
-            "IMAGE", "CURRENT CHECKSUM"
+        let mut rows = Vec::new();
+        for image in app.store.image_status().await? {
+            if image.arches.is_empty() {
+                rows.push((
+                    image.name.clone(),
+                    String::new(),
+                    "(retired)".to_owned(),
+                    String::new(),
+                ));
+            }
+            for arch in image.arches {
+                let held = arch
+                    .holders
+                    .iter()
+                    .map(|holder| holder.checksum.to_string())
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let held = if held.is_empty() {
+                    "(not fetched; run bentod fetch-images)".to_owned()
+                } else {
+                    held
+                };
+                rows.push((
+                    image.name.clone(),
+                    arch.arch.to_string(),
+                    held,
+                    arch.older_instances.to_string(),
+                ));
+            }
+        }
+        let width = |column: fn(&(String, String, String, String)) -> usize, title: &str| {
+            rows.iter().map(column).max().unwrap_or(0).max(title.len())
+        };
+        let (image_width, arch_width, held_width) = (
+            width(|row| row.0.len(), "IMAGE"),
+            width(|row| row.1.len(), "ARCH"),
+            width(|row| row.2.len(), "CURRENT CHECKSUM"),
         );
-        for (name, checksum, older) in rows {
-            println!("{name:<image_width$}  {checksum:<checksum_width$}  {older}");
+        println!(
+            "{:<image_width$}  {:<arch_width$}  {:<held_width$}  OLDER INSTANCES",
+            "IMAGE", "ARCH", "CURRENT CHECKSUM"
+        );
+        for (name, arch, held, older) in rows {
+            println!("{name:<image_width$}  {arch:<arch_width$}  {held:<held_width$}  {older}");
         }
         Ok(())
     }

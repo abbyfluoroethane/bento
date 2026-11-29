@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -13,8 +13,8 @@ use bento_hypervisor::{
 };
 use bento_network::Plan;
 use bento_types::{
-    Capacity, Deployment, DesiredState, Image, ImageVersion, Instance, Placing, Slot, SlotState,
-    State, User,
+    Arch, Capacity, Checksum, Deployment, DesiredState, Image, ImageSource, ImageVersion, Instance,
+    Placing, Slot, SlotState, State, User,
 };
 use tempfile::TempDir;
 use time::macros::datetime;
@@ -42,9 +42,8 @@ struct StoreData {
     instances: Vec<Instance>,
     users: HashMap<i64, User>,
     images: HashMap<String, Image>,
-    versions: HashMap<String, ImageVersion>,
-    active_hosts: Vec<String>,
-    host_images: HashSet<(String, String, String)>,
+    /// The version each machine holds as current, by machine and image.
+    held: HashMap<(i64, String), ImageVersion>,
     mutations: Vec<String>,
     released: Vec<String>,
     create_error: Option<String>,
@@ -75,9 +74,7 @@ impl Default for StoreData {
             instances: Vec::new(),
             users: HashMap::new(),
             images: HashMap::new(),
-            versions: HashMap::new(),
-            active_hosts: Vec::new(),
-            host_images: HashSet::new(),
+            held: HashMap::new(),
             mutations: Vec::new(),
             released: Vec::new(),
             create_error: None,
@@ -107,38 +104,46 @@ impl TestStore {
         self.data().users.insert(id, user.clone());
         user
     }
-    fn add_image(&self, checksum: Option<&str>) {
+    /// Allows debian-13 for both architectures. With a byte, machines 1 and
+    /// 2 both hold the x86_64 version filled with it.
+    fn add_image(&self, byte: Option<u8>) {
         let mut data = self.data();
         data.images.insert(
             "debian-13".into(),
             Image {
                 name: "debian-13".into(),
-                url: "https://example.test/debian".into(),
-                retired: false,
-                pinned_checksum: None,
-                current_checksum: checksum.map(str::to_string),
+                sources: [Arch::X86_64, Arch::Aarch64]
+                    .map(|arch| ImageSource {
+                        arch,
+                        url: format!("https://example.test/debian-{arch}"),
+                        pinned: None,
+                    })
+                    .into(),
             },
         );
-        if let Some(checksum) = checksum {
-            data.versions.insert(
-                checksum.to_owned(),
-                ImageVersion {
-                    checksum: checksum.to_owned(),
-                    image_name: "debian-13".into(),
-                    path: format!("/images/{checksum}.qcow2"),
-                    size: 1,
-                    fetched_at: datetime!(2026-08-10 12:00 UTC),
-                },
-            );
+        if let Some(byte) = byte {
+            for host in [1, 2] {
+                data.held
+                    .insert((host, "debian-13".into()), version(byte, Arch::X86_64));
+            }
         }
     }
-    fn add_host(&self, name: &str) {
-        self.data().active_hosts.push(name.into());
-    }
-    fn hold_image(&self, host: &str, image: &str, checksum: &str) {
+    /// A machine holds a different version.
+    fn hold(&self, host: i64, byte: u8, arch: Arch) {
         self.data()
-            .host_images
-            .insert((host.into(), image.into(), checksum.into()));
+            .held
+            .insert((host, "debian-13".into()), version(byte, arch));
+    }
+}
+
+fn version(byte: u8, arch: Arch) -> ImageVersion {
+    ImageVersion {
+        checksum: Checksum::filled(byte),
+        image_name: "debian-13".into(),
+        arch,
+        size: 1,
+        virtual_size: Some(2 << 30),
+        fetched_at: datetime!(2026-08-10 12:00 UTC),
     }
 }
 
@@ -249,31 +254,16 @@ impl Store for TestStore {
             .cloned()
             .ok_or_else(|| boxed(&format!("no image {name}")))
     }
-    async fn image_version(&self, checksum: &str) -> std::result::Result<ImageVersion, DynError> {
-        self.data()
-            .versions
-            .get(checksum)
-            .cloned()
-            .ok_or_else(|| boxed(&format!("no image version {checksum}")))
-    }
-    async fn hosts_missing_image(
+    async fn host_current_version(
         &self,
+        host_id: i64,
         image_name: &str,
-        checksum: &str,
-    ) -> std::result::Result<Vec<String>, DynError> {
-        let data = self.data();
-        Ok(data
-            .active_hosts
-            .iter()
-            .filter(|host| {
-                !data.host_images.contains(&(
-                    (*host).clone(),
-                    image_name.to_owned(),
-                    checksum.to_owned(),
-                ))
-            })
-            .cloned()
-            .collect())
+    ) -> std::result::Result<Option<ImageVersion>, DynError> {
+        Ok(self
+            .data()
+            .held
+            .get(&(host_id, image_name.to_owned()))
+            .cloned())
     }
     async fn host_capacity(&self, host_id: i64) -> std::result::Result<Capacity, DynError> {
         // Every machine has the same generous ceiling unless a test says
@@ -286,10 +276,17 @@ impl Store for TestStore {
             .unwrap_or(TEST_CAPACITY))
     }
 
-    async fn choose_host(&self, _want: Placing) -> std::result::Result<i64, DynError> {
+    async fn choose_host(&self, want: Placing) -> std::result::Result<Placed, DynError> {
         let data = self.data();
-        data.chosen_host
-            .ok_or_else(|| boxed("no machine can take this instance"))
+        let host_id = data
+            .chosen_host
+            .ok_or_else(|| boxed("no machine can take this instance"))?;
+        let version = data
+            .held
+            .get(&(host_id, want.image_name))
+            .cloned()
+            .ok_or_else(|| boxed("the chosen machine holds no version"))?;
+        Ok(Placed { host_id, version })
     }
 
     async fn placeable_hosts(&self) -> std::result::Result<usize, DynError> {
@@ -527,7 +524,7 @@ impl Fleet for TestImages {
             mac: spec.instance.mac.clone(),
             nested: spec.instance.nested,
             ksm: spec.instance.ksm,
-            arch: bento_types::Arch::host().expect("supported test host"),
+            arch: spec.instance.arch,
         })
         .map_err(|error| boxed(&error.to_string()))?;
         if let Err(error) = bento_hypervisor::Hypervisor::create(self.fake.as_ref(), &xml).await {
@@ -920,6 +917,7 @@ fn request(owner: User, name: &str) -> NewRequest {
         host_id: 1,
         ssh_keys: vec!["ssh-ed25519 AAAA test@key".into()],
         image_name: "debian-13".into(),
+        arch: None,
         vcpu: 2,
         memory_mib: 2048,
         disk_gib: 20,
@@ -931,7 +929,7 @@ fn request(owner: User, name: &str) -> NewRequest {
 
 async fn setup(fixture: &Fixture) -> Instance {
     let owner = fixture.store.add_user(1, "amber", "10.77.0.0/24");
-    fixture.store.add_image(Some("aa11"));
+    fixture.store.add_image(Some(0xaa));
     fixture.manager.create(request(owner, "web")).await.unwrap()
 }
 
@@ -944,7 +942,7 @@ async fn new_instance() {
         (State::Running, DesiredState::Running)
     );
     assert_eq!(instance.address, "10.77.0.2");
-    assert_eq!(instance.base_checksum, "aa11");
+    assert_eq!(instance.base_checksum, Checksum::filled(0xaa));
     assert!(instance.ksm);
     let seed = f.iso.seeds.lock().unwrap()[&f.manager.seed_iso_path(&instance.uuid)].clone();
     assert_eq!(
@@ -993,7 +991,7 @@ async fn a_new_instance_allocates_inside_its_machines_slot() {
         });
     }
     let owner = f.store.add_user(1, "amber", "10.77.0.0/24");
-    f.store.add_image(Some("aa11"));
+    f.store.add_image(Some(0xaa));
 
     let instance = f.manager.create(request(owner, "web")).await.unwrap();
     assert_eq!(instance.address, "10.77.0.129");
@@ -1044,7 +1042,7 @@ async fn a_second_machine_receives_the_instance_placement_chose() {
         });
     }
     let owner = f.store.add_user(1, "amber", "10.77.0.0/24");
-    f.store.add_image(Some("aa11"));
+    f.store.add_image(Some(0xaa));
 
     let instance = f.manager.create(request(owner, "web")).await.unwrap();
 
@@ -1081,7 +1079,7 @@ async fn a_full_machine_does_not_refuse_a_create_bound_for_an_empty_one() {
         data.capacities.insert(2, Capacity::limited(65_536, 512));
     }
     let owner = f.store.add_user(1, "amber", "10.77.0.0/24");
-    f.store.add_image(Some("aa11"));
+    f.store.add_image(Some(0xaa));
 
     let mut request = request(owner, "web");
     request.memory_mib = 8192;
@@ -1108,7 +1106,7 @@ async fn a_create_is_still_refused_when_its_own_machine_is_full() {
         .insert(1, Capacity::limited(1024, 4));
     f.store.data().create_error = Some("the host has no room".into());
     let owner = f.store.add_user(1, "amber", "10.77.0.0/24");
-    f.store.add_image(Some("aa11"));
+    f.store.add_image(Some(0xaa));
 
     let mut request = request(owner, "web");
     request.disk_gib = 40;
@@ -1133,7 +1131,7 @@ async fn a_create_that_no_machine_can_take_is_refused() {
         data.chosen_host = None;
     }
     let owner = f.store.add_user(1, "amber", "10.77.0.0/24");
-    f.store.add_image(Some("aa11"));
+    f.store.add_image(Some(0xaa));
 
     let error = f.manager.create(request(owner, "web")).await.unwrap_err();
 
@@ -1157,7 +1155,7 @@ async fn a_failure_on_the_far_machine_leaves_no_row_behind() {
     }
     *f.images.error.lock().unwrap() = Some("no room on that machine".into());
     let owner = f.store.add_user(1, "amber", "10.77.0.0/24");
-    f.store.add_image(Some("aa11"));
+    f.store.add_image(Some(0xaa));
 
     let error = f.manager.create(request(owner, "web")).await.unwrap_err();
 
@@ -1360,7 +1358,7 @@ async fn a_machine_with_no_slot_cannot_take_an_instance() {
     let f = fixture(false, false);
     f.store.data().slots[0].owner_host_id = 2;
     let owner = f.store.add_user(1, "amber", "10.77.0.0/24");
-    f.store.add_image(Some("aa11"));
+    f.store.add_image(Some(0xaa));
 
     let error = f.manager.create(request(owner, "web")).await.unwrap_err();
     assert!(
@@ -1377,7 +1375,7 @@ async fn a_draining_slot_takes_no_new_address() {
     let f = fixture(false, false);
     f.store.data().slots[0].state = SlotState::Draining;
     let owner = f.store.add_user(1, "amber", "10.77.0.0/24");
-    f.store.add_image(Some("aa11"));
+    f.store.add_image(Some(0xaa));
 
     let error = f.manager.create(request(owner, "web")).await.unwrap_err();
     assert!(
@@ -1390,8 +1388,14 @@ async fn a_draining_slot_takes_no_new_address() {
 async fn new_from_a_retired_image_is_refused() {
     let f = fixture(false, false);
     let owner = f.store.add_user(1, "amber", "10.77.0.0/24");
-    f.store.add_image(Some("aa"));
-    f.store.data().images.get_mut("debian-13").unwrap().retired = true;
+    f.store.add_image(Some(0xaa));
+    f.store
+        .data()
+        .images
+        .get_mut("debian-13")
+        .unwrap()
+        .sources
+        .clear();
 
     let error = f.manager.create(request(owner, "web")).await.unwrap_err();
     assert!(matches!(error, Error::ImageRetired(_)), "{error:?}");
@@ -1401,7 +1405,7 @@ async fn new_from_a_retired_image_is_refused() {
 async fn new_addresses_advance() {
     let f = fixture(false, false);
     let owner = f.store.add_user(1, "amber", "10.77.0.0/24");
-    f.store.add_image(Some("aa"));
+    f.store.add_image(Some(0xaa));
     let first = f
         .manager
         .create(request(owner.clone(), "one"))
@@ -1419,7 +1423,7 @@ async fn new_addresses_advance() {
 async fn new_validation() {
     let f = fixture(false, false);
     let owner = f.store.add_user(1, "amber", "10.77.0.0/24");
-    f.store.add_image(Some("aa"));
+    f.store.add_image(Some(0xaa));
     let mut cases = Vec::new();
     let mut r = request(owner.clone(), "");
     cases.push(r);
@@ -1442,7 +1446,7 @@ async fn new_validation() {
 async fn new_nested_rejected_when_host_off() {
     let f = fixture(false, false);
     let owner = f.store.add_user(1, "a", "10.77.0.0/24");
-    f.store.add_image(Some("aa"));
+    f.store.add_image(Some(0xaa));
     let mut r = request(owner, "lab");
     r.nested = true;
     let error = f.manager.create(r).await.unwrap_err();
@@ -1455,7 +1459,7 @@ async fn new_nested_allowed_when_host_on() {
     let mut f = fixture(false, false);
     f.manager.nested = Arc::new(|| (true, String::new()));
     let owner = f.store.add_user(1, "a", "10.77.0.0/24");
-    f.store.add_image(Some("aa"));
+    f.store.add_image(Some(0xaa));
     let mut r = request(owner, "lab");
     r.nested = true;
     f.manager.create(r).await.unwrap();
@@ -1469,64 +1473,86 @@ async fn new_nested_allowed_when_host_on() {
 }
 
 #[tokio::test]
-async fn new_no_image_version() {
+async fn new_without_a_version_on_the_only_machine_says_what_is_missing() {
     let f = fixture(false, false);
     let owner = f.store.add_user(1, "a", "10.77.0.0/24");
     f.store.add_image(None);
-    assert!(matches!(
-        f.manager.create(request(owner, "web")).await,
-        Err(Error::NoImageVersion(_))
-    ));
-}
 
-#[tokio::test]
-async fn new_waits_for_every_active_host_to_hold_the_current_image() {
-    let f = fixture(false, false);
-    let owner = f.store.add_user(1, "a", "10.77.0.0/24");
-    f.store.add_image(Some("aa"));
-    f.store.add_host("runner-a.example.org");
-    f.store.add_host("runner-b.example.org");
-    f.store
-        .hold_image("runner-a.example.org", "debian-13", "aa");
+    let error = f.manager.create(request(owner, "web")).await.unwrap_err();
 
-    let error = f
-        .manager
-        .create(request(owner.clone(), "web"))
-        .await
-        .unwrap_err();
-
-    assert!(matches!(error, Error::FleetImageNotReady { .. }));
+    assert!(
+        matches!(error, Error::NoImageOnHost { arch: None, .. }),
+        "{error:?}"
+    );
     assert_eq!(
         error.to_string(),
-        "the fleet is still fetching debian-13: runner-b.example.org is not ready"
+        "this machine holds no version of debian-13; run fetch-images"
     );
     assert!(f.store.data().instances.is_empty());
-    assert!(f.images.calls.lock().unwrap().is_empty());
-
-    f.store
-        .hold_image("runner-b.example.org", "debian-13", "aa");
-    f.manager.create(request(owner, "web")).await.unwrap();
 }
 
 #[tokio::test]
-async fn new_passes_the_image_gate_on_one_ready_host() {
+async fn new_asking_for_another_architecture_on_a_single_machine_is_refused() {
     let f = fixture(false, false);
     let owner = f.store.add_user(1, "a", "10.77.0.0/24");
-    f.store.add_image(Some("aa"));
-    f.store.add_host("runner-a.example.org");
-    f.store
-        .hold_image("runner-a.example.org", "debian-13", "aa");
+    f.store.add_image(Some(0xaa));
+    let mut r = request(owner, "web");
+    r.arch = Some(Arch::Aarch64);
+
+    let error = f.manager.create(r).await.unwrap_err();
+
+    assert_eq!(
+        error.to_string(),
+        "this machine holds no aarch64 version of debian-13; run fetch-images"
+    );
+}
+
+#[tokio::test]
+async fn new_is_backed_by_the_chosen_machines_own_version_and_records_its_architecture() {
+    let f = fixture(false, false);
+    let owner = f.store.add_user(1, "a", "10.77.0.0/24");
+    f.store.add_image(Some(0xaa));
+    f.store.hold(2, 0xbb, Arch::Aarch64);
+    {
+        let mut data = f.store.data();
+        data.placeable_hosts = 2;
+        data.chosen_host = Some(2);
+        data.slots[0].owner_host_id = 2;
+    }
 
     let instance = f.manager.create(request(owner, "web")).await.unwrap();
 
-    assert_eq!(instance.base_checksum, "aa");
+    assert_eq!(instance.host_id, 2);
+    assert_eq!(instance.base_checksum, Checksum::filled(0xbb));
+    assert_eq!(instance.arch, Arch::Aarch64);
+    // The domain is defined for the instance's architecture, not the
+    // controller's.
+    let xml = &f.fake.domain("web").unwrap().xml;
+    assert!(xml.contains("aarch64"), "{xml}");
+}
+
+#[tokio::test]
+async fn new_refuses_a_disk_smaller_than_the_image() {
+    let f = fixture(false, false);
+    let owner = f.store.add_user(1, "a", "10.77.0.0/24");
+    f.store.add_image(Some(0xaa));
+    let mut r = request(owner, "web");
+    r.disk_gib = 1;
+
+    let error = f.manager.create(r).await.unwrap_err();
+
+    assert_eq!(
+        error.to_string(),
+        "disk must be at least 2 GiB for debian-13"
+    );
+    assert!(f.store.data().instances.is_empty());
 }
 
 #[tokio::test]
 async fn new_capacity_error_stops_everything() {
     let f = fixture(false, false);
     let owner = f.store.add_user(1, "a", "10.77.0.0/24");
-    f.store.add_image(Some("aa"));
+    f.store.add_image(Some(0xaa));
     f.store.data().create_error = Some("the host has no room".into());
     assert!(f.manager.create(request(owner, "web")).await.is_err());
     assert!(f.images.calls.lock().unwrap().is_empty());
@@ -1539,7 +1565,7 @@ async fn create_and_resize_hand_the_store_the_configured_capacity() {
     // thing the manager can get wrong is the number it passes (SPEC 6.1).
     let f = fixture(false, false);
     let owner = f.store.add_user(1, "a", "10.77.0.0/24");
-    f.store.add_image(Some("aa"));
+    f.store.add_image(Some(0xaa));
     f.manager.create(request(owner, "web")).await.unwrap();
     assert_eq!(f.store.data().seen_capacity, Some(TEST_CAPACITY));
 
@@ -1563,7 +1589,7 @@ async fn new_unwind() {
     for point in ["overlay", "iso", "domain"] {
         let f = fixture(false, false);
         let owner = f.store.add_user(1, "a", "10.77.0.0/24");
-        f.store.add_image(Some("aa"));
+        f.store.add_image(Some(0xaa));
         match point {
             "overlay" => *f.images.error.lock().unwrap() = Some("exploded".into()),
             "iso" => *f.iso.error.lock().unwrap() = Some("exploded".into()),
@@ -1857,7 +1883,13 @@ async fn copy_instance() {
     f.manager.stop(&source.uuid).await.unwrap();
     let owner = f.store.user_by_id(1).await.unwrap();
     // A retired image still backs the instances that already use it.
-    f.store.data().images.get_mut("debian-13").unwrap().retired = true;
+    f.store
+        .data()
+        .images
+        .get_mut("debian-13")
+        .unwrap()
+        .sources
+        .clear();
     let clone = f
         .manager
         .copy(&source.uuid, copy_request(owner, "clone"))
@@ -1865,6 +1897,7 @@ async fn copy_instance() {
         .unwrap();
     assert_ne!(clone.uuid, source.uuid);
     assert_eq!(clone.base_checksum, source.base_checksum);
+    assert_eq!(clone.arch, source.arch);
     assert_eq!(
         tokio::fs::read(f.manager.overlay_path(&clone.uuid))
             .await
@@ -2364,7 +2397,7 @@ async fn run_poller_polls_on_interval() {
 
 async fn seed_restore(f: &Fixture, count: usize) -> Vec<Instance> {
     let owner = f.store.add_user(1, "a", "10.77.0.0/24");
-    f.store.add_image(Some("aa"));
+    f.store.add_image(Some(0xaa));
     let mut result = Vec::new();
     for index in 0..count {
         let instance = f
@@ -2711,7 +2744,7 @@ async fn remove_waits_for_create() {
     // started a domain that had no row (SPEC 11.1).
     let f = fixture(false, false);
     let owner = f.store.add_user(1, "amber", "10.77.0.0/24");
-    f.store.add_image(Some("aa11"));
+    f.store.add_image(Some(0xaa));
     let entered = Arc::new(tokio::sync::Notify::new());
     let release = Arc::new(tokio::sync::Notify::new());
     *f.images.gate.lock().unwrap() = Some((entered.clone(), release.clone()));
@@ -2985,7 +3018,7 @@ async fn a_lost_reply_from_a_runner_does_not_leave_a_domain_without_a_row() {
     place_on_runner(&f);
     *f.images.lose_reply.lock().unwrap() = true;
     let owner = f.store.add_user(1, "amber", "10.77.0.0/24");
-    f.store.add_image(Some("aa11"));
+    f.store.add_image(Some(0xaa));
 
     f.manager.create(request(owner, "web")).await.unwrap_err();
 
@@ -3002,7 +3035,7 @@ async fn an_unreachable_runner_keeps_the_row_of_a_failed_create() {
     *f.images.error.lock().unwrap() = Some("timed out".into());
     f.images.unreachable.lock().unwrap().push(2);
     let owner = f.store.add_user(1, "amber", "10.77.0.0/24");
-    f.store.add_image(Some("aa11"));
+    f.store.add_image(Some(0xaa));
 
     let error = f.manager.create(request(owner, "web")).await.unwrap_err();
 
@@ -3024,7 +3057,7 @@ async fn a_failed_create_never_removes_a_domain_that_is_not_its_own() {
     });
     *f.images.error.lock().unwrap() = Some("no room".into());
     let owner = f.store.add_user(1, "amber", "10.77.0.0/24");
-    f.store.add_image(Some("aa11"));
+    f.store.add_image(Some(0xaa));
 
     f.manager.create(request(owner, "web")).await.unwrap_err();
 
@@ -3038,7 +3071,7 @@ async fn a_failed_create_never_removes_a_domain_that_is_not_its_own() {
 async fn a_create_holds_the_row_provisioning_until_it_ends() {
     let f = fixture(false, false);
     let owner = f.store.add_user(1, "amber", "10.77.0.0/24");
-    f.store.add_image(Some("aa11"));
+    f.store.add_image(Some(0xaa));
     let entered = Arc::new(tokio::sync::Notify::new());
     let release = Arc::new(tokio::sync::Notify::new());
     *f.images.gate.lock().unwrap() = Some((entered.clone(), release.clone()));
@@ -3105,7 +3138,7 @@ async fn a_kept_row_is_a_plain_stopped_instance_that_restore_does_not_start() {
     *f.images.error.lock().unwrap() = Some("timed out".into());
     f.images.unreachable.lock().unwrap().push(2);
     let owner = f.store.add_user(1, "amber", "10.77.0.0/24");
-    f.store.add_image(Some("aa11"));
+    f.store.add_image(Some(0xaa));
     f.manager.create(request(owner, "web")).await.unwrap_err();
     let row = f.store.data().instances[0].clone();
     assert_eq!(

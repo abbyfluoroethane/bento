@@ -64,14 +64,13 @@ pub trait Store: Send + Sync {
         host_id: i64,
     ) -> std::result::Result<Vec<Instance>, DynError>;
     async fn image(&self, name: &str) -> std::result::Result<Image, DynError>;
-    async fn image_version(&self, checksum: &str) -> std::result::Result<ImageVersion, DynError>;
-    /// Lists active machines that do not hold the image version used by a
-    /// new instance (MULTI-NODE 13.2).
-    async fn hosts_missing_image(
+    /// The version one machine backs new instances of an image with, if it
+    /// holds one (MULTI-NODE 13.2).
+    async fn host_current_version(
         &self,
+        host_id: i64,
         image_name: &str,
-        checksum: &str,
-    ) -> std::result::Result<Vec<String>, DynError>;
+    ) -> std::result::Result<Option<ImageVersion>, DynError>;
     /// The ceiling of one machine (SPEC 6.1, MULTI-NODE 12).
     ///
     /// Capacity belongs to a host. A deployment with two machines has two
@@ -80,9 +79,10 @@ pub trait Store: Send + Sync {
     async fn host_capacity(&self, host_id: i64) -> std::result::Result<Capacity, DynError>;
     /// Chooses the machine for a new instance (MULTI-NODE 12).
     ///
-    /// It returns the id of the machine and refuses when no machine can
-    /// take the instance, naming each one it rejected and why.
-    async fn choose_host(&self, want: Placing) -> std::result::Result<i64, DynError>;
+    /// It returns the machine and the version of the image that machine
+    /// holds, and refuses when no machine can take the instance, naming
+    /// each one it rejected and why.
+    async fn choose_host(&self, want: Placing) -> std::result::Result<Placed, DynError>;
     /// How many machines could take an instance at all.
     ///
     /// A deployment with one machine skips placement and keeps using it,
@@ -138,6 +138,13 @@ pub trait Store: Send + Sync {
         &self,
         states: HashMap<String, State>,
     ) -> std::result::Result<(), DynError>;
+}
+
+/// The answer of placement.
+#[derive(Debug, Clone)]
+pub struct Placed {
+    pub host_id: i64,
+    pub version: ImageVersion,
 }
 
 /// The machines an instance can live on (MULTI-NODE 13.1).
@@ -619,8 +626,6 @@ impl Manager {
             ))
         })?;
         let network = UserNetwork::new(self.plan, index).map_err(Error::caused)?;
-        let arch = bento_types::Arch::host()
-            .ok_or_else(|| Error::operation("lifecycle: host architecture is not supported"))?;
         bento_hypervisor::domain_xml(&DomainSpec {
             name: instance.name.clone(),
             uuid: instance.uuid.clone(),
@@ -632,7 +637,7 @@ impl Manager {
             mac: instance.mac.clone(),
             nested: instance.nested,
             ksm: instance.ksm,
-            arch,
+            arch: instance.arch,
         })
         .map_err(Error::caused)
     }

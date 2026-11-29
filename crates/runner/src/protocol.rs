@@ -16,9 +16,9 @@ use time::OffsetDateTime;
 /// The protocol this build speaks.
 ///
 /// A runner refuses a version it does not know rather than guessing.
-/// Version 1 is the first, so the accepted set is exactly `{1}`; a later
-/// build widens it and states how far back it reads.
-pub const PROTOCOL_VERSION: u32 = 1;
+/// Version 2 adds the guest architecture to image, provision, and redefine
+/// requests; both ends ship together, so only `{2}` is accepted.
+pub const PROTOCOL_VERSION: u32 = 2;
 
 /// One request from the controller to one runner.
 ///
@@ -190,6 +190,9 @@ pub struct RedefineRequest {
     /// The libvirt network of the owner, for example `bento-user-1`.
     pub network: String,
     pub mac: String,
+    /// The architecture recorded for the instance. A machine of another
+    /// architecture refuses (MULTI-NODE 12).
+    pub arch: bento_types::Arch,
 }
 
 /// Everything a machine needs to build one instance.
@@ -201,10 +204,11 @@ pub struct RedefineRequest {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProvisionRequest {
     pub instance: InstanceRef,
-    /// The image version to back the overlay with. The machine holds it
-    /// already: the fleet gate refuses a create until every machine does
-    /// (MULTI-NODE 13.2).
-    pub base_checksum: String,
+    /// The image version to back the overlay with. The controller chose
+    /// it from what this machine reported holding (MULTI-NODE 13.2).
+    pub base_checksum: bento_types::Checksum,
+    /// The guest architecture; a machine of another architecture refuses.
+    pub arch: bento_types::Arch,
     pub disk_gib: u64,
     pub vcpu: u32,
     pub memory_mib: u64,
@@ -224,23 +228,25 @@ pub struct ProvisionRequest {
 
 /// An image the controller wants a runner to have.
 ///
-/// The allowlist URL says where a known-good image comes from. It does
-/// not promise the bytes never change: a distribution publishes a new
-/// build whenever it fixes something, and that build is the one an
-/// operator wants (SPEC 5.1). So a runner fetches what the URL serves
-/// now and reports the checksum it got. The controller records what each
-/// runner holds.
+/// The URL says where a known-good build comes from; it does not promise
+/// the bytes never change. A runner fetches what the URL serves now and
+/// reports the checksum it got (SPEC 5.1).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ImageRequest {
     /// The allowlist entry this belongs to.
     pub name: String,
+    /// The architecture of the source. A runner of another architecture
+    /// refuses.
+    pub arch: bento_types::Arch,
     /// Where to fetch it.
     pub url: String,
+    /// When set, the fetched bytes must have this checksum.
+    pub pinned: Option<bento_types::Checksum>,
     /// A version this runner may already hold. When it is present on
     /// disk, the runner keeps it and fetches nothing. `None` asks the
     /// runner to fetch what the URL serves now, which is how an operator
     /// pulls a new version onto every machine.
-    pub have: Option<String>,
+    pub have: Option<bento_types::Checksum>,
 }
 
 /// Which instance an operation acts on.
@@ -311,10 +317,13 @@ pub enum Reply {
     /// expected: the URL may have moved on since the controller looked.
     ImageReady {
         name: String,
-        checksum: String,
+        arch: bento_types::Arch,
+        checksum: bento_types::Checksum,
         /// `false` when the runner had to fetch it.
         already_present: bool,
         size: u64,
+        /// The disk size a guest sees, when `qemu-img info` answered.
+        virtual_size: Option<u64>,
     },
 }
 
@@ -338,7 +347,7 @@ pub struct Health {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Capabilities {
-    pub arch: String,
+    pub arch: bento_types::Arch,
     pub cpu_count: u64,
     pub memory_total_mib: u64,
     pub storage_total_gib: u64,

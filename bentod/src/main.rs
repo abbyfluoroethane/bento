@@ -17,6 +17,8 @@ mod sshd;
 
 #[cfg(test)]
 mod adapters_tests;
+#[cfg(test)]
+mod test_fixtures;
 
 use std::ffi::OsString;
 use std::io::{self, Write};

@@ -31,6 +31,25 @@
       <input type="hidden" name="image" value="{% if form.image %}{{ form.image }}{% elif images %}{{ images[0] }}{% endif %}">
     </div>
   </div>
+  {% if arches %}
+  <div class="field">
+    <label for="arch-select-trigger">Architecture</label>
+    <div id="arch-select" class="select mono" data-placeholder="any">
+      <button type="button" id="arch-select-trigger" aria-haspopup="listbox" aria-expanded="false" aria-controls="arch-select-listbox">
+        <span class="truncate">{% if form.arch %}{{ form.arch }}{% else %}any{% endif %}</span>
+        <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+      </button>
+      <div id="arch-select-popover" data-popover aria-hidden="true">
+        <div role="listbox" id="arch-select-listbox" aria-orientation="vertical" aria-labelledby="arch-select-trigger">
+          <div role="option" data-value=""{% if not form.arch %} aria-selected="true"{% endif %}>any</div>
+          {% for arch in arches %}<div role="option" data-value="{{ arch }}"{% if arch == form.arch %} aria-selected="true"{% endif %}>{{ arch }}</div>{% endfor %}
+        </div>
+      </div>
+      <input type="hidden" name="arch" value="{{ form.arch }}">
+    </div>
+    <p class="hint">Any lets the scheduler choose a machine.</p>
+  </div>
+  {% endif %}
   <div class="fields three">
     <div class="stepper">
       <label for="vcpu">vCPU</label>

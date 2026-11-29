@@ -9,6 +9,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
 use std::time::Duration;
 
+use bento_types::{Arch, Checksum};
 use serde::{Deserialize, Serialize};
 
 mod duration;
@@ -295,52 +296,126 @@ impl Default for Oidc {
     }
 }
 
-/// One row of the operator image allowlist (SPEC 5.1).
+/// One row of the operator image allowlist: a name and one source for each
+/// architecture it is offered for (SPEC 5.1).
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(try_from = "RawImageEntry")]
 pub struct ImageEntry {
     pub name: String,
+    pub sources: Vec<ImageSourceEntry>,
+    /// The entry used the old `url` / `pinned_checksum` keys. The caller
+    /// warns once at startup.
+    pub legacy_form: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImageSourceEntry {
+    pub arch: Arch,
     /// qcow2 download URL.
     pub url: String,
     /// When set, a download whose checksum differs is rejected. Absent
     /// means trust on first use.
-    pub pinned_checksum: Option<String>,
+    pub pinned: Option<Checksum>,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawImageEntry {
     name: String,
+    sources: Option<Vec<RawImageSource>>,
     url: Option<String>,
+    pinned_checksum: Option<String>,
     /// Read only to refuse it: bootc images are no longer supported.
     oci: Option<String>,
-    pinned_checksum: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawImageSource {
+    arch: String,
+    url: String,
+    checksum: Option<String>,
 }
 
 impl TryFrom<RawImageEntry> for ImageEntry {
     type Error = String;
 
     fn try_from(raw: RawImageEntry) -> Result<Self, String> {
-        if raw.name.is_empty() {
+        let name = raw.name;
+        if name.is_empty() {
             return Err("images: entry with empty name".into());
         }
         if raw.oci.is_some() {
             return Err(format!(
-                "images: entry {:?} sets oci; bootc images are no longer supported, use a qcow2 url",
-                raw.name
+                "images: entry {name:?} sets oci; bootc images are no longer supported, use a qcow2 url"
             ));
         }
-        match raw.url {
-            Some(url) if !url.is_empty() => Ok(ImageEntry {
-                name: raw.name,
-                url,
-                pinned_checksum: raw.pinned_checksum,
-            }),
-            _ => Err(format!(
-                "images: entry {:?} must set a non-empty url",
-                raw.name
-            )),
+        let pin = |text: Option<String>| -> Result<Option<Checksum>, String> {
+            text.map(|text| {
+                text.parse()
+                    .map_err(|_| format!("images: entry {name:?} has a bad checksum {text:?}"))
+            })
+            .transpose()
+        };
+        let legacy_form = raw.url.is_some() || raw.pinned_checksum.is_some();
+        let sources = match (raw.sources, raw.url) {
+            (Some(_), _) if legacy_form => {
+                return Err(format!(
+                    "images: entry {name:?} sets both sources and url; keep only [[images.sources]]"
+                ));
+            }
+            (Some(raw_sources), _) => raw_sources
+                .into_iter()
+                .map(|source| {
+                    let arch = source.arch.parse().map_err(|_| {
+                        format!(
+                            "images: entry {name:?} has unknown arch {:?}; use x86_64 or aarch64",
+                            source.arch
+                        )
+                    })?;
+                    if source.url.is_empty() {
+                        return Err(format!(
+                            "images: entry {name:?} source {arch} must set a non-empty url"
+                        ));
+                    }
+                    Ok(ImageSourceEntry {
+                        arch,
+                        url: source.url,
+                        pinned: pin(source.checksum)?,
+                    })
+                })
+                .collect::<Result<Vec<_>, String>>()?,
+            (None, Some(url)) if !url.is_empty() => {
+                // The old form names no architecture: it is the one of the
+                // machine reading it.
+                let arch = Arch::host().ok_or_else(|| {
+                    format!(
+                        "images: entry {name:?} uses url, and this machine's architecture is not supported"
+                    )
+                })?;
+                vec![ImageSourceEntry {
+                    arch,
+                    url,
+                    pinned: pin(raw.pinned_checksum)?,
+                }]
+            }
+            (None, _) => Vec::new(),
+        };
+        if sources.is_empty() {
+            return Err(format!("images: entry {name:?} must have a source"));
         }
+        let mut seen = std::collections::HashSet::new();
+        if let Some(duplicate) = sources.iter().find(|source| !seen.insert(source.arch)) {
+            return Err(format!(
+                "images: entry {name:?} has two sources for {}",
+                duplicate.arch
+            ));
+        }
+        Ok(ImageEntry {
+            name,
+            sources,
+            legacy_form,
+        })
     }
 }
 
@@ -910,8 +985,13 @@ url = "https://cloud.debian.org/images/cloud/trixie/latest/debian-13-genericclou
 
 [[images]]
 name = "fedora-42"
-url = "https://example.org/fedora-42.qcow2"
-pinned_checksum = "sha256-deadbeef"
+[[images.sources]]
+arch = "x86_64"
+url = "https://example.org/fedora-42-amd64.qcow2"
+checksum = "sha256-abababababababababababababababababababababababababababababababab"
+[[images.sources]]
+arch = "aarch64"
+url = "https://example.org/fedora-42-arm64.qcow2"
 "#;
         let cfg = Config::parse(src).unwrap();
         assert_eq!(cfg.libvirt_uri, "qemu+ssh://vmhost/system");
@@ -921,12 +1001,21 @@ pinned_checksum = "sha256-deadbeef"
         assert_eq!(cfg.listen.ssh, ":2222");
         assert_eq!(cfg.oidc.issuer.as_deref(), Some("https://id.foid.space"));
         assert_eq!(cfg.images.len(), 2);
+        let fedora = &cfg.images[1];
+        assert!(!fedora.legacy_form);
+        assert_eq!(fedora.sources.len(), 2);
+        assert_eq!(fedora.sources[0].arch, Arch::X86_64);
         assert_eq!(
-            cfg.images[1].pinned_checksum.as_deref(),
-            Some("sha256-deadbeef")
+            fedora.sources[0].pinned.as_ref().map(|pin| pin.hex()),
+            Some("abababababababababababababababababababababababababababababababab")
         );
         // Absent means trust on first use (SPEC 5.1).
-        assert_eq!(cfg.images[0].pinned_checksum, None);
+        assert_eq!(fedora.sources[1].pinned, None);
+        // The old form is one source for this machine's architecture.
+        let debian = &cfg.images[0];
+        assert!(debian.legacy_form);
+        assert_eq!(debian.sources.len(), 1);
+        assert_eq!(Some(debian.sources[0].arch), Arch::host());
     }
 
     #[track_caller]
@@ -1044,7 +1133,7 @@ pinned_checksum = "sha256-deadbeef"
         );
         parse_err(
             "base_domain = \"b.example\"\n[[images]]\nname = \"debian-13\"",
-            "url",
+            "must have a source",
         );
         parse_err(
             "base_domain = \"b.example\"\n[[images]]\nname = \"os\"\noci = \"quay.io/x/os:latest\"",
@@ -1420,7 +1509,7 @@ endpoint = "http://10.0.0.97:10443"
             "base_domain = \"b.example\"\n[[images]]\nname = \"a\"\nurl = \"https://x/a\"",
         )
         .unwrap();
-        assert_eq!(cfg.images[0].url, "https://x/a");
+        assert_eq!(cfg.images[0].sources[0].url, "https://x/a");
         for body in [
             "name = \"a\"",
             "name = \"a\"\nurl = \"\"",
@@ -1431,6 +1520,40 @@ endpoint = "http://10.0.0.97:10443"
                 "images:",
             );
         }
+    }
+
+    #[test]
+    fn image_source_errors_name_the_entry() {
+        let entry =
+            |body: &str| format!("base_domain = \"b.example\"\n[[images]]\nname = \"a\"\n{body}");
+        let source = |arch: &str| {
+            format!("[[images.sources]]\narch = \"{arch}\"\nurl = \"https://x/{arch}\"\n")
+        };
+        parse_err(&entry(&source("riscv64")), "unknown arch \"riscv64\"");
+        parse_err(
+            &entry(&format!("{}{}", source("x86_64"), source("x86_64"))),
+            "two sources for x86_64",
+        );
+        parse_err(
+            &entry(&format!("url = \"https://x/a\"\n{}", source("x86_64"))),
+            "both sources and url",
+        );
+        parse_err(
+            &entry("[[images.sources]]\narch = \"x86_64\"\nurl = \"\""),
+            "non-empty url",
+        );
+        parse_err(
+            &entry("[[images.sources]]\narch = \"x86_64\"\nurl = \"u\"\nchecksum = \"nothex\""),
+            "bad checksum",
+        );
+        parse_err(&entry("sources = []"), "must have a source");
+        let cfg = Config::parse(&entry(&format!(
+            "{}{}",
+            source("x86_64"),
+            source("aarch64")
+        )))
+        .unwrap();
+        assert_eq!(cfg.images[0].sources.len(), 2);
     }
 
     #[test]

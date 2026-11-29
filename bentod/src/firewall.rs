@@ -99,7 +99,7 @@ pub(crate) mod tests {
 
     use async_trait::async_trait;
     use bento_network::ApplyError;
-    use bento_types::{Image, ImageVersion, User};
+    use bento_types::User;
     use time::OffsetDateTime;
 
     use super::*;
@@ -141,26 +141,7 @@ pub(crate) mod tests {
     }
 
     async fn create_web_instance(store: &Store, user: &User, visibility: Visibility) {
-        store
-            .upsert_image(Image {
-                name: "debian-13".into(),
-                url: "https://example.test/image".into(),
-                retired: false,
-                pinned_checksum: None,
-                current_checksum: None,
-            })
-            .await
-            .unwrap();
-        store
-            .add_image_version(ImageVersion {
-                checksum: "aa11".into(),
-                image_name: "debian-13".into(),
-                path: "/images/aa11".into(),
-                size: 1,
-                fetched_at: OffsetDateTime::now_utc(),
-            })
-            .await
-            .unwrap();
+        crate::test_fixtures::seed_image(store, 1).await;
         store
             .create_instance(
                 bento_types::Instance {
@@ -169,7 +150,8 @@ pub(crate) mod tests {
                     owner_id: user.id,
                     host_id: 1,
                     image_name: "debian-13".into(),
-                    base_checksum: "aa11".into(),
+                    base_checksum: crate::test_fixtures::seeded_checksum(),
+                    arch: crate::test_fixtures::host_arch(),
                     state: bento_types::State::Stopped,
                     desired_state: bento_types::DesiredState::Stopped,
                     address: "10.100.0.2".into(),

@@ -119,10 +119,18 @@ client_secret = ""
 # refuse those logins and freeze the user list at whoever exists now.
 allow_signup = true
 
-# Operator image allowlist (SPEC 5.1). `bentod fetch-images` downloads,
-# verifies, and stores each entry by checksum. Omit pinned_checksum to
-# trust on first use.
+# Operator image allowlist (SPEC 5.1). One source for each architecture the
+# image is offered for. Each machine fetches the source for its own
+# architecture with `bentod fetch-images`, verifies it, and stores it by
+# checksum. Omit checksum to trust on first use.
 [[images]]
 name = "debian-13"
+
+[[images.sources]]
+arch = "x86_64"
 url = "https://cloud.debian.org/images/cloud/trixie/latest/debian-13-genericcloud-amd64.qcow2"
-#pinned_checksum = "sha256-..."
+#checksum = "sha256-..."
+
+[[images.sources]]
+arch = "aarch64"
+url = "https://cloud.debian.org/images/cloud/trixie/latest/debian-13-genericcloud-arm64.qcow2"
