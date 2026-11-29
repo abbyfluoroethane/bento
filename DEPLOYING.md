@@ -52,17 +52,35 @@ virsh -c 'qemu:///system?socket=/run/libvirt/virtqemud-sock' net-list --all
 
 ### Guest architecture
 
-The guest architecture is the host's — the domains are `type='kvm'`, so
-there is no other option. On aarch64 that means **the image allowlist
-must list arm64 images**; an amd64 cloud image will not boot. The domain
-XML adapts itself (machine `virt`, GICv3, host-passthrough, the seed
-CD-ROM on virtio-scsi), so nothing else needs configuring.
+A guest has the architecture of the machine that runs it: the domains are
+`type='kvm'`. A deployment may mix x86_64 and aarch64 machines, the
+controller's own machine being one of them. Give each image one source per
+architecture:
 
-The `[[images]]` entry in `bento.example.toml` is the **amd64** Debian
-image, because that is the common case. On aarch64 swap the URL for the
-`arm64` one of the same build before running `fetch-images` — nothing
-checks the architecture of a fetched image, so the mistake surfaces as
-an instance that boots to nothing.
+```toml
+[[images]]
+name = "debian-13"
+[[images.sources]]
+arch = "x86_64"
+url = "https://cloud.debian.example.org/debian-13-genericcloud-amd64.qcow2"
+[[images.sources]]
+arch = "aarch64"
+url = "https://cloud.debian.example.org/debian-13-genericcloud-arm64.qcow2"
+```
+
+Each machine fetches only the source for its own architecture
+(`bentod fetch-images` here, `bentod sync-images` for runners), and a new
+instance is placed on a machine that holds a current version of the image.
+`bentod images` shows which machines hold which version, per architecture.
+`new --arch aarch64` asks for one architecture; without it, placement
+chooses. The domain XML adapts itself (machine `virt`, GICv3,
+host-passthrough, the seed CD-ROM on virtio-scsi on aarch64), so nothing
+else needs configuring.
+
+An entry that still uses `url` and `pinned_checksum` directly is read as the
+source for the architecture of the machine running `bentod`, with a
+warning. Move it under `[[images.sources]]`.
+
 
 ### Building the binary
 

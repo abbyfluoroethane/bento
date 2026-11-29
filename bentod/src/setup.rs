@@ -61,11 +61,28 @@ impl App {
     }
 
     /// Returns the content-addressed image store over the database (SPEC 5.1).
-    pub(crate) fn image_store(&self) -> Arc<ImageStore> {
+    pub(crate) fn image_store(&self, host_id: i64) -> Arc<ImageStore> {
         Arc::new(ImageStore::new(
             &self.cfg.image_dir,
-            ImageDb(self.store.clone()),
+            ImageDb {
+                store: self.store.clone(),
+                host_id,
+            },
         ))
+    }
+
+    /// The host row of this machine, keyed by its machine ID (MULTI-NODE 16).
+    pub(crate) async fn local_host(&self) -> Result<bento_types::Host> {
+        let machine_id = bento_hostinfo::read_machine_id()
+            .map_err(|error| anyhow::anyhow!("machine identity: {error}"))?;
+        self.store
+            .ensure_host(
+                machine_id,
+                bento_hostinfo::read_hostname(),
+                &self.cfg.libvirt_uri,
+            )
+            .await
+            .map_err(|error| anyhow::anyhow!("hosts row: {error}"))
     }
 
     /// Builds the lifecycle manager over the given hypervisor connection.
@@ -86,7 +103,7 @@ impl App {
         host_id: i64,
         runners: Option<crate::runners::InstanceSync>,
     ) -> Result<Arc<Manager>> {
-        let images = self.image_store();
+        let images = self.image_store(host_id);
         let capacity = host_capacity(&self.cfg)?;
         tracing::info!(
             memory_mib = %capacity.memory_mib,

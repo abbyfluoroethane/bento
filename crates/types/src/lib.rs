@@ -254,7 +254,9 @@ pub struct Instance {
     pub owner_id: i64,
     pub host_id: i64,
     pub image_name: String,
-    pub base_checksum: String,
+    pub base_checksum: Checksum,
+    /// The architecture the guest runs, fixed at creation (MULTI-NODE 12).
+    pub arch: Arch,
     pub state: State,
     pub desired_state: DesiredState,
     pub address: String,
@@ -488,9 +490,9 @@ pub struct Placing {
     pub vcpu: u32,
     pub memory_mib: u64,
     pub disk_gib: u64,
-    /// The architecture of the image the instance boots. A machine of
-    /// another architecture cannot run it.
-    pub arch: Option<String>,
+    pub image_name: String,
+    /// The architecture the user asked for, if any.
+    pub arch: Option<Arch>,
 }
 
 /// One runner slot: the same subprefix of every user `/24` (MULTI-NODE 7.2).
@@ -559,32 +561,178 @@ impl Deployment {
     }
 }
 
-/// A named entry in the operator allowlist (SPEC 5.1).
+/// A named entry in the operator allowlist: one source for each
+/// architecture the image is offered for (SPEC 5.1).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Image {
     pub name: String,
-    /// qcow2 download URL.
-    pub url: String,
-    /// A bootc image that instances still use. It is never fetched and
-    /// cannot back a new instance (SPEC 5.1).
-    #[serde(default)]
-    pub retired: bool,
-    /// When set, a download whose checksum differs is rejected. `None`
-    /// means trust on first use.
-    pub pinned_checksum: Option<String>,
-    pub current_checksum: Option<String>,
+    pub sources: Vec<ImageSource>,
 }
 
-/// One downloaded file for an image, identified by its checksum and
-/// stored at a content-addressed path (SPEC 5.1).
+impl Image {
+    /// An image with no source is retired: it is never fetched and cannot
+    /// back a new instance, but instances built on it keep working.
+    pub fn is_retired(&self) -> bool {
+        self.sources.is_empty()
+    }
+
+    pub fn source(&self, arch: Arch) -> Option<&ImageSource> {
+        self.sources.iter().find(|source| source.arch == arch)
+    }
+}
+
+/// Where one architecture's build of an image comes from.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImageSource {
+    pub arch: Arch,
+    /// qcow2 download URL.
+    pub url: String,
+    /// When set, a download whose checksum differs is rejected. `None`
+    /// means trust on first use.
+    pub pinned: Option<Checksum>,
+}
+
+/// One downloaded file for an image, identified by its checksum. Each
+/// machine derives the path from its own image directory (SPEC 5.1).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ImageVersion {
-    pub checksum: String,
+    pub checksum: Checksum,
     pub image_name: String,
-    pub path: String,
+    pub arch: Arch,
     pub size: u64,
+    /// The disk size the guest sees, from `qemu-img info`.
+    pub virtual_size: Option<u64>,
     #[serde(with = "time::serde::rfc3339")]
     pub fetched_at: OffsetDateTime,
+}
+
+/// What the `images` views show for one allowlist entry: each
+/// architecture's source, who holds which current version, and how many
+/// instances run an older one (SPEC 15). No arches means retired.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImageStatus {
+    pub name: String,
+    pub arches: Vec<ArchStatus>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArchStatus {
+    pub arch: Arch,
+    pub url: String,
+    pub pinned: Option<Checksum>,
+    /// Each machine of this architecture and its current version.
+    pub holders: Vec<ImageHolder>,
+    /// Instances of this image and architecture whose base is not their
+    /// machine's current version.
+    pub older_instances: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImageHolder {
+    pub host: String,
+    pub checksum: Checksum,
+}
+
+/// A SHA-256 content address. The canonical text is `sha256-<64 lowercase
+/// hex>`; parsing also takes the bare hex and the `sha256:` prefix that old
+/// rows and protocol messages carry.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Checksum(String);
+
+impl Checksum {
+    /// Builds the checksum of a finished SHA-256 digest.
+    pub fn from_digest(digest: &[u8; 32]) -> Self {
+        Self(digest.iter().map(|byte| format!("{byte:02x}")).collect())
+    }
+
+    /// A checksum of 32 copies of one byte, for fixtures.
+    pub fn filled(byte: u8) -> Self {
+        Self::from_digest(&[byte; 32])
+    }
+
+    /// The 64 hex digits, without the prefix.
+    pub fn hex(&self) -> &str {
+        &self.0
+    }
+
+    /// The name of the file that holds this content in an image directory.
+    pub fn file_name(&self) -> String {
+        format!("{self}.qcow2")
+    }
+}
+
+impl fmt::Display for Checksum {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "sha256-{}", self.0)
+    }
+}
+
+impl FromStr for Checksum {
+    type Err = ParseError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let lower = s.trim().to_ascii_lowercase();
+        let hex = lower
+            .strip_prefix("sha256-")
+            .or_else(|| lower.strip_prefix("sha256:"))
+            .unwrap_or(&lower);
+        if hex.len() == 64 && hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            Ok(Self(hex.to_owned()))
+        } else {
+            Err(ParseError::new("checksum", s))
+        }
+    }
+}
+
+impl Serialize for Checksum {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(self)
+    }
+}
+
+impl<'de> Deserialize<'de> for Checksum {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let text = String::deserialize(deserializer)?;
+        text.parse().map_err(serde::de::Error::custom)
+    }
+}
+
+#[cfg(test)]
+mod checksum_tests {
+    use super::*;
+
+    #[test]
+    fn every_spelling_normalises_to_the_canonical_form() {
+        let hex = "ab".repeat(32);
+        for text in [
+            hex.clone(),
+            hex.to_uppercase(),
+            format!("sha256:{hex}"),
+            format!("sha256-{hex}"),
+            format!(" sha256-{} ", hex.to_uppercase()),
+        ] {
+            let checksum: Checksum = text.parse().unwrap();
+            assert_eq!(checksum.to_string(), format!("sha256-{hex}"));
+            assert_eq!(checksum.file_name(), format!("sha256-{hex}.qcow2"));
+        }
+    }
+
+    #[test]
+    fn malformed_checksums_are_refused() {
+        for text in ["", "ab", "zz".repeat(32).as_str(), "../../etc/passwd"] {
+            assert_eq!(text.parse::<Checksum>().unwrap_err().kind, "checksum");
+        }
+    }
+
+    #[test]
+    fn json_uses_the_canonical_form_and_reads_the_bare_one() {
+        let hex = "0f".repeat(32);
+        let checksum: Checksum = serde_json::from_str(&format!("\"{hex}\"")).unwrap();
+        assert_eq!(
+            serde_json::to_string(&checksum).unwrap(),
+            format!("\"sha256-{hex}\"")
+        );
+    }
 }
 
 /// Grants a second user access to an instance. Shares key on the instance
@@ -716,7 +864,8 @@ mod tests {
             owner_id: 1,
             host_id: 1,
             image_name: "i".into(),
-            base_checksum: String::new(),
+            base_checksum: Checksum::filled(1),
+            arch: Arch::X86_64,
             state: State::Stopped,
             desired_state: DesiredState::Stopped,
             address: "10.0.0.2".into(),

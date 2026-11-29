@@ -267,7 +267,7 @@ impl Client for ScriptedRunner {
                 boot_id: self.boot_id.lock().unwrap().clone(),
             })),
             Operation::Capabilities => Ok(Reply::Capabilities(Capabilities {
-                arch: "aarch64".into(),
+                arch: bento_types::Arch::Aarch64,
                 cpu_count: 8,
                 memory_total_mib: 7549,
                 storage_total_gib: 164,

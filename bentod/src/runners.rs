@@ -10,7 +10,7 @@ use anyhow::Result;
 use async_trait::async_trait;
 use bento_runner::{Envelope, ImageRequest, ObjectFence, Operation, PROTOCOL_VERSION, Reply};
 use bento_store::{HostHealth, HostSeen, Store};
-use bento_types::{Host, Image, Lease};
+use bento_types::{Checksum, Host, Image, ImageVersion, Lease};
 use sha2::{Digest, Sha256};
 use tokio::sync::{Mutex, watch};
 use tokio::task::JoinSet;
@@ -48,7 +48,7 @@ impl Client for HttpClient {
 /// One image version reported by one runner.
 #[derive(Debug)]
 pub(crate) struct HostImage {
-    pub(crate) checksum: String,
+    pub(crate) checksum: Checksum,
 }
 
 /// Sends fenced image work and records the version that each runner reports.
@@ -80,17 +80,15 @@ impl ImageSync {
         }
     }
 
-    /// Syncs the allowlist to one runner without changing its current version.
+    /// Syncs the allowlist to one runner, keeping the version it already
+    /// uses for each image.
     async fn sync_host(&self, host: &Host) -> Result<()> {
-        let held = self.store.host_images(host.id).await?;
-        for image in self
-            .store
-            .images()
-            .await?
-            .into_iter()
-            .filter(|image| !image.retired)
-        {
-            let have = preferred_version(&image, &held);
+        for image in self.store.images().await? {
+            let have = self
+                .store
+                .host_current_version(host.id, &image.name)
+                .await?
+                .map(|version| version.checksum);
             if let Err(error) = self.ensure(host, &image, have).await {
                 tracing::warn!(
                     runner_id = host.id,
@@ -105,19 +103,39 @@ impl ImageSync {
     }
 
     /// Makes one runner fetch or retain an image and records its answer.
+    /// The source is the one for the runner's own architecture; an image
+    /// with none is skipped and answers `None` (MULTI-NODE 13.2).
     pub(crate) async fn ensure(
         &self,
         host: &Host,
         image: &Image,
-        have: Option<String>,
-    ) -> Result<HostImage> {
+        have: Option<Checksum>,
+    ) -> Result<Option<HostImage>> {
         if host.machine_id.is_none() {
             anyhow::bail!("runner {} has not reported its machine identity", host.name);
         }
-        let held = self.store.host_images(host.id).await?;
+        let arch = self
+            .store
+            .host_observation(host.id)
+            .await?
+            .and_then(|seen| seen.arch)
+            .ok_or_else(|| {
+                anyhow::anyhow!("runner {} has not reported its architecture", host.name)
+            })?;
+        let Some(source) = image.source(arch) else {
+            tracing::info!(runner = %host.name, image = %image.name, %arch, "no source for this architecture, skipped");
+            return Ok(None);
+        };
+        let held = self
+            .store
+            .host_current_version(host.id, &image.name)
+            .await?
+            .map(|version| version.checksum);
         let request = ImageRequest {
             name: image.name.clone(),
-            url: image.url.clone(),
+            arch,
+            url: source.url.clone(),
+            pinned: source.pinned.clone(),
             have,
         };
         let current = self.lease.borrow().clone();
@@ -137,24 +155,35 @@ impl ImageSync {
         .map_err(anyhow::Error::msg)?;
         let Reply::ImageReady {
             name,
+            arch: reported_arch,
             checksum,
             already_present: _,
-            size: _,
+            size,
+            virtual_size,
         } = reply
         else {
             anyhow::bail!("runner answered {reply:?} to an image request");
         };
-        if name != image.name {
+        if name != image.name || reported_arch != arch {
             anyhow::bail!(
-                "runner answered with image {name:?} to a request for {:?}",
+                "runner answered with {name:?} for {reported_arch}, expected {:?} for {arch}",
                 image.name
             );
         }
-        let gained = !held
-            .iter()
-            .any(|(held_name, held_checksum)| held_name == &name && held_checksum == &checksum);
+        let gained = held.as_ref() != Some(&checksum);
         self.store
-            .record_host_image(host.id, name.clone(), checksum.clone())
+            .record_host_image(
+                host.id,
+                ImageVersion {
+                    checksum: checksum.clone(),
+                    image_name: name.clone(),
+                    arch,
+                    size,
+                    virtual_size,
+                    fetched_at: time::OffsetDateTime::now_utc(),
+                },
+                true,
+            )
             .await?;
         if gained {
             tracing::info!(
@@ -165,24 +194,24 @@ impl ImageSync {
                 "runner gained image version"
             );
         }
-        Ok(HostImage { checksum })
+        Ok(Some(HostImage { checksum }))
     }
 
     async fn object_fence(&self, request: &ImageRequest, epoch: i64) -> Result<ObjectFence> {
         let mut hasher = Sha256::new();
         digest_field(&mut hasher, &request.name);
+        digest_field(&mut hasher, request.arch.as_str());
         digest_field(&mut hasher, &request.url);
-        match &request.have {
-            Some(have) => {
-                hasher.update([1]);
-                digest_field(&mut hasher, have);
+        for checksum in [&request.pinned, &request.have] {
+            match checksum {
+                Some(checksum) => {
+                    hasher.update([1]);
+                    digest_field(&mut hasher, &checksum.to_string());
+                }
+                None => hasher.update([0]),
             }
-            None => hasher.update([0]),
         }
-        let mut digest = String::from("sha256-");
-        for byte in hasher.finalize() {
-            write!(&mut digest, "{byte:02x}").expect("writing to a string cannot fail");
-        }
+        let digest = Checksum::from_digest(&hasher.finalize().into()).to_string();
         let generation = self
             .store
             .next_dispatch_generation(request.name.clone(), epoch)
@@ -198,19 +227,6 @@ impl ImageSync {
 fn digest_field(hasher: &mut Sha256, value: &str) {
     hasher.update(value.len().to_be_bytes());
     hasher.update(value.as_bytes());
-}
-
-fn preferred_version(image: &Image, held: &[(String, String)]) -> Option<String> {
-    if let Some(current) = &image.current_checksum
-        && held
-            .iter()
-            .any(|(name, checksum)| name == &image.name && checksum == current)
-    {
-        return Some(current.clone());
-    }
-    held.iter()
-        .find(|(name, _)| name == &image.name)
-        .map(|(_, checksum)| checksum.clone())
 }
 
 /// What `NetworkSync` did for one machine.
@@ -559,6 +575,7 @@ impl InstanceSync {
                 name: spec.instance.name.clone(),
             },
             base_checksum: spec.instance.base_checksum.clone(),
+            arch: spec.instance.arch,
             disk_gib: spec.instance.disk_gib,
             vcpu: spec.instance.vcpu,
             memory_mib: spec.instance.memory_mib,
@@ -1431,7 +1448,7 @@ mod tests {
 
     fn capabilities() -> Reply {
         Reply::Capabilities(Capabilities {
-            arch: "aarch64".into(),
+            arch: bento_types::Arch::Aarch64,
             cpu_count: 8,
             memory_total_mib: 7549,
             storage_total_gib: 164,
@@ -1507,32 +1524,13 @@ mod tests {
 
     /// A row for `web` on `host_id`, with the rows it needs.
     async fn seed_instance(store: &Store, host_id: i64) {
-        use bento_types::{DesiredState, Image, ImageVersion, Instance, State, Visibility};
+        use bento_types::{DesiredState, Instance, State, Visibility};
         let plan = bento_network::Plan::new("10.100.0.0/16").unwrap();
         let user = store
             .register_user("amber", "amber@example.org", None, plan.range())
             .await
             .unwrap();
-        store
-            .upsert_image(Image {
-                name: "debian-13".into(),
-                url: "https://example.org/image".into(),
-                retired: false,
-                pinned_checksum: None,
-                current_checksum: None,
-            })
-            .await
-            .unwrap();
-        store
-            .add_image_version(ImageVersion {
-                checksum: "aa11".into(),
-                image_name: "debian-13".into(),
-                path: "/images/aa11".into(),
-                size: 1,
-                fetched_at: OffsetDateTime::now_utc(),
-            })
-            .await
-            .unwrap();
+        crate::test_fixtures::seed_image(store, host_id).await;
         store
             .create_instance(
                 Instance {
@@ -1541,7 +1539,8 @@ mod tests {
                     owner_id: user.id,
                     host_id,
                     image_name: "debian-13".into(),
-                    base_checksum: "aa11".into(),
+                    base_checksum: crate::test_fixtures::seeded_checksum(),
+                    arch: crate::test_fixtures::host_arch(),
                     state: State::Stopped,
                     desired_state: DesiredState::Stopped,
                     address: "10.100.0.2".into(),
@@ -1677,7 +1676,7 @@ mod tests {
         let observed = store.host_observation(host.id).await.unwrap().unwrap();
         assert_eq!(observed.health, HostHealth::Ok);
         assert_eq!(observed.accepted_epoch, 6);
-        assert_eq!(observed.arch.as_deref(), Some("aarch64"));
+        assert_eq!(observed.arch, Some(bento_types::Arch::Aarch64));
         assert_eq!(observed.cpu_count, Some(8));
         assert_eq!(observed.memory_total_mib, Some(7549));
         assert_eq!(observed.storage_total_gib, Some(164));
@@ -1724,7 +1723,8 @@ mod tests {
                 owner_id: 1,
                 host_id,
                 image_name: "debian-13".into(),
-                base_checksum: "aa11".into(),
+                base_checksum: crate::test_fixtures::seeded_checksum(),
+                arch: crate::test_fixtures::host_arch(),
                 state: bento_types::State::Stopped,
                 desired_state: bento_types::DesiredState::Running,
                 address: "10.100.0.129".into(),
@@ -1808,7 +1808,10 @@ mod tests {
             panic!("wrong operation: {:?}", envelope.op);
         };
         assert_eq!(provision.instance.name, "web");
-        assert_eq!(provision.base_checksum, "aa11");
+        assert_eq!(
+            provision.base_checksum,
+            crate::test_fixtures::seeded_checksum()
+        );
         assert_eq!(provision.disk_gib, 20);
         assert_eq!(provision.network, "bento-user-0");
         assert_eq!(provision.seed.address_cidr, "10.100.0.129/24");
@@ -2006,9 +2009,8 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn image_sync_records_the_version_the_runner_reports() {
-        let (_directory, store) = store().await;
+    /// A runner of `arch` that has reported its identity.
+    async fn observed_runner(store: &Store, arch: bento_types::Arch) -> Host {
         let pending = store
             .register_runner("runner-a.example.org", ENDPOINT, UNDERLAY)
             .await
@@ -2018,40 +2020,69 @@ mod tests {
                 pending.id,
                 HostSeen {
                     machine_id: Some(MACHINE_ID.into()),
+                    arch: Some(arch),
                     ..HostSeen::default()
                 },
             )
             .await
             .unwrap();
+        store.host(pending.id).await.unwrap()
+    }
+
+    fn debian(sources: &[(bento_types::Arch, &str)]) -> Image {
+        Image {
+            name: "debian-13".into(),
+            sources: sources
+                .iter()
+                .map(|(arch, url)| bento_types::ImageSource {
+                    arch: *arch,
+                    url: (*url).into(),
+                    pinned: None,
+                })
+                .collect(),
+        }
+    }
+
+    #[tokio::test]
+    async fn image_sync_asks_for_the_runners_own_architecture_and_records_the_answer() {
+        use bento_types::Arch;
+        let (_directory, store) = store().await;
+        let host = observed_runner(&store, Arch::Aarch64).await;
         store
-            .upsert_image(Image {
-                name: "debian-13".into(),
-                url: "https://images.example.org/debian-13.qcow2".into(),
-                retired: false,
-                pinned_checksum: None,
-                current_checksum: None,
-            })
+            .sync_allowlist(vec![debian(&[
+                (
+                    Arch::X86_64,
+                    "https://images.example.org/debian-13-amd64.qcow2",
+                ),
+                (
+                    Arch::Aarch64,
+                    "https://images.example.org/debian-13-arm64.qcow2",
+                ),
+            ])])
             .await
             .unwrap();
-        let host = store.host(pending.id).await.unwrap();
+        let checksum = bento_types::Checksum::filled(0xf5);
         let client = Arc::new(FakeClient::new(vec![Ok(Reply::ImageReady {
             name: "debian-13".into(),
-            checksum: "sha256-f580e185".into(),
+            arch: Arch::Aarch64,
+            checksum: checksum.clone(),
             already_present: false,
             size: 734_003_200,
+            virtual_size: Some(3 << 30),
         })]));
         let sync = ImageSync::with_client(store.clone(), lease(), client.clone());
         let image = store.image("debian-13").await.unwrap();
 
-        let reported = sync.ensure(&host, &image, None).await.unwrap();
+        let reported = sync.ensure(&host, &image, None).await.unwrap().unwrap();
 
-        assert_eq!(reported.checksum, "sha256-f580e185");
-        assert_eq!(
-            store.host_images(host.id).await.unwrap(),
-            // The protocol reports a checksum prefixed; the store keeps
-            // it bare, so one version stays one row (MULTI-NODE 13.2).
-            vec![("debian-13".into(), "f580e185".into())]
-        );
+        assert_eq!(reported.checksum, checksum);
+        let current = store
+            .host_current_version(host.id, "debian-13")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!((current.checksum, current.arch), (checksum, Arch::Aarch64));
+        assert_eq!(current.virtual_size, Some(3 << 30));
         let calls = client.calls.lock().unwrap();
         assert_eq!(calls.len(), 1);
         let envelope = &calls[0].1;
@@ -2063,8 +2094,31 @@ mod tests {
         assert!(matches!(
             &envelope.op,
             Operation::EnsureImage { image }
-                if image.name == "debian-13" && image.have.is_none()
+                if image.name == "debian-13"
+                    && image.arch == Arch::Aarch64
+                    && image.url.ends_with("arm64.qcow2")
+                    && image.have.is_none()
         ));
+    }
+
+    #[tokio::test]
+    async fn image_sync_skips_an_image_with_no_source_for_the_runners_architecture() {
+        use bento_types::Arch;
+        let (_directory, store) = store().await;
+        let host = observed_runner(&store, Arch::Aarch64).await;
+        store
+            .sync_allowlist(vec![debian(&[(
+                Arch::X86_64,
+                "https://images.example.org/debian-13-amd64.qcow2",
+            )])])
+            .await
+            .unwrap();
+        let client = Arc::new(FakeClient::new(Vec::new()));
+        let sync = ImageSync::with_client(store.clone(), lease(), client.clone());
+        let image = store.image("debian-13").await.unwrap();
+
+        assert!(sync.ensure(&host, &image, None).await.unwrap().is_none());
+        assert!(client.calls.lock().unwrap().is_empty());
     }
 
     #[tokio::test]

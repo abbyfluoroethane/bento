@@ -574,7 +574,7 @@ mod tests {
             })
             .await
             .unwrap();
-        assert_eq!(version, 12);
+        assert_eq!(version, 13);
         assert_eq!(store.hosts().await.unwrap()[0].name, "linux");
         let lease = store.acquire_lease("b", ttl).await.unwrap();
         assert!(lease.epoch > 3, "epoch went back to {}", lease.epoch);

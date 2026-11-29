@@ -22,7 +22,7 @@
           <td class="mono"><a class="name" href="/vm/{{ vm.uuid }}">{{ vm.name }}</a>{% if not vm.mine %}<span class="badge row-shared" data-variant="secondary">shared by {{ vm.owner }}</span>{% endif %}</td>
           <td><span class="badge state" data-variant="outline" data-state="{{ vm.state }}"><i class="dot state-{{ vm.state }}" aria-hidden="true"></i>{{ vm.state }}</span></td>
           <td class="mono">{% if vm.address %}{{ vm.address }}{% else %}—{% endif %}</td>
-          <td class="mono">{{ vm.image }}</td>
+          <td class="mono">{{ vm.image }} <span class="muted">({{ vm.arch }})</span></td>
           <td>{{ vm.visibility }}</td>
           <td class="dim">{{ vm.last_seen }}</td>
         </tr>

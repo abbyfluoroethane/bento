@@ -780,15 +780,23 @@ A runner is eligible when:
 
 1. it is enabled and healthy;
 2. it owns at least one active slot;
-3. it supports the persisted instance and image-version architecture and the
-   requested nested-virtualization setting, and holds a current libvirt CPU
-   verdict when the domain XML uses `host-passthrough`;
-4. it has the selected image version ready locally;
+3. it supports the requested nested-virtualization setting, and holds a
+   current libvirt CPU verdict when the domain XML uses `host-passthrough`;
+4. it holds a current version of the requested image, and when the request
+   names an architecture, that version is of the architecture. A runner runs
+   guests of its own architecture only, so the version it holds decides it;
 5. configured or observed capacity can accept the requested vCPU, memory, and
    virtual disk reservation; and
 6. one of its slots has a free address in the user's `/24`; and
 7. the blocking-participant barrier in section 8.2 is satisfied for the
    user's current network generation.
+
+An instance records its architecture at creation, from the version of the
+chosen runner. Every later action (start, redefine, resize, rename, copy,
+restore, metrics) uses the recorded value and never the controller's or the
+destination's. A runner refuses a provision, redefine, or image request whose
+architecture is not its own. A rejection names the reason, for example
+`holds no aarch64 version of debian-13`.
 
 The initial placement policy chooses the eligible runner with the lowest
 reserved-memory ratio, then lowest reserved-vCPU ratio, then stable host ID.
@@ -872,25 +880,27 @@ runner storage rather than changing instance identity or placement rules.
 
 ### 13.2 Image distribution
 
-The image allowlist and immutable version metadata are global. One global
-version row records the source URL, content-addressed QCOW2 checksum, virtual
-size, and artifact locator. It does not record a runner filesystem path.
+An image name has one source for each architecture: a URL and an optional
+pinned checksum. The allowlist comes from the configuration, and the store
+mirrors it. A runner fetches only the source for its own architecture, and an
+image with no source for that architecture is skipped.
 
-Every runner fetches or receives that exact committed artifact. It computes
-the checksum and refuses a mismatch before the version becomes ready. A
-controller streaming path may serve the same bytes when a runner cannot reach
-the artifact store. Neither path permits a runner to build or substitute a
-different artifact.
+Fetching is a sync. A runner fetches what the URL serves now and reports the
+checksum, size, and virtual size. With a pin, the bytes must match it. Without
+one, a new checksum becomes that runner's current version, and the older
+version stays while an instance on that runner is backed by it. The controller
+records the answer for the runner. There is no deployment-wide current
+version: every runner of an architecture may hold a different build, and a new
+instance is backed by the version of the runner it is placed on.
 
-Presence is separate per-runner state. It records `host_id`, image version,
-runner-local path, readiness state, verified time, and last error. A runner is
-eligible for an image only after this row says that it verified the global
-checksum. A local error does not modify global image metadata or another
-runner's readiness.
+Version metadata is global (checksum, image name, architecture, size, virtual
+size). It holds no path: a runner derives the path from its own image
+directory and the checksum. Presence is per runner (`host_images`): which
+versions the runner holds, and which one is current. A runner has at most one
+current version of an image.
 
-Collection is local: a runner deletes an image version only when the controller
-confirms that no instance assigned to that runner depends on it and no local
-operation holds the image-store lock.
+Collection is local: a runner deletes a version only when it is not current
+there and no instance on that runner is backed by it.
 
 ### 13.3 Copy and move
 

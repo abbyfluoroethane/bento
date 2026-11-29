@@ -13,7 +13,7 @@
 
 use std::time::Duration;
 
-use bento_types::{Deployment, Host, Lease, Placing, Slot};
+use bento_types::{Arch, Deployment, Host, ImageVersion, Lease, Placing, Slot};
 use rusqlite::{OptionalExtension, Transaction, params};
 
 use crate::{Error, Result, Store, format_time, get_opt_u64, get_u64, parse_time, to_sql_int};
@@ -490,7 +490,7 @@ impl Store {
                     health.as_str(),
                     contact,
                     seen.accepted_epoch,
-                    seen.arch,
+                    seen.arch.map(Arch::as_str),
                     seen.cpu_count.map(to_sql_int).transpose()?,
                     seen.memory_total_mib.map(to_sql_int).transpose()?,
                     seen.storage_total_gib.map(to_sql_int).transpose()?,
@@ -578,7 +578,7 @@ impl Store {
 pub struct HostSeen {
     pub machine_id: Option<String>,
     pub accepted_epoch: i64,
-    pub arch: Option<String>,
+    pub arch: Option<Arch>,
     pub cpu_count: Option<u64>,
     pub memory_total_mib: Option<u64>,
     pub storage_total_gib: Option<u64>,
@@ -630,7 +630,7 @@ pub struct Observation {
     pub health: HostHealth,
     pub last_contact_at: Option<time::OffsetDateTime>,
     pub accepted_epoch: i64,
-    pub arch: Option<String>,
+    pub arch: Option<Arch>,
     pub cpu_count: Option<u64>,
     pub memory_total_mib: Option<u64>,
     pub storage_total_gib: Option<u64>,
@@ -651,7 +651,10 @@ fn scan_observation(row: &rusqlite::Row<'_>) -> rusqlite::Result<Observation> {
         },
         last_contact_at: contact.as_deref().map(|t| parse_time(1, t)).transpose()?,
         accepted_epoch: row.get(2)?,
-        arch: row.get(3)?,
+        // A spelling this build does not know reads as unreported.
+        arch: row
+            .get::<_, Option<String>>(3)?
+            .and_then(|text| text.parse().ok()),
         cpu_count: get_opt_u64(row, 4)?,
         memory_total_mib: get_opt_u64(row, 5)?,
         storage_total_gib: get_opt_u64(row, 6)?,
@@ -659,20 +662,6 @@ fn scan_observation(row: &rusqlite::Row<'_>) -> rusqlite::Result<Observation> {
         hypervisor_version: row.get(8)?,
         last_error: row.get(9)?,
     })
-}
-
-/// The one shape a checksum is stored in: lowercase hex, no prefix.
-///
-/// `image_versions.checksum` has always been bare hex, and the runner
-/// protocol reports `sha256-<hex>`. Both reach `host_images`, so both are
-/// reduced here. Without this the same version reads as two, and the
-/// fleet gate refuses a machine that is in fact ready (MULTI-NODE 13.2).
-fn bare_checksum(checksum: &str) -> String {
-    checksum
-        .strip_prefix("sha256-")
-        .or_else(|| checksum.strip_prefix("sha256:"))
-        .unwrap_or(checksum)
-        .to_ascii_lowercase()
 }
 
 /// The slot whose prefix holds an address, from its host octet
@@ -1055,6 +1044,7 @@ mod tests {
 mod observation_tests {
     use super::{HostHealth, HostSeen};
     use crate::tests::new_test_store;
+    use bento_types::Arch;
 
     const TSUKASA: &str = "167eeb6836c44115aa084e7780e4328c";
     const KONATA: &str = "ebb80f403ef641deaa486417f2b6992a";
@@ -1063,7 +1053,7 @@ mod observation_tests {
         HostSeen {
             machine_id: Some(machine_id.to_string()),
             accepted_epoch: 3,
-            arch: Some("aarch64".into()),
+            arch: Some(Arch::Aarch64),
             cpu_count: Some(8),
             memory_total_mib: Some(7549),
             storage_total_gib: Some(164),
@@ -1212,8 +1202,9 @@ impl Store {
     ///
     /// A runner is eligible when it is enabled, its placement is active,
     /// the controller last saw it answer as itself, it owns at least one
-    /// active slot, its architecture matches, and what it has left can
-    /// hold the request.
+    /// active slot, it holds a current version of the image (of the
+    /// requested architecture, when one is requested), and what it has
+    /// left can hold the request.
     ///
     /// Among eligible runners it takes the lowest reserved-memory ratio,
     /// then the lowest reserved-vCPU ratio, then the lowest host id. That
@@ -1232,11 +1223,17 @@ impl Store {
             drop(statement);
 
             let mut rejected = Vec::new();
-            let mut best: Option<(f64, f64, i64, Host)> = None;
+            let mut best: Option<(f64, f64, i64, Host, ImageVersion)> = None;
             for host in hosts {
                 match weigh_host(tx, &host, &want, overcommit_ratio)? {
                     Ok(weight) => {
-                        let candidate = (weight.memory_ratio, weight.vcpu_ratio, host.id, host);
+                        let candidate = (
+                            weight.memory_ratio,
+                            weight.vcpu_ratio,
+                            host.id,
+                            host,
+                            weight.version,
+                        );
                         if best.as_ref().is_none_or(|current| {
                             (candidate.0, candidate.1, candidate.2)
                                 < (current.0, current.1, current.2)
@@ -1249,7 +1246,7 @@ impl Store {
             }
 
             match best {
-                Some((_, _, _, host)) => Ok(Placement { host }),
+                Some((_, _, _, host, version)) => Ok(Placement { host, version }),
                 // The refusal names every runner and why each one was
                 // refused. "No room" alone tells an operator nothing
                 // about which machine to fix.
@@ -1262,13 +1259,16 @@ impl Store {
     }
 }
 
-/// Where an instance should go.
+/// Where an instance should go, and the version of the image that machine
+/// backs it with.
 #[derive(Debug, Clone)]
 pub struct Placement {
     pub host: Host,
+    pub version: ImageVersion,
 }
 
 struct Weight {
+    version: ImageVersion,
     memory_ratio: f64,
     vcpu_ratio: f64,
 }
@@ -1279,8 +1279,15 @@ struct Weighed {
     cpu_count: Option<u64>,
     memory_total: Option<u64>,
     storage_available: Option<u64>,
-    arch: Option<String>,
     network_error: Option<String>,
+}
+
+/// The refusal text for a machine without a usable version.
+pub(crate) fn holds_none(image_name: &str, arch: Option<Arch>) -> String {
+    match arch {
+        Some(arch) => format!("holds no {arch} version of {image_name}"),
+        None => format!("holds no version of {image_name}"),
+    }
 }
 
 /// Decides whether one host can take the request, and how loaded it is.
@@ -1292,8 +1299,7 @@ fn weigh_host(
 ) -> rusqlite::Result<std::result::Result<Weight, String>> {
     let observation = tx
         .query_row(
-            "SELECT health, cpu_count, memory_total_mib, storage_available_gib, arch, \
-               network_error \
+            "SELECT health, cpu_count, memory_total_mib, storage_available_gib, network_error \
              FROM host_observations WHERE host_id = ?",
             [host.id],
             |row| {
@@ -1302,8 +1308,7 @@ fn weigh_host(
                     cpu_count: get_opt_u64(row, 1)?,
                     memory_total: get_opt_u64(row, 2)?,
                     storage_available: get_opt_u64(row, 3)?,
-                    arch: row.get(4)?,
-                    network_error: row.get(5)?,
+                    network_error: row.get(4)?,
                 })
             },
         )
@@ -1313,7 +1318,6 @@ fn weigh_host(
         cpu_count,
         memory_total,
         storage_available,
-        arch,
         network_error,
     }) = observation
     else {
@@ -1342,10 +1346,13 @@ fn weigh_host(
         return Ok(Err("owns no active slot".to_string()));
     }
 
-    if let (Some(want_arch), Some(host_arch)) = (&want.arch, &arch)
-        && want_arch != host_arch
-    {
-        return Ok(Err(format!("is {host_arch}, the image is {want_arch}")));
+    // The machine's own current version carries its architecture
+    // (MULTI-NODE 12).
+    let Some(version) = crate::images::current_version_of(tx, host.id, &want.image_name)? else {
+        return Ok(Err(holds_none(&want.image_name, want.arch)));
+    };
+    if want.arch.is_some_and(|arch| arch != version.arch) {
+        return Ok(Err(holds_none(&want.image_name, want.arch)));
     }
 
     let (reserved_memory, reserved_vcpu): (u64, u64) = tx.query_row(
@@ -1380,6 +1387,7 @@ fn weigh_host(
     let vcpu_after = reserved_vcpu.saturating_add(u64::from(want.vcpu));
     // Ratios are for ordering hosts only, so f64 rounding does not matter.
     Ok(Ok(Weight {
+        version,
         memory_ratio: memory_after as f64 / memory_limit as f64,
         vcpu_ratio: vcpu_after as f64 / cpu_count as f64,
     }))
@@ -1388,6 +1396,8 @@ fn weigh_host(
 #[cfg(test)]
 mod placement_tests {
     use std::time::Duration;
+
+    use bento_types::{Arch, Checksum, Image, ImageSource, ImageVersion};
 
     use super::{HostSeen, Placing};
     use crate::Error;
@@ -1400,7 +1410,7 @@ mod placement_tests {
         HostSeen {
             machine_id: Some(machine_id.to_string()),
             accepted_epoch: 1,
-            arch: Some("aarch64".into()),
+            arch: Some(Arch::Aarch64),
             cpu_count: Some(8),
             memory_total_mib: Some(memory_total_mib),
             storage_total_gib: Some(storage_available_gib + 10),
@@ -1415,7 +1425,40 @@ mod placement_tests {
             vcpu: 2,
             memory_mib,
             disk_gib,
-            arch: Some("aarch64".into()),
+            image_name: "debian-13".into(),
+            arch: None,
+        }
+    }
+
+    pub(super) fn version(arch: Arch, byte: u8) -> ImageVersion {
+        ImageVersion {
+            checksum: Checksum::filled(byte),
+            image_name: "debian-13".into(),
+            arch,
+            size: 1,
+            virtual_size: Some(2 << 30),
+            fetched_at: time::macros::datetime!(2026-01-01 0:00 UTC),
+        }
+    }
+
+    /// Allows debian-13 for aarch64 and gives each host its version.
+    async fn hold_debian(store: &crate::Store, hosts: &[i64]) {
+        store
+            .sync_allowlist(vec![Image {
+                name: "debian-13".into(),
+                sources: vec![ImageSource {
+                    arch: Arch::Aarch64,
+                    url: "https://images.example.org/debian-13.qcow2".into(),
+                    pinned: None,
+                }],
+            }])
+            .await
+            .unwrap();
+        for host in hosts {
+            store
+                .record_host_image(*host, version(Arch::Aarch64, 1), true)
+                .await
+                .unwrap();
         }
     }
 
@@ -1433,6 +1476,7 @@ mod placement_tests {
             .unwrap();
         store.claim_slot(0, konata.id).await.unwrap();
         store.claim_slot(1, tsukasa.id).await.unwrap();
+        hold_debian(&store, &[konata.id, tsukasa.id]).await;
         store
             .observe_host(konata.id, seen(KONATA, 23527, 8))
             .await
@@ -1696,17 +1740,62 @@ mod placement_tests {
     }
 
     #[tokio::test]
-    async fn a_runner_of_another_architecture_is_not_chosen() {
-        let (store, _, tsukasa) = two_runners().await;
-        let mut other = seen(TSUKASA, 7549, 153);
-        other.arch = Some("x86_64".into());
-        store.observe_host(tsukasa, other).await.unwrap();
+    async fn a_mixed_fleet_places_on_the_machine_of_the_requested_architecture() {
+        let (store, konata, tsukasa) = two_runners().await;
+        store
+            .record_host_image(tsukasa, version(Arch::X86_64, 2), true)
+            .await
+            .unwrap();
 
+        let mut request = want(1024, 1);
+        request.arch = Some(Arch::X86_64);
+        let chosen = store.choose_host(request.clone(), 1.0).await.unwrap();
+        assert_eq!(chosen.host.id, tsukasa);
+        assert_eq!(chosen.version.checksum, Checksum::filled(2));
+
+        request.arch = Some(Arch::Aarch64);
+        let chosen = store.choose_host(request, 1.0).await.unwrap();
+        assert_eq!(chosen.host.id, konata);
+        assert_eq!(chosen.version.checksum, Checksum::filled(1));
+
+        // With no preference, each machine offers its own version.
         let chosen = store.choose_host(want(1024, 1), 1.0).await.unwrap();
-        assert_ne!(
-            chosen.host.id, tsukasa,
-            "an aarch64 image needs an aarch64 runner"
+        assert_eq!(chosen.version.arch, Arch::Aarch64);
+    }
+
+    #[tokio::test]
+    async fn no_machine_with_the_requested_architecture_says_so() {
+        let (store, _, _) = two_runners().await;
+        let mut request = want(1024, 1);
+        request.arch = Some(Arch::X86_64);
+        let Err(Error::NoPlacement { reasons }) = store.choose_host(request, 1.0).await else {
+            panic!("no machine holds an x86_64 version");
+        };
+        assert!(
+            reasons.contains("konata: holds no x86_64 version of debian-13"),
+            "{reasons}"
         );
+        assert!(
+            reasons.contains("tsukasa: holds no x86_64 version"),
+            "{reasons}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_machine_without_the_image_is_not_chosen() {
+        let (store, _, _) = two_runners().await;
+        let mut request = want(1024, 1);
+        request.image_name = "ubuntu-24".into();
+        let Err(Error::NoPlacement { reasons }) = store.choose_host(request, 1.0).await else {
+            panic!("no machine holds ubuntu-24");
+        };
+        assert!(
+            reasons.contains("holds no version of ubuntu-24"),
+            "{reasons}"
+        );
+        // The same machines still take debian-13.
+        let chosen = store.choose_host(want(1024, 1), 1.0).await.unwrap();
+        assert!(chosen.host.id > 0);
     }
 
     #[tokio::test]
@@ -1776,6 +1865,7 @@ mod placement_tests {
         assert_eq!(slots.len(), 1, "a second machine claimed a slot");
         assert_eq!(slots[0].owner_host_id, konata.id);
 
+        hold_debian(&store, &[konata.id, tsukasa.id]).await;
         for (host, machine) in [(konata.id, KONATA), (tsukasa.id, TSUKASA)] {
             store
                 .observe_host(host, seen(machine, 23527, 100))
@@ -1791,245 +1881,5 @@ mod placement_tests {
                 "a machine with no slot was chosen"
             );
         }
-    }
-}
-
-impl Store {
-    /// Records that one machine holds one image version (MULTI-NODE 13.2).
-    ///
-    /// This adds; it never replaces. A machine keeps every version its
-    /// own overlays are backed by, because a `base_checksum` is a qcow2
-    /// backing file and deleting it breaks the instance built on it
-    /// (SPEC 5.1).
-    pub async fn record_host_image(
-        &self,
-        host_id: i64,
-        image_name: impl Into<String>,
-        checksum: impl Into<String>,
-    ) -> Result<()> {
-        let image_name = image_name.into();
-        let checksum = bare_checksum(&checksum.into());
-        let now = self.clock();
-        self.with_tx(move |tx| {
-            tx.execute(
-                "INSERT INTO host_images (host_id, image_name, checksum, verified_at) \
-                 VALUES (?, ?, ?, ?) \
-                 ON CONFLICT(host_id, image_name, checksum) DO UPDATE SET \
-                   verified_at = excluded.verified_at",
-                params![host_id, image_name, checksum, format_time(now())?],
-            )?;
-            Ok(())
-        })
-        .await
-    }
-
-    /// The machines that should hold `checksum` for `image_name` and do
-    /// not (MULTI-NODE 13.2).
-    ///
-    /// This is the fleet gate. A deployment has one current version of
-    /// each image, and a create uses it, so every machine that can take
-    /// an instance must hold it first. Until they all do, creates wait.
-    /// That keeps `base_checksum` one value for the whole deployment
-    /// rather than a different one on each machine.
-    ///
-    /// A disabled or draining machine is not counted: it takes no new
-    /// instance, so it does not need the new version to arrive first.
-    pub async fn hosts_missing_image(
-        &self,
-        image_name: impl Into<String>,
-        checksum: impl Into<String>,
-    ) -> Result<Vec<String>> {
-        let image_name = image_name.into();
-        let checksum = bare_checksum(&checksum.into());
-        self.with_conn(move |conn| {
-            let mut statement = conn.prepare(
-                "SELECT h.name FROM hosts h \
-                 WHERE h.enabled = 1 AND h.placement = 'active' \
-                   AND NOT EXISTS ( \
-                     SELECT 1 FROM host_images i \
-                     WHERE i.host_id = h.id AND i.image_name = ? AND i.checksum = ? \
-                   ) \
-                 ORDER BY h.name",
-            )?;
-            let rows = statement.query_map(params![image_name, checksum], |row| row.get(0))?;
-            Ok(rows.collect::<rusqlite::Result<Vec<String>>>()?)
-        })
-        .await
-    }
-
-    /// Records every image version the controller's own machine holds.
-    ///
-    /// The controller fetches images to its own image directory, so the
-    /// rows in `image_versions` describe files on that machine. Without
-    /// this the fleet gate would refuse every create on a deployment that
-    /// has only ever had one host, because nothing would ever have said
-    /// that host holds anything (MULTI-NODE 13.2).
-    pub async fn record_local_image_versions(&self, host_id: i64) -> Result<usize> {
-        let now = self.clock();
-        self.with_tx(move |tx| {
-            let recorded = tx.execute(
-                "INSERT INTO host_images (host_id, image_name, checksum, verified_at) \
-                 SELECT ?, image_name, checksum, ? FROM image_versions \
-                 WHERE true \
-                 ON CONFLICT(host_id, image_name, checksum) DO NOTHING",
-                params![host_id, format_time(now())?],
-            )?;
-            Ok(recorded)
-        })
-        .await
-    }
-
-    /// Every image version one machine holds, newest record first.
-    pub async fn host_images(&self, host_id: i64) -> Result<Vec<(String, String)>> {
-        self.with_conn(move |conn| {
-            let mut statement = conn.prepare(
-                "SELECT image_name, checksum FROM host_images WHERE host_id = ? \
-                 ORDER BY image_name, verified_at DESC",
-            )?;
-            let rows = statement.query_map([host_id], |row| Ok((row.get(0)?, row.get(1)?)))?;
-            Ok(rows.collect::<rusqlite::Result<Vec<(String, String)>>>()?)
-        })
-        .await
-    }
-}
-
-#[cfg(test)]
-mod image_tests {
-    use crate::tests::new_test_store;
-
-    const KONATA: &str = "ebb80f403ef641deaa486417f2b6992a";
-    const OLD: &str = "sha256-3ddb4bb4";
-    const NEW: &str = "sha256-f580e185";
-
-    #[tokio::test]
-    async fn one_version_is_one_row_whichever_shape_it_arrives_in() {
-        // The store keeps bare hex; the runner protocol reports
-        // `sha256-<hex>`. Both must mean the same version.
-        let store = new_test_store().await;
-        let konata = store
-            .ensure_host(KONATA, "konata", "qemu:///system")
-            .await
-            .unwrap();
-        store
-            .record_host_image(konata.id, "debian-13", "sha256-ABCD")
-            .await
-            .unwrap();
-        store
-            .record_host_image(konata.id, "debian-13", "abcd")
-            .await
-            .unwrap();
-        assert_eq!(store.host_images(konata.id).await.unwrap().len(), 1);
-        assert!(
-            store
-                .hosts_missing_image("debian-13", "sha256-abcd")
-                .await
-                .unwrap()
-                .is_empty()
-        );
-    }
-
-    #[tokio::test]
-    async fn a_machine_holds_a_set_of_versions_not_one() {
-        // konata's running instances are backed by the older build. It
-        // gains the newer one; it does not swap (SPEC 5.1).
-        let store = new_test_store().await;
-        let konata = store
-            .ensure_host(KONATA, "konata", "qemu:///system")
-            .await
-            .unwrap();
-        store
-            .record_host_image(konata.id, "debian-13", OLD)
-            .await
-            .unwrap();
-        store
-            .record_host_image(konata.id, "debian-13", NEW)
-            .await
-            .unwrap();
-
-        let held = store.host_images(konata.id).await.unwrap();
-        assert_eq!(held.len(), 2, "the older build was replaced: {held:?}");
-        // Stored bare, whichever shape they arrived in.
-        assert!(held.iter().any(|(_, checksum)| checksum == "3ddb4bb4"));
-        assert!(held.iter().any(|(_, checksum)| checksum == "f580e185"));
-    }
-
-    #[tokio::test]
-    async fn creates_wait_until_every_machine_has_the_current_version() {
-        let store = new_test_store().await;
-        let konata = store
-            .ensure_host(KONATA, "konata", "qemu:///system")
-            .await
-            .unwrap();
-        let tsukasa = store
-            .register_runner("tsukasa", "http://10.0.0.97:10443", "10.0.0.97")
-            .await
-            .unwrap();
-
-        // Nobody has it yet.
-        let missing = store.hosts_missing_image("debian-13", NEW).await.unwrap();
-        assert_eq!(missing, vec!["konata", "tsukasa"]);
-
-        store
-            .record_host_image(tsukasa.id, "debian-13", NEW)
-            .await
-            .unwrap();
-        assert_eq!(
-            store.hosts_missing_image("debian-13", NEW).await.unwrap(),
-            vec!["konata"],
-            "the fleet is not ready while one machine lacks it"
-        );
-
-        store
-            .record_host_image(konata.id, "debian-13", NEW)
-            .await
-            .unwrap();
-        assert!(
-            store
-                .hosts_missing_image("debian-13", NEW)
-                .await
-                .unwrap()
-                .is_empty(),
-            "the fleet has converged"
-        );
-    }
-
-    #[tokio::test]
-    async fn a_machine_that_takes_no_instances_does_not_hold_the_fleet_back() {
-        let store = new_test_store().await;
-        let konata = store
-            .ensure_host(KONATA, "konata", "qemu:///system")
-            .await
-            .unwrap();
-        let draining = store
-            .register_runner("old-node", "http://10.0.0.98:10443", "10.0.0.98")
-            .await
-            .unwrap();
-        store
-            .record_host_image(konata.id, "debian-13", NEW)
-            .await
-            .unwrap();
-
-        assert_eq!(
-            store.hosts_missing_image("debian-13", NEW).await.unwrap(),
-            vec!["old-node"]
-        );
-        store
-            .with_tx(move |tx| {
-                tx.execute(
-                    "UPDATE hosts SET placement = 'draining' WHERE id = ?",
-                    [draining.id],
-                )?;
-                Ok(())
-            })
-            .await
-            .unwrap();
-        assert!(
-            store
-                .hosts_missing_image("debian-13", NEW)
-                .await
-                .unwrap()
-                .is_empty(),
-            "a draining machine takes no new instance, so it need not be ready"
-        );
     }
 }

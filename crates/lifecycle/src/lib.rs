@@ -19,8 +19,8 @@ mod runner;
 pub use actions::{ResizeRequest, ResizeResult};
 pub use manager::{
     Clock, Config, DeleteIso, DeleteIsoFuture, DynError, Fleet, IsoBuilder, IsoExists,
-    LifecycleLogger, Manager, NestedProbe, OverlayResizer, ProvisionSpec, RedefineSpec, Result,
-    Sleep, Store, UuidMint, random_uuid,
+    LifecycleLogger, Manager, NestedProbe, OverlayResizer, Placed, ProvisionSpec, RedefineSpec,
+    Result, Sleep, Store, UuidMint, random_uuid,
 };
 pub use new::{GUEST_USER, NewRequest};
 pub use reconcile::ReconcileReport;
@@ -41,16 +41,25 @@ pub enum Error {
     /// Version 1 only grows overlays (SPEC 11.1).
     #[error("lifecycle: disk size cannot shrink: {0}")]
     DiskShrink(String),
-    /// An allowlisted image has not yet been fetched (SPEC 5.1).
-    #[error("lifecycle: image has no fetched version; run fetch-images: {0}")]
-    NoImageVersion(String),
-    /// A retired bootc image cannot back a new instance (SPEC 5.1).
-    #[error("lifecycle: image {0} is retired: bootc images are no longer supported")]
+    /// A retired image cannot back a new instance (SPEC 5.1).
+    #[error("image {0} is retired and cannot back a new instance")]
     ImageRetired(String),
-    /// A create must use one image version across the deployment
-    /// (MULTI-NODE 13.2).
-    #[error("the fleet is still fetching {image_name}: {missing}")]
-    FleetImageNotReady { image_name: String, missing: String },
+    /// The only machine that can take the instance holds no usable
+    /// version of the image (SPEC 5.1, MULTI-NODE 13.2).
+    #[error(
+        "this machine holds no {}version of {image_name}; run fetch-images",
+        arch.map(|arch| format!("{arch} ")).unwrap_or_default()
+    )]
+    NoImageOnHost {
+        image_name: String,
+        arch: Option<bento_types::Arch>,
+    },
+    /// The disk cannot hold the image (SPEC 5.1).
+    #[error("disk must be at least {min_gib} GiB for {image_name}")]
+    DiskTooSmall { image_name: String, min_gib: u64 },
+    /// A request that names no value for a required field.
+    #[error("{0}")]
+    Invalid(&'static str),
     /// A machine owns no active runner slot, so it has no address range
     /// to allocate from (MULTI-NODE 7.2). A machine that has joined the
     /// fleet but has not been given a slot is in this state.

@@ -28,6 +28,7 @@ impl Cli {
                 "STATE",
                 "ADDRESS",
                 "IMAGE",
+                "ARCH",
                 "VISIBILITY",
                 "LAST USE",
             ])];
@@ -37,6 +38,7 @@ impl Cli {
                     instance.state.to_string(),
                     instance.address.clone(),
                     instance.image_name.clone(),
+                    instance.arch.to_string(),
                     instance.visibility.to_string(),
                     ago(now, instance.last_seen_at),
                 ]
@@ -230,45 +232,49 @@ impl Cli {
         if !env.args.is_empty() {
             return env.usage("images");
         }
-        let mut images = match self.store.images().await {
+        let mut images = match self.store.image_status().await {
             Ok(images) => images,
             Err(error) => return env.fail(error),
         };
-        let instances = match self.store.instances().await {
-            Ok(instances) => instances,
-            Err(error) => return env.fail(error),
-        };
         images.sort_by(|left, right| left.name.cmp(&right.name));
-        // SPEC 5.1: show each image, its current checksum, and how many
-        // instances hold an older version.
+        // SPEC 5.1: one row per image and architecture, with the machines
+        // that hold the current version and the instances on older ones.
         let mut rows = vec![cells(&[
-            "NAME",
-            "URL",
-            "CURRENT CHECKSUM",
-            "ON OLDER VERSIONS",
+            "IMAGE", "ARCH", "SOURCE", "PIN", "HOLDERS", "OLDER",
         ])];
         for image in images {
-            let older = instances
-                .iter()
-                .filter(|instance| {
-                    instance.image_name == image.name
-                        && Some(instance.base_checksum.as_str())
-                            != image.current_checksum.as_deref()
-                })
-                .count();
-            let name = if image.retired {
-                format!("{} (retired)", image.name)
-            } else {
-                image.name
-            };
-            rows.push(vec![
-                name,
-                image.url,
-                image
-                    .current_checksum
-                    .unwrap_or_else(|| "(never fetched)".into()),
-                older.to_string(),
-            ]);
+            if image.arches.is_empty() {
+                rows.push(cells(&[&image.name, "-", "retired", "-", "-", "-"]));
+                continue;
+            }
+            for arch in image.arches {
+                let holders = if arch.holders.is_empty() {
+                    "none".to_string()
+                } else {
+                    arch.holders
+                        .iter()
+                        .map(|holder| {
+                            let checksum = holder.checksum.to_string();
+                            format!("{} {}", holder.host, &checksum[..checksum.len().min(14)])
+                        })
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                };
+                rows.push(vec![
+                    image.name.clone(),
+                    arch.arch.to_string(),
+                    arch.url,
+                    arch.pinned.map_or_else(
+                        || "no".to_string(),
+                        |pin| {
+                            let pin = pin.to_string();
+                            pin[..pin.len().min(14)].to_string()
+                        },
+                    ),
+                    holders,
+                    arch.older_instances.to_string(),
+                ]);
+            }
         }
         render_table(env.out, &rows);
         0

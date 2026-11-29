@@ -474,8 +474,7 @@ fn runner_lines(runner: &fleet::Runner, fleet: &Fleet) -> Vec<Line<'static>> {
         "architecture",
         runner
             .arch
-            .clone()
-            .unwrap_or_else(|| "not reported yet".to_string()),
+            .map_or_else(|| "not reported yet".to_string(), |arch| arch.to_string()),
     ));
     if let Some(version) = &runner.hypervisor_version {
         lines.push(field("hypervisor", version.clone()));
@@ -727,15 +726,20 @@ fn config_lines(config: &Config) -> Vec<Line<'static>> {
         Style::new().add_modifier(Modifier::BOLD),
     )));
     for image in &config.images {
-        let source = &image.url;
-        let pin = match &image.pinned_checksum {
-            Some(_) => " (pinned)",
-            None => "",
-        };
-        lines.push(Line::from(vec![
-            Span::raw(format!("   {:<18}", image.name)),
-            Span::styled(format!("{source}{pin}"), Style::new().fg(MUTED)),
-        ]));
+        for (index, source) in image.sources.iter().enumerate() {
+            let pin = match &source.pinned {
+                Some(_) => " (pinned)",
+                None => "",
+            };
+            let name = if index == 0 { image.name.as_str() } else { "" };
+            lines.push(Line::from(vec![
+                Span::raw(format!("   {name:<18}")),
+                Span::styled(
+                    format!("{:<8} {}{pin}", source.arch, source.url),
+                    Style::new().fg(MUTED),
+                ),
+            ]));
+        }
     }
     lines
 }

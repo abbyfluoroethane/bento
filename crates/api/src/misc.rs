@@ -162,61 +162,28 @@ pub(crate) async fn handle_whoami(
 #[derive(Debug, Serialize, Deserialize)]
 pub(crate) struct ImageJson {
     pub(crate) name: String,
-    pub(crate) url: String,
-    /// A bootc image that existing instances still use. It is never
-    /// fetched and cannot back a new instance (SPEC 5.1).
+    /// An image with no source: existing instances keep working, but it
+    /// cannot back a new one (SPEC 5.1).
     pub(crate) retired: bool,
-    pub(crate) pinned_checksum: String,
-    pub(crate) current_checksum: String,
-    /// Counts instances built from a version that is no longer current
-    /// (SPEC 5.1, the `images` command).
-    pub(crate) instances_on_older_versions: i64,
-}
-
-/// Every allowlisted image with how many instances still hold an older
-/// version (SPEC 5.1, the `images` command). Shared by the JSON route and
-/// the configuration page.
-pub(crate) async fn images_with_counts(
-    state: &AppState,
-) -> Result<Vec<ImageJson>, crate::BoxError> {
-    let images = state.0.store.images().await?;
-    let instances = state.0.store.instances().await?;
-    let current: std::collections::HashMap<&str, &str> = images
-        .iter()
-        .map(|image| {
-            (
-                image.name.as_str(),
-                image.current_checksum.as_deref().unwrap_or_default(),
-            )
-        })
-        .collect();
-    let mut older = std::collections::HashMap::<String, i64>::new();
-    for instance in instances {
-        if let Some(current_checksum) = current.get(instance.image_name.as_str())
-            && !instance.base_checksum.is_empty()
-            && instance.base_checksum != *current_checksum
-        {
-            *older.entry(instance.image_name).or_default() += 1;
-        }
-    }
-    Ok(images
-        .into_iter()
-        .map(|image| ImageJson {
-            instances_on_older_versions: older.get(&image.name).copied().unwrap_or_default(),
-            name: image.name,
-            url: image.url,
-            retired: image.retired,
-            pinned_checksum: image.pinned_checksum.unwrap_or_default(),
-            current_checksum: image.current_checksum.unwrap_or_default(),
-        })
-        .collect())
+    pub(crate) arches: Vec<bento_types::ArchStatus>,
 }
 
 pub(crate) async fn list_images(
     State(state): State<AppState>,
     Extension(_user): Extension<User>,
 ) -> Result<Response, HandlerError> {
-    let response = images_with_counts(&state).await?;
+    let response: Vec<ImageJson> = state
+        .0
+        .store
+        .image_status()
+        .await?
+        .into_iter()
+        .map(|status| ImageJson {
+            retired: status.arches.is_empty(),
+            name: status.name,
+            arches: status.arches,
+        })
+        .collect();
     Ok(json_response(StatusCode::OK, &response))
 }
 

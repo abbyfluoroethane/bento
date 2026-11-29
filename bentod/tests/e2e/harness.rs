@@ -252,7 +252,7 @@ impl Bento {
     /// Where the version of this checksum belongs. The store is content
     /// addressed, so the name follows the checksum (SPEC 5.1).
     pub fn image_path(&self, checksum: &str) -> PathBuf {
-        self.image_dir().join(format!("sha256-{checksum}.qcow2"))
+        self.image_dir().join(format!("{checksum}.qcow2"))
     }
 
     /// Where overlay disks and seed ISOs land (SPEC 5.2).
@@ -396,10 +396,24 @@ allow_signup = false
 
 [[images]]
 name = "{IMAGE_NAME}"
+
+[[images.sources]]
+arch = "{host_arch}"
 url = "{image_url}"
-pinned_checksum = "sha256:{checksum}"
+checksum = "sha256-{checksum}"
+
+# A source for the other architecture is never fetched here: this machine
+# is not that architecture (SPEC 5.1).
+[[images.sources]]
+arch = "{other_arch}"
+url = "http://127.0.0.1:1/other-arch.qcow2"
 "#,
         socket = socket.display(),
+        host_arch = bento_types::Arch::host().expect("supported test host"),
+        other_arch = match bento_types::Arch::host() {
+            Some(bento_types::Arch::Aarch64) => bento_types::Arch::X86_64,
+            _ => bento_types::Arch::Aarch64,
+        },
     )
 }
 

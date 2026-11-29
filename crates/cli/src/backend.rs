@@ -3,7 +3,7 @@ use std::io::{Read, Write};
 
 use async_trait::async_trait;
 use bento_hypervisor::StopResult;
-use bento_types::{Image, Instance, Share, SshKey, User, Visibility};
+use bento_types::{Arch, ImageStatus, Instance, Share, SshKey, User, Visibility};
 
 /// An error that can cross a CLI integration seam.
 pub type BoxError = Box<dyn StdError + Send + Sync + 'static>;
@@ -36,7 +36,7 @@ pub trait Store: Send + Sync {
     ) -> Result<i64, BoxError>;
     async fn ssh_keys_for_user(&self, user_id: i64) -> Result<Vec<SshKey>, BoxError>;
     async fn delete_ssh_key(&self, user_id: i64, key_id: i64) -> Result<(), BoxError>;
-    async fn images(&self) -> Result<Vec<Image>, BoxError>;
+    async fn image_status(&self) -> Result<Vec<ImageStatus>, BoxError>;
 }
 
 #[async_trait]
@@ -88,8 +88,8 @@ impl Store for bento_store::Store {
     async fn delete_ssh_key(&self, user_id: i64, key_id: i64) -> Result<(), BoxError> {
         Ok(self.delete_ssh_key(user_id, key_id).await?)
     }
-    async fn images(&self) -> Result<Vec<Image>, BoxError> {
-        Ok(self.images().await?)
+    async fn image_status(&self) -> Result<Vec<ImageStatus>, BoxError> {
+        Ok(self.image_status().await?)
     }
 }
 
@@ -99,6 +99,7 @@ pub struct CreateRequest {
     pub owner_id: i64,
     pub name: String,
     pub image: String,
+    pub arch: Option<Arch>,
     pub vcpu: u32,
     pub memory_mib: u64,
     pub disk_gib: u64,

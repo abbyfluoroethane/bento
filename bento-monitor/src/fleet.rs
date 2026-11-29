@@ -21,7 +21,7 @@ use std::path::Path;
 
 use bento_config::Config;
 use bento_store::{HostHealth, Observation, Store};
-use bento_types::{Deployment, Host, Lease, Placement, Slot, SlotState};
+use bento_types::{Arch, Deployment, Host, Lease, Placement, Slot, SlotState};
 use time::OffsetDateTime;
 
 use crate::role::Role;
@@ -121,35 +121,37 @@ async fn collect(store: &Store, machine_id: Option<&str>) -> Result<Fleet, Strin
     let instances = store.instances().await.map_err(text)?;
     let images = store.images().await.map_err(text)?;
 
-    let wanted: Vec<(String, String)> = images
-        .iter()
-        .filter_map(|image| {
-            image
-                .current_checksum
-                .clone()
-                .map(|checksum| (image.name.clone(), checksum))
-        })
-        .collect();
-
     let mut runners = Vec::with_capacity(hosts.len());
     for host in &hosts {
         let observation = store.host_observation(host.id).await.map_err(text)?;
-        let held = store.host_images(host.id).await.map_err(text)?;
-        let ready = wanted
-            .iter()
-            .filter(|(name, checksum)| {
-                held.iter().any(|(held_name, held_checksum)| {
-                    held_name == name && held_checksum == checksum
-                })
-            })
-            .count();
+        let arch = observation.as_ref().and_then(|seen| seen.arch);
+        let mut ready = 0;
+        let mut wanted = 0;
+        // A machine runs only its own architecture, so an image counts for
+        // it only when the image has a source for that one (SPEC 5.1).
+        if let Some(arch) = arch {
+            for image in images
+                .iter()
+                .filter(|image| image.sources.iter().any(|source| source.arch == arch))
+            {
+                wanted += 1;
+                if store
+                    .host_current_version(host.id, &image.name)
+                    .await
+                    .map_err(text)?
+                    .is_some()
+                {
+                    ready += 1;
+                }
+            }
+        }
         runners.push(Runner::new(
             host,
             observation,
             &slots,
             &instances,
             ready,
-            wanted.len(),
+            wanted,
             machine_id,
         ));
     }
@@ -163,7 +165,7 @@ async fn collect(store: &Store, machine_id: Option<&str>) -> Result<Fleet, Strin
             .iter()
             .filter(|instance| !known.contains(&instance.host_id))
             .count(),
-        images: wanted.len(),
+        images: images.iter().filter(|image| !image.is_retired()).count(),
         runners,
     })
 }
@@ -181,7 +183,7 @@ pub struct Runner {
     pub health: HostHealth,
     pub last_contact_at: Option<OffsetDateTime>,
     pub accepted_epoch: i64,
-    pub arch: Option<String>,
+    pub arch: Option<Arch>,
     pub cpu_count: Option<u64>,
     pub memory_total_mib: Option<u64>,
     pub storage_total_gib: Option<u64>,
@@ -398,6 +400,8 @@ pub fn until(deadline: OffsetDateTime, now: OffsetDateTime) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bento_store::HostSeen;
+    use bento_types::{Checksum, Image, ImageSource, ImageVersion};
     use time::macros::datetime;
 
     #[test]
@@ -426,7 +430,8 @@ mod tests {
             owner_id: 1,
             host_id,
             image_name: "debian-13".to_string(),
-            base_checksum: "abc".to_string(),
+            base_checksum: Checksum::filled(0xaa),
+            arch: Arch::X86_64,
             state,
             desired_state: bento_types::DesiredState::Running,
             address: "10.100.1.10".to_string(),
@@ -477,7 +482,7 @@ mod tests {
             health,
             last_contact_at: Some(datetime!(2026-01-01 0:00 UTC)),
             accepted_epoch: 7,
-            arch: Some("aarch64".to_string()),
+            arch: Some(Arch::Aarch64),
             cpu_count: Some(8),
             memory_total_mib: Some(15685),
             storage_total_gib: Some(400),
@@ -534,6 +539,94 @@ mod tests {
             runner(&host, Some(observation(HostHealth::Mismatched))).refusal(),
             Some("answers as another machine")
         );
+    }
+
+    #[test]
+    fn readiness_is_counted_per_architecture_in_a_mixed_fleet() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let directory = tempfile::tempdir().expect("tempdir");
+        let db = directory.path().join("bento.db").display().to_string();
+        let fleet = runtime.block_on(async {
+            let store = Store::open(&db).await.expect("open");
+            let source = |arch, name: &str| ImageSource {
+                arch,
+                url: format!("https://example.org/{name}.qcow2"),
+                pinned: None,
+            };
+            store
+                .sync_allowlist(vec![
+                    Image {
+                        name: "debian-13".to_string(),
+                        sources: vec![
+                            source(Arch::X86_64, "debian-amd64"),
+                            source(Arch::Aarch64, "debian-arm64"),
+                        ],
+                    },
+                    Image {
+                        name: "fedora-44".to_string(),
+                        sources: vec![source(Arch::X86_64, "fedora-amd64")],
+                    },
+                ])
+                .await
+                .expect("allowlist");
+            let mut ids = Vec::new();
+            for (machine, name, arch) in [
+                ("00000000000000000000000000000001", "konata", Arch::X86_64),
+                ("00000000000000000000000000000002", "tsukasa", Arch::Aarch64),
+            ] {
+                let host = store
+                    .ensure_host(machine, name, "qemu:///system")
+                    .await
+                    .expect("host");
+                store
+                    .observe_host(
+                        host.id,
+                        HostSeen {
+                            machine_id: Some(machine.to_string()),
+                            arch: Some(arch),
+                            ..HostSeen::default()
+                        },
+                    )
+                    .await
+                    .expect("observation");
+                ids.push(host.id);
+            }
+            // Only the x86_64 machine holds a version.
+            store
+                .record_host_image(
+                    ids[0],
+                    ImageVersion {
+                        checksum: Checksum::filled(0xaa),
+                        image_name: "debian-13".to_string(),
+                        arch: Arch::X86_64,
+                        size: 1,
+                        virtual_size: None,
+                        fetched_at: datetime!(2026-01-01 0:00 UTC),
+                    },
+                    true,
+                )
+                .await
+                .expect("version");
+            let fleet = collect(&store, None).await.expect("fleet");
+            store.close().await.expect("close");
+            fleet
+        });
+        let counts: Vec<_> = fleet
+            .runners
+            .iter()
+            .map(|runner| {
+                (
+                    runner.name.as_str(),
+                    runner.images_ready,
+                    runner.images_wanted,
+                )
+            })
+            .collect();
+        // The aarch64 machine wants only the image with an aarch64 source.
+        assert_eq!(counts, vec![("konata", 1, 2), ("tsukasa", 0, 1)]);
     }
 
     #[test]

@@ -14,15 +14,15 @@ use bento_api::{BoxError as ApiError, StatusError as ApiStatusError, StoreError 
 use bento_auth::{BackendError, TokenLookup};
 use bento_cli::{BoxError as CliError, ReadWrite};
 use bento_hypervisor::{Hypervisor, NetworkManager, StopResult};
-use bento_images::{DB, DynError as ImagesError, ReportSource};
+use bento_images::{DB, DynError as ImagesError};
 use bento_lifecycle::{DynError as LifecycleError, Manager, NewRequest};
 use bento_network::{Plan, UserNetwork};
 use bento_proxy::{Access, ProxyBody, StoreError as ProxyStoreError};
 use bento_sshfront::{PairingRequest, PendingLink, StartError};
 use bento_store::{Error as StoreError, Store};
 use bento_types::{
-    Capacity, DesiredState, Image, ImageVersion, Instance, Share, SshKey, State, Token, User,
-    Visibility,
+    Capacity, Checksum, DesiredState, Image, ImageVersion, Instance, Share, SshKey, State, Token,
+    User, Visibility,
 };
 use http::{Request, StatusCode};
 use time::OffsetDateTime;
@@ -32,78 +32,41 @@ use crate::firewall::Firewall;
 
 // ---- images ----
 
-pub(crate) struct ImageDb(pub(crate) Store);
+/// The image database of the controller's own machine (host row `host_id`).
+pub(crate) struct ImageDb {
+    pub(crate) store: Store,
+    pub(crate) host_id: i64,
+}
 
 #[async_trait]
 impl DB for ImageDb {
-    async fn upsert_image(&self, image: Image) -> Result<(), ImagesError> {
-        Ok(self.0.upsert_image(image).await?)
-    }
     async fn images(&self) -> Result<Vec<Image>, ImagesError> {
-        Ok(self.0.images().await?)
+        Ok(self.store.images().await?)
     }
 
-    async fn has_image_version(&self, checksum: &str) -> Result<bool, ImagesError> {
+    async fn current(&self, image_name: &str) -> Result<Option<ImageVersion>, ImagesError> {
         Ok(self
-            .image_versions()
-            .await?
-            .iter()
-            .any(|version| version.checksum == checksum))
+            .store
+            .host_current_version(self.host_id, image_name)
+            .await?)
     }
 
-    async fn insert_image_version(&self, version: ImageVersion) -> Result<(), ImagesError> {
-        Ok(self.0.add_image_version(version).await?)
-    }
-
-    async fn set_current_checksum(
-        &self,
-        image_name: &str,
-        checksum: &str,
-    ) -> Result<(), ImagesError> {
-        Ok(self.0.set_current_checksum(image_name, checksum).await?)
-    }
-
-    async fn image_versions(&self) -> Result<Vec<ImageVersion>, ImagesError> {
-        Ok(self.0.all_image_versions().await?)
-    }
-
-    async fn delete_image_version(&self, checksum: &str) -> Result<(), ImagesError> {
-        Ok(self.0.delete_image_version(checksum).await?)
-    }
-
-    async fn checksum_in_use(&self, checksum: &str) -> Result<bool, ImagesError> {
+    async fn record(&self, version: ImageVersion, current: bool) -> Result<(), ImagesError> {
         Ok(self
-            .0
-            .instances()
-            .await?
-            .iter()
-            .any(|instance| instance.base_checksum == checksum))
-    }
-}
-
-pub(crate) struct ImageReport(pub(crate) Store);
-
-#[async_trait]
-impl ReportSource for ImageReport {
-    async fn images(&self) -> Result<Vec<Image>, ImagesError> {
-        Ok(self.0.images().await?)
+            .store
+            .record_host_image(self.host_id, version, current)
+            .await?)
     }
 
-    async fn count_instances_on_other_versions(
-        &self,
-        image_name: &str,
-        checksum: &str,
-    ) -> Result<u64, ImagesError> {
-        let count = self
-            .0
-            .instances()
-            .await?
-            .iter()
-            .filter(|instance| {
-                instance.image_name == image_name && instance.base_checksum != checksum
-            })
-            .count();
-        Ok(u64::try_from(count).unwrap_or(u64::MAX))
+    async fn unused(&self) -> Result<Vec<ImageVersion>, ImagesError> {
+        Ok(self.store.unused_image_versions(self.host_id).await?)
+    }
+
+    async fn release(&self, checksum: &Checksum) -> Result<(), ImagesError> {
+        Ok(self
+            .store
+            .release_host_image(self.host_id, checksum)
+            .await?)
     }
 }
 
@@ -159,15 +122,12 @@ impl bento_lifecycle::Store for LifecycleStore {
     async fn image(&self, name: &str) -> Result<Image, LifecycleError> {
         Ok(self.0.image(name).await?)
     }
-    async fn image_version(&self, checksum: &str) -> Result<ImageVersion, LifecycleError> {
-        Ok(self.0.image_version(checksum).await?)
-    }
-    async fn hosts_missing_image(
+    async fn host_current_version(
         &self,
+        host_id: i64,
         image_name: &str,
-        checksum: &str,
-    ) -> Result<Vec<String>, LifecycleError> {
-        Ok(self.0.hosts_missing_image(image_name, checksum).await?)
+    ) -> Result<Option<ImageVersion>, LifecycleError> {
+        Ok(self.0.host_current_version(host_id, image_name).await?)
     }
     async fn host_capacity(&self, host_id: i64) -> Result<Capacity, LifecycleError> {
         // This machine's ceiling is read from the machine itself at
@@ -210,18 +170,20 @@ impl bento_lifecycle::Store for LifecycleStore {
         ))
     }
 
-    async fn choose_host(&self, want: bento_types::Placing) -> Result<i64, LifecycleError> {
-        Ok(self
-            .0
-            .choose_host(want, self.1.overcommit_ratio)
-            .await?
-            .host
-            .id)
+    async fn choose_host(
+        &self,
+        want: bento_types::Placing,
+    ) -> Result<bento_lifecycle::Placed, LifecycleError> {
+        let placement = self.0.choose_host(want, self.1.overcommit_ratio).await?;
+        Ok(bento_lifecycle::Placed {
+            host_id: placement.host.id,
+            version: placement.version,
+        })
     }
 
     async fn placeable_hosts(&self) -> Result<usize, LifecycleError> {
         // Enabled and active is the widest test a create can apply
-        // cheaply. Health, slot ownership, architecture, and room are
+        // cheaply. Health, slot ownership, the image, and room are
         // weighed inside `choose_host`, which reports why it rejected
         // each machine (MULTI-NODE 12).
         Ok(self
@@ -332,6 +294,11 @@ impl RunnerFleet {
         let uuid = &spec.instance.uuid;
         let overlay = self.overlay_path(uuid);
         let seed_iso = self.seed_iso_path(uuid);
+        anyhow::ensure!(
+            bento_types::Arch::host() == Some(spec.instance.arch),
+            "this machine cannot run a {} instance",
+            spec.instance.arch
+        );
 
         self.images
             .create_overlay(
@@ -358,7 +325,7 @@ impl RunnerFleet {
                 mac: spec.instance.mac.clone(),
                 nested: spec.instance.nested,
                 ksm: spec.instance.ksm,
-                arch: bento_types::Arch::host().context("host architecture is not supported")?,
+                arch: spec.instance.arch,
             })?;
             if spec.start {
                 bento_hypervisor::Hypervisor::create(self.hypervisor.as_ref(), &xml).await?;
@@ -468,6 +435,7 @@ impl bento_lifecycle::Fleet for RunnerFleet {
             ksm: instance.ksm,
             network: spec.network.clone(),
             mac: instance.mac.clone(),
+            arch: instance.arch,
         };
         runners
             .redefine(&host, request)
@@ -560,6 +528,7 @@ impl Backend {
         let bento_api::CreateSpec {
             name,
             image,
+            arch,
             vcpu,
             memory_mib,
             disk_gib,
@@ -581,6 +550,7 @@ impl Backend {
             host_id: self.host_id,
             ssh_keys,
             image_name: image,
+            arch,
             vcpu,
             memory_mib,
             disk_gib,
@@ -603,6 +573,7 @@ impl bento_cli::Lifecycle for CliBackend {
                 bento_api::CreateSpec {
                     name: request.name,
                     image: request.image,
+                    arch: request.arch,
                     vcpu: request.vcpu,
                     memory_mib: request.memory_mib,
                     disk_gib: request.disk_gib,
@@ -654,6 +625,7 @@ impl bento_cli::Lifecycle for CliBackend {
                 bento_api::CreateSpec {
                     name: request.name,
                     image: request.image,
+                    arch: request.arch,
                     vcpu: request.vcpu,
                     memory_mib: request.memory_mib,
                     disk_gib: request.disk_gib,
@@ -736,15 +708,14 @@ pub(crate) fn api_lifecycle_error(error: bento_lifecycle::Error) -> ApiError {
     // conflicts with the instance or the host is 409; a disk shrink is a
     // bad value (SPEC 5.1, 5.5, 7.3, 11.1, 15; MULTI-NODE 13.2).
     let status = match &error {
-        E::FleetImageNotReady { .. }
-        | E::RenameNeedsStop(_)
+        E::RenameNeedsStop(_)
         | E::CopySourceRunning(_)
         | E::CopyAcrossMachines(_)
         | E::NestedUnavailable(_)
         | E::StillProvisioning(_)
         | E::ImageRetired(_)
-        | E::NoImageVersion(_) => Some(StatusCode::CONFLICT),
-        E::DiskShrink(_) => Some(StatusCode::BAD_REQUEST),
+        | E::NoImageOnHost { .. } => Some(StatusCode::CONFLICT),
+        E::DiskShrink(_) | E::DiskTooSmall { .. } | E::Invalid(_) => Some(StatusCode::BAD_REQUEST),
         _ => None,
     };
     if let Some(status) = status {
@@ -932,6 +903,12 @@ impl bento_api::Store for ApiStore {
     }
     async fn images(&self) -> Result<Vec<Image>, ApiError> {
         self.0.images().await.map_err(api_store_error)
+    }
+    async fn image_status(&self) -> Result<Vec<bento_types::ImageStatus>, ApiError> {
+        self.0.image_status().await.map_err(api_store_error)
+    }
+    async fn fleet_arches(&self) -> Result<Vec<bento_types::Arch>, ApiError> {
+        self.0.fleet_arches().await.map_err(api_store_error)
     }
     async fn add_ssh_key(
         &self,

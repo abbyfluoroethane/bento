@@ -40,15 +40,17 @@ impl Images {
                 Ok(store) => store,
                 Err(error) => return Images::Unreadable(format!("{db_path}: {error}")),
             };
-            let images = store.images().await;
+            let images = store.image_status().await;
             let _ = store.close().await;
             match images {
                 Ok(images) => Images::Read {
                     missing: wanted
                         .iter()
                         .filter(|name| {
+                            // Fetched means some machine holds a current version.
                             !images.iter().any(|image| {
-                                &image.name == *name && image.current_checksum.is_some()
+                                &image.name == *name
+                                    && image.arches.iter().any(|arch| !arch.holders.is_empty())
                             })
                         })
                         .cloned()
@@ -69,7 +71,7 @@ impl Images {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bento_types::{Image, ImageVersion};
+    use bento_types::{Arch, Checksum, Image, ImageSource, ImageVersion};
 
     fn runtime() -> tokio::runtime::Runtime {
         tokio::runtime::Builder::new_current_thread()
@@ -93,36 +95,39 @@ mod tests {
         runtime.block_on(async {
             // The test is the writer here; the monitor never is.
             let store = Store::open(&db).await.expect("open");
-            for (name, current) in [("debian-13", Some("sha256-aa")), ("fedora-44", None)] {
-                store
-                    .upsert_image(Image {
-                        name: name.to_string(),
-                        url: format!("https://example.org/{name}.qcow2"),
-                        retired: false,
-                        pinned_checksum: None,
-                        current_checksum: None,
-                    })
-                    .await
-                    .expect("image");
-                // The allowlist write never sets the version; only a
-                // fetch does (SPEC 5.1).
-                if let Some(checksum) = current {
-                    store
-                        .add_image_version(ImageVersion {
-                            checksum: checksum.to_string(),
-                            image_name: name.to_string(),
-                            path: format!("/var/lib/bento/images/{checksum}.qcow2"),
-                            size: 1,
-                            fetched_at: time::macros::datetime!(2026-01-01 0:00 UTC),
-                        })
-                        .await
-                        .expect("version row");
-                    store
-                        .set_current_checksum(name, checksum)
-                        .await
-                        .expect("version");
-                }
-            }
+            let host = store
+                .ensure_host("00000000000000000000000000000001", "konata", "qemu:///system")
+                .await
+                .expect("host");
+            let images = ["debian-13", "fedora-44"].map(|name| Image {
+                name: name.to_string(),
+                sources: vec![ImageSource {
+                    arch: Arch::X86_64,
+                    url: format!("https://example.org/{name}.qcow2"),
+                    pinned: None,
+                }],
+            });
+            store
+                .sync_allowlist(images.to_vec())
+                .await
+                .expect("allowlist");
+            // The allowlist write never records a version; only a fetch
+            // does (SPEC 5.1).
+            store
+                .record_host_image(
+                    host.id,
+                    ImageVersion {
+                        checksum: Checksum::filled(0xaa),
+                        image_name: "debian-13".to_string(),
+                        arch: Arch::X86_64,
+                        size: 1,
+                        virtual_size: None,
+                        fetched_at: time::macros::datetime!(2026-01-01 0:00 UTC),
+                    },
+                    true,
+                )
+                .await
+                .expect("version");
             store.close().await.expect("close");
         });
 

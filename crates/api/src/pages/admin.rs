@@ -126,11 +126,8 @@ pub(crate) async fn users(
 #[derive(Debug, Serialize)]
 struct ImageRow {
     name: String,
-    url: String,
     retired: bool,
-    current_checksum: String,
-    pinned_checksum: String,
-    instances_on_older_versions: i64,
+    arches: Vec<bento_types::ArchStatus>,
 }
 
 #[derive(Debug, Serialize)]
@@ -157,16 +154,13 @@ async fn render_configuration(
     let path = "/settings/configuration";
     let mut shell = operator_only(state, user, path).await?;
     shell.toast = super::toast_from(params);
-    let images = match crate::images_with_counts(state).await {
+    let images = match state.0.store.image_status().await {
         Ok(images) => images
             .into_iter()
             .map(|image| ImageRow {
+                retired: image.arches.is_empty(),
                 name: image.name,
-                url: image.url,
-                retired: image.retired,
-                current_checksum: image.current_checksum,
-                pinned_checksum: image.pinned_checksum,
-                instances_on_older_versions: image.instances_on_older_versions,
+                arches: image.arches,
             })
             .collect(),
         Err(error) => return Err(failed(state, user, path, error).await.into()),

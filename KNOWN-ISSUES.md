@@ -4,43 +4,6 @@ Things found on the running deployment that are not yet fixed. Each entry
 says what happens, what causes it, and what the fix is. Remove an entry
 when its fix lands.
 
-## 1. A disk smaller than the base image fails with a message nobody sees
-
-**What happens.** A create with a disk smaller than the image's virtual
-size fails. The dashboard reports a failure. The reason appears only in
-the journal:
-
-```
-WARN new: failed, partial work unwound: images: qemu-img resize:
-command exited with exit status: 1:
-qemu-img: Use the --shrink option to perform a shrink operation.
-```
-
-**Cause.** `create_overlay` makes the overlay, then runs
-`qemu-img resize <overlay> <disk_gib>G` (`crates/images/src/overlay.rs`).
-`qemu-img` refuses to shrink below the backing file. Nothing compares the
-requested disk against the image first:
-
-* `crates/api/src/pages/home.rs` refuses only `disk_gib < 1`;
-* `crates/api/src/instances.rs` refuses only `disk_gib < 0`;
-* `create_overlay` stats the backing file, but never reads its virtual
-  size.
-
-Observed on 2026-09-05 with `debian-13`, whose virtual size is 3 GiB. No
-instance on the deployment is smaller than 4 GiB, which is why this went
-unseen until somebody asked for less.
-
-**Fix.** Read the image version's virtual size and refuse a smaller disk
-before any work starts. The message names the number the user needs, for
-example "disk must be at least 3 GiB for debian-13". Map it through
-`error_parts`, never in a handler. Store the virtual size on
-`image_versions` when the image is fetched, so the check is a column read
-rather than a `qemu-img info` call on every create.
-
-**Do not pass `--shrink`.** It truncates the guest filesystem.
-
-**Meanwhile.** Ask for a disk at least as large as the image.
-
 ## 2. A create that reaches the host ceiling only says so at the end
 
 **What happens.** A create returns 409 with
@@ -74,43 +37,6 @@ A static hostname was set on 2026-09-05, so no new row will appear.
 hostname is a label; migration 2 collapses the rows and moves the
 instances onto the one that remains. It is verified against copies of the
 live database. It ships with the multi-node work, not before it.
-
-## 4. A runner cannot yet be told which image version to fetch
-
-**What happens.** A runner asked to fetch a named image version from the
-allowlist URL can get different bytes and refuses them:
-
-```
-fetched image is sha256-f580e185..., not the requested sha256-3ddb4bb4...
-```
-
-**Cause.** This is not a defect in the check, and not a defect in the
-allowlist. The allowlist says where a known-good image comes from. It
-does not say the bytes never change, and for a distribution that is
-correct: `debian.org` publishes a new build of trixie whenever it fixes
-something, and the newer build is the one an operator wants. The URL
-names a stream, and the checksum names one file from it.
-
-The gap is that `EnsureImage` asks for one exact checksum. A runner
-fetching the same URL an hour later gets the next build and refuses it,
-even though that build is fine.
-
-**Fix.** A runner fetches what the URL serves now and reports the
-checksum it got. The controller records what each runner holds, and a new
-instance uses the version its own runner has. Fetching becomes a sync,
-not a match.
-
-Two rules keep that safe:
-
-* A runner keeps every version its own overlays are backed by. A
-  `base_checksum` is a qcow2 backing file, so deleting the version an
-  instance was built from breaks that instance (SPEC 5.1).
-* A new machine only needs the current version. It holds no instances, so
-  it backs nothing.
-
-**Still to do.** Per-runner image readiness in the database, a sync when
-a machine joins, and an operator action to pull a new version of an
-image on every machine at once.
 
 ## 5. A copy of an instance on another machine is refused
 

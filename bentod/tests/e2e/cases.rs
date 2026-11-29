@@ -43,9 +43,23 @@ async fn an_instance_runs_through_its_whole_lifecycle() {
                 .cloned()
         })
         .unwrap_or_else(|| panic!("image {IMAGE_NAME} is missing: {}", images.body));
+    let arches = image["arches"].as_array().expect("per-architecture rows");
+    assert_eq!(arches.len(), 2, "{image}");
+    let held: Vec<_> = arches
+        .iter()
+        .filter(|arch| !arch["holders"].as_array().unwrap().is_empty())
+        .collect();
     assert_eq!(
-        image["current_checksum"].as_str().unwrap_or_default().len(),
-        64,
+        held.len(),
+        1,
+        "only this machine's architecture is fetched: {image}"
+    );
+    assert_eq!(held[0]["arch"], std::env::consts::ARCH);
+    assert!(
+        held[0]["holders"][0]["checksum"]
+            .as_str()
+            .unwrap_or_default()
+            .starts_with("sha256-"),
         "image has no stored version: {image}"
     );
 
@@ -282,8 +296,14 @@ fn qemu_img_info(path: &std::path::Path) -> String {
 async fn an_overlay_is_backed_by_the_fetched_image() {
     let mut bento = Bento::start().await;
     let images = bento.get("/api/images").await.expect_status(200);
-    let checksum = images.json()[0]["current_checksum"]
-        .as_str()
+    let checksum = images.json()[0]["arches"]
+        .as_array()
+        .and_then(|arches| {
+            arches
+                .iter()
+                .find(|arch| arch["arch"] == std::env::consts::ARCH)
+        })
+        .and_then(|arch| arch["holders"][0]["checksum"].as_str())
         .expect("fetched image")
         .to_owned();
     let backing = bento.image_path(&checksum);

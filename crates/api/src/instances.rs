@@ -21,6 +21,7 @@ pub(crate) struct InstanceJson {
     pub(crate) address: String,
     pub(crate) mac: String,
     pub(crate) image: String,
+    pub(crate) arch: String,
     pub(crate) base_checksum: String,
     pub(crate) vcpu: u32,
     pub(crate) memory_mib: u64,
@@ -62,7 +63,8 @@ pub(crate) async fn instance_json(
         address: instance.address,
         mac: instance.mac,
         image: instance.image_name,
-        base_checksum: instance.base_checksum,
+        arch: instance.arch.to_string(),
+        base_checksum: instance.base_checksum.to_string(),
         vcpu: instance.vcpu,
         memory_mib: instance.memory_mib,
         disk_gib: instance.disk_gib,
@@ -181,6 +183,8 @@ pub(crate) struct CreateRequest {
     name: String,
     #[serde(default)]
     image: String,
+    /// Absent lets placement choose.
+    arch: Option<String>,
     #[serde(default)]
     vcpu: u32,
     #[serde(default)]
@@ -207,11 +211,22 @@ pub(crate) async fn create_instance(
     if request.image.is_empty() {
         return Ok(error_response(StatusCode::BAD_REQUEST, "image is required"));
     }
+    let arch = match request.arch.as_deref().map(str::parse::<bento_types::Arch>) {
+        None => None,
+        Some(Ok(arch)) => Some(arch),
+        Some(Err(_)) => {
+            return Ok(error_response(
+                StatusCode::BAD_REQUEST,
+                "arch must be x86_64 or aarch64",
+            ));
+        }
+    };
     // The request types are unsigned, so a negative or oversized number
     // already failed to decode.
     let spec = CreateSpec {
         name: request.name,
         image: request.image,
+        arch,
         vcpu: request.vcpu,
         memory_mib: request.memory_mib,
         disk_gib: request.disk_gib,

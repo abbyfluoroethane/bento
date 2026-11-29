@@ -93,6 +93,11 @@ pub trait Store: Send + Sync + 'static {
     async fn shares_for(&self, instance_uuid: &str) -> Result<Vec<Share>, BoxError>;
 
     async fn images(&self) -> Result<Vec<bento_types::Image>, BoxError>;
+    /// Per image and architecture: sources, holders, and instances on an
+    /// older version (SPEC 15).
+    async fn image_status(&self) -> Result<Vec<bento_types::ImageStatus>, BoxError>;
+    /// The architectures of the machines that take new instances.
+    async fn fleet_arches(&self) -> Result<Vec<bento_types::Arch>, BoxError>;
 
     async fn add_ssh_key(
         &self,
@@ -115,6 +120,8 @@ pub trait Store: Send + Sync + 'static {
 pub struct CreateSpec {
     pub name: String,
     pub image: String,
+    /// `None` lets placement choose.
+    pub arch: Option<bento_types::Arch>,
     pub vcpu: u32,
     pub memory_mib: u64,
     pub disk_gib: u64,
