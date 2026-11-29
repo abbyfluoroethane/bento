@@ -60,7 +60,6 @@ pub fn router(config: Arc<Config>) -> Router {
         .route("/vm/{uuid}/delete", post(vm::delete))
         .route("/settings", get(admin::users))
         .route("/settings/configuration", get(admin::configuration))
-        .route("/settings/images", post(admin::add_image))
         .route("/settings/account", get(account::account))
         .route("/settings/account/keys", post(account::add_key))
         .route(

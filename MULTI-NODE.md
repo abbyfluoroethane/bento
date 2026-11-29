@@ -873,16 +873,8 @@ runner storage rather than changing instance identity or placement rules.
 ### 13.2 Image distribution
 
 The image allowlist and immutable version metadata are global. One global
-version row records the source kind, source reference, resolved OCI digest when
-applicable, content-addressed QCOW2 checksum, virtual size, and artifact
-locator. It does not record a runner filesystem path.
-
-The deployment configures one designated OCI builder. Only this builder pulls
-and converts a bootc image. It holds the global OCI build lock, produces one
-QCOW2 artifact, computes its content checksum, and makes the content-addressed
-artifact durable. The controller commits the global image-version row only
-after that step. Independent runner builds are forbidden because equal OCI
-source digests do not guarantee byte-identical QCOW2 output.
+version row records the source URL, content-addressed QCOW2 checksum, virtual
+size, and artifact locator. It does not record a runner filesystem path.
 
 Every runner fetches or receives that exact committed artifact. It computes
 the checksum and refuses a mismatch before the version becomes ready. A
@@ -1305,7 +1297,6 @@ runner_prefix = 25
 # These addresses must be outside the complete Bento private range.
 # The frontends run on the controller machine, so they share this address.
 controller_address = "10.0.0.10"
-oci_builder = "runner-a"
 
 [[runners]]
 name = "controller-runner"
@@ -1325,8 +1316,7 @@ validates every controller, runner endpoint, listener, and route
 next-hop address against the whole private range. A host remains inactive
 until this validation succeeds. Setup also requires the underlay isolation
 mode, underlay interface, authenticated frontend sources, runner listener
-address, host-firewall policy, ownership-ACL adapter, and designated OCI
-builder. The controller machine always has a runner entry and runs its own
+address, host-firewall policy, and ownership-ACL adapter. The controller machine always has a runner entry and runs its own
 runner service. It may own zero slots and host no guests.
 
 The supported Tailscale profile requires preconfigured automatic route
@@ -1450,8 +1440,8 @@ checks, not a false list of missing domains and files.
 8. Validate the same route abstraction over one supported routed VPN setup.
 9. Keep HTTP and SSH data connections on routed guest addresses. Dispatch only
    SSH auto-start and CLI/API lifecycle actions by `host_id`.
-10. Add the designated OCI builder, exact artifact distribution, per-runner
-    image synchronization, and same-runner copy.
+10. Add exact artifact distribution, per-runner image synchronization, and
+    same-runner copy.
 11. Add stale health, `degraded-network` health, reconnect restore, convergence
     alarms, and host-scoped reconciliation.
 12. Keep one metrics series for each runner on the controller and draw the

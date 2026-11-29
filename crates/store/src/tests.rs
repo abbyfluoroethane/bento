@@ -89,7 +89,7 @@ pub(crate) async fn seed_store(store: &Store) -> (User, Host) {
         .upsert_image(Image {
             name: "debian-13".into(),
             url: "https://example.org/d13.qcow2".into(),
-            kind: Default::default(),
+            retired: false,
             pinned_checksum: None,
             current_checksum: None,
         })
@@ -101,8 +101,6 @@ pub(crate) async fn seed_store(store: &Store) -> (User, Host) {
             image_name: "debian-13".into(),
             path: "/var/lib/bento/images/sha256-aa.qcow2".into(),
             size: 1,
-            kind: Default::default(),
-            source_digest: None,
             fetched_at: datetime!(2026-01-01 0:00 UTC),
         })
         .await
@@ -179,7 +177,6 @@ async fn schema_executes() {
         "hosts",
         "images",
         "image_versions",
-        "image_source_versions",
         "instances",
         "shares",
         "released_names",
@@ -281,75 +278,93 @@ async fn opens_and_migrates_a_pre_oci_database() {
 
     let store = Store::open(&path).await.unwrap();
     let image = store.image("legacy").await.unwrap();
-    assert_eq!(image.kind, bento_types::ImageKind::Qcow2);
+    assert!(!image.retired);
     store
         .add_image_version(ImageVersion {
             checksum: "legacy-checksum".into(),
             image_name: "legacy".into(),
             path: "/tmp/legacy-checksum.qcow2".into(),
             size: 1,
-            kind: Default::default(),
-            source_digest: Some("sha256:source".into()),
             fetched_at: datetime!(2026-01-01 0:00 UTC),
         })
         .await
         .unwrap();
-    assert_eq!(
-        store.image_versions("legacy").await.unwrap()[0]
-            .source_digest
-            .as_deref(),
-        Some("sha256:source")
-    );
-    assert_eq!(
-        store.image_versions("legacy").await.unwrap()[0].kind,
-        bento_types::ImageKind::Qcow2
-    );
+    assert_eq!(store.image_versions("legacy").await.unwrap().len(), 1);
 }
 
 #[tokio::test]
-async fn migrates_bootc_version_provenance_from_the_initial_oci_schema() {
+async fn retiring_bootc_images_keeps_only_those_an_instance_uses() {
     let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("initial-oci.db");
-    let connection = Connection::open(&path).unwrap();
-    connection
-        .execute_batch(
-            "CREATE TABLE images (
-                name TEXT PRIMARY KEY,
-                url TEXT NOT NULL,
-                kind TEXT NOT NULL DEFAULT 'qcow2',
-                pinned_checksum TEXT,
-                current_checksum TEXT REFERENCES image_versions(checksum)
-             );
-             CREATE TABLE image_versions (
-                checksum TEXT PRIMARY KEY,
-                image_name TEXT NOT NULL REFERENCES images(name),
-                path TEXT NOT NULL UNIQUE,
-                size INTEGER NOT NULL,
-                source_digest TEXT,
-                fetched_at TEXT NOT NULL
-             );
-             INSERT INTO images (name, url, kind)
-             VALUES ('bootc', 'quay.io/example/os:latest', 'oci');
-             INSERT INTO image_versions
-                 (checksum, image_name, path, size, source_digest, fetched_at)
-             VALUES ('disk-checksum', 'bootc', '/images/disk.qcow2', 1,
-                     'sha256:source', '2026-01-01T00:00:00Z');",
+    let path = directory.path().join("bootc.db");
+    let store = Store::open(&path).await.unwrap();
+    let (owner, host) = seed_store(&store).await;
+
+    // Rewind to the schema before migration 12: two OCI images, one in use,
+    // and the source-digest table.
+    let raw = Connection::open(&path).unwrap();
+    raw.execute_batch(
+        "INSERT INTO images (name, url, kind) VALUES
+             ('used', 'quay.io/example/used:1', 'oci'),
+             ('unused', 'quay.io/example/unused:1', 'oci');
+         INSERT INTO image_versions (checksum, image_name, path, size, kind, fetched_at) VALUES
+             ('sha256-used', 'used', '/images/used.qcow2', 1, 'oci', '2026-01-01T00:00:00Z'),
+             ('sha256-unused', 'unused', '/images/unused.qcow2', 1, 'oci', '2026-01-01T00:00:00Z');
+         UPDATE images SET current_checksum = 'sha256-used' WHERE name = 'used';
+         UPDATE images SET current_checksum = 'sha256-unused' WHERE name = 'unused';
+         INSERT INTO host_images (host_id, image_name, checksum, verified_at) VALUES
+             (1, 'unused', 'sha256-unused', '2026-01-01T00:00:00Z');
+         CREATE TABLE image_source_versions (
+             image_name TEXT NOT NULL REFERENCES images(name) ON DELETE CASCADE,
+             source_digest TEXT NOT NULL,
+             checksum TEXT NOT NULL REFERENCES image_versions(checksum) ON DELETE CASCADE,
+             PRIMARY KEY (image_name, source_digest));
+         INSERT INTO image_source_versions VALUES ('used', 'sha256:a', 'sha256-used');
+         DELETE FROM schema_migrations WHERE version = 12;",
+    )
+    .unwrap();
+    let mut instance = test_instance(1, "web", &owner, &host);
+    instance.image_name = "used".into();
+    instance.base_checksum = "sha256-used".into();
+    store
+        .create_instance(
+            instance,
+            std::time::Duration::ZERO,
+            bento_types::Capacity::unbounded(),
         )
+        .await
         .unwrap();
-    drop(connection);
+    drop(raw);
+    drop(store);
 
     let store = Store::open(&path).await.unwrap();
-    let version = store.image_version("disk-checksum").await.unwrap();
-    assert_eq!(version.kind, bento_types::ImageKind::Oci);
-    assert_eq!(
-        store
-            .image_version_for_source("bootc", "sha256:source")
-            .await
-            .unwrap()
-            .unwrap()
-            .checksum,
-        "disk-checksum"
-    );
+    let used = store.image("used").await.unwrap();
+    assert!(used.retired);
+    assert_eq!(used.current_checksum.as_deref(), Some("sha256-used"));
+    assert!(store.image_version("sha256-used").await.is_ok());
+    assert!(matches!(
+        store.image("unused").await,
+        Err(crate::Error::NotFound)
+    ));
+    assert!(store.image_version("sha256-unused").await.is_err());
+    assert!(!store.image("debian-13").await.unwrap().retired);
+
+    let raw = Connection::open(&path).unwrap();
+    let source_table: bool = raw
+        .query_row(
+            "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE name = 'image_source_versions')",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(!source_table);
+    let stale: i64 = raw
+        .query_row(
+            "SELECT COUNT(*) FROM host_images WHERE image_name = 'unused'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(stale, 0);
 }
 
 #[tokio::test]

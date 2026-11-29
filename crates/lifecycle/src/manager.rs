@@ -216,8 +216,6 @@ pub struct ProvisionSpec {
     pub network: String,
     /// What cloud-init writes into the guest on first boot.
     pub seed: Seed,
-    /// A bootc image bakes its packages in and takes no seed drive.
-    pub with_seed_iso: bool,
     /// Whether the domain starts once it is defined.
     pub start: bool,
 }

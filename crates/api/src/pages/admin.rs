@@ -1,15 +1,15 @@
 //! The operator's settings: users and their consumption, and the
 //! deployment's configuration (images, database).
 
+use axum::Extension;
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::Response;
-use axum::{Extension, Form};
 use bento_types::User;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
-use super::{Page, Params, Viewer, done, error_page, failed, render, shell, urlencode};
-use crate::{AppState, HandlerError, error_parts, is_operator};
+use super::{Page, Params, Viewer, error_page, failed, render, shell};
+use crate::{AppState, HandlerError, is_operator};
 
 #[derive(Debug, Serialize)]
 struct UserRow {
@@ -126,8 +126,8 @@ pub(crate) async fn users(
 #[derive(Debug, Serialize)]
 struct ImageRow {
     name: String,
-    kind: String,
-    source: String,
+    url: String,
+    retired: bool,
     current_checksum: String,
     pinned_checksum: String,
     instances_on_older_versions: i64,
@@ -139,9 +139,7 @@ struct ConfigurationData {
     tab: &'static str,
     images: Vec<ImageRow>,
     db_path: String,
-    image_admin: bool,
     defaults: DefaultsView,
-    error: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -155,8 +153,6 @@ async fn render_configuration(
     state: &AppState,
     user: &User,
     params: &std::collections::HashMap<String, String>,
-    status: StatusCode,
-    error: Option<String>,
 ) -> Result<Response, HandlerError> {
     let path = "/settings/configuration";
     let mut shell = operator_only(state, user, path).await?;
@@ -166,8 +162,8 @@ async fn render_configuration(
             .into_iter()
             .map(|image| ImageRow {
                 name: image.name,
-                kind: image.kind,
-                source: image.source,
+                url: image.url,
+                retired: image.retired,
                 current_checksum: image.current_checksum,
                 pinned_checksum: image.pinned_checksum,
                 instances_on_older_versions: image.instances_on_older_versions,
@@ -177,7 +173,7 @@ async fn render_configuration(
     };
     let defaults = state.0.defaults;
     Ok(render(
-        status,
+        StatusCode::OK,
         "settings_configuration.html",
         &Page {
             shell,
@@ -186,13 +182,11 @@ async fn render_configuration(
                 tab: "configuration",
                 images,
                 db_path: state.0.db_path.clone(),
-                image_admin: state.0.image_admin.is_some(),
                 defaults: DefaultsView {
                     vcpu: defaults.vcpu,
                     memory_mib: defaults.memory_mib,
                     disk_gib: defaults.disk_gib,
                 },
-                error,
             },
         },
     ))
@@ -203,60 +197,5 @@ pub(crate) async fn configuration(
     Extension(user): Viewer,
     axum::extract::Query(params): Params,
 ) -> Result<Response, HandlerError> {
-    render_configuration(&state, &user, &params, StatusCode::OK, None).await
-}
-
-#[derive(Debug, Deserialize)]
-pub(crate) struct ImageForm {
-    #[serde(default)]
-    name: String,
-    #[serde(default)]
-    reference: String,
-}
-
-pub(crate) async fn add_image(
-    State(state): State<AppState>,
-    Extension(user): Viewer,
-    Form(form): Form<ImageForm>,
-) -> Result<Response, HandlerError> {
-    if !is_operator(&state, &user) {
-        return render_configuration(
-            &state,
-            &user,
-            &Default::default(),
-            StatusCode::FORBIDDEN,
-            None,
-        )
-        .await;
-    }
-    let Some(admin) = &state.0.image_admin else {
-        return render_configuration(
-            &state,
-            &user,
-            &Default::default(),
-            StatusCode::SERVICE_UNAVAILABLE,
-            Some("runtime image management is unavailable".to_string()),
-        )
-        .await;
-    };
-    let name = form.name.trim();
-    let reference = form.reference.trim();
-    if name.is_empty() || reference.is_empty() {
-        return render_configuration(
-            &state,
-            &user,
-            &Default::default(),
-            StatusCode::BAD_REQUEST,
-            Some("both the name and the OCI reference are required".to_string()),
-        )
-        .await;
-    }
-    match admin.add_oci_image(name, reference).await {
-        Ok(()) => Ok(done("/settings/configuration", &format!("Added {name}"))),
-        Err(error) => {
-            let (status, message) = error_parts(&error);
-            let _ = urlencode;
-            render_configuration(&state, &user, &Default::default(), status, Some(message)).await
-        }
-    }
+    render_configuration(&state, &user, &params).await
 }

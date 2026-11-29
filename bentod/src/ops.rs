@@ -6,8 +6,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use bento_config::ImageSource;
-use bento_types::{Image, ImageKind};
+use bento_types::Image;
 use time::macros::format_description;
 use tokio::sync::watch;
 use tokio::task::JoinSet;
@@ -23,11 +22,8 @@ pub(crate) async fn sync_image_allowlist(app: &App) -> Result<()> {
         app.store
             .upsert_image(Image {
                 name: image.name.clone(),
-                url: image.source.reference().to_owned(),
-                kind: match image.source {
-                    ImageSource::Url(_) => ImageKind::Qcow2,
-                    ImageSource::Oci(_) => ImageKind::Oci,
-                },
+                url: image.url.clone(),
+                retired: false,
                 pinned_checksum: image.pinned_checksum.clone(),
                 current_checksum: None,
             })
@@ -105,7 +101,13 @@ async fn sync_images_with_lease(
         .into_iter()
         .filter(|host| host.enabled)
         .collect::<Vec<_>>();
-    let images = app.store.images().await?;
+    let images = app
+        .store
+        .images()
+        .await?
+        .into_iter()
+        .filter(|image| !image.retired)
+        .collect::<Vec<_>>();
     let sync = ImageSync::new(app.store.clone(), lease);
     let mut tasks = JoinSet::new();
     for image in &images {

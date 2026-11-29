@@ -69,7 +69,7 @@ impl Images {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bento_types::{Image, ImageKind, ImageVersion};
+    use bento_types::{Image, ImageVersion};
 
     fn runtime() -> tokio::runtime::Runtime {
         tokio::runtime::Builder::new_current_thread()
@@ -98,7 +98,7 @@ mod tests {
                     .upsert_image(Image {
                         name: name.to_string(),
                         url: format!("https://example.org/{name}.qcow2"),
-                        kind: ImageKind::default(),
+                        retired: false,
                         pinned_checksum: None,
                         current_checksum: None,
                     })
@@ -113,8 +113,6 @@ mod tests {
                             image_name: name.to_string(),
                             path: format!("/var/lib/bento/images/{checksum}.qcow2"),
                             size: 1,
-                            kind: ImageKind::default(),
-                            source_digest: None,
                             fetched_at: time::macros::datetime!(2026-01-01 0:00 UTC),
                         })
                         .await

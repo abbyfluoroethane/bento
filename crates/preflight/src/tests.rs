@@ -101,7 +101,6 @@ fn a_healthy_controller_meets_every_requirement() {
             "qemu-img",
             "xorriso",
             "nft-binary",
-            "podman",
             "libvirt-socket",
             "dedicated-host",
             "nft-permitted",
@@ -116,8 +115,6 @@ fn a_healthy_controller_meets_every_requirement() {
             "image-dir-writable",
             "storage-dir",
             "storage-dir-writable",
-            "container-storage",
-            "container-storage-writable",
             "base-domain",
             "front-proxy",
             "oidc-settings",
@@ -335,22 +332,6 @@ fn missing_binaries_get_a_dnf_fix_on_fedora_and_a_manual_fix_elsewhere() {
         "ID=\"rocky\"\nID_LIKE=\"rhel centos fedora\"\n"
     ));
     assert!(!fedora_like("ID=debian\n"));
-}
-
-#[test]
-fn podman_is_fatal_only_with_a_static_oci_image() {
-    let without = probe().without("podman");
-    let report = check(&config(""), &without);
-    assert_eq!(find(&report, "podman").status, Status::Warn);
-
-    let oci = config(&format!(
-        "[bootc]\nbuilder_image = \"quay.example.org/builder@sha256:{}\"\n\n\
-         [[images]]\nname = \"fedora-bootc\"\noci = \"quay.example.org/fedora-bootc:44\"\n",
-        "a".repeat(64)
-    ));
-    let report = check(&oci, &without);
-    let podman = find(&report, "podman");
-    assert_eq!((podman.status, podman.fatal), (Status::Unmet, true));
 }
 
 #[test]
@@ -1030,7 +1011,6 @@ fn unprivileged(mut probe: FakeProbe) -> FakeProbe {
     for directory in [
         "/var/lib/bento/images",
         "/var/lib/bento/storage",
-        bento_config::defaults::CONTAINER_STORAGE,
     ] {
         probe.unwritable.insert(directory.into());
     }
@@ -1062,7 +1042,6 @@ fn an_observer_skips_exactly_the_checks_that_need_root() {
         "port-ssh",
         "image-dir-writable",
         "storage-dir-writable",
-        "container-storage-writable",
     ] {
         let requirement = find(&report, id);
         assert_eq!(requirement.status, Status::Skipped, "{requirement:#?}");
@@ -1104,7 +1083,6 @@ fn an_observer_skips_exactly_the_checks_that_need_root() {
         "proxy-high-ports",
         "image-dir-writable",
         "storage-dir-writable",
-        "container-storage-writable",
     ];
     for requirement in &report.requirements {
         if !changed.contains(&requirement.id.as_str()) {
@@ -1114,8 +1092,6 @@ fn an_observer_skips_exactly_the_checks_that_need_root() {
 
     // The same host checked for this process itself fails each of them.
     let report = run(&input(&config), &probe);
-    // Container storage is not fatal without a bootc OCI entry, so it
-    // warns.
     for id in changed {
         let status = find(&report, id).status;
         assert!(

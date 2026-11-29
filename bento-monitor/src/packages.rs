@@ -28,8 +28,6 @@ pub const TOOLS: [(&str, &str); 3] = [
 pub const DAEMON_NAME: &str = "virtqemud or libvirtd";
 /// The Fedora package of the modular daemons (DEPLOYING.md 1).
 pub const DAEMON_PACKAGE: &str = "libvirt-daemon-kvm";
-/// Rootful Podman is needed only for a bootc OCI entry (DEPLOYING.md 1).
-pub const PODMAN: &str = "podman";
 
 /// Directories searched after `PATH`. `sudo` and a login shell of a
 /// normal user often leave the sbin directories out of `PATH`, and that
@@ -121,17 +119,16 @@ pub fn is_executable(path: &Path) -> bool {
 /// What the packages step found.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Found {
-    /// The programs that are not there, by the names of [`TOOLS`],
-    /// [`DAEMON_NAME`], and [`PODMAN`].
+    /// The programs that are not there, by the names of [`TOOLS`]
+    /// and [`DAEMON_NAME`].
     pub missing: Vec<String>,
     /// The libvirt daemon, preferring the modular one when both are
     /// installed, because that is what current Fedora runs.
     pub daemon: Option<LibvirtDaemon>,
 }
 
-/// Looks for every program the host needs. `podman` is looked for only
-/// when the configuration has an OCI entry.
-pub fn find(podman: bool, lookup: &dyn Fn(&str) -> bool) -> Found {
+/// Looks for every program the host needs.
+pub fn find(lookup: &dyn Fn(&str) -> bool) -> Found {
     let mut missing: Vec<String> = TOOLS
         .iter()
         .filter(|(program, _)| !lookup(program))
@@ -147,31 +144,25 @@ pub fn find(podman: bool, lookup: &dyn Fn(&str) -> bool) -> Found {
     if daemon.is_none() {
         missing.push(DAEMON_NAME.to_string());
     }
-    if podman && !lookup(PODMAN) {
-        missing.push(PODMAN.to_string());
-    }
     Found { missing, daemon }
 }
 
 /// The Fedora packages of a host, in install order.
-pub fn fedora_packages(podman: bool) -> Vec<String> {
+pub fn fedora_packages() -> Vec<String> {
     let mut packages: Vec<String> = TOOLS
         .iter()
         .map(|(_, package)| (*package).to_string())
         .collect();
     packages.push(DAEMON_PACKAGE.to_string());
-    if podman {
-        packages.push(PODMAN.to_string());
-    }
     packages
 }
 
 /// One `dnf install` for every package. Packages that are already
 /// installed cost nothing, and one transaction means one password
 /// prompt and one resolver run.
-pub fn dnf_install(podman: bool, euid: u32) -> Cmd {
+pub fn dnf_install(euid: u32) -> Cmd {
     let mut args = vec!["install".to_string(), "-y".to_string()];
-    args.extend(fedora_packages(podman));
+    args.extend(fedora_packages());
     Cmd::owned("dnf", args).privileged(euid)
 }
 
@@ -192,8 +183,8 @@ pub fn other_packages(missing: &[String]) -> String {
 
 /// Every program a host needs, as [`find`] names them when none is
 /// installed.
-pub fn all_programs(podman: bool) -> Vec<String> {
-    find(podman, &|_| false).missing
+pub fn all_programs() -> Vec<String> {
+    find(&|_| false).missing
 }
 
 #[cfg(test)]
@@ -234,28 +225,27 @@ mod tests {
     }
 
     #[test]
-    fn a_missing_daemon_and_podman_are_named() {
-        let found = find(true, &|name| name == "qemu-img" || name == "nft");
-        assert_eq!(found.missing, vec!["xorriso", DAEMON_NAME, PODMAN]);
+    fn a_missing_daemon_is_named() {
+        let found = find(&|name| name == "qemu-img" || name == "nft");
+        assert_eq!(found.missing, vec!["xorriso", DAEMON_NAME]);
         assert_eq!(found.daemon, None);
 
-        // Podman is not looked for without an OCI entry.
-        let found = find(false, &|name| name != "podman" && name != "virtqemud");
+        let found = find(&|name| name != "virtqemud");
         assert!(found.missing.is_empty(), "{found:?}");
         assert_eq!(found.daemon, Some(LibvirtDaemon::Libvirtd));
     }
 
     #[test]
     fn the_modular_daemon_wins_when_both_are_installed() {
-        let found = find(false, &|_| true);
+        let found = find(&|_| true);
         assert_eq!(found.daemon, Some(LibvirtDaemon::Virtqemud));
     }
 
     #[test]
     fn another_distribution_is_told_the_packages_in_neutral_words() {
         assert_eq!(
-            other_packages(&all_programs(true)),
-            "qemu-img, xorriso, nftables, libvirt (virtqemud or libvirtd), podman"
+            other_packages(&all_programs()),
+            "qemu-img, xorriso, nftables, libvirt (virtqemud or libvirtd)"
         );
         assert_eq!(other_packages(&["nft".to_string()]), "nftables");
     }
@@ -263,12 +253,12 @@ mod tests {
     #[test]
     fn one_dnf_transaction_installs_every_package() {
         assert_eq!(
-            dnf_install(false, 1000).display(),
+            dnf_install(1000).display(),
             "sudo dnf install -y qemu-img xorriso nftables libvirt-daemon-kvm"
         );
         assert_eq!(
-            dnf_install(true, 0).display(),
-            "dnf install -y qemu-img xorriso nftables libvirt-daemon-kvm podman"
+            dnf_install(0).display(),
+            "dnf install -y qemu-img xorriso nftables libvirt-daemon-kvm"
         );
     }
 }

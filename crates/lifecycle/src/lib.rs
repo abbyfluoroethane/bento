@@ -44,6 +44,9 @@ pub enum Error {
     /// An allowlisted image has not yet been fetched (SPEC 5.1).
     #[error("lifecycle: image has no fetched version; run fetch-images: {0}")]
     NoImageVersion(String),
+    /// A retired bootc image cannot back a new instance (SPEC 5.1).
+    #[error("lifecycle: image {0} is retired: bootc images are no longer supported")]
+    ImageRetired(String),
     /// A create must use one image version across the deployment
     /// (MULTI-NODE 13.2).
     #[error("the fleet is still fetching {image_name}: {missing}")]

@@ -227,37 +227,8 @@ impl Cli {
     }
 
     pub(crate) async fn images(&self, env: &mut Env<'_>) -> i32 {
-        if env.args.first().map(String::as_str) == Some("add") {
-            if env.args.len() != 3 {
-                return env.usage("images add <name> <oci-reference>");
-            }
-            if !self
-                .options
-                .is_operator
-                .as_ref()
-                .is_some_and(|predicate| predicate(&env.user))
-            {
-                let _ = writeln!(env.err, "bento: operator only");
-                return 1;
-            }
-            let Some(admin) = &self.image_admin else {
-                let _ = writeln!(env.err, "bento: runtime image management is unavailable");
-                return 1;
-            };
-            return match admin.add_oci_image(&env.args[1], &env.args[2]).await {
-                Ok(()) => {
-                    let _ = writeln!(
-                        env.out,
-                        "images: added {} from {}",
-                        env.args[1], env.args[2]
-                    );
-                    0
-                }
-                Err(error) => env.fail(error),
-            };
-        }
         if !env.args.is_empty() {
-            return env.usage("images [add <name> <oci-reference>]");
+            return env.usage("images");
         }
         let mut images = match self.store.images().await {
             Ok(images) => images,
@@ -272,8 +243,7 @@ impl Cli {
         // instances hold an older version.
         let mut rows = vec![cells(&[
             "NAME",
-            "KIND",
-            "SOURCE",
+            "URL",
             "CURRENT CHECKSUM",
             "ON OLDER VERSIONS",
         ])];
@@ -286,9 +256,13 @@ impl Cli {
                             != image.current_checksum.as_deref()
                 })
                 .count();
+            let name = if image.retired {
+                format!("{} (retired)", image.name)
+            } else {
+                image.name
+            };
             rows.push(vec![
-                image.name,
-                image.kind.as_str().to_owned(),
+                name,
                 image.url,
                 image
                     .current_checksum

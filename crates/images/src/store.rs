@@ -14,8 +14,6 @@ use tokio::sync::{Mutex, OwnedMutexGuard};
 /// The flock file inside the image directory. It guards image version
 /// creation and deletion across processes (SPEC section 19).
 const LOCK_FILE_NAME: &str = ".lock";
-/// Serializes Podman storage access without blocking overlay creation.
-const OCI_LOCK_FILE_NAME: &str = ".oci.lock";
 
 /// A thread-safe dynamic error returned through an injection seam.
 pub type DynError = Box<dyn std::error::Error + Send + Sync + 'static>;
@@ -232,10 +230,6 @@ async fn read_command_output(file: File) -> io::Result<Vec<u8>> {
 /// real store package implements it.
 #[async_trait]
 pub trait DB: Send + Sync {
-    /// Appends a new persistent allowlist entry without replacement.
-    async fn insert_image(&self, image: Image) -> std::result::Result<bool, DynError>;
-    /// Removes an allowlist entry whose first runtime build failed.
-    async fn delete_unbuilt_image(&self, name: &str) -> std::result::Result<bool, DynError>;
     /// Inserts or updates one persistent allowlist entry.
     async fn upsert_image(&self, image: Image) -> std::result::Result<(), DynError>;
     /// Returns the operator allowlist with current checksums.
@@ -255,19 +249,6 @@ pub trait DB: Send + Sync {
     ) -> std::result::Result<(), DynError>;
     /// Returns every image_versions row.
     async fn image_versions(&self) -> std::result::Result<Vec<ImageVersion>, DynError>;
-    /// Finds a previous conversion by the named OCI source digest.
-    async fn image_version_for_source(
-        &self,
-        image_name: &str,
-        source_digest: &str,
-    ) -> std::result::Result<Option<ImageVersion>, DynError>;
-    /// Associates an OCI source digest with its physical disk version.
-    async fn record_image_source(
-        &self,
-        image_name: &str,
-        source_digest: &str,
-        checksum: &str,
-    ) -> std::result::Result<(), DynError>;
     /// Deletes one image_versions row.
     async fn delete_image_version(&self, checksum: &str) -> std::result::Result<(), DynError>;
     /// Reports whether any instances row carries the checksum in
@@ -292,12 +273,6 @@ fn no_database<T>() -> std::result::Result<T, DynError> {
 
 #[async_trait]
 impl DB for NoDatabase {
-    async fn insert_image(&self, _: Image) -> std::result::Result<bool, DynError> {
-        no_database()
-    }
-    async fn delete_unbuilt_image(&self, _: &str) -> std::result::Result<bool, DynError> {
-        no_database()
-    }
     async fn upsert_image(&self, _: Image) -> std::result::Result<(), DynError> {
         no_database()
     }
@@ -316,21 +291,6 @@ impl DB for NoDatabase {
     async fn image_versions(&self) -> std::result::Result<Vec<ImageVersion>, DynError> {
         no_database()
     }
-    async fn image_version_for_source(
-        &self,
-        _: &str,
-        _: &str,
-    ) -> std::result::Result<Option<ImageVersion>, DynError> {
-        no_database()
-    }
-    async fn record_image_source(
-        &self,
-        _: &str,
-        _: &str,
-        _: &str,
-    ) -> std::result::Result<(), DynError> {
-        no_database()
-    }
     async fn delete_image_version(&self, _: &str) -> std::result::Result<(), DynError> {
         no_database()
     }
@@ -341,14 +301,6 @@ impl DB for NoDatabase {
 
 #[async_trait]
 impl<T: DB + ?Sized> DB for Arc<T> {
-    async fn insert_image(&self, image: Image) -> std::result::Result<bool, DynError> {
-        (**self).insert_image(image).await
-    }
-
-    async fn delete_unbuilt_image(&self, name: &str) -> std::result::Result<bool, DynError> {
-        (**self).delete_unbuilt_image(name).await
-    }
-
     async fn upsert_image(&self, image: Image) -> std::result::Result<(), DynError> {
         (**self).upsert_image(image).await
     }
@@ -379,27 +331,6 @@ impl<T: DB + ?Sized> DB for Arc<T> {
         (**self).image_versions().await
     }
 
-    async fn image_version_for_source(
-        &self,
-        image_name: &str,
-        source_digest: &str,
-    ) -> std::result::Result<Option<ImageVersion>, DynError> {
-        (**self)
-            .image_version_for_source(image_name, source_digest)
-            .await
-    }
-
-    async fn record_image_source(
-        &self,
-        image_name: &str,
-        source_digest: &str,
-        checksum: &str,
-    ) -> std::result::Result<(), DynError> {
-        (**self)
-            .record_image_source(image_name, source_digest, checksum)
-            .await
-    }
-
     async fn delete_image_version(&self, checksum: &str) -> std::result::Result<(), DynError> {
         (**self).delete_image_version(checksum).await
     }
@@ -419,23 +350,16 @@ pub struct Store {
     pub(crate) client: Arc<dyn Doer>,
     pub(crate) runner: Arc<dyn Runner>,
     pub(crate) qemu_img: OsString,
-    pub(crate) podman: OsString,
-    pub(crate) builder_image: String,
-    pub(crate) bootc_rootfs: String,
-    pub(crate) container_storage: PathBuf,
-    pub(crate) build_timeout: std::time::Duration,
 
     // Serializes version creation and deletion inside this process. The
     // flock on LOCK_FILE_NAME does the same across processes. Together
     // they close the open item in SPEC section 19: a fetch-images
     // collection cannot delete a version while a create reads it.
     lock: Arc<Mutex<()>>,
-    oci_lock: Arc<Mutex<()>>,
 }
 
 impl Store {
-    /// Returns a store rooted at `dir`. The bootc settings start at the
-    /// operator defaults; `bentod` overrides them from the parsed config.
+    /// Returns a store rooted at `dir`.
     pub fn new<D>(dir: impl Into<PathBuf>, db: D) -> Self
     where
         D: DB + 'static,
@@ -446,13 +370,7 @@ impl Store {
             client: Arc::new(ReqwestClient::default()),
             runner: Arc::new(CommandRunner),
             qemu_img: OsString::from("qemu-img"),
-            podman: OsString::from("podman"),
-            builder_image: String::new(),
-            bootc_rootfs: bento_config::defaults::BOOTC_ROOTFS.to_owned(),
-            container_storage: PathBuf::from(bento_config::defaults::CONTAINER_STORAGE),
-            build_timeout: bento_config::defaults::BOOTC_BUILD_TIMEOUT,
             lock: Arc::new(Mutex::new(())),
-            oci_lock: Arc::new(Mutex::new(())),
         }
     }
 
@@ -488,41 +406,6 @@ impl Store {
         self
     }
 
-    /// Sets the Podman binary used to pull and convert OCI images.
-    #[must_use]
-    pub fn with_podman(mut self, path: impl Into<OsString>) -> Self {
-        self.podman = path.into();
-        self
-    }
-
-    /// Overrides the privileged image-builder container image.
-    #[must_use]
-    pub fn with_builder_image(mut self, image: impl Into<String>) -> Self {
-        self.builder_image = image.into();
-        self
-    }
-
-    /// Sets the fallback root filesystem passed to image-builder.
-    #[must_use]
-    pub fn with_bootc_rootfs(mut self, rootfs: impl Into<String>) -> Self {
-        self.bootc_rootfs = rootfs.into();
-        self
-    }
-
-    /// Sets the rootful Podman storage shared with image-builder.
-    #[must_use]
-    pub fn with_container_storage(mut self, path: impl Into<PathBuf>) -> Self {
-        self.container_storage = path.into();
-        self
-    }
-
-    /// Bounds each Podman operation, including image-builder.
-    #[must_use]
-    pub fn with_build_timeout(mut self, timeout: std::time::Duration) -> Self {
-        self.build_timeout = timeout;
-        self
-    }
-
     /// Returns the image directory.
     pub fn dir(&self) -> &Path {
         &self.dir
@@ -548,22 +431,7 @@ impl Store {
     /// Takes the in-process mutex and then an exclusive flock on the lock
     /// file in the image directory. The guard releases both when dropped.
     pub(crate) async fn acquire_lock(&self) -> Result<StoreLock> {
-        self.acquire_named_lock(Arc::clone(&self.lock), LOCK_FILE_NAME)
-            .await
-    }
-
-    /// Serializes the complete pull/validate/build pipeline across processes.
-    pub(crate) async fn acquire_oci_lock(&self) -> Result<StoreLock> {
-        self.acquire_named_lock(Arc::clone(&self.oci_lock), OCI_LOCK_FILE_NAME)
-            .await
-    }
-
-    async fn acquire_named_lock(
-        &self,
-        process_lock: Arc<Mutex<()>>,
-        file_name: &'static str,
-    ) -> Result<StoreLock> {
-        let process_guard = process_lock.lock_owned().await;
+        let process_guard = Arc::clone(&self.lock).lock_owned().await;
         let dir = self.dir.clone();
         tokio::task::spawn_blocking(move || {
             std::fs::create_dir_all(&dir)
@@ -573,7 +441,7 @@ impl Store {
                 .truncate(false)
                 .read(true)
                 .write(true)
-                .open(dir.join(file_name))
+                .open(dir.join(LOCK_FILE_NAME))
                 .map_err(|error| io_error("open lock file", error))?;
             file.lock().map_err(|error| io_error("flock", error))?;
             Ok(StoreLock {

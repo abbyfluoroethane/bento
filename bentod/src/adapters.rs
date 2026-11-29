@@ -36,14 +36,6 @@ pub(crate) struct ImageDb(pub(crate) Store);
 
 #[async_trait]
 impl DB for ImageDb {
-    async fn insert_image(&self, image: Image) -> Result<bool, ImagesError> {
-        Ok(self.0.insert_image(image).await?)
-    }
-
-    async fn delete_unbuilt_image(&self, name: &str) -> Result<bool, ImagesError> {
-        Ok(self.0.delete_unbuilt_image(name).await?)
-    }
-
     async fn upsert_image(&self, image: Image) -> Result<(), ImagesError> {
         Ok(self.0.upsert_image(image).await?)
     }
@@ -75,29 +67,6 @@ impl DB for ImageDb {
         Ok(self.0.all_image_versions().await?)
     }
 
-    async fn image_version_for_source(
-        &self,
-        image_name: &str,
-        source_digest: &str,
-    ) -> Result<Option<ImageVersion>, ImagesError> {
-        Ok(self
-            .0
-            .image_version_for_source(image_name, source_digest)
-            .await?)
-    }
-
-    async fn record_image_source(
-        &self,
-        image_name: &str,
-        source_digest: &str,
-        checksum: &str,
-    ) -> Result<(), ImagesError> {
-        Ok(self
-            .0
-            .record_image_source(image_name, source_digest, checksum)
-            .await?)
-    }
-
     async fn delete_image_version(&self, checksum: &str) -> Result<(), ImagesError> {
         Ok(self.0.delete_image_version(checksum).await?)
     }
@@ -113,45 +82,6 @@ impl DB for ImageDb {
 }
 
 pub(crate) struct ImageReport(pub(crate) Store);
-
-pub(crate) struct RuntimeImages(pub(crate) Arc<bento_images::Store>);
-
-impl RuntimeImages {
-    /// Detaches the build from the request/session future. Dropping an HTTP
-    /// connection or SSH channel does not cancel a privileged build halfway
-    /// through its final file/database commit.
-    async fn add_oci_image(&self, name: &str, reference: &str) -> bento_images::Result<()> {
-        let store = self.0.clone();
-        let name = name.to_owned();
-        let reference = reference.to_owned();
-        tokio::spawn(async move { store.add_oci_image(&name, &reference).await })
-            .await
-            .map_err(|error| {
-                bento_images::Error::Invalid(format!("runtime image task failed: {error}"))
-            })?
-    }
-}
-
-#[async_trait]
-impl bento_api::ImageAdmin for RuntimeImages {
-    async fn add_oci_image(&self, name: &str, reference: &str) -> Result<(), ApiError> {
-        match self.add_oci_image(name, reference).await {
-            Ok(()) => Ok(()),
-            Err(error @ bento_images::Error::Invalid(_)) => Err(Box::new(ApiStatusError::new(
-                StatusCode::BAD_REQUEST,
-                error.to_string(),
-            ))),
-            Err(error) => Err(Box::new(error)),
-        }
-    }
-}
-
-#[async_trait]
-impl bento_cli::ImageAdmin for RuntimeImages {
-    async fn add_oci_image(&self, name: &str, reference: &str) -> Result<(), CliError> {
-        Ok(self.add_oci_image(name, reference).await?)
-    }
-}
 
 #[async_trait]
 impl ReportSource for ImageReport {
@@ -413,19 +343,17 @@ impl RunnerFleet {
             .with_context(|| format!("overlay for {uuid}"))?;
 
         let built = async {
-            if spec.with_seed_iso {
-                self.seeds
-                    .build(&spec.seed, &seed_iso)
-                    .await
-                    .with_context(|| format!("seed image for {uuid}"))?;
-            }
+            self.seeds
+                .build(&spec.seed, &seed_iso)
+                .await
+                .with_context(|| format!("seed image for {uuid}"))?;
             let xml = bento_hypervisor::domain_xml(&bento_hypervisor::DomainSpec {
                 name: spec.instance.name.clone(),
                 uuid: uuid.clone(),
                 vcpu: spec.instance.vcpu,
                 memory_mib: spec.instance.memory_mib,
                 disk_path: overlay.display().to_string(),
-                iso_path: spec.with_seed_iso.then(|| seed_iso.display().to_string()),
+                iso_path: Some(seed_iso.display().to_string()),
                 network: spec.network.clone(),
                 mac: spec.instance.mac.clone(),
                 nested: spec.instance.nested,
@@ -814,6 +742,7 @@ pub(crate) fn api_lifecycle_error(error: bento_lifecycle::Error) -> ApiError {
         | E::CopyAcrossMachines(_)
         | E::NestedUnavailable(_)
         | E::StillProvisioning(_)
+        | E::ImageRetired(_)
         | E::NoImageVersion(_) => Some(StatusCode::CONFLICT),
         E::DiskShrink(_) => Some(StatusCode::BAD_REQUEST),
         _ => None,

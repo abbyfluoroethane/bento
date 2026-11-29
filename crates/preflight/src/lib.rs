@@ -350,14 +350,6 @@ impl Run<'_> {
             ));
         }
         self.push(nft_binary(&self.deps, fedora));
-        self.push(from_hypervisor(
-            &hypervisor,
-            "podman binary",
-            "podman",
-            Group::Host,
-            "podman binary",
-            Some(install("podman", fedora)),
-        ));
 
         if let Some(config) = self.input.config {
             self.push(libvirt_socket(config, &hypervisor, &self.deps, self.probe));
@@ -394,12 +386,6 @@ impl Run<'_> {
                 "storage-dir",
                 "Storage directory",
                 &config.storage_dir,
-            ),
-            (
-                "container storage directory",
-                "container-storage",
-                "Container storage directory",
-                &config.bootc.container_storage,
             ),
         ] {
             let mut requirement = from_hypervisor(
@@ -886,16 +872,8 @@ fn check_config(input: &Input) -> CheckConfig {
         check.socket_path = socket_path(&config.libvirt_uri);
         check.image_dir = PathBuf::from(&config.image_dir);
         check.storage_dir = PathBuf::from(&config.storage_dir);
-        check.container_storage = PathBuf::from(&config.bootc.container_storage);
-        check.podman_required = podman_required(config);
     }
     check
-}
-
-/// A static OCI entry makes the Podman checks fatal (DEPLOYING.md
-/// section 1, "Bootc OCI images").
-fn podman_required(config: &Config) -> bool {
-    config.images.iter().any(|image| !image.oci.is_empty())
 }
 
 /// The Unix socket of a libvirt URI, as `bentod` resolves it: only an
@@ -1373,7 +1351,7 @@ fn front_proxy(config: &Config) -> Requirement {
     if !config.retired_keys.is_empty() {
         let keys = config.retired_keys.join(" and ");
         problems.push(format!(
-            "{keys} no longer have an effect: Bento does not terminate TLS (SPEC 8)."
+            "{keys} no longer have an effect (SPEC 8)."
         ));
         fixes.push(format!("Remove {keys} from the configuration."));
     }

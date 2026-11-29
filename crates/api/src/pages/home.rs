@@ -435,6 +435,7 @@ async fn image_names(state: &AppState) -> Result<Vec<String>, crate::BoxError> {
         .images()
         .await?
         .into_iter()
+        .filter(|image| !image.retired)
         .map(|image| image.name)
         .collect())
 }

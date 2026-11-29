@@ -47,14 +47,12 @@ impl Fleet for FakeImages {
     ) -> Result<bento_types::State, bento_lifecycle::DynError> {
         let uuid = &spec.instance.uuid;
         tokio::fs::write(self.storage_dir.join(format!("{uuid}.qcow2")), b"overlay").await?;
-        if spec.with_seed_iso {
-            self.iso
-                .build(
-                    &spec.seed,
-                    &self.storage_dir.join(format!("{uuid}-seed.iso")),
-                )
-                .await?;
-        }
+        self.iso
+            .build(
+                &spec.seed,
+                &self.storage_dir.join(format!("{uuid}-seed.iso")),
+            )
+            .await?;
         let xml = bento_hypervisor::domain_xml(&bento_hypervisor::DomainSpec {
             name: spec.instance.name.clone(),
             uuid: uuid.clone(),
@@ -245,7 +243,7 @@ impl Env {
             .upsert_image(Image {
                 name: "debian-13".into(),
                 url: "https://images.example.org/debian-13".into(),
-                kind: Default::default(),
+                retired: false,
                 pinned_checksum: None,
                 current_checksum: None,
             })
@@ -257,8 +255,6 @@ impl Env {
                 image_name: "debian-13".into(),
                 path: "/var/lib/bento/images/sha256-aa11.qcow2".into(),
                 size: 1,
-                kind: Default::default(),
-                source_digest: None,
                 fetched_at: OffsetDateTime::now_utc(),
             })
             .await
@@ -345,6 +341,7 @@ fn client_refusals_from_lifecycle_are_not_server_errors() {
             E::NoImageVersion("debian-13".into()),
             http::StatusCode::CONFLICT,
         ),
+        (E::ImageRetired("old-os".into()), http::StatusCode::CONFLICT),
         (
             E::DiskShrink("40 to 20".into()),
             http::StatusCode::BAD_REQUEST,

@@ -38,8 +38,7 @@ every 30 seconds.
 **Host.** You need a Linux machine with `/dev/kvm`, `libvirtd` on
 `qemu:///system`, and `qemu-img`, `xorriso`, and `nft` on `PATH`. Run
 `bentod` as a user in the `libvirt` group. `bentod serve` refuses to start
-if a requirement is missing (SPEC 4.2). Bootc OCI images also need rootful
-Podman, because Bento builds their disks in a privileged container.
+if a requirement is missing (SPEC 4.2).
 
 **Config.** Copy [`bento.example.toml`](bento.example.toml) to
 `/etc/bento/bento.toml`. Set `base_domain`, the `[oidc]` provider for
@@ -84,17 +83,7 @@ confirms the fingerprint. Set `allow_signup = false` under `[oidc]` to
 freeze the user list. There is no per-user quota: an account can use
 whatever the host still has (SPEC 6.1).
 
-Names in `operators` can download the database and can add bootc OCI
-images while Bento runs, from the dashboard or over SSH:
-
-```
-ssh bento.example.org images add fedora-bootc quay.io/fedora/fedora-bootc:latest
-```
-
-An OCI image must boot on its own, with a kernel, cloud-init NoCloud, and
-`qemu-guest-agent` inside. Bento checks this before the build. Operators
-choose the input to a privileged build, so operator access is an
-effective path to host root.
+Names in `operators` can download the database.
 
 ## Development quickstart
 

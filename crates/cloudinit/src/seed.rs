@@ -41,10 +41,6 @@ pub struct Seed {
     pub gateway: String,
     /// The DNS server address.
     pub dns: String,
-    /// Traditional cloud images install the guest agent on first boot.
-    /// Bootc images must bake packages into the OCI image because `/usr` is
-    /// read-only after deployment.
-    pub install_guest_agent: bool,
 }
 
 impl Seed {
@@ -117,10 +113,8 @@ impl Seed {
     /// Renders the NoCloud `user-data` file. Per SPEC section 5.2 it
     /// sets the host name to the instance name, creates one user account,
     /// installs the public keys of the owner, installs and starts
-    /// `qemu-guest-agent`, and installs and enables the DAMON_RECLAIM unit
-    /// for every image kind, because `/etc` is writable on bootc too. The
-    /// static network settings live in
-    /// [`Seed::network_config`].
+    /// `qemu-guest-agent`, and installs and enables the DAMON_RECLAIM unit.
+    /// The static network settings live in [`Seed::network_config`].
     pub fn user_data(&self) -> Result<String, Error> {
         self.validate()?;
         let mut rendered = String::from("#cloud-config\n");
@@ -134,11 +128,9 @@ impl Seed {
         for key in &self.authorized_keys {
             writeln!(rendered, "      - {}", quote(key.trim())).unwrap();
         }
-        if self.install_guest_agent {
-            rendered.push_str("package_update: true\n");
-            rendered.push_str("packages:\n");
-            rendered.push_str("  - qemu-guest-agent\n");
-        }
+        rendered.push_str("package_update: true\n");
+        rendered.push_str("packages:\n");
+        rendered.push_str("  - qemu-guest-agent\n");
         rendered.push_str("write_files:\n");
         write_file(&mut rendered, DAMON_UNIT_PATH, "0644", DAMON_UNIT);
         rendered.push_str("runcmd:\n");
@@ -315,7 +307,6 @@ pub(crate) mod tests {
             address_cidr: "10.20.3.5/24".to_string(),
             gateway: "10.20.3.1".to_string(),
             dns: "10.20.3.1".to_string(),
-            install_guest_agent: true,
         }
     }
 
@@ -383,21 +374,17 @@ pub(crate) mod tests {
 
     #[test]
     fn user_data_installs_damon_reclaim() {
-        for install_guest_agent in [true, false] {
-            let mut seed = test_seed();
-            seed.install_guest_agent = install_guest_agent;
-            let rendered = seed.user_data().unwrap();
-            let header = format!(
-                "  - path: \"{DAMON_UNIT_PATH}\"\n    owner: \"root:root\"\n    permissions: \"0644\"\n    content: |\n"
-            );
-            assert!(rendered.contains(&header), "{rendered}");
-            assert_eq!(literal_content(&rendered, DAMON_UNIT_PATH), DAMON_UNIT);
-            let runcmd = rendered.split_once("runcmd:\n").unwrap().1;
-            assert_eq!(
-                runcmd,
-                "  - [systemctl, enable, --now, qemu-guest-agent]\n  - [systemctl, daemon-reload]\n  - [systemctl, enable, --now, bento-damon-reclaim.service]\n"
-            );
-        }
+        let rendered = test_seed().user_data().unwrap();
+        let header = format!(
+            "  - path: \"{DAMON_UNIT_PATH}\"\n    owner: \"root:root\"\n    permissions: \"0644\"\n    content: |\n"
+        );
+        assert!(rendered.contains(&header), "{rendered}");
+        assert_eq!(literal_content(&rendered, DAMON_UNIT_PATH), DAMON_UNIT);
+        let runcmd = rendered.split_once("runcmd:\n").unwrap().1;
+        assert_eq!(
+            runcmd,
+            "  - [systemctl, enable, --now, qemu-guest-agent]\n  - [systemctl, daemon-reload]\n  - [systemctl, enable, --now, bento-damon-reclaim.service]\n"
+        );
     }
 
     fn sha256_hex(bytes: &[u8]) -> String {

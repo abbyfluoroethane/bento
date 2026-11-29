@@ -162,11 +162,10 @@ pub(crate) async fn handle_whoami(
 #[derive(Debug, Serialize, Deserialize)]
 pub(crate) struct ImageJson {
     pub(crate) name: String,
-    /// Canonical source field for both download URLs and OCI references.
-    pub(crate) source: String,
-    /// Deprecated response alias retained for existing clients.
     pub(crate) url: String,
-    pub(crate) kind: String,
+    /// A bootc image that existing instances still use. It is never
+    /// fetched and cannot back a new instance (SPEC 5.1).
+    pub(crate) retired: bool,
     pub(crate) pinned_checksum: String,
     pub(crate) current_checksum: String,
     /// Counts instances built from a version that is no longer current
@@ -205,9 +204,8 @@ pub(crate) async fn images_with_counts(
         .map(|image| ImageJson {
             instances_on_older_versions: older.get(&image.name).copied().unwrap_or_default(),
             name: image.name,
-            source: image.url.clone(),
             url: image.url,
-            kind: image.kind.as_str().to_owned(),
+            retired: image.retired,
             pinned_checksum: image.pinned_checksum.unwrap_or_default(),
             current_checksum: image.current_checksum.unwrap_or_default(),
         })
@@ -220,37 +218,6 @@ pub(crate) async fn list_images(
 ) -> Result<Response, HandlerError> {
     let response = images_with_counts(&state).await?;
     Ok(json_response(StatusCode::OK, &response))
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct AddImageRequest {
-    name: String,
-    reference: String,
-}
-
-pub(crate) async fn add_image(
-    State(state): State<AppState>,
-    Extension(user): Extension<User>,
-    request: Request<Body>,
-) -> Result<Response, HandlerError> {
-    if !is_operator(&state, &user) {
-        return Ok(error_response(StatusCode::FORBIDDEN, "operator only"));
-    }
-    let request: AddImageRequest = decode_json(request).await?;
-    let Some(admin) = &state.0.image_admin else {
-        return Ok(error_response(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "runtime image management is unavailable",
-        ));
-    };
-    admin
-        .add_oci_image(&request.name, &request.reference)
-        .await?;
-    Ok(json_response(
-        StatusCode::CREATED,
-        &serde_json::json!({ "name": request.name }),
-    ))
 }
 
 #[derive(Debug, Serialize, Deserialize)]

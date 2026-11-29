@@ -74,12 +74,6 @@ pub mod defaults {
         std::net::IpAddr::V4(std::net::Ipv4Addr::new(1, 1, 1, 1)),
         std::net::IpAddr::V4(std::net::Ipv4Addr::new(9, 9, 9, 9)),
     ];
-    /// Root filesystem used when a bootc image does not declare one.
-    pub const BOOTC_ROOTFS: &str = "ext4";
-    /// Rootful Podman storage shared with the image-builder container.
-    pub const CONTAINER_STORAGE: &str = "/var/lib/containers/storage";
-    /// Maximum duration of one Podman pull, validation, or image build.
-    pub const BOOTC_BUILD_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 }
 
 /// Anything that stops `bentod` from reading its configuration.
@@ -148,7 +142,6 @@ pub struct Config {
     pub listen: Listen,
     pub defaults: Defaults,
     pub oidc: Oidc,
-    pub bootc: Bootc,
     pub runner: Runner,
 
     /// The runner endpoints the controller may call (MULTI-NODE 11.2).
@@ -158,10 +151,9 @@ pub struct Config {
     pub images: Vec<ImageEntry>,
 
     /// Keys an older Bento read and this one ignores, as written in the
-    /// file. Bento no longer terminates TLS (SPEC 8): `listen.tls = "off"`
-    /// and `[acme]` still load, so an upgrade does not stop a running
-    /// deployment that had already turned TLS off, and each process warns
-    /// at startup. `[acme]` without `tls = "off"` stops startup instead.
+    /// file. They still load so an upgrade does not stop a running
+    /// deployment, and each process warns at startup (SPEC 8). These are
+    /// `listen.tls = "off"`, `[acme]` with it, and `[bootc]`.
     pub retired_keys: Vec<&'static str>,
 }
 
@@ -275,32 +267,6 @@ pub struct Defaults {
     pub disk_gib: u64,
 }
 
-/// Host-side bootc conversion settings.
-#[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields, default)]
-pub struct Bootc {
-    /// Required for OCI support and always pinned by digest. Absent means
-    /// OCI images are off.
-    pub builder_image: Option<String>,
-    /// Passed to image-builder for images that do not declare a rootfs.
-    pub rootfs: String,
-    /// Rootful Podman storage containing pulled bootc images.
-    pub container_storage: String,
-    /// Bounds each Podman operation, including image-builder.
-    pub build_timeout: GoDuration,
-}
-
-impl Default for Bootc {
-    fn default() -> Self {
-        Self {
-            builder_image: None,
-            rootfs: defaults::BOOTC_ROOTFS.to_owned(),
-            container_storage: defaults::CONTAINER_STORAGE.to_owned(),
-            build_timeout: GoDuration(defaults::BOOTC_BUILD_TIMEOUT),
-        }
-    }
-}
-
 /// The dashboard identity settings (SPEC 13).
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields, default)]
@@ -329,39 +295,15 @@ impl Default for Oidc {
     }
 }
 
-/// Where an allowlisted image comes from (SPEC 5.1).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ImageSource {
-    /// A qcow2 download URL.
-    Url(String),
-    /// A bootc-compatible OCI operating-system image reference.
-    Oci(String),
-}
-
-impl ImageSource {
-    /// The URL or the OCI reference, whichever the entry names.
-    pub fn reference(&self) -> &str {
-        match self {
-            ImageSource::Url(value) | ImageSource::Oci(value) => value,
-        }
-    }
-
-    pub fn is_oci(&self) -> bool {
-        matches!(self, ImageSource::Oci(_))
-    }
-}
-
 /// One row of the operator image allowlist (SPEC 5.1).
-///
-/// The TOML form is unchanged: a table with `name`, exactly one of `url`
-/// or `oci`, and an optional `pinned_checksum`.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(try_from = "RawImageEntry")]
 pub struct ImageEntry {
     pub name: String,
-    pub source: ImageSource,
+    /// qcow2 download URL.
+    pub url: String,
     /// When set, a download whose checksum differs is rejected. Absent
-    /// means trust on first use. An OCI entry never sets it.
+    /// means trust on first use.
     pub pinned_checksum: Option<String>,
 }
 
@@ -370,6 +312,7 @@ pub struct ImageEntry {
 struct RawImageEntry {
     name: String,
     url: Option<String>,
+    /// Read only to refuse it: bootc images are no longer supported.
     oci: Option<String>,
     pinned_checksum: Option<String>,
 }
@@ -381,27 +324,23 @@ impl TryFrom<RawImageEntry> for ImageEntry {
         if raw.name.is_empty() {
             return Err("images: entry with empty name".into());
         }
-        let source = match (raw.url, raw.oci) {
-            (Some(url), None) if !url.is_empty() => ImageSource::Url(url),
-            (None, Some(oci)) if !oci.is_empty() => ImageSource::Oci(oci),
-            _ => {
-                return Err(format!(
-                    "images: entry {:?} must set exactly one of url or oci, non-empty",
-                    raw.name
-                ));
-            }
-        };
-        if source.is_oci() && raw.pinned_checksum.is_some() {
+        if raw.oci.is_some() {
             return Err(format!(
-                "images: OCI entry {:?} cannot set pinned_checksum; pin the OCI reference digest instead",
+                "images: entry {:?} sets oci; bootc images are no longer supported, use a qcow2 url",
                 raw.name
             ));
         }
-        Ok(ImageEntry {
-            name: raw.name,
-            source,
-            pinned_checksum: raw.pinned_checksum,
-        })
+        match raw.url {
+            Some(url) if !url.is_empty() => Ok(ImageEntry {
+                name: raw.name,
+                url,
+                pinned_checksum: raw.pinned_checksum,
+            }),
+            _ => Err(format!(
+                "images: entry {:?} must set a non-empty url",
+                raw.name
+            )),
+        }
     }
 }
 
@@ -430,7 +369,6 @@ impl Default for Config {
             listen: Listen::default(),
             defaults: Defaults::default(),
             oidc: Oidc::default(),
-            bootc: Bootc::default(),
             runner: Runner::default(),
             runners: Vec::new(),
             images: Vec::new(),
@@ -572,7 +510,8 @@ struct RawConfig {
     /// Retired with TLS termination (SPEC 8). Any content loads.
     acme: Option<toml::Table>,
     oidc: Option<Oidc>,
-    bootc: Option<Bootc>,
+    /// Retired with bootc support. Any content loads, with a warning.
+    bootc: Option<toml::Table>,
     runner: Option<Runner>,
     runners: Option<Vec<RunnerEntry>>,
     images: Option<Vec<ImageEntry>>,
@@ -602,7 +541,6 @@ impl RawConfig {
             operators,
             defaults,
             oidc,
-            bootc,
             runner,
             runners,
             images,
@@ -636,6 +574,9 @@ impl RawConfig {
                     )));
                 }
             }
+        }
+        if self.bootc.is_some() {
+            cfg.retired_keys.push("[bootc]");
         }
         if self.acme.is_some() {
             // `tls` defaulted to "acme", so a file with `[acme]` and no
@@ -826,15 +767,6 @@ impl Config {
                 "defaults: vcpu, memory_mib, and disk_gib must be positive",
             ));
         }
-        if !matches!(self.bootc.rootfs.as_str(), "ext4" | "xfs" | "btrfs") {
-            return Err(invalid("bootc: rootfs must be one of ext4, xfs, or btrfs"));
-        }
-        if self.bootc.container_storage.is_empty() {
-            return Err(invalid("bootc: container_storage is required"));
-        }
-        if self.bootc.build_timeout.std().is_zero() {
-            return Err(invalid("bootc: build_timeout must be positive"));
-        }
         let mut seen = std::collections::HashSet::new();
         for img in &self.images {
             if !seen.insert(img.name.as_str()) {
@@ -849,20 +781,6 @@ impl Config {
             return Err(invalid(format!(
                 "defaults: image {name:?} is not the name of an [[images]] entry"
             )));
-        }
-        let has_oci = self.images.iter().any(|image| image.source.is_oci());
-        match &self.bootc.builder_image {
-            None if has_oci => {
-                return Err(invalid(
-                    "bootc: builder_image pinned by sha256 digest is required for OCI images",
-                ));
-            }
-            Some(builder) if !pinned_oci_reference(builder) => {
-                return Err(invalid(
-                    "bootc: builder_image must use an immutable @sha256:<64 hex> digest",
-                ));
-            }
-            _ => {}
         }
         Ok(())
     }
@@ -894,16 +812,6 @@ fn validate_runner_listen(listen: &str) -> Result<(), Error> {
         ));
     }
     Ok(())
-}
-
-fn pinned_oci_reference(reference: &str) -> bool {
-    reference
-        .rsplit_once("@sha256:")
-        .is_some_and(|(name, digest)| {
-            !name.is_empty()
-                && digest.len() == 64
-                && digest.bytes().all(|byte| byte.is_ascii_hexdigit())
-        })
 }
 
 /// Whether two listeners would contend for one socket. Port 0 asks the
@@ -956,13 +864,9 @@ mod tests {
         assert_eq!(cfg.listen.proxy_port_min, 3000);
         assert_eq!(cfg.listen.proxy_port_max, 9999);
         assert!(cfg.retired_keys.is_empty());
-        assert_eq!(cfg.bootc.rootfs, "ext4");
-        assert_eq!(cfg.bootc.container_storage, "/var/lib/containers/storage");
-        assert_eq!(cfg.bootc.builder_image, None);
         assert_eq!(cfg.defaults.image, None);
         assert_eq!(cfg.dns, defaults::DNS.to_vec());
         assert_eq!(cfg.oidc.issuer, None);
-        assert_eq!(cfg.bootc.build_timeout.std(), Duration::from_secs(30 * 60));
     }
 
     #[test]
@@ -1143,31 +1047,8 @@ pinned_checksum = "sha256-deadbeef"
             "url",
         );
         parse_err(
-            "base_domain = \"b.example\"\n[[images]]\nname = \"both\"\nurl = \"https://x/a\"\noci = \"quay.io/x/a\"",
-            "exactly one",
-        );
-        parse_err(
-            "base_domain = \"b.example\"\n[bootc]\nrootfs = \"zfs\"",
-            "rootfs",
-        );
-        parse_err(
-            "base_domain = \"b.example\"\n[bootc]\nbuild_timeout = \"0s\"",
-            "build_timeout",
-        );
-        parse_err(
-            "base_domain = \"b.example\"\n[[images]]\nname = \"oci\"\noci = \"quay.io/x/os:latest\"",
-            "builder_image",
-        );
-        parse_err(
-            "base_domain = \"b.example\"\n[bootc]\nbuilder_image = \"quay.io/centos-bootc/bootc-image-builder:latest\"",
-            "immutable",
-        );
-        parse_err(
-            &format!(
-                "base_domain = \"b.example\"\n[bootc]\nbuilder_image = \"quay.io/builder@sha256:{}\"\n[[images]]\nname = \"oci\"\noci = \"quay.io/x/os:latest\"\npinned_checksum = \"abc\"",
-                "12".repeat(32)
-            ),
-            "cannot set pinned_checksum",
+            "base_domain = \"b.example\"\n[[images]]\nname = \"os\"\noci = \"quay.io/x/os:latest\"",
+            "bootc images are no longer supported",
         );
         parse_err(
             "base_domain = \"b.example\"\n[[images]]\nname = \"a\"\nurl = \"https://x/a\"\n\
@@ -1316,18 +1197,12 @@ endpoint = "http://10.0.0.97:10443"
     }
 
     #[test]
-    fn parse_oci_with_pinned_builder() {
-        let cfg = Config::parse(&format!(
-            "base_domain = \"b.example\"\n[bootc]\nbuilder_image = \"quay.io/builder@sha256:{}\"\nbuild_timeout = \"45m\"\n[[images]]\nname = \"oci\"\noci = \"quay.io/x/os@sha256:{}\"",
-            "12".repeat(32),
-            "34".repeat(32)
-        ))
+    fn a_leftover_bootc_table_loads_and_is_named() {
+        let cfg = Config::parse(
+            "base_domain = \"b.example\"\n[bootc]\nrootfs = \"xfs\"\nbuilder_image = \"quay.io/b@sha256:aa\"",
+        )
         .unwrap();
-        assert_eq!(cfg.bootc.build_timeout.std(), Duration::from_secs(45 * 60));
-        assert_eq!(
-            cfg.images[0].source,
-            ImageSource::Oci(format!("quay.io/x/os@sha256:{}", "34".repeat(32)))
-        );
+        assert_eq!(cfg.retired_keys, ["[bootc]"]);
     }
 
     #[test]
@@ -1523,7 +1398,6 @@ endpoint = "http://10.0.0.97:10443"
             ("overcommit_ratio = 0.0", "overcommit_ratio"),
             ("[listen]\nproxy_port_min = 0", "proxy_port_min"),
             ("[runner]\nmax_clock_skew = \"0s\"", "max_clock_skew"),
-            ("[bootc]\nbuild_timeout = \"0s\"", "build_timeout"),
             ("[defaults]\nvcpu = 0", "positive"),
             ("[defaults]\nmemory_mib = 0", "positive"),
             ("[defaults]\ndisk_gib = 0", "positive"),
@@ -1541,16 +1415,15 @@ endpoint = "http://10.0.0.97:10443"
     }
 
     #[test]
-    fn image_source_is_exactly_one_of_url_or_oci() {
+    fn an_image_entry_needs_a_name_and_a_url() {
         let cfg = Config::parse(
             "base_domain = \"b.example\"\n[[images]]\nname = \"a\"\nurl = \"https://x/a\"",
         )
         .unwrap();
-        assert_eq!(cfg.images[0].source, ImageSource::Url("https://x/a".into()));
+        assert_eq!(cfg.images[0].url, "https://x/a");
         for body in [
             "name = \"a\"",
             "name = \"a\"\nurl = \"\"",
-            "name = \"a\"\nurl = \"u\"\noci = \"o\"",
             "name = \"\"\nurl = \"u\"",
         ] {
             parse_err(

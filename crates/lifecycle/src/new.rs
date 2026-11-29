@@ -1,6 +1,6 @@
 use bento_cloudinit::Seed;
 use bento_network::GuestNetwork;
-use bento_types::{DesiredState, ImageKind, Instance, Placing, State, User, Visibility};
+use bento_types::{DesiredState, Instance, Placing, State, User, Visibility};
 
 use crate::fs::remove_file;
 use crate::{Error, Manager, Result};
@@ -64,6 +64,9 @@ impl Manager {
                     error = bento_types::error_chain(&*error)
                 ))
             })?;
+        if image.retired {
+            return Err(Error::ImageRetired(request.image_name.clone()));
+        }
         let checksum = image
             .current_checksum
             .filter(|value| !value.is_empty())
@@ -80,12 +83,6 @@ impl Manager {
                 missing: format!("{} {verb} not ready", missing.join(", ")),
             });
         }
-        let image_version = self.store.image_version(&checksum).await.map_err(|error| {
-            Error::operation(format!(
-                "lifecycle: image version {checksum:?}: {error}",
-                error = bento_types::error_chain(&*error)
-            ))
-        })?;
         let subnet = request
             .owner
             .subnet
@@ -157,15 +154,7 @@ impl Manager {
             host_id,
             instance: instance.clone(),
             network,
-            seed: seed(
-                &instance,
-                &request,
-                &guest,
-                image_version.kind != ImageKind::Oci,
-            ),
-            // A bootc image bakes its packages in, so it needs no seed
-            // drive for the guest agent (SPEC 5.2).
-            with_seed_iso: true,
+            seed: seed(&instance, &request, &guest),
             start: true,
         };
         // The machine that will run the instance builds it. It cleans up
@@ -400,12 +389,7 @@ impl Manager {
     }
 }
 
-pub(crate) fn seed(
-    instance: &Instance,
-    request: &NewRequest,
-    guest: &GuestNetwork,
-    install_guest_agent: bool,
-) -> Seed {
+pub(crate) fn seed(instance: &Instance, request: &NewRequest, guest: &GuestNetwork) -> Seed {
     Seed {
         instance_id: instance.uuid.clone(),
         hostname: request.name.clone(),
@@ -415,6 +399,5 @@ pub(crate) fn seed(
         address_cidr: format!("{}/{}", guest.address.addr, guest.address.bits),
         gateway: guest.gateway.to_string(),
         dns: guest.dns[0].to_string(),
-        install_guest_agent,
     }
 }
