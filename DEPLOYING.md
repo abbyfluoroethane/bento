@@ -487,10 +487,8 @@ machine's libvirt (SPEC 15). A deployment with one machine does not need it,
 and nothing breaks if it never runs.
 
 **Which units go where.** The controller machine runs `serve`, `proxy`, and
-`sshd`. It runs `bentod-runner` too once another machine owns a slot, because
-only the runner installs routes and proxy ARP (SPEC 3.4). Today that needs a
-`[[runners]]` entry whose `name` is the controller's kernel hostname
-(KNOWN-ISSUES 1). A machine that
+`sshd`. It does not run `bentod-runner`: `serve` installs the routes and proxy
+ARP of its own machine (SPEC 3.4). A machine that
 only holds guests runs `bentod-runner` **alone**. Do not enable
 `bentod-serve`, `bentod-proxy`, or `bentod-sshd` there: one deployment has
 one control plane, and a second `serve` against a second database would
@@ -608,8 +606,7 @@ debian-13`. This clears by itself. A large image on a slow link takes a while.
 > version is the qcow2 backing file of every overlay built from it, so
 > Bento never replaces one; a newer build lands beside it (SPEC 7.4).
 > Pulling a new version with `bentod sync-images` is safe with guests
-> running, but the command takes the controller lease, so stop `bentod-serve`
-> first (KNOWN-ISSUES 11).
+> running, and it runs beside `bentod-serve` (SPEC 15.4).
 
 > **The SSH frontend creates nothing.** An unknown key connecting to
 > `bentod sshd` gets a three-minute link to sign in with and nothing

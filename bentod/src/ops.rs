@@ -11,7 +11,7 @@ use time::macros::format_description;
 use tokio::sync::watch;
 use tokio::task::JoinSet;
 
-use crate::runners::ImageSync;
+use crate::runners::{ImageSync, LeaseSource};
 use crate::setup::{App, shutdown_signal};
 
 const IMAGE_SYNC_LEASE_TTL: Duration = Duration::from_secs(31 * 60);
@@ -80,7 +80,7 @@ async fn sync_images(app: &App) -> Result<()> {
     for runner in &app.cfg.runners {
         // The configuration validated this address at startup, so the
         // only reachable failure here would be a code change that let an
-        // unvalidated entry through (MULTI-NODE 8.5).
+        // unvalidated entry through (SPEC 4.3).
         let underlay = runner
             .underlay_address()
             .map_err(|error| anyhow::anyhow!("runner {:?}: {error}", runner.name))?;
@@ -90,27 +90,39 @@ async fn sync_images(app: &App) -> Result<()> {
             .with_context(|| format!("register runner {:?}", runner.name))?;
     }
 
+    // A running `serve` holds the lease. Speak under it, as `sshd` does,
+    // rather than take a second one and raise the epoch (SPEC 15.4).
+    let held = app
+        .store
+        .lease()
+        .await?
+        .filter(|lease| lease.expires_at > time::OffsetDateTime::now_utc());
+    if held.is_some() {
+        let source = LeaseSource::Current(app.store.clone());
+        return tokio::select! {
+            result = sync_images_with_lease(app, source) => result,
+            () = shutdown_signal() => Ok(()),
+        };
+    }
+
     let holder_id = bento_types::InstanceId::random().to_string();
     let lease = app
         .store
         .acquire_lease(holder_id.clone(), IMAGE_SYNC_LEASE_TTL)
         .await
-        .context("acquire controller lease for image sync (MULTI-NODE 11.3)")?;
+        .context("acquire the controller lease for image sync")?;
     let (_, lease_receiver) = watch::channel(lease);
     let result = tokio::select! {
-        result = sync_images_with_lease(app, lease_receiver) => result,
+        result = sync_images_with_lease(app, LeaseSource::Held(lease_receiver)) => result,
         () = shutdown_signal() => Ok(()),
     };
     let release = app.store.release_lease(holder_id).await;
     result?;
-    release.context("release controller lease after image sync (MULTI-NODE 11.3)")?;
+    release.context("release the controller lease after image sync")?;
     Ok(())
 }
 
-async fn sync_images_with_lease(
-    app: &App,
-    lease: watch::Receiver<bento_types::Lease>,
-) -> Result<()> {
+async fn sync_images_with_lease(app: &App, lease: LeaseSource) -> Result<()> {
     let hosts = app
         .store
         .hosts()
@@ -126,7 +138,7 @@ async fn sync_images_with_lease(
             let (sync, image, host) = (sync.clone(), image.clone(), host.clone());
             tasks.spawn(async move {
                 // `None` makes the runner fetch the source again. This is
-                // the operator's update action (MULTI-NODE 13.2).
+                // the operator's update action (SPEC 7.3).
                 let result = sync.ensure(&host, &image, None).await;
                 (image.name, host.name, result)
             });

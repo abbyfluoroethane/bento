@@ -1,4 +1,4 @@
-//! The controller side of the runner transport (MULTI-NODE 11.2).
+//! The controller side of the runner transport (SPEC 15.2).
 
 use crate::{Envelope, Refusal, Reply};
 
@@ -43,10 +43,10 @@ fn decode_response(status: reqwest::StatusCode, body: &[u8]) -> Result<Reply, Cl
     serde_json::from_slice(body).map_err(|source| ClientError::InvalidBody { status, source })
 }
 
-/// A failure to reach a runner is different from a refusal by that runner.
+/// A failure to reach a runner differs from a refusal by that runner.
 #[derive(Debug, thiserror::Error)]
 pub enum ClientError {
-    #[error("runner transport")]
+    #[error("reach the runner")]
     Transport(#[from] reqwest::Error),
     #[error("runner refused the request: {0}")]
     Refused(Refusal),

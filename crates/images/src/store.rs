@@ -12,7 +12,7 @@ use reqwest::{Request, Response};
 use tokio::sync::{Mutex, OwnedMutexGuard};
 
 /// The flock file inside the image directory. It guards image version
-/// creation and deletion across processes (SPEC section 19).
+/// creation and deletion across processes (SPEC 7.5).
 const LOCK_FILE_NAME: &str = ".lock";
 
 /// A thread-safe dynamic error returned through an injection seam.
@@ -256,7 +256,7 @@ async fn read_command_output(file: File) -> io::Result<Vec<u8>> {
 }
 
 /// What the image store needs from the database about this machine. The
-/// real store implements it for one host row (SPEC 5.1, MULTI-NODE 13.2).
+/// real store implements it for one host row (SPEC 7.2).
 #[async_trait]
 pub trait DB: Send + Sync {
     /// The operator allowlist.
@@ -280,14 +280,14 @@ pub trait DB: Send + Sync {
     async fn release(&self, checksum: &Checksum) -> std::result::Result<(), DynError>;
 }
 
-/// The database of a machine that has none (MULTI-NODE 11.2). A runner
-/// knows its own machine, not the deployment, so it never reads the
-/// allowlist; it fetches what the controller names and makes overlays.
+/// The database of a machine that has none. A runner never reads the
+/// allowlist: it fetches what the controller names and makes overlays
+/// (SPEC 15.2).
 struct NoDatabase;
 
 fn no_database<T>() -> std::result::Result<T, DynError> {
     Err(Box::new(io::Error::other(
-        "this machine has no image database (MULTI-NODE 11.2)",
+        "this machine has no image database",
     )))
 }
 
@@ -347,10 +347,8 @@ pub struct Store {
     pub(crate) runner: Arc<dyn Runner>,
     pub(crate) qemu_img: OsString,
 
-    // Serializes version creation and deletion inside this process. The
-    // flock on LOCK_FILE_NAME does the same across processes. Together
-    // they close the open item in SPEC section 19: a fetch-images
-    // collection cannot delete a version while a create reads it.
+    // Serializes version creation and deletion in this process; the flock
+    // on LOCK_FILE_NAME does so across processes (SPEC 7.5).
     lock: Arc<Mutex<()>>,
 }
 
@@ -371,7 +369,7 @@ impl Store {
     }
 
     /// Returns a store with no database: it fetches what it is told and
-    /// makes overlays, which is all a runner needs (MULTI-NODE 11.2).
+    /// makes overlays, which is all a runner needs (SPEC 15.2).
     pub fn standalone(dir: impl Into<PathBuf>) -> Self {
         Self::new(dir, NoDatabase)
     }

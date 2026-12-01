@@ -1,6 +1,5 @@
-//! The content-addressed image store of one machine: fetching a source for
-//! this machine's architecture, and qcow2 overlay creation (SPEC sections
-//! 5.1 and 5.2).
+//! The content-addressed image store of one machine: fetching the source for
+//! its architecture and creating qcow2 overlays (SPEC 7, 6.3).
 
 mod fetch;
 mod overlay;

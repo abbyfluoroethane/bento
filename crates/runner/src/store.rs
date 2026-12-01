@@ -1,10 +1,7 @@
-//! The runner's own small database (MULTI-NODE 11.3).
-//!
-//! A runner keeps no instance rows: the controller owns those. It keeps
-//! only what it must remember across a process restart and a host reboot,
-//! which is the highest controller epoch it has accepted and the outcome
-//! of each mutation it finished. Both are worthless in memory, because a
-//! runner that forgets them on reboot would accept an old controller.
+//! The runner's own database (SPEC 15.5). It holds no instance rows, only
+//! what must survive a restart or reboot: the highest accepted epoch, the
+//! generation of each object, and the outcome of each finished change.
+//! A runner that forgot them would accept an old controller.
 
 use std::path::Path;
 use std::sync::Mutex;
@@ -21,8 +18,7 @@ CREATE TABLE IF NOT EXISTS fence (
 );
 INSERT OR IGNORE INTO fence (id) VALUES (1);
 
--- The highest generation this runner accepted for each object, and what
--- that generation wanted (MULTI-NODE 11.3).
+-- The highest generation accepted for each object, and what it wanted.
 CREATE TABLE IF NOT EXISTS object_generations (
     object_id  TEXT    PRIMARY KEY,
     generation INTEGER NOT NULL,
@@ -44,8 +40,7 @@ impl SqliteFence {
     pub fn open(path: impl AsRef<Path>) -> Result<Self, Error> {
         let conn = Connection::open(path)?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
-        // Durability over speed. This file exists to survive a power cut;
-        // a faster setting would defeat the only reason it is on disk.
+        // The file exists to survive a power cut.
         conn.pragma_update(None, "synchronous", "FULL")?;
         conn.execute_batch(SCHEMA)?;
         Ok(SqliteFence {
@@ -78,8 +73,8 @@ impl FenceStore for SqliteFence {
     }
 
     fn accept_epoch(&self, epoch: i64) -> Result<(), Error> {
-        // `MAX` is the guard: a controller cannot talk this runner
-        // backwards, whatever it sends (MULTI-NODE 11.4).
+        // `MAX` keeps a controller from talking this runner backwards
+        // (SPEC 15.8).
         self.conn().execute(
             "UPDATE fence SET accepted_epoch = MAX(accepted_epoch, ?) WHERE id = 1",
             [epoch],
@@ -110,8 +105,7 @@ impl FenceStore for SqliteFence {
     }
 
     fn accept_object(&self, object_id: &str, generation: i64, digest: &str) -> Result<(), Error> {
-        // The `WHERE` is the guard: a later order cannot be undone by an
-        // earlier one arriving afterwards (MULTI-NODE 11.4).
+        // The `WHERE` keeps an earlier order from undoing a later one.
         self.conn().execute(
             "INSERT INTO object_generations (object_id, generation, digest) VALUES (?, ?, ?) \
              ON CONFLICT(object_id) DO UPDATE SET \
@@ -123,9 +117,8 @@ impl FenceStore for SqliteFence {
     }
 
     fn record_outcome(&self, request_id: &str, outcome: &str) -> Result<(), Error> {
-        let finished_at = OffsetDateTime::now_utc()
-            .format(&time::format_description::well_known::Rfc3339)
-            .map_err(|error| Error::Time(error.to_string()))?;
+        let finished_at =
+            OffsetDateTime::now_utc().format(&time::format_description::well_known::Rfc3339)?;
         self.conn().execute(
             "INSERT OR REPLACE INTO request_outcomes (request_id, outcome, finished_at) \
              VALUES (?, ?, ?)",

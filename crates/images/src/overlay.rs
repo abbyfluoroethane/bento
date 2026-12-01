@@ -8,10 +8,9 @@ use crate::store::{Error, Result, Store, io_error};
 impl Store {
     /// Creates the root volume of a new instance as a copy-on-write qcow2
     /// overlay backed by the stored image version with the given checksum,
-    /// then resizes it to the requested disk size (SPEC section 5.2). It
-    /// holds the store lock for the whole operation, so a concurrent
-    /// fetch-images collection cannot delete the backing version mid-create
-    /// (SPEC section 19).
+    /// then resizes it to the requested disk size (SPEC 6.3). It holds the
+    /// store lock for the whole operation, so a collection cannot delete
+    /// the backing version mid-create (SPEC 7.5).
     ///
     /// Recording the backing checksum in the instances row is the caller's
     /// job.
