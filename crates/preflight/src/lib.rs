@@ -1370,7 +1370,7 @@ fn front_proxy(config: &Config) -> Requirement {
 }
 
 fn oidc_settings(config: &Config) -> Requirement {
-    // `serve` starts without OIDC and only warns (bentod/src/serve.rs),
+    // `serve` starts without OIDC and only warns (bentod/src/serve/mod.rs),
     // so this is not fatal.
     let requirement = Requirement::new("oidc-settings", Group::Config, "OIDC settings", false);
     let missing: Vec<&str> = [

@@ -28,7 +28,7 @@ struct LocalHost {
     arch: Arch,
     hostname: String,
     storage_dir: PathBuf,
-    /// Applies the whole nftables table in one transaction (SPEC 9.8).
+    /// Applies the whole nftables table in one transaction (SPEC 9.7).
     firewall: Arc<dyn bento_network::Applier>,
     /// Applies guest routes and the proxy ARP flag (SPEC 9.4).
     routes: Arc<dyn bento_network::RouteApplier>,

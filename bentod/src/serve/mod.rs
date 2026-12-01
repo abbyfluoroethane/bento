@@ -1,4 +1,4 @@
-//! The control plane (SPEC 3): the only writer of the database, the policy
+//! The control plane (SPEC 3): the holder of the controller lease, the policy
 //! layer, and the dashboard.
 //!
 //! Startup order (SPEC 4.2, 14.5): lease, host checks, libvirt, runners, user

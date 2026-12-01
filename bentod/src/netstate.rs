@@ -192,7 +192,7 @@ mod tests {
         let store = Store::open(directory.path().join("bento.db"))
             .await
             .unwrap();
-        // The first machine takes slot 0 by itself (SPEC 9.4).
+        // The first machine takes slot 0 by itself (SPEC 9.1).
         let konata = store
             .ensure_host(KONATA, "konata", "qemu:///system")
             .await

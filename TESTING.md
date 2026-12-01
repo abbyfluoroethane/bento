@@ -13,8 +13,9 @@ Bento has two test tiers. Both run on every push, on x86_64 and on arm64.
 
 Every crate keeps its tests beside the code, in `#[cfg(test)]` modules.
 The host-touching seams have fakes: `bento_hypervisor::Fake` for libvirt,
-injected command runners for `qemu-img` and `xorriso`, and injected clocks
-for anything that expires. `bento-monitor` follows the same rule from the
+injected command runners for `qemu-img` and `xorriso`, `bento_preflight::FakeProbe`
+for the host checks, and a clock trait where wall-clock time matters (the
+store and the runner fence). Other timers run on tokio's paused time. `bento-monitor` follows the same rule from the
 other side: it parses `systemctl show` output and `/proc` text that the
 tests supply, and it builds each command as data and asserts on it rather
 than running it, so a test never touches the host it describes. Three crates keep golden files: `crates/cloudinit/testdata`,
@@ -23,7 +24,7 @@ than running it, so a test never touches the host it describes. Three crates kee
 to generated output has to be stated, not slipped in.
 
 The runner has its own tests (`crates/runner/src/tests.rs`: admission, outcomes,
-clock skew). The store tests cover two machines, slots, placement, and the
+clock skew). `crates/preflight` tests every host check against a fake host. The store tests cover two machines, slots, placement, and the
 migrations. `bentod` tests network sync, image sync, and the restore trigger
 with an in-memory runner client. A mixed-architecture fleet is tested with fake
 runners of two architectures: placement, per-architecture image sync, and the
@@ -47,21 +48,6 @@ Real, in every test:
 * bearer-token authentication, against the stored SHA-256 hash;
 * the whole lifecycle path: the host capacity check, address allocation,
   overlay, seed, domain definition, the state poller, rename, and delete;
-
-The metrics sampler (SPEC 17.7) needs no host. The deltas, the ring
-buffers, and the per-account totals all take readings as arguments, so
-the tests supply them.
-
-Two libvirt procedures cannot work that way, because only a real daemon
-shows a wrong field width. `real_daemon_read_only_codec_validation` in
-`crates/hypervisor` reads procedures 16 and 159 from the local
-`virtqemud`. It carries `#[ignore]`, so run it by hand:
-
-```
-sudo -E cargo test -p bento-hypervisor -- --ignored
-```
-
-It only reads. Run it after any change to the wire format. Nothing in CI runs it.
 * SIGTERM shutdown, which the suite asserts exits cleanly.
 * A mixed-architecture deployment (`mixed.rs`): the controller, its own
   `bentod runner`, and a second `bentod runner` whose fake libvirtd reports the
@@ -75,6 +61,21 @@ It only reads. Run it after any change to the wire format. Nothing in CI runs it
   lands on the controller, that an image with a source for one architecture
   goes to its holder, and that a request for an architecture nobody holds is
   refused with the placement reason.
+
+The metrics sampler (SPEC 17.7) needs no host, so it has no end-to-end test. The deltas, the ring
+buffers, and the per-account totals all take readings as arguments, so
+the tests supply them.
+
+Two libvirt procedures cannot work that way, because only a real daemon
+shows a wrong field width. `real_daemon_read_only_codec_validation` in
+`crates/hypervisor` reads procedures 16 and 159 from the local
+`virtqemud`. It carries `#[ignore]`, so run it by hand:
+
+```
+sudo -E cargo test -p bento-hypervisor -- --ignored
+```
+
+It only reads. Run it after any change to the wire format. Nothing in CI runs it.
 
 Substituted, because a CI runner cannot supply them:
 

@@ -3,7 +3,7 @@
 //! It builds a whole Bento deployment in a temporary directory and runs
 //! the real `bentod` binary against it: real configuration parsing, a real
 //! SQLite database, real `qemu-img` and `xorriso`, a real HTTP listener on
-//! loopback, and real bearer-token authentication. Only three things
+//! loopback, and real bearer-token authentication. Only these things
 //! outside the binary are substituted, because a CI runner cannot supply
 //! them:
 //!
@@ -11,7 +11,9 @@
 //! * the image mirror, replaced by [`crate::imageserver::ImageServer`];
 //! * `nft`, replaced by a stub on `PATH` that records the ruleset. Loading
 //!   a real ruleset needs `CAP_NET_ADMIN` and would rewrite the runner's
-//!   own firewall.
+//!   own firewall;
+//! * `ip` and `sysctl`, replaced by stubs on `PATH` that accept every change,
+//!   because routes and proxy ARP flags need `CAP_NET_ADMIN` too.
 //!
 //! Everything else is the shipped code path.
 
@@ -563,7 +565,7 @@ impl Bento {
     }
 
     /// Stops the daemon with SIGTERM and asserts it shut down cleanly.
-    /// SPEC 14.5 makes an orderly stop part of the contract, so the test
+    /// An orderly stop releases the controller lease (SPEC 15.4), so the test
     /// checks it rather than killing the process.
     pub fn shutdown(&mut self) {
         let Some(mut child) = self.serve.take() else {

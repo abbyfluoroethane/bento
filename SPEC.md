@@ -104,7 +104,7 @@ One binary, `bentod`, runs as four kinds of process. A second binary,
 | `bentod serve` | controller | Holds the controller lease. Runs placement, the lifecycle, the poll of every runner, the dashboard, and the JSON API. |
 | `bentod proxy` | controller | HTTP proxy. Listens on a main port and on ports 3000 to 9999. |
 | `bentod sshd` | controller | SSH frontend and command line. Listens on port 22. |
-| `bentod runner` | every machine that does not run `serve`, and the controller machine when it needs routes (section 3.4) | Does host-local work for the controller (section 15). |
+| `bentod runner` | every machine that does not run `serve`, and the controller machine in a deployment of more than one machine (section 3.4) | Does host-local work for the controller (section 15). |
 
 libvirt owns the domains, the storage, and the bridges on each machine. Bento
 calls it at `qemu:///system` over the local Unix socket (section 5).
@@ -148,16 +148,42 @@ The proxy asks `serve` to authorize each request for a `private` instance
 
 The controller machine holds guests like any other machine. `serve` drives its
 local libvirt in process and writes the local nftables table directly. Its
-machine ID is its key, like any machine's (section 16.1); it needs no
-`[[runners]]` entry and no `bentod runner`.
+machine ID is its key, like any machine's (section 16.1).
 
-A machine needs routes and proxy ARP only when another machine owns a slot
-(section 9.4). Every 30 seconds `serve` converges the routes and the proxy ARP
-flags of its own machine from the same network description that it sends each
-runner (section 9.8). A machine that has never had a remote slot runs no `ip`
-command. A route failure is recorded as the machine's network result, which
-placement reads (section 15.7). A bridge that does not exist yet is only
-logged, because the convergence loop creates it.
+**One machine.** A deployment whose only machine is the controller needs no
+`[[runners]]` entry and no `bentod runner`. Placement skips the choice when one
+machine can take an instance (section 8.2), and no machine routes to another.
+
+**More than one machine.** The controller must be listed in `[[runners]]` and
+must run `bentod runner`, for three reasons:
+
+1. Placement weighs only machines that the poll has observed (section 8.2). The
+   poll calls only a machine that has an `endpoint`, and `serve` does not
+   observe its own machine in process. An unlisted controller machine never
+   answers, so placement refuses it with `never answered the controller`.
+2. The other machines route to the guests of the controller machine and admit
+   its frontend through its `underlay` address (sections 9.4 and 9.7, R7). A
+   machine with no `underlay` gets no route and the others get no frontend
+   rule for it.
+3. The entry carries the controller machine's `endpoint` and `underlay`. The
+   `name` must equal the kernel hostname, because `register_runners` merges
+   the entry into the host row that `serve` already made for this machine. Any
+   other name makes a second row. That row answers with the machine ID of the
+   first and becomes `mismatched` (section 15.7).
+
+`[runner] listen` of the controller machine must be an address that does not
+overlap the proxy's main listener. The default of both is `127.0.0.1:10443`.
+Config validation does not compare the two, so the second process fails to
+bind (KNOWN-ISSUES 13). KNOWN-ISSUES 12 records that this setup is manual.
+
+**Routes.** A machine needs routes and proxy ARP only when another machine owns
+a slot (section 9.4). Every 30 seconds `serve` converges the routes and the
+proxy ARP flags of its own machine from the same network description that it
+sends each runner (section 9.8). A machine that has never had a remote slot
+runs no `ip` command. A route failure is recorded as the machine's network
+result, which placement reads for a runner, and never refuses the controller
+machine (section 8.2). A bridge that does not exist yet is only logged, because
+the convergence loop creates it.
 
 ### 3.5 Failure domains
 
@@ -180,7 +206,8 @@ Every machine that runs guests needs the following.
 2. `libvirtd` on a local Unix socket. Modern distributions ship modular
    daemons. Point `libvirt_uri` at the `virtqemud` socket.
 3. `qemu-img` and `xorriso` on `PATH`.
-4. `nft` and `ip` on `PATH`. A machine with remote slots needs `ip` for routes.
+4. `nft` and `ip` on `PATH`. A machine needs `ip` for routes only when another
+   machine owns a slot.
 5. An image directory and a storage directory that exist and are writable.
 6. Root. The process runs `nft`, `ip`, and sysctl writes, and it binds port 22.
    libvirt group membership alone is not enough.
@@ -188,10 +215,25 @@ Every machine that runs guests needs the following.
 A machine that runs a guest of another architecture than its own is not
 supported. KVM runs only guests of the machine architecture.
 
+A runner takes its architecture from libvirt (section 15.6). `serve` and
+`fetch-images` on the controller machine take the architecture of the binary.
+
 ### 4.2 Startup checks
 
-`serve` and `runner` run the host checks before they serve. `proxy` and `sshd`
-do not.
+`crates/preflight` is the one implementation of the host checks. Three callers
+use it.
+
+- `serve` and `runner` run the **startup checks** before they open a listener.
+  An unmet fatal check stops the process and prints each failure. A warning is
+  logged. `proxy` and `sshd` run no host check.
+- `bentod check` runs the **full preflight** for the role of the machine. It
+  prints every check with a fix, changes no setting, and exits 1 when a fatal
+  check is unmet, 2 for a usage error. `--json` prints the report as JSON and
+  `--online` adds the checks that need the network. Run it as root: another
+  user sees what that user can do.
+- `bento-monitor` shows the startup checks on its Host tab (section 19.4).
+
+The startup checks:
 
 | Check | Fatal | Notes |
 | --- | --- | --- |
@@ -199,13 +241,35 @@ do not.
 | libvirt socket answers | yes | |
 | `qemu-img` found | yes | |
 | `xorriso` found | yes | |
-| image directory exists, writable | yes | |
+| image directory exists, writable | yes | Each is a check of its own. |
 | storage directory exists, writable | yes | |
 | `/sys/kernel/mm/ksm/run` is not 0 | no | Warning (section 6.5). |
 | nested module parameter on | no | Runs only when an instance wants nesting (section 6.6). |
 
-The live checks do not look for `nft` or `ip`. A machine without `nft` fails
-when it first applies a ruleset.
+The startup checks do not look for `nft` or `ip`, and they do not try to load
+a ruleset. A machine without `nft` starts and fails when it first applies a
+ruleset. A machine without `ip` fails when it first installs a route. A runner
+whose libvirt reports an unsupported architecture also stops at start (section
+15.6).
+
+`bentod check` adds these checks to the startup checks. Fatal checks are marked.
+
+| Check | Fatal | Notes |
+| --- | --- | --- |
+| configuration loads | yes | A failure is a line of the report, so the host checks still show. |
+| `nft` found | yes | |
+| `nft -c` accepts a test table | yes | Needs root in the host network namespace. |
+| listener ports free (`serve` role: `listen.http`, `listen.https`, `listen.ssh`, the proxy range; `runner` role: `runner.listen`) | yes | A port that `bentod` holds counts as free, so the check runs beside a live deployment. |
+| control plane outside the proxy range | yes | |
+| base domain set | yes | A name under `example.org` is a warning. |
+| root privileges, a container, a dedicated host, IPv4 forwarding | no | A dedicated host means no other bridge or tunnel forwards through the machine (section 9.6). |
+| open-files limit, TLS terminator, OIDC settings, image allowlist, image architecture, image files present | no | Controller role only. |
+| OIDC discovery, DNS records | no | Only with `--online`. |
+
+The role is the controller, unless the configuration lists no `[[runners]]`, no
+`bentod-serve.service` unit is installed, and `[runner] listen` is a non-loopback
+address. Then it is a runner, and the checks of the controller are left out.
+`bentod check` does not look for the `ip` binary.
 
 ### 4.3 Configuration rules
 
@@ -220,12 +284,16 @@ older binary does not know stops it. Validation stops startup on these:
 - a runner `listen` that is a wildcard or has no port;
 - overlapping listeners, or `listen.http` inside the proxy range;
 - a duplicate image name, or `defaults.image` that names no entry;
-- an image entry with no source, a duplicate architecture, or an unknown
-  architecture.
+- an image entry with no source, an empty source URL, a duplicate architecture,
+  an unknown architecture, or both `[[images.sources]]` and a top-level `url`.
 
-Retired keys load with a warning that names them: `[acme]`, `listen.tls = "off"`, and the table of the retired container-image feature (section 19.5).
-Any other `listen.tls` value, an `[acme]` table without `tls = "off"`, and an
-`oci` image entry stop startup.
+Validation does not compare `[runner] listen` with the other listeners
+(section 3.4, KNOWN-ISSUES 13).
+
+Retired keys load with a warning that names them: `[acme]` with
+`listen.tls = "off"`, `listen.tls = "off"`, and `[bootc]` (section 19.5). Any
+other `listen.tls` value, an `[acme]` table without `tls = "off"`, and an `oci`
+image entry stop startup.
 
 An image entry that has `url` and `checksum` directly, with no
 `[[images.sources]]`, is the legacy form. Bento reads it as one source for the
@@ -832,7 +900,8 @@ converges a machine by sending the whole description again.
 - A failed send is repeated on the next poll.
 - A runner with a recorded error is not eligible for placement (section 8.2).
 - `serve` converges its own machine every 30 seconds: it ensures every user
-  network and reloads the table. `sshd` applies the table before it accepts a
+  network and reloads the table, and in the same poll it converges the routes
+  and proxy ARP flags (section 3.4). `sshd` applies the table before it accepts a
   connection. Both write the same kernel table from the same state.
 
 The description of one machine holds: the users and their bridges, the
@@ -1341,6 +1410,12 @@ sends `RemoveSeed` with the instance facts when the state is `settled`. The
 runner redefines the domain without the CD-ROM and then deletes the file. A
 repeat of the request after the file is gone still succeeds.
 
+## 15. The runner protocol
+
+The controller drives the machines that hold guests through one typed protocol.
+Sections 15.1 to 15.9 give the trust model, the transport, admission, the
+lease, the operations, machine health, and versioning.
+
 ### 15.1 Trust model
 
 The runner transport is the operator's own network. Bento trusts it. It runs no
@@ -1381,7 +1456,7 @@ An envelope holds: `protocol_version`, `target_machine_id`, `epoch`,
 
 A runner checks, in this order:
 
-1. The protocol version equals its own. This is the only accepted value, 2.
+1. The protocol version equals its own. This is the only accepted value, 3.
 2. The request names this machine. An unaddressed read passes. An unaddressed
    change is refused.
 3. The epoch is not lower than the highest epoch the runner accepted.
@@ -1394,12 +1469,14 @@ A runner checks, in this order:
 9. Otherwise the runner records the epoch and the object generation and
    performs the change.
 
-**Admission result.**
+**Admission result.** `decide` in `crates/runner/src/fence.rs` is a pure
+function of the envelope and what the fence store holds. It returns one of:
 
 | Outcome | Cause |
 | --- | --- |
-| `Allowed` | All checks pass. |
-| `AlreadyDone(outcome)` | The request ID has a recorded outcome. It is returned. |
+| `Read` | A read passed steps 1 to 5. Nothing is recorded. |
+| `Change` | A change passed all steps. The runner records and performs it. |
+| `Replay(outcome)` | The request ID has a recorded outcome. It is returned. |
 | refused: `ProtocolVersion` | Step 1. |
 | refused: `WrongMachine`, `UnaddressedChange` | Step 2. |
 | refused: `StaleEpoch` | Step 3. |
@@ -1472,9 +1549,9 @@ infer success from a timeout.
 
 | Operation | Kind | Purpose |
 | --- | --- | --- |
-| `Health` | read | Machine ID, hostname, accepted epoch, boot ID, protocol version. |
+| `Health` | read | Machine ID, hostname, accepted epoch, boot ID (absent when the machine cannot read it), protocol version. |
 | `Capabilities` | read | Architecture, CPU count, memory, storage total and free, hypervisor version. |
-| `Inventory` | read | Domains with UUID, name, state, and whether the seed file is still on the machine. |
+| `Inventory` | read | Domains with UUID, name, state, and `seed_present`: whether the seed file is still on the machine. |
 | `Sample` | read | Counters for the host and each running domain, for the metrics (section 17.7). |
 | `EnsureImage` | change | Make one image version present (section 7.4). Carries name, architecture, URL, pin, and `have`. Replies `ImageReady` with checksum, size, virtual size, and whether it was present. |
 | `ApplyNetwork` | change | Converge bridges, routes, proxy ARP, and the table (section 9.8). |
@@ -1843,7 +1920,7 @@ The form is `ssh bento.example.org <command> [arguments]`.
 | `rename <old> <new>` | Rename a stopped instance. Asks for confirmation when `public`. |
 | `cp <source> <target>` | Copy a stopped instance that runs on the controller machine. |
 | `resize <name>` | Options: `--memory`, `--cpu`, `--disk`, `--nested`, `--no-nested`. Warns when a restart is needed. |
-| `console <name>` | A stub. It prints that the serial console is not wired (section 21.9). |
+| `console <name>` | A stub. It fails with `the serial console is not available; connect with ssh instead` (section 21.9). |
 | `port <name> <port>` | Set the default HTTP port. |
 | `visibility <name> <off\|private\|public>` | Set the visibility. |
 | `share [--revoke] <name> [<user>]` | Grant, revoke, or list access. |
@@ -1864,6 +1941,7 @@ configuration file.
 | --- | --- | --- |
 | `serve`, `proxy`, `sshd` | controller | The processes of section 3.1. |
 | `runner` | any machine that runs guests | The runner service. |
+| `check` | any machine | The host preflight of section 4.2. |
 | `fetch-images` | any machine | Fetch the images for this machine's architecture (section 7.3). |
 | `sync-images` | controller | Make every enabled runner fetch its source again (section 7.4). Runs beside `serve` under its lease (section 15.4). |
 | `images` | controller | Section 7.7. |
@@ -1921,7 +1999,10 @@ Restart order: `serve`, then `proxy` and `sshd`, then each runner.
    Do not run `serve`, `proxy`, or `sshd` there. One deployment has one
    controller.
 2. On the controller, add `[[runners]]` with a `name` and an `endpoint`, and
-   restart `serve`. The first answer supplies the machine ID.
+   restart `serve`. The first answer supplies the machine ID. The first time a
+   second machine joins, also list the controller machine itself, with its
+   kernel hostname as `name` and its `underlay`, and run `bentod runner` there
+   (section 3.4).
 3. Configure the host firewall on every machine (section 9.6).
 4. Give the machine a slot (section 9.1). Check `bentod slots plan MACHINE`
    first.
@@ -1938,9 +2019,10 @@ command that moves an instance to another slot or machine (section 21.4).
 ### 19.4 bento-monitor
 
 `bento-monitor` is a terminal screen for the same work, on any machine of the
-deployment. It has five screens: Services, Fleet, Install, Config, and Host. It
-reads the role of the machine (controller or runner) and shows only the units
-that role needs. It is a shim over `systemctl`: it shows each command and runs
+deployment. It has five screens: Services, Fleet, Install, Config, and Host. The
+Host screen shows the startup checks of section 4.2. It reads the role of the
+machine (controller or runner) with the same rule as `bentod check`, and shows
+only the units that role needs. The controller role includes the runner unit. It is a shim over `systemctl`: it shows each command and runs
 it in the operator's terminal. It never calls a runner. It opens the controller
 database through a read-only API and never migrates it. A machine with no
 controller database shows its own fence: the accepted epoch, the number of
@@ -1953,8 +2035,9 @@ Earlier versions built bootc container images from OCI references. Bento no
 longer does. Migration 12 deletes such images that no instance uses. An image that an
 instance still uses stays as a retired image: the instance runs, stops, and is
 removed as before, but the image is never fetched and no new instance can use
-it. Remove the `[bootc]` table and every `oci` image entry from the configuration first,
-because an `oci` entry stops startup.
+it. Remove every `oci` image entry from the configuration before the upgrade,
+because an `oci` entry stops startup. A `[bootc]` table still loads, with a
+warning that names it, and has no effect.
 
 ### 19.6 Operators
 
@@ -2139,9 +2222,11 @@ service off the underlay.
 overlay state, broadcast replication, and duplicate-gateway handling. Routed
 prefixes plus proxy ARP give the unicast that Bento needs with less state.
 
-**A privileged route adapter inside `serve`.** It would duplicate the runner's
-convergence path. Rejected: routes are the runner's job (section 3.4 explains the
-cost on the controller machine).
+**A route adapter inside `serve`.** `serve` converges the routes and proxy ARP of
+its own machine from the same network description that the runners get
+(section 3.4). It shares the route code with the runner and adds no second
+convergence rule. Rejected for the rest of the fleet: another machine's routes
+are that machine's runner's job.
 
 ### 22.4 External behavior that Bento relies on
 

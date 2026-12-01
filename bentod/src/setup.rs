@@ -59,7 +59,7 @@ impl App {
         ))
     }
 
-    /// Records each configured runner's endpoint and underlay (SPEC 15.1).
+    /// Records each configured runner's endpoint and underlay (SPEC 15.2, 9.5).
     pub(crate) async fn register_runners(&self) -> Result<()> {
         for runner in &self.cfg.runners {
             // Validated at load; a failure here is a bug.
