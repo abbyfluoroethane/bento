@@ -1,9 +1,9 @@
 //! The cross-site request check for the whole control plane (SPEC 13).
 //!
-//! The session cookie is valid for the base domain and so for every
-//! subdomain. A guest page at `<name>.<instance_domain>` is same-site with
-//! the dashboard, and `SameSite=Lax` does not stop it from sending an
-//! authenticated POST. Only the `Origin` header tells the two apart.
+//! The session cookie covers the instance domain too (SPEC 13.3). A guest
+//! page at `<name>.<instance_domain>` is same-site with the dashboard, and
+//! `SameSite=Lax` does not stop it from sending an authenticated POST. Only
+//! the `Origin` header tells the two apart.
 //! [`guard_origin`] wraps a finished router, so a route added later is
 //! covered without any work in its handler.
 

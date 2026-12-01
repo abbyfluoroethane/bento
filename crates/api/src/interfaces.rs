@@ -1,7 +1,6 @@
 use std::error::Error as StdError;
 use std::path::Path;
 use std::pin::Pin;
-use std::sync::Arc;
 
 use async_trait::async_trait;
 use axum::http::{HeaderMap, StatusCode};
@@ -13,9 +12,7 @@ pub type BoxError = Box<dyn StdError + Send + Sync + 'static>;
 
 /// An error whose producer chooses the HTTP response status.
 ///
-/// Lifecycle and authentication implementations use this when a failure has
-/// a meaningful client-facing status. Errors without this wrapper receive the
-/// safe default of HTTP 500.
+/// Without it an error answers 500.
 #[derive(Debug, thiserror::Error)]
 #[error("{message}")]
 pub struct StatusError {
@@ -23,25 +20,24 @@ pub struct StatusError {
     message: String,
 }
 
-/// Persistence failures whose response carries structured or stable API
-/// semantics. The binary maps corresponding data-layer errors into these
-/// variants when wiring [`Store`] and [`Lifecycle`].
+/// Persistence failures with a stable API status. The binary maps the data
+/// layer's errors into these when it wires [`Store`] and [`Lifecycle`].
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
-    #[error("store: not found")]
+    #[error("not found")]
     NotFound,
-    #[error("store: name is taken by an existing instance")]
+    #[error("name is taken by an existing instance")]
     NameTaken,
     /// The fingerprint is already registered (SPEC 13).
-    #[error("store: that SSH key is already registered")]
+    #[error("that SSH key is already registered")]
     SshKeyTaken,
-    /// Every runner refused the request (MULTI-NODE 12).
-    #[error("store: no runner can take this instance: {reasons}")]
+    /// Every runner refused the request (SPEC 8.2).
+    #[error("no runner can take this instance: {reasons}")]
     NoPlacement { reasons: String },
     /// A create or resize would provision more than the host holds
-    /// (SPEC 6.1). There is no per-user limit to report.
+    /// (SPEC 8.1). There is no per-user limit to report.
     #[error(
-        "store: the host has no room: the {resource} limit is {limit}, {used} provisioned, {requested} requested"
+        "the host has no room: the {resource} limit is {limit}, {used} provisioned, {requested} requested"
     )]
     Capacity {
         resource: String,
@@ -50,7 +46,7 @@ pub enum StoreError {
         limit: u64,
     },
     #[error(
-        "store: name {name:?} was released by another user and is in cooldown for another {remaining:?}"
+        "name {name:?} was released by another user and is in cooldown for another {remaining:?}"
     )]
     NameCooldown {
         name: String,
@@ -98,7 +94,7 @@ pub trait Store: Send + Sync + 'static {
 
     async fn images(&self) -> Result<Vec<bento_types::Image>, BoxError>;
     /// Per image and architecture: sources, holders, and instances on an
-    /// older version (SPEC 15).
+    /// older version (SPEC 7.7).
     async fn image_status(&self) -> Result<Vec<bento_types::ImageStatus>, BoxError>;
     /// The architectures of the machines that take new instances.
     async fn fleet_arches(&self) -> Result<Vec<bento_types::Arch>, BoxError>;
@@ -113,7 +109,7 @@ pub trait Store: Send + Sync + 'static {
     async fn ssh_keys_for_user(&self, user_id: UserId) -> Result<Vec<SshKey>, BoxError>;
     async fn delete_ssh_key(&self, user_id: UserId, key_id: i64) -> Result<(), BoxError>;
 
-    /// Writes a consistent snapshot with the SQLite backup API (SPEC 12.1).
+    /// Writes a consistent snapshot with the SQLite backup API (SPEC 16.3).
     /// `destination` must not exist.
     async fn dump_db(&self, destination: &Path) -> Result<(), BoxError>;
 }
@@ -143,7 +139,7 @@ pub struct ResizeSpec {
     pub nested: bool,
 }
 
-/// The consumer-side view of instance lifecycle orchestration (SPEC 11.1).
+/// The consumer-side view of instance lifecycle orchestration (SPEC 14).
 /// Every operation touching libvirt, an overlay, the firewall, or cloud-init
 /// goes through this interface.
 #[async_trait]
@@ -157,11 +153,11 @@ pub trait Lifecycle: Send + Sync + 'static {
     async fn resize(&self, uuid: InstanceId, spec: ResizeSpec) -> Result<(), BoxError>;
 
     /// This lives on the lifecycle because a port change must also reload the
-    /// nftables table (SPEC 6.3 rule 1).
+    /// nftables table (SPEC 9.7, rule R1).
     async fn set_http_port(&self, uuid: InstanceId, port: u16) -> Result<(), BoxError>;
 
     /// This lives here for the same reason: published ports follow visibility,
-    /// and SPEC 6.3 reloads the whole table on every change.
+    /// and SPEC 9.7 reloads the whole table on every change.
     async fn set_visibility(
         &self,
         uuid: InstanceId,
@@ -175,9 +171,6 @@ pub trait Lifecycle: Send + Sync + 'static {
 pub trait Authenticator: Send + Sync + 'static {
     async fn user_from_headers(&self, headers: &HeaderMap) -> Result<User, BoxError>;
 }
-
-/// The operator-only route predicate supplied by the binary.
-pub type OperatorPredicate = Arc<dyn Fn(&User) -> bool + Send + Sync>;
 
 /// One sample of a time series: Unix seconds and the value at that time.
 #[derive(Debug, Clone, Copy, PartialEq, serde::Serialize)]
@@ -226,13 +219,13 @@ pub struct UserMetrics {
     pub placeholder: bool,
 }
 
-/// Resource measurements behind the dashboard charts (SPEC 14.1). The
+/// Resource measurements behind the dashboard charts (SPEC 17.7). The
 /// binary wires the sampler that reads the host and libvirt.
 /// [`crate::PlaceholderMetrics`] generates plausible figures instead, for
 /// the tests and the dashboard preview server.
 #[async_trait]
 pub trait Metrics: Send + Sync + 'static {
-    /// Returns one series per runner, sorted by host ID (MULTI-NODE 20).
+    /// Returns one series per runner, sorted by host ID (SPEC 17.7).
     /// Bento deliberately returns no deployment total. Memory on machines
     /// that cannot share it does not describe a machine that exists.
     async fn hosts(&self, window: std::time::Duration) -> Result<Vec<HostMetrics>, BoxError>;
@@ -259,7 +252,7 @@ pub struct TerminalSize {
     pub rows: u32,
 }
 
-/// The browser side of one web terminal (SPEC 14.6).
+/// The browser side of one web terminal (SPEC 17.6).
 pub struct ConsoleTerminal {
     /// The size of the first PTY.
     pub size: TerminalSize,
@@ -286,7 +279,7 @@ pub enum ConsoleEnd {
 }
 
 /// Joins a web terminal to a shell in an instance, as the SSH frontend
-/// joins an SSH session (SPEC 10 steps 7 to 10, SPEC 14.6). The caller has
+/// joins an SSH session (SPEC 12, 17.6). The caller has
 /// checked the access. The binary wires the SSH frontend; tests use a fake.
 #[async_trait]
 pub trait Console: Send + Sync + 'static {

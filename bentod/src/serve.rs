@@ -544,7 +544,6 @@ async fn control_plane_router(
         frontend_key,
         bento_lifecycle::GUEST_USER.to_owned(),
     );
-    let operators = Arc::new(operator_predicate(&app.cfg.operators));
     let http = Arc::new(bento_api::Config {
         store: Arc::new(ApiStore(app.store.clone())),
         lifecycle: Arc::new(ApiBackend(Backend {
@@ -558,7 +557,7 @@ async fn control_plane_router(
             service: auth.clone(),
             store: app.store.clone(),
         }),
-        is_operator: Some(Arc::new(move |user| operators.contains(&user.name))),
+        operators: operator_predicate(&app.cfg.operators),
         db_path: app.cfg.db_path.clone(),
         metrics: sampler,
         console: Arc::new(Console(guests)),

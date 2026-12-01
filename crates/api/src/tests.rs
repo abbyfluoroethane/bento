@@ -509,7 +509,7 @@ pub(crate) fn instance(
 }
 
 /// A guest shell that echoes the keyboard and reports each resize, so a
-/// test can see both directions of the web terminal (SPEC 14.6).
+/// test can see both directions of the web terminal (SPEC 17.6).
 #[derive(Default)]
 pub(crate) struct FakeConsole {
     /// One entry per attach: the UUID, the first size, and the start flag.
@@ -619,7 +619,7 @@ pub(crate) fn fixture_with_metrics(metrics: Arc<dyn Metrics>) -> Fixture {
         store: store.clone(),
         lifecycle: lifecycle.clone(),
         auth: auth.clone(),
-        is_operator: Some(Arc::new(|user| user.id == UserId(1))),
+        operators: ["alice".to_owned()].into(),
         db_path: "/var/lib/bento/bento.db".to_string(),
         metrics,
         console: console.clone(),
@@ -691,67 +691,32 @@ fn decode<T: for<'de> Deserialize<'de>>(response: &TestResponse) -> T {
 async fn authentication_is_required_on_every_route() {
     let fixture = fixture();
     *fixture.auth.0.lock().unwrap() = None;
+    let id = "/api/instances/00000000-0000-0000-0000-0000017b573f";
     let routes = [
-        (Method::GET, "/api/whoami"),
-        (Method::GET, "/api/instances"),
-        (Method::POST, "/api/instances"),
-        (
-            Method::GET,
-            "/api/instances/00000000-0000-0000-0000-0000017b573f",
-        ),
-        (
-            Method::DELETE,
-            "/api/instances/00000000-0000-0000-0000-0000017b573f",
-        ),
-        (
-            Method::POST,
-            "/api/instances/00000000-0000-0000-0000-0000017b573f/start",
-        ),
-        (
-            Method::POST,
-            "/api/instances/00000000-0000-0000-0000-0000017b573f/stop",
-        ),
-        (
-            Method::POST,
-            "/api/instances/00000000-0000-0000-0000-0000017b573f/restart",
-        ),
-        (
-            Method::POST,
-            "/api/instances/00000000-0000-0000-0000-0000017b573f/rename",
-        ),
-        (
-            Method::POST,
-            "/api/instances/00000000-0000-0000-0000-0000017b573f/resize",
-        ),
-        (
-            Method::POST,
-            "/api/instances/00000000-0000-0000-0000-0000017b573f/port",
-        ),
-        (
-            Method::POST,
-            "/api/instances/00000000-0000-0000-0000-0000017b573f/visibility",
-        ),
-        (
-            Method::GET,
-            "/api/instances/00000000-0000-0000-0000-0000017b573f/shares",
-        ),
-        (
-            Method::POST,
-            "/api/instances/00000000-0000-0000-0000-0000017b573f/shares",
-        ),
-        (
-            Method::DELETE,
-            "/api/instances/00000000-0000-0000-0000-0000017b573f/shares/bob",
-        ),
-        (Method::GET, "/api/images"),
-        (Method::POST, "/api/images"),
-        (Method::GET, "/api/ssh-keys"),
-        (Method::POST, "/api/ssh-keys"),
-        (Method::DELETE, "/api/ssh-keys/1"),
-        (Method::GET, "/api/db.sqlite"),
+        (Method::GET, "/api/whoami".to_owned()),
+        (Method::GET, "/api/instances".to_owned()),
+        (Method::POST, "/api/instances".to_owned()),
+        (Method::GET, id.to_owned()),
+        (Method::DELETE, id.to_owned()),
+        (Method::POST, format!("{id}/start")),
+        (Method::POST, format!("{id}/stop")),
+        (Method::POST, format!("{id}/restart")),
+        (Method::POST, format!("{id}/rename")),
+        (Method::POST, format!("{id}/resize")),
+        (Method::POST, format!("{id}/port")),
+        (Method::POST, format!("{id}/visibility")),
+        (Method::GET, format!("{id}/shares")),
+        (Method::POST, format!("{id}/shares")),
+        (Method::DELETE, format!("{id}/shares/bob")),
+        (Method::GET, "/api/images".to_owned()),
+        (Method::POST, "/api/images".to_owned()),
+        (Method::GET, "/api/ssh-keys".to_owned()),
+        (Method::POST, "/api/ssh-keys".to_owned()),
+        (Method::DELETE, "/api/ssh-keys/1".to_owned()),
+        (Method::GET, "/api/db.sqlite".to_owned()),
     ];
     for (method, path) in routes {
-        let response = request(&fixture.app, method, path, "").await;
+        let response = request(&fixture.app, method, &path, "").await;
         assert_eq!(response.status, StatusCode::UNAUTHORIZED, "{path}");
         assert!(
             response
@@ -789,14 +754,14 @@ async fn whoami_reports_identity_usage_and_operator_fields() {
     assert_eq!(body.usage.memory_mib, 2048);
     assert_eq!(body.usage.disk_gib, 20);
     assert!(body.operator);
-    assert_eq!(body.db_path, "/var/lib/bento/bento.db");
+    assert_eq!(body.db_path.as_deref(), Some("/var/lib/bento/bento.db"));
 
     *fixture.auth.0.lock().unwrap() = Some(fixture.bob.clone());
     let response = request(&fixture.app, Method::GET, "/api/whoami", "").await;
     let body: WhoamiResponse = decode(&response);
     assert!(!body.operator);
-    assert!(body.db_path.is_empty());
-    // The response carries no per-user limit at all (SPEC 6.1).
+    assert!(body.db_path.is_none());
+    // The response carries no per-user limit at all (SPEC 8.1).
     assert!(!String::from_utf8_lossy(&response.body).contains("quota"));
 }
 
@@ -927,7 +892,7 @@ async fn create_validates_input_defaults_ksm_and_maps_typed_errors() {
                 assert!(body.error.contains("memory"), "{}", body.error);
             }
             Failure::Cooldown => {
-                assert_eq!(body.cooldown_seconds, 3 * 3600);
+                assert_eq!(body.cooldown_seconds, Some(3 * 3600));
                 assert!(body.error.contains("cooldown"));
             }
             Failure::Teapot => assert_eq!(body.error, "short and stout"),
@@ -1426,7 +1391,7 @@ async fn database_download_is_a_consistent_operator_only_snapshot() {
         store: fixture.store.clone(),
         lifecycle: fixture.lifecycle.clone(),
         auth: fixture.auth.clone(),
-        is_operator: None,
+        operators: Default::default(),
         db_path: String::new(),
         metrics: Arc::new(crate::PlaceholderMetrics),
         console: fixture.console.clone(),

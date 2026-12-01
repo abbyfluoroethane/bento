@@ -106,9 +106,9 @@ pub(crate) struct InstanceListResponse {
     pub(crate) usage: UsageJson,
 }
 
-/// Answers the primary dashboard view (SPEC 14.4): owned and shared
+/// Answers the primary dashboard view (SPEC 17.4): owned and shared
 /// instances sorted by name, plus what the viewer has provisioned. There
-/// is no per-user limit to report against it (SPEC 6.1).
+/// is no per-user limit to report against it (SPEC 8.1).
 pub(crate) async fn list_instances(
     State(state): State<AppState>,
     Extension(user): Extension<User>,
@@ -412,7 +412,7 @@ pub(crate) async fn resize_instance(
             "vcpu and memory_mib must be positive",
         ));
     }
-    // A qcow2 overlay only grows (SPEC 11.1); catching a shrink here gives a
+    // A qcow2 overlay only grows (SPEC 14.2); catching a shrink here gives a
     // clear message instead of a qemu-img failure.
     if spec.disk_gib < instance.disk_gib {
         return Ok(error_response(
@@ -475,7 +475,7 @@ pub(crate) async fn set_visibility(
         }
     };
     // Through the lifecycle, not the store: visibility alters published
-    // ports, and SPEC 6.3 reloads the nftables table on every change.
+    // ports, and SPEC 9.7 reloads the nftables table on every change.
     state
         .0
         .lifecycle

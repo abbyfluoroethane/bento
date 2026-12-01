@@ -4,7 +4,7 @@
 (function () {
   "use strict";
 
-  // --- Theme (SPEC 14.2) -------------------------------------------------
+  // --- Theme (SPEC 17.2) -------------------------------------------------
   // Basecoat's switcher (window.basecoat.theme) owns the class and the
   // stored choice (localStorage.themeMode). This follows the OS while no
   // choice is stored, and redraws the charts whenever the class flips.
@@ -128,7 +128,7 @@
     input.dispatchEvent(new Event("input", { bubbles: true }));
   });
 
-  // --- Settings: confirm a rename before saving (SPEC 7.3, 14.4) --------
+  // --- Settings: confirm a rename before saving (SPEC 10.3, 14.4) --------
   // Capture phase: HTMX's boosted-form listener sits on the form itself and
   // would otherwise send the request before this runs.
   document.addEventListener("submit", function (event) {
@@ -183,7 +183,7 @@
   document.addEventListener("htmx:pushedIntoHistory", cleanUrl);
   document.addEventListener("htmx:replacedInHistory", cleanUrl);
   // Create refusals return the form with its values and an explanation
-  // (SPEC 14.4). HTMX normally discards error responses from boosted forms.
+  // (SPEC 17.4). HTMX normally discards error responses from boosted forms.
   document.addEventListener("htmx:beforeSwap", function (event) {
     var detail = event.detail;
     var form = detail.requestConfig && detail.requestConfig.elt;

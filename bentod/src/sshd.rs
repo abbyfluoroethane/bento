@@ -84,7 +84,7 @@ async fn sshd_inner(app: &App) -> Result<()> {
         Arc::new(app.store.clone()),
         lifecycle,
         bento_cli::Options {
-            domain: app.cfg.base_domain.clone(),
+            domain: Some(app.cfg.base_domain.clone()),
             instance_domain: app.cfg.instance_domain.clone(),
             reserved_names: app.cfg.reserved(),
             default_image: default_image(&app.cfg),

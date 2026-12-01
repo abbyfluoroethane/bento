@@ -141,19 +141,19 @@ async fn home_draws_every_machine_and_counts_each_ones_own_guests() {
     assert!(body.contains("/metrics/host.json?host=1&amp;window=3600"));
     assert!(body.contains("/metrics/host.json?host=12&amp;window=3600"));
     // Every machine gets its own card, not only the first
-    // (MULTI-NODE 12).
+    // (SPEC 8.1).
     assert!(body.contains("runner-a.example.org memory provisioning"));
     assert!(body.contains("runner-b.example.org memory provisioning"));
     // Capacity belongs to a machine. The two fixture guests are on
     // machine 1, so machine 12 must read as empty rather than inherit
-    // the deployment total (SPEC 6.1).
+    // the deployment total (SPEC 8.1).
     assert!(
         body.contains("3 GiB of 8 GiB"),
         "machine 1 holds both guests"
     );
     assert!(body.contains("0 MiB of 32 GiB"), "machine 12 holds none");
     // A ceiling names one machine, so two machines get none: adding
-    // them would name a machine that does not exist (MULTI-NODE 20).
+    // them would name a machine that does not exist (SPEC 17.7).
     assert!(!body.contains("<small>/"), "no deployment total");
     assert!(body.contains("provisioned, across every machine"));
 }
@@ -357,7 +357,7 @@ async fn a_placement_refusal_returns_the_form_with_values_and_runner_reasons() {
 
 #[tokio::test]
 async fn settings_lock_the_name_until_the_vm_stops() {
-    // Rename needs a stopped domain (SPEC 7.3). A read-only field still
+    // Rename needs a stopped domain (SPEC 10.3). A read-only field still
     // posts the current name, so the other settings save as before.
     let fx = fixture();
     let body = text(
@@ -951,7 +951,7 @@ fn seed_demo(fx: &crate::tests::Fixture) {
 }
 
 /// A WebSocket handshake for the web terminal, without the upgrade: the
-/// checks of SPEC 14.6 answer before it.
+/// checks of SPEC 17.6 answer before it.
 async fn terminal_handshake(app: &Router, path: &str, origin: Option<&str>) -> StatusCode {
     let mut builder = Request::builder()
         .method(Method::GET)
@@ -975,7 +975,7 @@ async fn the_terminal_socket_refuses_another_origin_and_a_stranger() {
     let fx = fixture();
     let path = "/vm/00000000-0000-0000-0000-0000017b573f/terminal/ws";
     // A page on an instance subdomain is same-site and carries the cookie,
-    // so only the Origin header keeps it out (SPEC 14.6 step 2).
+    // so only the Origin header keeps it out (SPEC 17.6 step 2).
     for origin in [
         None,
         Some("https://web.bento.example"),
@@ -1097,7 +1097,7 @@ mod terminal_socket {
 
     #[tokio::test]
     async fn an_open_terminal_closes_when_the_share_is_removed() {
-        // Alice reads the VM `db` through a share (SPEC 14.6).
+        // Alice reads the VM `db` through a share (SPEC 17.6).
         let fx = fixture();
         let address = serve(fx.pages.clone()).await;
         let mut socket = open(

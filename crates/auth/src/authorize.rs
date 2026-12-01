@@ -5,7 +5,7 @@ use crate::{Error, Result, SESSION_COOKIE_NAME, Service, cookie_value};
 
 impl Service {
     /// Resolves a session ID and checks access to one instance by UUID, the
-    /// proxy's per-request check for a private instance (SPEC 9.2, 13).
+    /// proxy's per-request check for a private instance (SPEC 11.4, 13).
     /// Returns the user ID, [`Error::Unauthenticated`] for a missing or
     /// expired session, or [`Error::Forbidden`] when the user neither owns
     /// nor shares the instance.
@@ -87,7 +87,7 @@ mod tests {
 
         // Alice deletes "web". The name cools down and Carol creates a
         // new instance with the same name but a new UUID. Shares key on
-        // the UUID and die with the old instance (SPEC 12).
+        // the UUID and die with the old instance (SPEC 16.1).
         access.revoke(OLD_UUID, ALICE);
         access.revoke(OLD_UUID, BOB);
         access.grant(NEW_UUID, CAROL);

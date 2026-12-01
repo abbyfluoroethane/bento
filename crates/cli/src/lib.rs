@@ -1,5 +1,4 @@
-//! The Bento command line interface served over the SSH frontend (SPEC
-//! section 15).
+//! The command line served over the SSH frontend (SPEC 18.1).
 //!
 //! The form is `ssh bento.example.org <command> [arguments]`. Every
 //! command receives an already-authenticated user and explicit I/O handles;
@@ -24,19 +23,19 @@ use time::OffsetDateTime;
 
 use parse::format_cooldown;
 
-/// Thread-safe time source used for deterministic last-use rendering.
+/// Time source for last-use rendering; tests fix it.
 pub type Clock = Arc<dyn Fn() -> OffsetDateTime + Send + Sync>;
 
-/// Configuration for the SSH command line interface.
+/// Configuration for the command line.
 #[derive(Clone)]
 pub struct Options {
     /// The control plane's domain, for example `bento.foid.space`. It
     /// appears in help text, rename confirmations, and SSH hints.
-    pub domain: String,
+    pub domain: Option<String>,
     /// The domain an instance publishes under, for example `foid.space`.
-    /// Instance URLs in command output use this (SPEC 7.1).
+    /// Instance URLs in command output use this (SPEC 10.1).
     pub instance_domain: String,
-    /// Names an instance may not take (SPEC 7.4).
+    /// Names an instance may not take (SPEC 10.4).
     pub reserved_names: Vec<String>,
     /// The image `new` uses when `--image` is absent. `None` makes the flag
     /// mandatory.
@@ -47,7 +46,7 @@ pub struct Options {
     pub default_memory_mib: u64,
     /// Default disk size for `new` when its flag is absent.
     pub default_disk_gib: u64,
-    /// The operator cooldown setting (SPEC 7.2), used in messages only; the
+    /// The operator cooldown setting (SPEC 10.2), used in messages only; the
     /// store enforces it. Zero means no cooldown.
     pub name_cooldown: Duration,
     /// Time source for last-use formatting.
@@ -57,7 +56,7 @@ pub struct Options {
 impl Default for Options {
     fn default() -> Self {
         Self {
-            domain: String::new(),
+            domain: None,
             instance_domain: String::new(),
             reserved_names: Vec::new(),
             default_image: None,
@@ -70,43 +69,107 @@ impl Default for Options {
     }
 }
 
-/// The help screen, as pairs of usage and description.
-///
-/// This is a table rather than one preformatted string because the obvious
-/// way to write that string silently loses the layout: a `\` at the end of a
-/// line inside a Rust literal swallows the newline *and* the whole indent of
-/// the next line, so hand-aligned help text compiles to text flush against
-/// the left margin. Alignment computed from the data cannot drift that way.
-const HELP_COMMANDS: [(&str, &str); 16] = [
-    ("ls", "list your instances"),
-    (
-        "new <name> [--image --arch --memory --cpu --disk --nested --no-ksm]",
-        "create an instance",
-    ),
-    ("rm <name> [--force]", "delete an instance"),
-    ("start <name>", "start a stopped instance"),
-    ("stop <name>", "stop a running instance"),
-    ("restart <name>", "restart an instance"),
-    ("rename <old> <new>", "rename an instance"),
-    ("cp <source> <target>", "copy a stopped instance"),
-    (
-        "resize <name> [--memory --cpu --disk --nested|--no-nested]",
-        "change instance resources",
-    ),
-    ("console <name>", "attach to the serial console"),
-    ("port <name> <port>", "set the default HTTP port"),
-    (
-        "visibility <name> <off|private|public>",
-        "set who can reach the instance URL",
-    ),
-    (
-        "share [--revoke] <name> [<user>]",
-        "grant, revoke, or list access",
-    ),
-    ("images", "list the allowed images"),
-    ("ssh-key [add|list|remove]", "manage your SSH keys"),
-    ("whoami", "show your account"),
-];
+/// Every command of SPEC 18.1.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Command {
+    Ls,
+    New,
+    Rm,
+    Start,
+    Stop,
+    Restart,
+    Rename,
+    Cp,
+    Resize,
+    Console,
+    Port,
+    Visibility,
+    Share,
+    Images,
+    SshKey,
+    Whoami,
+}
+
+impl Command {
+    /// In help-screen order.
+    const ALL: [Command; 16] = [
+        Self::Ls,
+        Self::New,
+        Self::Rm,
+        Self::Start,
+        Self::Stop,
+        Self::Restart,
+        Self::Rename,
+        Self::Cp,
+        Self::Resize,
+        Self::Console,
+        Self::Port,
+        Self::Visibility,
+        Self::Share,
+        Self::Images,
+        Self::SshKey,
+        Self::Whoami,
+    ];
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Ls => "ls",
+            Self::New => "new",
+            Self::Rm => "rm",
+            Self::Start => "start",
+            Self::Stop => "stop",
+            Self::Restart => "restart",
+            Self::Rename => "rename",
+            Self::Cp => "cp",
+            Self::Resize => "resize",
+            Self::Console => "console",
+            Self::Port => "port",
+            Self::Visibility => "visibility",
+            Self::Share => "share",
+            Self::Images => "images",
+            Self::SshKey => "ssh-key",
+            Self::Whoami => "whoami",
+        }
+    }
+
+    fn parse(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|command| command.name() == name)
+    }
+
+    /// The help line: usage and description.
+    fn help(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Ls => ("ls", "list your instances"),
+            Self::New => (
+                "new <name> [--image --arch --memory --cpu --disk --nested --no-ksm]",
+                "create an instance",
+            ),
+            Self::Rm => ("rm <name> [--force]", "delete an instance"),
+            Self::Start => ("start <name>", "start a stopped instance"),
+            Self::Stop => ("stop <name>", "stop a running instance"),
+            Self::Restart => ("restart <name>", "restart an instance"),
+            Self::Rename => ("rename <old> <new>", "rename an instance"),
+            Self::Cp => ("cp <source> <target>", "copy a stopped instance"),
+            Self::Resize => (
+                "resize <name> [--memory --cpu --disk --nested|--no-nested]",
+                "change instance resources",
+            ),
+            Self::Console => ("console <name>", "attach to the serial console"),
+            Self::Port => ("port <name> <port>", "set the default HTTP port"),
+            Self::Visibility => (
+                "visibility <name> <off|private|public>",
+                "set who can reach the instance URL",
+            ),
+            Self::Share => (
+                "share [--revoke] <name> [<user>]",
+                "grant, revoke, or list access",
+            ),
+            Self::Images => ("images", "list the allowed images"),
+            Self::SshKey => ("ssh-key [add|list|remove]", "manage your SSH keys"),
+            Self::Whoami => ("whoami", "show your account"),
+        }
+    }
+}
 
 /// Indent of every command line on the help screen.
 const HELP_INDENT: &str = "  ";
@@ -141,56 +204,52 @@ impl Cli {
         stdout: &mut (dyn Write + Send),
         stderr: &mut (dyn Write + Send),
     ) -> i32 {
-        if args.is_empty() || args[0] == "help" {
+        let Some((name, rest)) = args.split_first().filter(|(name, _)| *name != "help") else {
             self.help(stdout);
             return 0;
-        }
+        };
         let mut env = Env {
             user,
-            args: &args[1..],
+            args: rest,
             input: stdin,
             out: stdout,
             err: stderr,
         };
-        match args[0].as_str() {
-            "ls" => self.ls(&mut env).await,
-            "new" => self.new_command(&mut env).await,
-            "rm" => self.rm(&mut env).await,
-            "start" => self.start(&mut env).await,
-            "stop" => self.stop(&mut env).await,
-            "restart" => self.restart(&mut env).await,
-            "rename" => self.rename(&mut env).await,
-            "cp" => self.copy(&mut env).await,
-            "resize" => self.resize(&mut env).await,
-            "console" => self.console(&mut env).await,
-            "port" => self.port(&mut env).await,
-            "visibility" => self.visibility(&mut env).await,
-            "share" => self.share(&mut env).await,
-            "images" => self.images(&mut env).await,
-            "ssh-key" => self.ssh_key(&mut env).await,
-            "whoami" => self.whoami(&mut env).await,
-            command => {
-                let _ = writeln!(
-                    env.err,
-                    "bento: unknown command {command:?}; run \"help\" for the command list"
-                );
-                2
-            }
+        let Some(command) = Command::parse(name) else {
+            let _ = writeln!(
+                env.err,
+                "bento: unknown command {name:?}; run \"help\" for the command list"
+            );
+            return 2;
+        };
+        match command {
+            Command::Ls => self.ls(&mut env).await,
+            Command::New => self.new_command(&mut env).await,
+            Command::Rm => self.rm(&mut env).await,
+            Command::Start => self.start(&mut env).await,
+            Command::Stop => self.stop(&mut env).await,
+            Command::Restart => self.restart(&mut env).await,
+            Command::Rename => self.rename(&mut env).await,
+            Command::Cp => self.copy(&mut env).await,
+            Command::Resize => self.resize(&mut env).await,
+            Command::Console => self.console(&mut env).await,
+            Command::Port => self.port(&mut env).await,
+            Command::Visibility => self.visibility(&mut env).await,
+            Command::Share => self.share(&mut env).await,
+            Command::Images => self.images(&mut env).await,
+            Command::SshKey => self.ssh_key(&mut env).await,
+            Command::Whoami => self.whoami(&mut env).await,
         }
     }
 
     fn help(&self, writer: &mut dyn Write) {
-        let host = if self.options.domain.is_empty() {
-            "bento"
-        } else {
-            &self.options.domain
-        };
+        let host = self.ssh_host();
         let _ = write!(
             writer,
             "bento — usage: ssh {host} <command> [arguments]\n\n"
         );
         let width = HELP_USAGE_WIDTH;
-        for (usage, description) in HELP_COMMANDS {
+        for (usage, description) in Command::ALL.map(Command::help) {
             if usage.len() <= width {
                 let _ = writeln!(writer, "{HELP_INDENT}{usage:<width$}{description}");
             } else {
@@ -239,15 +298,11 @@ impl Cli {
     }
 
     fn ssh_host(&self) -> &str {
-        if self.options.domain.is_empty() {
-            "bento"
-        } else {
-            &self.options.domain
-        }
+        self.options.domain.as_deref().unwrap_or("bento")
     }
 
     /// The published URL of an instance. This follows the instance domain,
-    /// not the control plane's own domain (SPEC 7.1): `ssh_host` is the one
+    /// not the control plane's own domain (SPEC 10.1): `ssh_host` is the one
     /// that stays on `base_domain`.
     fn instance_url(&self, name: &str) -> String {
         format!("https://{name}.{}/", self.options.instance_domain)
@@ -313,8 +368,10 @@ impl Env<'_> {
         1
     }
 
-    fn fail_message(&mut self, message: impl Into<String>) -> i32 {
-        self.fail(Box::new(MessageError(message.into())))
+    /// Reports a refusal that has no error type behind it.
+    fn fail_message(&mut self, message: impl fmt::Display) -> i32 {
+        let _ = writeln!(self.err, "bento: {message}");
+        1
     }
 
     fn access_denied(&mut self, name: &str) -> i32 {
@@ -322,17 +379,6 @@ impl Env<'_> {
         1
     }
 }
-
-#[derive(Debug)]
-struct MessageError(String);
-
-impl fmt::Display for MessageError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(&self.0)
-    }
-}
-
-impl StdError for MessageError {}
 
 fn is_not_found(error: &(dyn StdError + 'static)) -> bool {
     matches!(

@@ -1,7 +1,7 @@
-// The web terminal (SPEC 14.6): a ghostty-web terminal joined to a guest
+// The web terminal (SPEC 17.6): a ghostty-web terminal joined to a guest
 // SSH session through a WebSocket. It is the same as `ssh`, not a serial
 // console. No build step: this file is an ES module that the Terminal tab
-// loads, and it is the only page that loads ghostty-web (SPEC 14.1).
+// loads, and it is the only page that loads ghostty-web (SPEC 17.1).
 import { init, Terminal, FitAddon } from "./ghostty-web.js";
 
 const START_LABEL = "Start and connect";
@@ -9,7 +9,7 @@ const RECONNECT_LABEL = "Reconnect";
 const REFUSED =
   "Could not connect. Check that you can open this VM, then reconnect.";
 
-// Close codes of SPEC 14.6. 4409 is the answer to a connect without
+// Close codes of SPEC 17.6. 4409 is the answer to a connect without
 // start=1 for a VM that is not running.
 const NORMAL = 1000;
 const FAILURE = 1011;
@@ -17,7 +17,7 @@ const ABNORMAL = 1006;
 const NOT_RUNNING = 4409;
 
 // Theme keys of ghostty-web, and the custom property that gives each one.
-// The tokens are the Catppuccin palette of SPEC 14.2, set in app.css, so
+// The tokens are the Catppuccin palette of SPEC 17.2, set in app.css, so
 // a change to the palette stays in one place.
 const THEME_TOKENS = {
   foreground: "--foreground",
@@ -50,7 +50,7 @@ let ready = null;
 
 // Load the WebAssembly parser and the mono font once. The terminal
 // measures its cell size when it opens, so the font must be ready first
-// (SPEC 14.3).
+// (SPEC 17.3).
 function whenReady() {
   if (!ready) {
     const font = mono(document.documentElement);
@@ -145,7 +145,7 @@ function mount(root) {
   live.hidden = false;
   button.addEventListener("click", () => connect(session, true));
 
-  // A page load must not start a VM (SPEC 14.6). Connect by itself only
+  // A page load must not start a VM (SPEC 17.6). Connect by itself only
   // when the VM is running; else wait for a click on the button.
   if (root.dataset.state === "running") {
     connect(session, false);
@@ -218,7 +218,7 @@ async function connect(session, start) {
   session.host = host;
 
   // The first size goes in the URL; the server asks for a PTY of that
-  // size (SPEC 14.6).
+  // size (SPEC 17.6).
   const query = new URLSearchParams({ cols: String(term.cols), rows: String(term.rows) });
   if (start) query.set("start", "1");
   const scheme = location.protocol === "https:" ? "wss:" : "ws:";
@@ -242,7 +242,7 @@ async function connect(session, start) {
     socket.send(JSON.stringify({ type: "resize", cols, rows }));
   };
 
-  // Keyboard input goes as binary frames of raw bytes (SPEC 14.6).
+  // Keyboard input goes as binary frames of raw bytes (SPEC 17.6).
   term.onData((data) => {
     if (socket.readyState === WebSocket.OPEN) socket.send(encoder.encode(data));
   });
@@ -261,7 +261,7 @@ async function connect(session, start) {
     if (event.data instanceof ArrayBuffer) term.write(new Uint8Array(event.data));
   });
 
-  // No automatic reconnect (SPEC 14.6): show why, and give a button.
+  // No automatic reconnect (SPEC 17.6): show why, and give a button.
   socket.addEventListener("close", (event) => {
     if (session.socket !== socket) return;
     session.socket = null;
@@ -273,7 +273,7 @@ async function connect(session, start) {
 }
 
 // The user left the page. Close the socket, so that the server closes the
-// guest session, and free the terminal (SPEC 14.6).
+// guest session, and free the terminal (SPEC 17.6).
 function leave(session, reason) {
   session.generation++;
   closeSocket(session, reason);

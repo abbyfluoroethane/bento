@@ -1103,14 +1103,19 @@ browser.
 
 A session lives in `serve` memory for 7 days. A sweep runs every 5 minutes. A
 `serve` restart signs every dashboard user out. The cookie is `HttpOnly`,
-`Secure`, and `SameSite=Lax`, with `Domain` set to the base domain. It
-identifies the user only. Authorization runs on every request against the owner
+`Secure`, and `SameSite=Lax`. It identifies the user only. Authorization runs on every request against the owner
 and the shares.
 
-The browser sends a `Domain=bento.example.org` cookie to the base domain and its
-subdomains. An instance under a parent instance domain (`web.example.org`)
-does not receive it, so sign-in for a `private` instance there does not work
-(KNOWN-ISSUES 3).
+`Domain` is the longest label suffix that the base domain and the instance
+domain share, with at least two labels. With `base_domain = bento.example.org`
+and `instance_domain = example.org` it is `example.org`, so a `private`
+instance at `web.example.org` receives the cookie. When the two share no such
+suffix, `Domain` is the base domain, and a `private` instance cannot sign in.
+
+A guest on an instance host therefore sees the cookie in the browser. The proxy
+removes every `bento_` cookie before it forwards a request (section 11.2), so
+the guest never receives it. The Origin check (section 13.5) and the web
+terminal checks (section 17.6) do not depend on the cookie scope.
 
 ### 13.4 Tokens
 
@@ -1769,7 +1774,7 @@ The Terminal tab of an instance gives a shell in the browser. **The web terminal
 3. Resolve the UUID to an instance.
 4. Check that the user owns the instance or has a share for the UUID. This is section 12 step 6.
 
-Step 2 is necessary. A browser does not apply the same-origin policy to a WebSocket. The session cookie is `SameSite=Lax` and its domain is the base domain. A page on an instance subdomain is therefore same-site, and the browser sends the cookie with its WebSocket request. Without step 2, a `public` instance could open a shell on every instance of each visitor.
+Step 2 is necessary. A browser does not apply the same-origin policy to a WebSocket. The session cookie is `SameSite=Lax` and its domain covers the instance domain (section 13.3). A page on an instance subdomain is therefore same-site, and the browser sends the cookie with its WebSocket request. Without step 2, a `public` instance could open a shell on every instance of each visitor.
 
 Refuse each failed check with the status that `error_parts` gives. Do not tell a user without access that the instance exists.
 

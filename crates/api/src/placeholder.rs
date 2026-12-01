@@ -1,11 +1,7 @@
-//! Generated metrics for development. Nothing here measures anything: the
-//! series are smooth functions of time seeded by the instance UUID, so a
-//! chart looks alive and stays continuous across polls, while every
-//! figure is flagged `placeholder` so the page can say so.
-//!
-//! `bentod` wires the real sampler, which reads the host and libvirt.
-//! This one stays for the tests and for the dashboard preview server,
-//! where there is no host to read.
+//! Generated metrics for tests and the dashboard preview server. The series
+//! are smooth functions of time seeded by the instance UUID, and every figure
+//! is flagged `placeholder` so the page says so. `bentod` wires the real
+//! sampler.
 
 use bento_types::{HostId, InstanceId, UserId};
 use std::time::Duration;

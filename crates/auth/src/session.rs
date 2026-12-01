@@ -123,23 +123,19 @@ impl Service {
         }
         let mut response = crate::redirect_response("/");
         crate::append_cookie(&mut response, self.clear_session_cookie());
-        // Signing out of Bento does not sign the visitor out of the
-        // identity provider, so the landing page's silent probe would
-        // find that session and hand them straight back in -- a logout
-        // button that visibly does nothing. Suppressing the next probe
-        // lands them on the splash instead, where signing in again is a
-        // deliberate click.
-        self.suppress_next_probe(&mut response);
+        // The provider session survives logout, so a silent probe would sign
+        // the visitor straight back in. Declined sends them to the splash.
+        crate::landing::Probe::Declined.write(&mut response);
         response
     }
 
     pub(crate) fn session_cookie(&self, session: &Session) -> HeaderValue {
-        // Domain is set to the base domain so the cookie is sent to every
-        // subdomain; HttpOnly, Secure, and SameSite=Lax per SPEC 13.
+        // Shared parent of dashboard and instance hosts, so a private
+        // instance sees it (SPEC 13.3). The proxy strips it from guest requests.
         cookie_header(
             SESSION_COOKIE_NAME,
             &session.id,
-            Some(&self.base_domain),
+            Some(&self.cookie_domain),
             Some(session.expires_at),
             None,
         )
@@ -149,7 +145,7 @@ impl Service {
         cookie_header(
             SESSION_COOKIE_NAME,
             "",
-            Some(&self.base_domain),
+            Some(&self.cookie_domain),
             None,
             Some(-1),
         )
@@ -195,7 +191,6 @@ fn cookie_header(
 mod tests {
     use bento_types::InstanceId;
     use std::collections::HashSet;
-    use std::sync::Arc;
 
     use time::Duration;
 
@@ -304,8 +299,51 @@ mod tests {
         let clear = clear_header.to_str().unwrap();
         assert!(clear.contains("Max-Age=-1"));
         assert!(clear.contains("Domain=bento.example.org"));
+    }
 
-        let memory: Arc<dyn SessionStore> = Arc::new(MemorySessionStore::new());
-        let _ = service.with_session_store(memory);
+    #[test]
+    fn cookie_domain_covers_the_instance_domain() {
+        for (base, instance, want) in [
+            (
+                "bento.example.org",
+                "bento.example.org",
+                "bento.example.org",
+            ),
+            ("bento.example.org", "example.org", "example.org"),
+            ("bento.example.org", "vms.example.org", "example.org"),
+            ("bento.example.org", "example.net", "bento.example.org"),
+            ("bento.example.org", "org", "bento.example.org"),
+            ("bento.example.org", "xample.org", "bento.example.org"),
+        ] {
+            assert_eq!(
+                super::super::shared_domain(base, instance),
+                want,
+                "{base} {instance}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn session_cookie_reaches_a_parent_instance_domain() {
+        let clock = FakeClock::new(TEST_EPOCH);
+        let (service, _, _, _) = new_test_service(&clock);
+        let service = service.with_instance_domain("example.org");
+        let session = Session {
+            id: "sid".into(),
+            user_id: UserId(1),
+            created_at: TEST_EPOCH,
+            expires_at: TEST_EPOCH + Duration::HOUR,
+        };
+        let cookie = service.session_cookie(&session);
+        let cookie = cookie.to_str().unwrap();
+        assert!(cookie.contains("; Domain=example.org;"), "{cookie}");
+        assert!(cookie.contains("; SameSite=Lax"));
+        assert!(
+            service
+                .clear_session_cookie()
+                .to_str()
+                .unwrap()
+                .contains("Domain=example.org")
+        );
     }
 }

@@ -1,10 +1,10 @@
 //! The control plane's HTTP surface: the JSON API and the server-rendered
-//! dashboard (SPEC section 14).
+//! dashboard (SPEC 17).
 //!
 //! The dashboard exposes every operation represented by its section 15
 //! controls, so the API carries instance CRUD and lifecycle actions, rename,
 //! resize, port, visibility, shares, images, SSH keys, whoami, and the database
-//! download of SPEC 12.1. The pages in [`pages`] render the same operations
+//! download of SPEC 16.3. The pages in [`pages`] render the same operations
 //! as HTML over the same adapters; both routers share one [`Config`].
 
 mod instances;
@@ -50,25 +50,24 @@ pub struct Config {
     pub lifecycle: Arc<dyn Lifecycle>,
     pub auth: Arc<dyn Authenticator>,
 
-    /// Gates the operator-only database download (SPEC 12.1). `None` denies
-    /// everyone.
-    pub is_operator: Option<OperatorPredicate>,
+    /// Names that may download the database (SPEC 19.6).
+    pub operators: std::collections::HashSet<String>,
 
-    /// The documented database path shown to operators (SPEC 12.1).
+    /// The documented database path shown to operators (SPEC 16.3).
     pub db_path: String,
 
     /// Resource measurements behind the dashboard charts.
     pub metrics: Arc<dyn Metrics>,
-    /// Joins the web terminal to a guest shell (SPEC 14.6).
+    /// Joins the web terminal to a guest shell (SPEC 17.6).
     pub console: Arc<dyn Console>,
     /// The control plane's domain, for the SSH hints the pages show.
     pub base_domain: String,
     /// The domain an instance publishes under, for the `name.<domain>` URLs
-    /// the pages show (SPEC 7.1).
+    /// the pages show (SPEC 10.1).
     pub instance_domain: String,
-    /// Names an instance may not take (SPEC 7.4).
+    /// Names an instance may not take (SPEC 10.4).
     pub reserved_names: Vec<String>,
-    /// The operator defaults a new instance starts from (SPEC 15 `new`).
+    /// The operator defaults a new instance starts from (SPEC 18.1 `new`).
     pub defaults: CreateDefaults,
 }
 
@@ -137,12 +136,8 @@ async fn not_found() -> Response {
 #[derive(Debug, Serialize, Deserialize)]
 struct ErrorBody {
     error: String,
-    #[serde(default, skip_serializing_if = "is_zero")]
-    cooldown_seconds: i64,
-}
-
-fn is_zero(value: &i64) -> bool {
-    *value == 0
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cooldown_seconds: Option<u64>,
 }
 
 pub(crate) fn json_response<T: Serialize>(status: StatusCode, value: &T) -> Response {
@@ -199,7 +194,7 @@ pub(crate) fn error_response(status: StatusCode, message: impl Into<String>) -> 
         status,
         &ErrorBody {
             error: message.into(),
-            cooldown_seconds: 0,
+            cooldown_seconds: None,
         },
     )
 }
@@ -224,19 +219,19 @@ pub(crate) fn mapped_error(error: BoxError) -> Response {
             StatusCode::CONFLICT,
             &ErrorBody {
                 error: store_error.to_string(),
-                cooldown_seconds: remaining.as_secs() as i64,
+                cooldown_seconds: Some(remaining.as_secs()),
             },
         );
     }
     // JSON and HTML use one status decision. This keeps the fleet gate at
-    // HTTP 409 in both paths (MULTI-NODE 13.2).
+    // HTTP 409 in both paths (SPEC 8.2).
     let (status, message) = error_parts(&error);
     error_response(status, message)
 }
 
 pub(crate) use bento_types::{BAD_NAME, valid_name};
 
-/// The refusal for a name the operator reserved (SPEC 7.4). A reserved name
+/// The refusal for a name the operator reserved (SPEC 10.4). A reserved name
 /// has a valid shape, so it needs its own message; `valid_name` cannot
 /// carry the reason.
 pub(crate) fn reserved_response(name: &str) -> axum::response::Response {

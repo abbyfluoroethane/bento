@@ -93,12 +93,8 @@ pub(crate) async fn users(
             .metrics
             .hosts(std::time::Duration::from_secs(60))
             .await?;
-        // A denominator names one machine, so it is shown only when the
-        // deployment has one. Capacity belongs to a machine, and adding
-        // the machines together would name a machine that does not exist
-        // (MULTI-NODE 12, MULTI-NODE 20). With more than one, the row
-        // states what the account has taken and the front page carries
-        // the capacity, one machine at a time.
+        // A denominator names one machine, so only a one-machine deployment
+        // has one (SPEC 8.1, 17.7).
         let host = (hosts.len() == 1).then(|| hosts[0].clone());
         Ok::<_, crate::BoxError>((rows, host))
     }

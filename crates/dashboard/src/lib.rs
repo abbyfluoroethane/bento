@@ -1,9 +1,9 @@
-//! Static assets for the dashboard (SPEC 14): the Basecoat stylesheet and
-//! scripts, HTMX, uPlot, the self-hosted IBM Plex fonts (SPEC 14.3), and the
+//! Static assets for the dashboard (SPEC 17): the Basecoat stylesheet and
+//! scripts, HTMX, uPlot, the self-hosted IBM Plex fonts (SPEC 17.3), and the
 //! branding. `bento_api::pages` renders the pages that link to them.
 //!
 //! The tree is embedded at compile time, so the deployed artifact stays one
-//! binary with no Node runtime (SPEC 14.1). The sign-in gate skips paths that
+//! binary with no Node runtime (SPEC 17.1). The sign-in gate skips paths that
 //! look like files, so anyone can fetch these; none carries session meaning.
 
 use std::borrow::Cow;

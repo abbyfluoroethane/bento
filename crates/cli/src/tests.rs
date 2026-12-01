@@ -463,7 +463,7 @@ fn fixture() -> (Arc<FakeStore>, Arc<FakeLifecycle>, Cli) {
         store.clone(),
         lifecycle.clone(),
         Options {
-            domain: "bento.example.org".into(),
+            domain: Some("bento.example.org".into()),
             instance_domain: "example.org".into(),
             reserved_names: vec!["www".into(), "bento".into()],
             default_image: Some("debian-13".into()),
@@ -1028,7 +1028,7 @@ async fn whoami() {
     for expected in ["alice", "alice@example.com", "10.100.0.0/24"] {
         assert!(output.contains(expected), "{output}");
     }
-    // No per-user limit is reported anywhere (SPEC 6.1, 15).
+    // No per-user limit is reported anywhere (SPEC 8.1).
     assert!(!output.contains("quota"), "{output}");
 }
 
@@ -1071,7 +1071,7 @@ async fn help_lines_up_in_one_column() {
     let indent = super::HELP_INDENT;
     let width = super::HELP_USAGE_WIDTH;
     let mut expected = String::new();
-    for (usage, description) in super::HELP_COMMANDS {
+    for (usage, description) in super::Command::ALL.map(super::Command::help) {
         if usage.len() <= width {
             expected.push_str(&format!("{indent}{usage:<width$}{description}\n"));
         } else {
@@ -1103,7 +1103,7 @@ async fn help_lines_up_in_one_column() {
 }
 
 /// The published URL follows the instance domain while the SSH host stays on
-/// the control plane (SPEC 7.1).
+/// the control plane (SPEC 10.1).
 #[tokio::test]
 async fn visibility_message_uses_the_instance_domain() {
     let (_, _, cli) = fixture();
@@ -1116,4 +1116,14 @@ async fn visibility_message_uses_the_instance_domain() {
     let (code, out, error) = run(&cli, user(1, "alice"), "", &["ls"]).await;
     assert_eq!(code, 0, "{error}");
     let _ = out;
+}
+
+#[test]
+fn every_command_parses_from_its_own_name_and_has_a_help_line() {
+    for command in Command::ALL {
+        assert_eq!(Command::parse(command.name()), Some(command));
+        assert!(command.help().0.starts_with(command.name()), "{command:?}");
+    }
+    assert_eq!(Command::parse("help"), None);
+    assert_eq!(Command::parse("LS"), None);
 }

@@ -1,52 +1,76 @@
+use std::collections::HashMap;
 use std::time::Duration;
 
 use time::OffsetDateTime;
 
-pub(crate) fn validate_name(name: &str, reserved: &[String]) -> Result<(), String> {
+/// A command-line value the user typed wrongly.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum ParseError {
+    #[error("an instance name has 1 to 63 characters")]
+    NameLength,
+    #[error("an instance name uses lowercase letters, digits, and inner hyphens")]
+    NameShape,
+    #[error("{0}")]
+    NameReserved(String),
+    #[error("invalid memory size {0:?}")]
+    MemorySize(String),
+    #[error("invalid memory unit in {0:?} (use MiB or GiB)")]
+    MemoryUnit(String),
+    #[error("invalid disk size {0:?}")]
+    DiskSize(String),
+    #[error("invalid disk unit in {0:?} (use GiB)")]
+    DiskUnit(String),
+    #[error("invalid value {value:?} for flag -{flag}")]
+    FlagValue { flag: String, value: String },
+    #[error("flag needs an argument: -{0}")]
+    FlagNeedsArgument(String),
+    #[error("flag provided but not defined: -{0}")]
+    UnknownFlag(String),
+}
+
+pub(crate) fn validate_name(name: &str, reserved: &[String]) -> Result<(), ParseError> {
     if name.is_empty() || name.len() > 63 {
-        return Err("an instance name has 1 to 63 characters".into());
+        return Err(ParseError::NameLength);
     }
     if !bento_types::valid_name(name) {
-        return Err("an instance name uses lowercase letters, digits, and inner hyphens".into());
+        return Err(ParseError::NameShape);
     }
     if bento_types::is_reserved(name, reserved) {
-        return Err(bento_types::reserved_name_message(name));
+        return Err(ParseError::NameReserved(
+            bento_types::reserved_name_message(name),
+        ));
     }
     Ok(())
 }
 
-pub(crate) fn parse_memory_mib(value: &str) -> Result<u64, String> {
-    let (number, unit) =
-        split_size(value).map_err(|()| format!("invalid memory size {value:?}"))?;
+pub(crate) fn parse_memory_mib(value: &str) -> Result<u64, ParseError> {
+    let size_error = || ParseError::MemorySize(value.to_owned());
+    let (number, unit) = split_size(value).ok_or_else(size_error)?;
     match unit.as_str() {
         "" | "M" | "MB" | "MIB" => Ok(number),
-        "G" | "GB" | "GIB" => number
-            .checked_mul(1024)
-            .ok_or_else(|| format!("invalid memory size {value:?}")),
-        _ => Err(format!("invalid memory unit in {value:?} (use MiB or GiB)")),
+        "G" | "GB" | "GIB" => number.checked_mul(1024).ok_or_else(size_error),
+        _ => Err(ParseError::MemoryUnit(value.to_owned())),
     }
 }
 
-pub(crate) fn parse_disk_gib(value: &str) -> Result<u64, String> {
-    let (number, unit) = split_size(value).map_err(|()| format!("invalid disk size {value:?}"))?;
+pub(crate) fn parse_disk_gib(value: &str) -> Result<u64, ParseError> {
+    let (number, unit) = split_size(value).ok_or_else(|| ParseError::DiskSize(value.to_owned()))?;
     match unit.as_str() {
         "" | "G" | "GB" | "GIB" => Ok(number),
-        _ => Err(format!("invalid disk unit in {value:?} (use GiB)")),
+        _ => Err(ParseError::DiskUnit(value.to_owned())),
     }
 }
 
-fn split_size(value: &str) -> Result<(u64, String), ()> {
+/// A positive number and its upper-cased unit suffix.
+fn split_size(value: &str) -> Option<(u64, String)> {
     let value = value.trim().to_ascii_uppercase();
     let split = value
         .char_indices()
         .rev()
         .find(|(_, c)| c.is_ascii_digit())
         .map_or(0, |(i, c)| i + c.len_utf8());
-    let number = value[..split].parse::<u64>().map_err(|_| ())?;
-    if number == 0 {
-        return Err(());
-    }
-    Ok((number, value[split..].trim().to_owned()))
+    let number = value[..split].parse::<u64>().ok().filter(|&n| n != 0)?;
+    Some((number, value[split..].trim().to_owned()))
 }
 
 pub(crate) fn format_cooldown(duration: Duration) -> String {
@@ -81,15 +105,15 @@ pub(crate) fn ago(now: OffsetDateTime, then: Option<OffsetDateTime>) -> String {
 #[derive(Default)]
 pub(crate) struct Flags {
     pub(crate) positionals: Vec<String>,
-    pub(crate) values: std::collections::HashMap<String, String>,
-    pub(crate) booleans: std::collections::HashMap<String, bool>,
+    pub(crate) values: HashMap<String, String>,
+    pub(crate) booleans: HashMap<String, bool>,
 }
 
 pub(crate) fn parse_flags(
     args: &[String],
     value_flags: &[&str],
     bool_flags: &[&str],
-) -> Result<Flags, String> {
+) -> Result<Flags, ParseError> {
     let mut parsed = Flags::default();
     let mut index = 0;
     while index < args.len() {
@@ -110,7 +134,12 @@ pub(crate) fn parse_flags(
             let value = match inline {
                 None | Some("true") => true,
                 Some("false") => false,
-                Some(value) => return Err(format!("invalid value {value:?} for flag -{name}")),
+                Some(value) => {
+                    return Err(ParseError::FlagValue {
+                        flag: name.into(),
+                        value: value.into(),
+                    });
+                }
             };
             parsed.booleans.insert(name.into(), value);
         } else if value_flags.contains(&name) {
@@ -120,11 +149,11 @@ pub(crate) fn parse_flags(
                 index += 1;
                 args.get(index)
                     .cloned()
-                    .ok_or_else(|| format!("flag needs an argument: -{name}"))?
+                    .ok_or_else(|| ParseError::FlagNeedsArgument(name.into()))?
             };
             parsed.values.insert(name.into(), value);
         } else {
-            return Err(format!("flag provided but not defined: -{name}"));
+            return Err(ParseError::UnknownFlag(name.into()));
         }
         index += 1;
     }
@@ -184,10 +213,10 @@ mod tests {
             assert!(validate_name(name, &reserved).is_err(), "{name}");
         }
         // A reserved name has a valid shape, so it is refused for the other
-        // reason and the message says so (SPEC 7.4).
+        // reason and the message says so (SPEC 10.4).
         for name in ["bento", "www"] {
             assert!(bento_types::valid_name(name), "{name} has a valid shape");
-            let error = validate_name(name, &reserved).unwrap_err();
+            let error = validate_name(name, &reserved).unwrap_err().to_string();
             assert!(error.contains("reserved"), "{name}: {error}");
         }
         // Nothing is reserved when the operator list is empty.

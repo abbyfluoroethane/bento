@@ -595,13 +595,11 @@ impl Service {
                 "OIDC is not configured\n",
             );
         };
-        let silent = cookie_value(headers, crate::landing::SILENT_COOKIE_NAME)
-            .is_some_and(|value| value == "1");
+        let probe = crate::landing::Probe::from_headers(headers);
         let user = match self.authenticate_callback(&oidc, headers, uri).await {
             Ok(user) => user,
-            // `login_required` is the specified answer of the silent probe
-            // for a visitor with no provider session, not a failure.
-            Err(LoginRefusal::Provider(error)) if silent => {
+            // `login_required` is the probe's expected answer, not a failure.
+            Err(LoginRefusal::Provider(error)) if probe == crate::landing::Probe::InFlight => {
                 tracing::debug!(error = %error, "silent sign-on probe found no session");
                 return self.probe_failed_response();
             }
@@ -619,9 +617,8 @@ impl Service {
         append_cookie(&mut response, flow_cookie(STATE_COOKIE_NAME, ""));
         append_cookie(&mut response, flow_cookie(NONCE_COOKIE_NAME, ""));
         append_cookie(&mut response, flow_cookie(NEXT_COOKIE_NAME, ""));
-        // Clearing the probe cookies makes a later sign-out probe again
-        // instead of landing on the splash page.
-        self.clear_probe_cookies(&mut response);
+        // A later sign-out probes again instead of landing on the splash.
+        crate::landing::Probe::Untried.write(&mut response);
         append_cookie(&mut response, self.session_cookie(&session));
         response
     }
@@ -702,7 +699,7 @@ impl Service {
     /// Returns `next` when it is a same-site relative path or an absolute
     /// HTTPS URL on the base domain or a subdomain, otherwise `/`. The
     /// subdomain form is what the proxy sends for a private instance
-    /// (SPEC 9.2, 13).
+    /// (SPEC 11.4, 13).
     fn safe_next(&self, next: &str) -> String {
         if next.is_empty() {
             return "/".into();
@@ -730,7 +727,7 @@ impl Service {
             return next.into();
         }
         // Exactly one label under the instance domain. A deeper name is not
-        // an instance, and the proxy would not route it either (SPEC 9).
+        // an instance, and the proxy would not route it either (SPEC 11.2).
         match host.strip_suffix(&format!(".{}", self.instance_domain)) {
             Some(label) if !label.contains('.') && bento_types::valid_name(label) => next.into(),
             _ => "/".into(),

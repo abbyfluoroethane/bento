@@ -1036,7 +1036,7 @@ async fn cli_runner_writes_output_from_inside_the_runtime() {
         Arc::new(env.store.clone()),
         lifecycle,
         bento_cli::Options {
-            domain: "bento.example.org".into(),
+            domain: Some("bento.example.org".into()),
             ..Default::default()
         },
     )));

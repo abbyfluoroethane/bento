@@ -1,4 +1,4 @@
-//! The server-rendered dashboard (SPEC 14). Every page is HTML from a
+//! The server-rendered dashboard (SPEC 17). Every page is HTML from a
 //! template over the same [`Store`], [`Lifecycle`], and [`Metrics`]
 //! adapters the JSON API uses; HTMX on the client polls a few fragments
 //! and boosts navigation, and every form still works without it.
@@ -74,10 +74,10 @@ pub fn router(config: Arc<Config>) -> Router {
         .with_state(state)
 }
 
-/// Resolves the user like the API does. A request without a session should
-/// never get here (the gate answers first), so the failure path only has
-/// to be safe: HTMX gets a redirect header it acts on, a browser gets a
-/// link. Neither redirects to `/`, which would loop when the gate is off.
+/// Resolves the user like the API does. The gate answers a signed-out request
+/// first, so this failure path only has to be safe: HTMX gets a redirect
+/// header, a browser a link. Neither redirects to `/`, which would loop when
+/// the gate is off.
 async fn authenticate(
     State(state): State<AppState>,
     mut request: Request<Body>,
@@ -103,7 +103,6 @@ async fn authenticate(
     }
 }
 
-// ---------------------------------------------------------------------------
 // Templates
 
 static ENV: LazyLock<Environment<'static>> = LazyLock::new(|| {
@@ -204,7 +203,6 @@ fn escape(text: &str) -> String {
         .replace('"', "&quot;")
 }
 
-// ---------------------------------------------------------------------------
 // Formatting helpers, exposed to templates as filters
 
 /// `1536` → `1.5 GiB`, `512` → `512 MiB`.
@@ -269,7 +267,6 @@ pub(crate) fn relative(value: Option<OffsetDateTime>) -> String {
     then.date().to_string()
 }
 
-// ---------------------------------------------------------------------------
 // The shell every page shares
 
 #[derive(Debug, Clone, Serialize)]
@@ -302,7 +299,7 @@ pub(crate) struct Shell {
     pub(crate) vms: Vec<SidebarVm>,
     /// The control plane's domain, for the SSH hints.
     pub(crate) base_domain: String,
-    /// The domain an instance publishes under, for the links (SPEC 7.1).
+    /// The domain an instance publishes under, for the links (SPEC 10.1).
     pub(crate) instance_domain: String,
     pub(crate) path: String,
     pub(crate) toast: Option<Toast>,
@@ -468,7 +465,7 @@ pub(crate) async fn vm_view(state: &AppState, instance: Instance, viewer: &User)
             .unwrap_or_default()
     };
     // The link and the SSH host are different domains once the operator
-    // splits them (SPEC 7.1): an instance publishes under the instance
+    // splits them (SPEC 10.1): an instance publishes under the instance
     // domain, but the SSH frontend answers on the control plane.
     let domain = &state.0.instance_domain;
     let ssh_domain = &state.0.base_domain;
@@ -526,17 +523,25 @@ pub(crate) async fn readable_instance_by_id(
     }
 }
 
-/// Parses a name the way the API does, with the same messages. The JSON and
-/// HTML paths share this so a reserved name is refused at both (SPEC 7.4).
-pub(crate) fn checked_name(name: &str, reserved: &[String]) -> Result<String, String> {
+/// Validates a name with the API's messages, so the JSON and HTML paths refuse
+/// the same names (SPEC 10.4).
+pub(crate) fn checked_name(name: &str, reserved: &[String]) -> Result<String, NameRefused> {
     let name = name.trim();
     if !valid_name(name) {
-        return Err(crate::BAD_NAME.to_string());
+        return Err(NameRefused::Shape);
     }
     if bento_types::is_reserved(name, reserved) {
-        return Err(bento_types::reserved_name_message(name));
+        return Err(NameRefused::Reserved(name.to_owned()));
     }
-    Ok(name.to_string())
+    Ok(name.to_owned())
+}
+
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+pub(crate) enum NameRefused {
+    #[error("{}", crate::BAD_NAME)]
+    Shape,
+    #[error("{}", bento_types::reserved_name_message(.0))]
+    Reserved(String),
 }
 
 /// Form checkboxes arrive as `on` or not at all.
@@ -544,5 +549,4 @@ pub(crate) fn checked(value: &Option<String>) -> bool {
     value.is_some()
 }
 
-// Re-exported for the handlers' signatures.
 pub(crate) type Viewer = Extension<User>;
