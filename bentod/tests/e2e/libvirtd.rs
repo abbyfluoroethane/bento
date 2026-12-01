@@ -1,7 +1,7 @@
 //! A fake libvirtd.
 //!
 //! It speaks the slice of the libvirt RPC protocol that `bento-hypervisor`
-//! calls (SPEC 4.1) over a Unix socket, so the real `bentod` binary
+//! calls (SPEC 5) over a Unix socket, so the real `bentod` binary
 //! connects to it and cannot tell the difference. Domains and networks
 //! live in memory. Every procedure it answers is recorded, and the
 //! recording is what the end-to-end assertions read.

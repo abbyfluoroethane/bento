@@ -1849,7 +1849,7 @@ The form is `ssh bento.example.org <command> [arguments]`.
 
 A `new` fails when it names a released name that another user holds. The error
 gives the remaining cooldown. `--arch` asks for one architecture. Without it,
-placement chooses. `bentod` flags use the form `-config PATH` or `--config PATH`.
+placement chooses. `bentod` takes `--config PATH`; the older `-config PATH` still works.
 
 ### 18.2 Operator commands
 

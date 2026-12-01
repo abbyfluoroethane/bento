@@ -1,6 +1,6 @@
 //! A one-file HTTP server for the image allowlist.
 //!
-//! `bentod fetch-images` downloads over HTTP (SPEC 5.1), so the end-to-end
+//! `bentod fetch-images` downloads over HTTP (SPEC 7.1), so the end-to-end
 //! run needs something to download from. This serves exactly one body on
 //! every path, which is all the fetch pipeline asks for, and it keeps the
 //! test off the network.

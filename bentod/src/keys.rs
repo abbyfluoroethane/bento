@@ -1,6 +1,6 @@
-//! SSH key material for the frontend (SPEC 10): one host key every
-//! connection sees, and one keypair the frontend uses toward guests. Both are
-//! ed25519, generated on first use, and stored under the operator key directory.
+//! SSH key material for the frontend (SPEC 12): one host key every connection
+//! sees, and one keypair the frontend uses toward guests. Both are ed25519,
+//! generated on first use under `key_dir`.
 
 use std::fs::OpenOptions;
 use std::io::Write;
@@ -17,31 +17,29 @@ use crate::setup::App;
 pub(crate) const HOST_KEY_FILE: &str = "ssh_host_ed25519_key";
 pub(crate) const FRONTEND_KEY_FILE: &str = "frontend_ed25519_key";
 
+/// Where `file` lives under the key directory.
 pub(crate) fn key_path(app: &App, file: &str) -> PathBuf {
     Path::new(&app.cfg.key_dir).join(file)
 }
 
-/// Loads an OpenSSH private key, generating it and a `.pub` sibling when it
-/// does not exist. New private keys are created mode 0600.
+/// Loads an OpenSSH private key, generating it (mode 0600) and a `.pub`
+/// sibling when missing.
 ///
-/// `serve` and `sshd` start together and both call this. The key is written
-/// to a temporary file first and then linked into place. A link is atomic and
-/// fails when the name exists, so no process ever sees a half-written key,
-/// a crash leaves only a stale temporary file, and the loser of a race loads
-/// the key of the winner (SPEC 10).
+/// `serve` and `sshd` start together and both call this. The key is written to
+/// a temporary file and hard-linked into place: the link is atomic and fails
+/// when the name exists, so nobody sees a half-written key and the loser of a
+/// race loads the winner's.
 pub(crate) fn ensure_key(path: &Path, comment: &str) -> Result<Arc<PrivateKey>> {
     let key = match read_key(path)? {
         Some(key) => key,
         None => create_key(path, comment)?,
     };
-    // A crash after the private key left no `.pub`. Write it again from the
-    // key that is on disk.
+    // A crash after the private key leaves no `.pub`; rewrite it.
     let public_path = PathBuf::from(format!("{}.pub", path.display()));
     if !public_path.exists() {
         let line = authorized_key_line(key.public_key(), comment)?;
         let temp = write_temp(&public_path, 0o644, format!("{line}\n").as_bytes())?;
-        // Rename replaces the target in one step. Two writers write the same
-        // text, so the one that lands last changes nothing.
+        // Two writers write the same text, so the last rename changes nothing.
         std::fs::rename(&temp, &public_path).inspect_err(|_| drop(std::fs::remove_file(&temp)))?;
     }
     Ok(Arc::new(key))
@@ -80,9 +78,7 @@ fn create_key(path: &Path, comment: &str) -> Result<PrivateKey> {
 }
 
 /// Writes `data` to a new file beside `path` and returns its name. The name
-/// holds the process ID and a counter, so two processes or two threads never
-/// share one. A stale file of a crashed process with the same name is
-/// removed first.
+/// holds the process ID and a counter, so no two writers share one.
 fn write_temp(path: &Path, mode: u32, data: &[u8]) -> Result<PathBuf> {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let name = path
@@ -110,6 +106,7 @@ fn write_temp(path: &Path, mode: u32, data: &[u8]) -> Result<PathBuf> {
     Ok(temp)
 }
 
+/// The `authorized_keys` line of a public key.
 pub(crate) fn authorized_key_line(public: &PublicKey, comment: &str) -> Result<String> {
     let mut public = public.clone();
     public.set_comment(comment.to_owned());

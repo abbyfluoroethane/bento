@@ -239,29 +239,29 @@ impl Bento {
     // ------------------------------------------------------- Assertions
 
     /// Every nftables ruleset `bentod` has applied, concatenated. The
-    /// control plane reloads the whole table on each change (SPEC 6.3).
+    /// control plane reloads the whole table on each change (SPEC 9.7).
     pub fn nft_rulesets(&self) -> String {
         std::fs::read_to_string(self.dir.path().join("nft.log")).unwrap_or_default()
     }
 
-    /// Where image versions land, one file per checksum (SPEC 5.1).
+    /// Where image versions land, one file per checksum (SPEC 7.2).
     pub fn image_dir(&self) -> PathBuf {
         self.dir.path().join("images")
     }
 
     /// Where the version of this checksum belongs. The store is content
-    /// addressed, so the name follows the checksum (SPEC 5.1).
+    /// addressed, so the name follows the checksum (SPEC 7.2).
     pub fn image_path(&self, checksum: &str) -> PathBuf {
         self.image_dir().join(format!("{checksum}.qcow2"))
     }
 
-    /// Where overlay disks and seed ISOs land (SPEC 5.2).
+    /// Where overlay disks and seed ISOs land (SPEC 6.3).
     pub fn storage_dir(&self) -> PathBuf {
         self.dir.path().join("storage")
     }
 
     /// The files under the storage directory, sorted. Overlay disks and
-    /// seed ISOs land here (SPEC 5.2).
+    /// seed ISOs land here (SPEC 6.3).
     pub fn storage_files(&self) -> Vec<String> {
         let mut names: Vec<String> = std::fs::read_dir(self.dir.path().join("storage"))
             .expect("read storage directory")
@@ -272,7 +272,7 @@ impl Bento {
     }
 
     /// Stops the daemon with SIGTERM and asserts it shut down cleanly.
-    /// SPEC 11.2 makes an orderly stop part of the contract, so the test
+    /// SPEC 14.5 makes an orderly stop part of the contract, so the test
     /// checks it rather than killing the process.
     pub fn shutdown(&mut self) {
         let Some(mut child) = self.serve.take() else {
@@ -403,7 +403,7 @@ url = "{image_url}"
 checksum = "sha256-{checksum}"
 
 # A source for the other architecture is never fetched here: this machine
-# is not that architecture (SPEC 5.1).
+# is not that architecture (SPEC 7.3).
 [[images.sources]]
 arch = "{other_arch}"
 url = "http://127.0.0.1:1/other-arch.qcow2"
@@ -420,7 +420,7 @@ url = "http://127.0.0.1:1/other-arch.qcow2"
 /// Creates the account and an API token, then closes the database so
 /// `bentod` owns it alone. Returns the token plaintext and the subnet
 /// the store allocated. There is no quota to seed: the only ceiling is
-/// the host itself (SPEC 6.1).
+/// the host itself (SPEC 8.1).
 async fn seed_account(db_path: &Path) -> (String, String) {
     let store = bento_store::Store::open(db_path)
         .await

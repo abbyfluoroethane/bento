@@ -738,11 +738,10 @@ impl RunnerSampler {
 
 #[async_trait]
 impl crate::metrics::RemoteSampler for RunnerSampler {
-    async fn sample(&self, host: &Host) -> Result<bento_runner::Samples, String> {
-        match self.sync.read(host, Operation::Sample).await {
-            Ok(Reply::Samples(samples)) => Ok(samples),
-            Ok(other) => Err(wrong_reply("sample", other).to_string()),
-            Err(error) => Err(format!("{error:#}")),
+    async fn sample(&self, host: &Host) -> anyhow::Result<bento_runner::Samples> {
+        match self.sync.read(host, Operation::Sample).await? {
+            Reply::Samples(samples) => Ok(samples),
+            other => Err(wrong_reply("sample", other).into()),
         }
     }
 }
