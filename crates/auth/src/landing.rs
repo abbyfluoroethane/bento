@@ -1,17 +1,11 @@
-//! What a signed-out visitor to the base domain gets (SPEC 13, 14).
+//! What a signed-out visitor to the base domain gets (SPEC 13, 17).
 //!
-//! The dashboard bundle assumes a session: it opens straight into API
-//! calls and has nothing to say about signing in. Serving it to a stranger
-//! produces a dashboard-shaped page full of failed requests, so requests
-//! that would reach it are intercepted here.
-//!
-//! A visitor who is already signed in to the identity provider should not
-//! have to click anything, so the first such request is answered with a
-//! silent `prompt=none` probe: the provider either bounces straight back
-//! with a code, or reports `login_required` and the splash is rendered
-//! instead. Whichever way it lands, the outcome is recorded in a
-//! short-lived cookie so a signed-out visitor is sent to the provider once
-//! rather than on every page load.
+//! The dashboard bundle assumes a session, so a request that would reach it is
+//! intercepted here. A visitor already signed in to the identity provider gets
+//! one silent `prompt=none` probe: the provider answers with a code, or with
+//! `login_required` and the splash follows. Two short-lived cookies hold the
+//! outcome so a signed-out visitor is sent to the provider once, not on every
+//! page load.
 
 use http::header::HeaderValue;
 use http::{HeaderMap, StatusCode};
@@ -19,84 +13,109 @@ use http::{HeaderMap, StatusCode};
 use crate::session::host_cookie;
 use crate::{Service, append_cookie, cookie_value, html_response, redirect_response};
 
-/// Marks a login flow as the silent probe, so the callback knows a refusal
-/// is the expected answer rather than something to report.
+/// Set while a silent probe is out, so the callback treats a refusal as the
+/// expected answer.
 pub(crate) const SILENT_COOKIE_NAME: &str = "bento_sso_silent";
 
-/// Records that the probe already ran and came back empty-handed.
+/// Set once a probe came back empty-handed.
 pub(crate) const PROBED_COOKIE_NAME: &str = "bento_sso_probed";
 
-/// How long a fruitless probe is remembered. Long enough that reloading
-/// the page does not bounce off the provider again, short enough that
-/// signing in elsewhere is noticed on the next visit.
+/// How long a fruitless probe is remembered: long enough that a reload does not
+/// bounce off the provider again, short enough that signing in elsewhere is
+/// noticed on the next visit.
 const PROBE_INTERVAL_SECONDS: i64 = 10 * 60;
 
+/// Where a signed-out visitor stands with the silent probe. The two cookies
+/// carry it between requests.
+///
+/// | state | cookies | next |
+/// | --- | --- | --- |
+/// | `Untried` | none | `InFlight` on a browser page request |
+/// | `InFlight` | silent | `Declined` when the provider refuses; a session when it agrees |
+/// | `Declined` | probed | `Untried` after a login; stays on logout |
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Probe {
+    Untried,
+    InFlight,
+    Declined,
+}
+
+impl Probe {
+    pub(crate) fn from_headers(headers: &HeaderMap) -> Self {
+        if cookie_value(headers, SILENT_COOKIE_NAME).is_some_and(|value| value == "1") {
+            Self::InFlight
+        } else if cookie_value(headers, PROBED_COOKIE_NAME).is_some() {
+            Self::Declined
+        } else {
+            Self::Untried
+        }
+    }
+
+    /// The state after a landing request that starts a probe, or `None` when
+    /// the visitor gets the splash instead.
+    fn start(self, probe_possible: bool) -> Option<Self> {
+        (self == Self::Untried && probe_possible).then_some(Self::InFlight)
+    }
+
+    /// The state after the provider says nobody is signed in.
+    pub(crate) fn refused(self) -> Self {
+        Self::Declined
+    }
+
+    /// Adds the cookies that hold this state.
+    pub(crate) fn write(self, response: &mut crate::HttpResponse) {
+        let (silent, probed) = match self {
+            Self::Untried => (false, false),
+            Self::InFlight => (true, false),
+            Self::Declined => (false, true),
+        };
+        append_cookie(response, flag_cookie(SILENT_COOKIE_NAME, silent));
+        append_cookie(response, flag_cookie(PROBED_COOKIE_NAME, probed));
+    }
+}
+
 impl Service {
-    /// Decides whether a request may reach the dashboard bundle.
-    ///
-    /// `Some` is the response to send instead. `None` means the caller
-    /// should serve the dashboard as usual.
+    /// Decides whether a request may reach the dashboard bundle. `Some` is the
+    /// response to send instead; `None` serves the dashboard.
     pub async fn dashboard_gate(&self, headers: &HeaderMap) -> Option<crate::HttpResponse> {
         if self.session_from_headers(headers).await.is_some() {
             return None;
         }
-        let probe_is_useful = self.oidc().is_some()
-            && cookie_value(headers, PROBED_COOKIE_NAME).is_none()
-            // A crawler or a `curl` gains nothing from a round trip to the
-            // provider, and would never keep the cookie that stops the
-            // next one.
-            && accepts_html(headers);
-        if probe_is_useful {
-            return Some(self.silent_login_response());
+        // A crawler or `curl` gains nothing from the provider and would never
+        // keep the cookie that stops the next probe.
+        let probe_possible = self.oidc().is_some() && accepts_html(headers);
+        if let Some(state) = Probe::from_headers(headers).start(probe_possible) {
+            return Some(self.silent_login_response(state));
         }
         Some(html_response(StatusCode::OK, self.splash_page()))
     }
 
-    /// Starts a `prompt=none` authorization request. It reuses the normal
-    /// flow's state and nonce cookies, so the callback validates it
-    /// exactly like a login the visitor asked for.
-    fn silent_login_response(&self) -> crate::HttpResponse {
+    /// Starts a `prompt=none` request on the normal flow's state and nonce
+    /// cookies, so the callback validates it like a login the visitor asked for.
+    fn silent_login_response(&self, state: Probe) -> crate::HttpResponse {
         let Some(oidc) = self.oidc() else {
             return html_response(StatusCode::OK, self.splash_page());
         };
         let oauth = &oidc.exchanger;
-        let state = crate::random_token();
+        let flow_state = crate::random_token();
         let nonce = crate::random_token();
-        let mut response = redirect_response(&oauth.auth_code_url_silent(&state, &nonce));
-        crate::oidc::attach_flow_cookies(&mut response, &state, &nonce, "/");
-        append_cookie(&mut response, flag_cookie(SILENT_COOKIE_NAME, true));
+        let mut response = redirect_response(&oauth.auth_code_url_silent(&flow_state, &nonce));
+        crate::oidc::attach_flow_cookies(&mut response, &flow_state, &nonce, "/");
+        state.write(&mut response);
         response
     }
 
-    /// The page a visitor with no session anywhere gets: the wordmark on
-    /// the accent, and one button. It carries its own styling, since it
-    /// is served without a session; the wordmark and fonts come from the
-    /// dashboard's ungated assets.
+    /// The sign-in page. It carries its own styling because it is served
+    /// without a session.
     pub(crate) fn splash_page(&self) -> String {
         crate::page::sign_in_page(self.provider_name.as_deref(), &self.base_domain)
     }
 
-    /// The splash, plus the cookie that stops the probe repeating. The
-    /// callback renders this when the provider says nobody is signed in.
+    /// The splash for a refused probe, with the cookies that stop a repeat.
     pub(crate) fn probe_failed_response(&self) -> crate::HttpResponse {
         let mut response = html_response(StatusCode::OK, self.splash_page());
-        append_cookie(&mut response, flag_cookie(SILENT_COOKIE_NAME, false));
-        append_cookie(&mut response, flag_cookie(PROBED_COOKIE_NAME, true));
+        Probe::InFlight.refused().write(&mut response);
         response
-    }
-
-    /// Clears both probe cookies, so the next signed-out visit probes
-    /// again rather than going straight to the splash.
-    pub(crate) fn clear_probe_cookies(&self, response: &mut crate::HttpResponse) {
-        append_cookie(response, flag_cookie(SILENT_COOKIE_NAME, false));
-        append_cookie(response, flag_cookie(PROBED_COOKIE_NAME, false));
-    }
-
-    /// Stops the landing page probing on the next visit. Logout uses this
-    /// so that signing out is not immediately undone by the provider's
-    /// own session.
-    pub(crate) fn suppress_next_probe(&self, response: &mut crate::HttpResponse) {
-        append_cookie(response, flag_cookie(PROBED_COOKIE_NAME, true));
     }
 }
 
@@ -108,8 +127,7 @@ fn flag_cookie(name: &str, set: bool) -> HeaderValue {
     }
 }
 
-/// Whether the request looks like a browser asking for a page. A missing
-/// `Accept` header is treated as a no: every browser sends one.
+/// Whether a browser is asking for a page. No `Accept` header means no.
 fn accepts_html(headers: &HeaderMap) -> bool {
     headers
         .get(http::header::ACCEPT)
@@ -117,11 +135,9 @@ fn accepts_html(headers: &HeaderMap) -> bool {
         .is_some_and(|value| value.contains("text/html"))
 }
 
-/// Reports whether the request is for a built dashboard asset rather than
-/// a page. Assets are content-addressed and carry no session meaning, so
-/// they are served to anyone; gating them would break the splash's own
-/// styling if it ever grew an external file, and would put HTML in front
-/// of a request that asked for JavaScript.
+/// Whether the request is for a built asset rather than a page. Assets carry
+/// no session meaning and are served to anyone; gating them would put HTML in
+/// front of a request for JavaScript.
 pub fn is_dashboard_asset(path: &str) -> bool {
     path.rsplit('/')
         .next()
@@ -137,6 +153,34 @@ mod tests {
     };
     use bento_types::UserId;
     use http::header::{ACCEPT, COOKIE, LOCATION, SET_COOKIE};
+
+    #[test]
+    fn probe_transitions() {
+        assert_eq!(Probe::Untried.start(true), Some(Probe::InFlight));
+        assert_eq!(Probe::Untried.start(false), None);
+        assert_eq!(Probe::InFlight.start(true), None);
+        assert_eq!(Probe::Declined.start(true), None);
+        assert_eq!(Probe::InFlight.refused(), Probe::Declined);
+    }
+
+    #[test]
+    fn probe_state_round_trips_through_its_cookies() {
+        for state in [Probe::Untried, Probe::InFlight, Probe::Declined] {
+            let mut response = html_response(StatusCode::OK, String::new());
+            state.write(&mut response);
+            let held = cookies(&response)
+                .iter()
+                .filter(|cookie| !cookie.contains("Max-Age=-1"))
+                .filter_map(|cookie| cookie.split(';').next().map(str::to_owned))
+                .collect::<Vec<_>>()
+                .join("; ");
+            let mut headers = HeaderMap::new();
+            if !held.is_empty() {
+                headers.insert(COOKIE, HeaderValue::from_str(&held).unwrap());
+            }
+            assert_eq!(Probe::from_headers(&headers), state);
+        }
+    }
 
     fn browser() -> HeaderMap {
         let mut headers = HeaderMap::new();

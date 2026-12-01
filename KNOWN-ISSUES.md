@@ -37,19 +37,10 @@ operation for it.
 **Fix.** Add a runner operation that detaches and deletes the seed, and call it
 from the poll for an instance on a runner (SPEC 21.10).
 
-## 3. A `private` instance under a parent instance domain cannot sign in
+## 3. Fixed: a `private` instance under a parent instance domain could not sign in
 
-**What happens.** With `instance_domain = "example.org"` and
-`base_domain = "bento.example.org"`, a visitor to `web.example.org` has no
-session cookie. A `private` instance there redirects to the login page again.
-
-**Cause.** The session cookie has `Domain=bento.example.org`. A browser does not
-send it to `web.example.org`.
-
-**Fix.** Hand the session to the instance host after login, or set the cookie
-for the shared parent domain. Verify in a browser first. This is from the code.
-
-**Meanwhile.** Keep `instance_domain` equal to `base_domain`, or use `public`.
+The session cookie now has `Domain` set to the suffix that the base domain and
+the instance domain share (SPEC 13.3).
 
 ## 4. Nothing mints an API token
 

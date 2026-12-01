@@ -9,10 +9,10 @@ use serde::{Deserialize, Serialize};
 
 use super::home::window_from;
 use super::{
-    Page, Params, Shell, Viewer, VmView, checked, checked_name, done, error_page, failed, json,
-    readable_instance, render, shell, urlencode, vm_view,
+    NameRefused, Page, Params, Shell, Viewer, VmView, checked, checked_name, done, error_page,
+    failed, json, readable_instance, render, shell, urlencode, vm_view,
 };
-use crate::{Action, AppState, HandlerError, ResizeSpec, error_parts};
+use crate::{Action, AppState, BoxError, HandlerError, ResizeSpec, error_parts};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -22,6 +22,28 @@ enum Tab {
     Settings,
     Sharing,
     Danger,
+}
+
+impl Tab {
+    fn path(self, uuid: &str) -> String {
+        match self {
+            Self::Dashboard => format!("/vm/{uuid}"),
+            Self::Terminal => format!("/vm/{uuid}/terminal"),
+            Self::Settings => format!("/vm/{uuid}/settings"),
+            Self::Sharing => format!("/vm/{uuid}/sharing"),
+            Self::Danger => format!("/vm/{uuid}/danger"),
+        }
+    }
+
+    fn template(self) -> &'static str {
+        match self {
+            Self::Dashboard => "vm_dashboard.html",
+            Self::Terminal => "vm_terminal.html",
+            Self::Settings => "vm_settings.html",
+            Self::Sharing => "vm_sharing.html",
+            Self::Danger => "vm_danger.html",
+        }
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -71,13 +93,7 @@ async fn page(
     status: StatusCode,
     error: Option<String>,
 ) -> Result<Response, HandlerError> {
-    let path = match tab {
-        Tab::Dashboard => format!("/vm/{uuid}"),
-        Tab::Terminal => format!("/vm/{uuid}/terminal"),
-        Tab::Settings => format!("/vm/{uuid}/settings"),
-        Tab::Sharing => format!("/vm/{uuid}/sharing"),
-        Tab::Danger => format!("/vm/{uuid}/danger"),
-    };
+    let path = tab.path(uuid);
     let (shell, instance) = load(state, user, uuid, &path, params).await?;
     let shares = if tab == Tab::Sharing && instance.owner_id == user.id {
         match state.0.store.shares_for(instance.uuid).await {
@@ -126,13 +142,6 @@ async fn page(
     } else {
         (0.0, false)
     };
-    let template = match tab {
-        Tab::Dashboard => "vm_dashboard.html",
-        Tab::Terminal => "vm_terminal.html",
-        Tab::Settings => "vm_settings.html",
-        Tab::Sharing => "vm_sharing.html",
-        Tab::Danger => "vm_danger.html",
-    };
     let vm = vm_view(state, instance, user).await;
     let data = VmData {
         title: vm.name.clone(),
@@ -145,7 +154,7 @@ async fn page(
         candidates,
         error,
     };
-    Ok(render(status, template, &Page { shell, data }))
+    Ok(render(status, tab.template(), &Page { shell, data }))
 }
 
 pub(crate) async fn dashboard(
@@ -350,57 +359,47 @@ pub(crate) struct SettingsForm {
     http_port: u16,
 }
 
-/// Applies every changed field of the settings form, in an order that
-/// leaves the instance consistent if one step fails: resources, port,
-/// visibility, and the rename last because it changes the URL.
-pub(crate) async fn save_settings(
-    State(state): State<AppState>,
-    Extension(user): Viewer,
-    AxumPath(uuid): AxumPath<String>,
-    Form(form): Form<SettingsForm>,
-) -> Result<Response, HandlerError> {
-    let path = format!("/vm/{uuid}/settings");
-    let instance = owned(&state, &user, &uuid, &path).await?;
-    let fail = |message: String, status: StatusCode| {
-        let state = state.clone();
-        let user = user.clone();
-        let uuid = uuid.clone();
-        async move {
-            page(
-                &state,
-                &user,
-                &uuid,
-                Tab::Settings,
-                &Default::default(),
-                status,
-                Some(message),
-            )
-            .await
-        }
-    };
+/// What the settings form changes. Each `Some` is a step to apply.
+#[derive(Debug, PartialEq)]
+struct SettingsPlan {
+    resources: Option<ResizeSpec>,
+    port: Option<u16>,
+    visibility: Option<Visibility>,
+    rename: Option<String>,
+}
 
-    let new_name = match checked_name(&form.name, &state.0.reserved_names) {
-        Ok(name) => name,
-        Err(message) => return fail(message, StatusCode::BAD_REQUEST).await,
-    };
+#[derive(Debug, PartialEq, thiserror::Error)]
+enum SettingsRefused {
+    #[error(transparent)]
+    Name(#[from] NameRefused),
+    #[error("vCPU and memory must be positive")]
+    Resources,
+    #[error("the disk can grow but never shrink")]
+    DiskShrink,
+    #[error("port must be between 1 and 65535")]
+    Port,
+}
+
+/// Compares the form with the instance and refuses a bad field before any
+/// step runs.
+fn plan_settings(
+    form: &SettingsForm,
+    instance: &Instance,
+    reserved: &[String],
+) -> Result<SettingsPlan, SettingsRefused> {
+    let name = checked_name(&form.name, reserved)?;
     let memory_mib = bento_types::mib_from_gib(form.memory_gib);
     if form.vcpu < 1 || memory_mib < 128 {
-        return fail(
-            "vCPU and memory must be positive".to_string(),
-            StatusCode::BAD_REQUEST,
-        )
-        .await;
+        return Err(SettingsRefused::Resources);
     }
     if form.disk_gib < instance.disk_gib {
-        return fail(
-            "the disk can grow but never shrink".to_string(),
-            StatusCode::BAD_REQUEST,
-        )
-        .await;
+        return Err(SettingsRefused::DiskShrink);
+    }
+    if form.http_port == 0 {
+        return Err(SettingsRefused::Port);
     }
     // One switch: on means public. Off means "not public": a public VM
-    // becomes private; a VM that is already private or off is left as it
-    // is. (The `off` setting is being retired; see the repository issues.)
+    // becomes private, any other visibility stays.
     let visibility = if checked(&form.public) {
         Visibility::Public
     } else if instance.visibility == Visibility::Public {
@@ -408,16 +407,7 @@ pub(crate) async fn save_settings(
     } else {
         instance.visibility
     };
-    let port = form.http_port;
-    if port == 0 {
-        return fail(
-            "port must be between 1 and 65535".to_string(),
-            StatusCode::BAD_REQUEST,
-        )
-        .await;
-    }
-
-    let spec = ResizeSpec {
+    let wanted = ResizeSpec {
         vcpu: form.vcpu,
         memory_mib,
         disk_gib: form.disk_gib,
@@ -429,39 +419,74 @@ pub(crate) async fn save_settings(
         disk_gib: instance.disk_gib,
         nested: instance.nested,
     };
+    Ok(SettingsPlan {
+        resources: (wanted != current).then_some(wanted),
+        port: (form.http_port != instance.http_port).then_some(form.http_port),
+        visibility: (visibility != instance.visibility).then_some(visibility),
+        rename: (name != instance.name).then_some(name),
+    })
+}
+
+/// Applies every changed field of the settings form in an order that leaves
+/// the instance consistent if a step fails: resources, port, visibility, and
+/// the rename last because it changes the URL.
+pub(crate) async fn save_settings(
+    State(state): State<AppState>,
+    Extension(user): Viewer,
+    AxumPath(uuid): AxumPath<String>,
+    Form(form): Form<SettingsForm>,
+) -> Result<Response, HandlerError> {
+    let path = format!("/vm/{uuid}/settings");
+    let instance = owned(&state, &user, &uuid, &path).await?;
+    let refuse = async |status: StatusCode, message: String| {
+        page(
+            &state,
+            &user,
+            &uuid,
+            Tab::Settings,
+            &Default::default(),
+            status,
+            Some(message),
+        )
+        .await
+    };
+    let plan = match plan_settings(&form, &instance, &state.0.reserved_names) {
+        Ok(plan) => plan,
+        Err(error) => return refuse(StatusCode::BAD_REQUEST, error.to_string()).await,
+    };
+    let lifecycle = &state.0.lifecycle;
+    let id = instance.uuid;
     let mut changed = Vec::new();
-    if spec != current {
-        if let Err(error) = state.0.lifecycle.resize(instance.uuid, spec).await {
-            let (status, message) = error_parts(&error);
-            return fail(message, status).await;
+    let mut step = async |label: &'static str, result: Result<(), BoxError>| match result {
+        Ok(()) => {
+            changed.push(label);
+            None
         }
-        changed.push("resources");
+        Err(error) => {
+            let (status, message) = error_parts(&error);
+            Some(refuse(status, message).await)
+        }
+    };
+    if let Some(spec) = plan.resources
+        && let Some(response) = step("resources", lifecycle.resize(id, spec).await).await
+    {
+        return response;
     }
-    if port != instance.http_port {
-        if let Err(error) = state.0.lifecycle.set_http_port(instance.uuid, port).await {
-            let (status, message) = error_parts(&error);
-            return fail(message, status).await;
-        }
-        changed.push("port");
+    if let Some(port) = plan.port
+        && let Some(response) = step("port", lifecycle.set_http_port(id, port).await).await
+    {
+        return response;
     }
-    if visibility != instance.visibility {
-        if let Err(error) = state
-            .0
-            .lifecycle
-            .set_visibility(instance.uuid, visibility)
-            .await
-        {
-            let (status, message) = error_parts(&error);
-            return fail(message, status).await;
-        }
-        changed.push("visibility");
+    if let Some(visibility) = plan.visibility
+        && let Some(response) =
+            step("visibility", lifecycle.set_visibility(id, visibility).await).await
+    {
+        return response;
     }
-    if new_name != instance.name {
-        if let Err(error) = state.0.lifecycle.rename(instance.uuid, &new_name).await {
-            let (status, message) = error_parts(&error);
-            return fail(message, status).await;
-        }
-        changed.push("name");
+    if let Some(name) = &plan.rename
+        && let Some(response) = step("name", lifecycle.rename(id, name).await).await
+    {
+        return response;
     }
     let toast = if changed.is_empty() {
         "Nothing changed".to_string()
@@ -606,7 +631,7 @@ pub(crate) struct DeleteForm {
     confirm: String,
 }
 
-/// The `rm` confirmation (SPEC 14.4, 15): the typed name must match.
+/// The `rm` confirmation (SPEC 17.4, 18.1): the typed name must match.
 pub(crate) async fn delete(
     State(state): State<AppState>,
     Extension(user): Viewer,
@@ -625,4 +650,104 @@ pub(crate) async fn delete(
             warn(&path, &message)
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bento_types::{Instance, Visibility};
+
+    fn form(name: &str) -> SettingsForm {
+        SettingsForm {
+            name: name.into(),
+            vcpu: 2,
+            memory_gib: 2.0,
+            disk_gib: 20,
+            nested: None,
+            public: None,
+            http_port: 8080,
+        }
+    }
+
+    fn instance() -> Instance {
+        let mut instance = crate::tests::instance(
+            "00000000-0000-0000-0000-0000000166c7".parse().unwrap(),
+            "web",
+            bento_types::UserId(1),
+            bento_types::State::Stopped,
+            bento_types::DesiredState::Stopped,
+            (2, 2048, 20),
+        );
+        instance.http_port = 8080;
+        instance.visibility = Visibility::Private;
+        instance
+    }
+
+    #[test]
+    fn an_unchanged_form_plans_nothing() {
+        let plan = plan_settings(&form("web"), &instance(), &[]).unwrap();
+        assert_eq!(
+            plan,
+            SettingsPlan {
+                resources: None,
+                port: None,
+                visibility: None,
+                rename: None
+            }
+        );
+    }
+
+    #[test]
+    fn each_changed_field_plans_its_own_step() {
+        let mut changed = form("api");
+        changed.vcpu = 4;
+        changed.http_port = 9000;
+        changed.public = Some("on".into());
+        let plan = plan_settings(&changed, &instance(), &[]).unwrap();
+        assert_eq!(plan.resources.map(|spec| spec.vcpu), Some(4));
+        assert_eq!(plan.port, Some(9000));
+        assert_eq!(plan.visibility, Some(Visibility::Public));
+        assert_eq!(plan.rename.as_deref(), Some("api"));
+    }
+
+    #[test]
+    fn switching_public_off_makes_the_instance_private_and_leaves_others() {
+        let mut public = instance();
+        public.visibility = Visibility::Public;
+        let plan = plan_settings(&form("web"), &public, &[]).unwrap();
+        assert_eq!(plan.visibility, Some(Visibility::Private));
+        let mut off = instance();
+        off.visibility = Visibility::Off;
+        assert_eq!(
+            plan_settings(&form("web"), &off, &[]).unwrap().visibility,
+            None
+        );
+    }
+
+    #[test]
+    fn a_bad_field_is_refused_before_any_step() {
+        let reserved = ["www".to_owned()];
+        let mut bad = form("web");
+        bad.vcpu = 0;
+        assert_eq!(
+            plan_settings(&bad, &instance(), &reserved),
+            Err(SettingsRefused::Resources)
+        );
+        let mut bad = form("web");
+        bad.disk_gib = 10;
+        assert_eq!(
+            plan_settings(&bad, &instance(), &reserved),
+            Err(SettingsRefused::DiskShrink)
+        );
+        let mut bad = form("web");
+        bad.http_port = 0;
+        assert_eq!(
+            plan_settings(&bad, &instance(), &reserved),
+            Err(SettingsRefused::Port)
+        );
+        assert!(matches!(
+            plan_settings(&form("www"), &instance(), &reserved),
+            Err(SettingsRefused::Name(NameRefused::Reserved(_)))
+        ));
+    }
 }

@@ -281,6 +281,7 @@ dependencies = [
  "bento-store",
  "bento-types",
  "russh",
+ "thiserror 2.0.20",
  "time",
  "tokio",
 ]

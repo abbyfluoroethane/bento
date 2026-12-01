@@ -5,11 +5,11 @@
  * themes/mocha/mocha-mauve.css at commit 4435e5c (2025-08-09). That theme
  * is in the older shadcn format (bare HSL triplets for hsl(var(--x)));
  * Basecoat 1.x reads var(--x) as a finished color, so every value is
- * wrapped in hsl() here. This file is the committed token set SPEC 19
+ * wrapped in hsl() here. This file is the committed token set SPEC 17.1
  * asks for; the upstream theme is not a build input.
  *
  * Dark mode is Basecoat's `html.dark` class, toggled before first paint
- * by the inline script in layout.html (SPEC 14.2).
+ * by the inline script in layout.html (SPEC 17.2).
  *
  * The accent is Blue: on the Latte base it is the highest-contrast
  * non-semantic Catppuccin color (about 5:1 as a fill under Base text; the
@@ -17,7 +17,7 @@
  * --primary. Red stays reserved for destructive.
  */
 
-/* Self-hosted IBM Plex (SPEC 14.3): latin subset, woff2, swap. */
+/* Self-hosted IBM Plex (SPEC 17.3): latin subset, woff2, swap. */
 @font-face { font-family: "IBM Plex Sans"; font-style: normal; font-weight: 400; font-display: swap; src: url("../fonts/ibm-plex-sans-latin-400-normal.woff2") format("woff2"); }
 @font-face { font-family: "IBM Plex Sans"; font-style: normal; font-weight: 500; font-display: swap; src: url("../fonts/ibm-plex-sans-latin-500-normal.woff2") format("woff2"); }
 @font-face { font-family: "IBM Plex Sans"; font-style: normal; font-weight: 600; font-display: swap; src: url("../fonts/ibm-plex-sans-latin-600-normal.woff2") format("woff2"); }
@@ -60,7 +60,7 @@
   --chart-3: #179299;
   --chart-4: #fe640b;
   --chart-5: #40a02b;
-  /* Instance state (SPEC 14.2): always paired with a text label. Latte
+  /* Instance state (SPEC 17.2): always paired with a text label. Latte
    * Yellow is low contrast on the light base, so the color goes on a dot
    * or border, never on text. */
   --state-running: #40a02b;
@@ -336,8 +336,8 @@ a:not(.btn) { color: inherit; }
 .facts-table td { width: 50%; overflow-wrap: anywhere; white-space: normal; }
 .terminal { border: 1px solid var(--border); background: var(--crust); color: var(--foreground); font-family: var(--font-mono); font-size: 0.85rem; padding: 1rem; min-height: 14rem; display: grid; gap: 0.75rem; align-content: start; }
 .terminal pre { margin: 0; white-space: pre-wrap; }
-/* The web terminal (SPEC 14.6). The ANSI colors are the Catppuccin
- * palette of SPEC 14.2, in the order of the upstream Ghostty themes;
+/* The web terminal (SPEC 17.6). The ANSI colors are the Catppuccin
+ * palette of SPEC 17.2, in the order of the upstream Ghostty themes;
  * terminal.js reads them from here, so the palette stays in one place. */
 .terminal-view { display: grid; gap: 0.75rem; }
 [data-terminal] {

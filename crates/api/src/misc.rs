@@ -117,16 +117,12 @@ pub(crate) struct WhoamiResponse {
     pub(crate) user: UserJson,
     pub(crate) usage: UsageJson,
     pub(crate) operator: bool,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub(crate) db_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) db_path: Option<String>,
 }
 
 pub(crate) fn is_operator(state: &AppState, user: &User) -> bool {
-    state
-        .0
-        .is_operator
-        .as_ref()
-        .is_some_and(|predicate| predicate(user))
+    state.0.operators.contains(&user.name)
 }
 
 pub(crate) async fn handle_whoami(
@@ -146,11 +142,7 @@ pub(crate) async fn handle_whoami(
             },
             usage: usage.into(),
             operator,
-            db_path: if operator {
-                state.0.db_path.clone()
-            } else {
-                String::new()
-            },
+            db_path: operator.then(|| state.0.db_path.clone()),
         },
     ))
 }
@@ -159,7 +151,7 @@ pub(crate) async fn handle_whoami(
 pub(crate) struct ImageJson {
     pub(crate) name: String,
     /// An image with no source: existing instances keep working, but it
-    /// cannot back a new one (SPEC 5.1).
+    /// cannot back a new one (SPEC 7.1).
     pub(crate) retired: bool,
     pub(crate) arches: Vec<bento_types::ArchStatus>,
 }
@@ -270,7 +262,7 @@ pub(crate) async fn delete_ssh_key(
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
-/// Serves a consistent database snapshot (SPEC 12.1). The store writes it
+/// Serves a consistent database snapshot (SPEC 16.3). The store writes it
 /// through SQLite's backup mechanism — never a file copy, which is unsafe
 /// under WAL — into a temporary directory removed after the response is built.
 pub(crate) async fn dump_db(

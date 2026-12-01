@@ -1,6 +1,6 @@
-//! OIDC login for the dashboard, base-domain session cookies,
+//! OIDC login for the dashboard, session cookies,
 //! per-request authorization against owner and shares, and API tokens
-//! (SPEC 9.2, 13).
+//! (SPEC 11.4, 13).
 //!
 //! The session cookie identifies the user and nothing else. Authorization
 //! runs per request against owner and shares keyed by instance UUID, so a
@@ -101,7 +101,7 @@ pub trait UserStore: Send + Sync {
 pub trait AccessStore: Send + Sync {
     /// Reports whether the user owns the instance with the given UUID or
     /// holds a shares row keyed on that UUID. It must key on the UUID,
-    /// never on the name (SPEC 12).
+    /// never on the name (SPEC 16.1).
     async fn has_access(
         &self,
         instance_uuid: InstanceId,
@@ -142,8 +142,11 @@ type Clock = Arc<dyn Fn() -> OffsetDateTime + Send + Sync>;
 /// Ties sessions, OIDC login, authorization, and API tokens together.
 pub struct Service {
     base_domain: String,
-    /// The domain instances publish under (SPEC 7.1).
+    /// The domain instances publish under (SPEC 10.1).
     instance_domain: String,
+    /// `Domain` of the session cookie: the longest suffix that the base and
+    /// instance domains share (SPEC 13.3).
+    cookie_domain: String,
     /// Resolves a label to an instance for the redirect check. `None`
     /// refuses every host but the base domain.
     instance_names: Option<Arc<dyn InstanceNames>>,
@@ -171,10 +174,10 @@ pub(crate) struct Oidc {
 
 /// Everything a [`Service`] needs.
 pub struct ServiceConfig {
-    /// The session cookie is issued for this domain and is valid on every
-    /// subdomain (SPEC 13).
+    /// The dashboard host. The session cookie covers it and the instance
+    /// domain (SPEC 13.3).
     pub base_domain: String,
-    /// The domain instances publish under (SPEC 7.1); `None` means the base
+    /// The domain instances publish under (SPEC 10.1); `None` means the base
     /// domain.
     pub instance_domain: Option<String>,
     pub users: Arc<dyn UserStore>,
@@ -209,6 +212,24 @@ fn normalize_domain(domain: &str) -> String {
     domain.trim_end_matches('.').to_ascii_lowercase()
 }
 
+/// The longest domain that is a suffix of both, by whole labels, with at least
+/// two labels so a cookie never covers a public suffix like `org`. When they
+/// share none, the base domain: a `private` instance then cannot sign in
+/// (SPEC 13.3).
+fn shared_domain(base: &str, instance: &str) -> String {
+    let mut shared: Vec<&str> = base
+        .rsplit('.')
+        .zip(instance.rsplit('.'))
+        .take_while(|(a, b)| a == b)
+        .map(|(a, _)| a)
+        .collect();
+    if shared.len() < 2 {
+        return base.to_owned();
+    }
+    shared.reverse();
+    shared.join(".")
+}
+
 impl Service {
     pub fn new(config: ServiceConfig) -> Self {
         let base_domain = normalize_domain(&config.base_domain);
@@ -218,6 +239,7 @@ impl Service {
             .filter(|domain| !domain.is_empty())
             .unwrap_or_else(|| base_domain.clone());
         Self {
+            cookie_domain: shared_domain(&base_domain, &instance_domain),
             instance_domain,
             instance_names: config.instance_names,
             base_domain,
@@ -282,11 +304,6 @@ impl Service {
         })
     }
 
-    pub(crate) fn with_session_store(mut self, store: Arc<dyn SessionStore>) -> Self {
-        self.sessions = store;
-        self
-    }
-
     pub(crate) fn with_clock(
         mut self,
         now: impl Fn() -> OffsetDateTime + Send + Sync + 'static,
@@ -316,6 +333,7 @@ impl Service {
 
     pub(crate) fn with_instance_domain(mut self, domain: &str) -> Self {
         self.instance_domain = normalize_domain(domain);
+        self.cookie_domain = shared_domain(&self.base_domain, &self.instance_domain);
         self
     }
 

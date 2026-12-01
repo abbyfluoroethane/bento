@@ -1,4 +1,4 @@
-//! Read and settings commands from SPEC 15: `ls`, `port`, `visibility`,
+//! Read and settings commands from SPEC 18.1: `ls`, `port`, `visibility`,
 //! `share`, `images`, `ssh-key`, and `whoami`.
 
 use std::io::Read;
@@ -91,7 +91,7 @@ impl Cli {
             }
         };
         // Through the lifecycle: a port change reloads the nftables table
-        // (SPEC 6.3), so it must not wait for the convergence tick.
+        // (SPEC 9.7), so it must not wait for the convergence tick.
         let name = instance.name.clone();
         if let Err(error) = self.lifecycle.set_http_port(instance, port).await {
             return env.fail(error);
@@ -118,8 +118,8 @@ impl Cli {
             "public" => Visibility::Public,
             _ => return env.usage("visibility <name> <off|private|public>"),
         };
-        // Through the lifecycle: published ports follow visibility, and SPEC
-        // 6.3 reloads the nftables table on every change.
+        // Through the lifecycle: published ports follow visibility, and every
+        // change reloads the nftables table (SPEC 9.7).
         let name = instance.name.clone();
         if let Err(error) = self.lifecycle.set_visibility(instance, visibility).await {
             return env.fail(error);
@@ -237,7 +237,7 @@ impl Cli {
             Err(error) => return env.fail(error),
         };
         images.sort_by(|left, right| left.name.cmp(&right.name));
-        // SPEC 5.1: one row per image and architecture, with the machines
+        // SPEC 7.7: one row per image and architecture, with the machines
         // that hold the current version and the instances on older ones.
         let mut rows = vec![cells(&[
             "IMAGE", "ARCH", "SOURCE", "PIN", "HOLDERS", "OLDER",
