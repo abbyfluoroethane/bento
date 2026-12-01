@@ -27,8 +27,8 @@ use serde::Serialize;
 
 mod probe;
 pub use probe::{
-    FakeProbe, FileKind, Holder, HostProbe, NFT_PROBE_RULESET, NftOutcome, Probe, parse_listeners,
-    parse_socket_link,
+    FakeProbe, FileKind, Holder, HostProbe, HttpError, NFT_PROBE_RULESET, NftOutcome, Probe,
+    parse_listeners, parse_socket_link,
 };
 
 #[cfg(test)]
@@ -138,7 +138,7 @@ impl Report {
     }
 }
 
-/// The part this machine plays (MULTI-NODE 4).
+/// The part this machine plays (SPEC 3.4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Role {
     Controller,
@@ -146,7 +146,7 @@ pub enum Role {
 }
 
 impl Role {
-    pub fn as_str(self) -> &'static str {
+    pub const fn as_str(self) -> &'static str {
         match self {
             Role::Controller => "controller",
             Role::Runner => "runner",
@@ -177,12 +177,12 @@ pub struct Input<'a> {
     /// `Unmet` fatal `config-loads` with `config_error` as its detail.
     pub config: Option<&'a Config>,
     pub config_error: Option<String>,
-    /// Goes into fix commands such as `bentod -config <path> fetch-images`.
+    /// Goes into fix commands such as `bentod --config <path> fetch-images`.
     pub config_path: Option<PathBuf>,
     pub role: Role,
     /// Permits network probes: OIDC discovery and DNS.
     pub online: bool,
-    /// An instance requests nested virtualization (SPEC 4.2 item 7).
+    /// An instance requests nested virtualization (SPEC 4.2).
     pub nested_wanted: bool,
     pub privilege: Privilege,
     /// Permits the port binds. `false` leaves every port requirement
@@ -192,12 +192,24 @@ pub struct Input<'a> {
     pub binds: bool,
 }
 
-/// A machine with a runner listener on an underlay address and no runner
-/// list is a runner. Anything else is a controller, which is also what a
-/// fresh host installs as (MULTI-NODE 4).
-pub fn detect_role(config: Option<&Config>) -> Role {
+/// The unit that only a controller has.
+pub const SERVE_UNIT: &str = "bentod-serve.service";
+
+/// The role of a machine (SPEC 3.4). The order of the tests is the
+/// definition:
+///
+/// 1. A configuration that lists runners is the controller's.
+/// 2. A machine with the `serve` unit installed is a controller.
+/// 3. A runner listener on an underlay address, with neither of those, is
+///    a machine pointed at a controller elsewhere.
+/// 4. Anything else is a controller, the default of a fresh host.
+pub fn detect_role(config: Option<&Config>, serve_unit_installed: bool) -> Role {
     match config {
-        Some(config) if config.runners.is_empty() && is_underlay(&config.runner.listen) => {
+        Some(config)
+            if config.runners.is_empty()
+                && !serve_unit_installed
+                && is_underlay(&config.runner.listen) =>
+        {
             Role::Runner
         }
         _ => Role::Controller,
@@ -261,7 +273,7 @@ pub fn host_requirements(
         config: Some(config),
         config_error: None,
         config_path: None,
-        role: detect_role(Some(config)),
+        role: detect_role(Some(config), probe.unit_installed(SERVE_UNIT)),
         online: false,
         nested_wanted,
         privilege,
@@ -295,8 +307,7 @@ impl<'a> Run<'a> {
         }
     }
 
-    /// Groups print as sections, so each group is contiguous whatever
-    /// order the checks ran in. The sort is stable.
+    /// Sorts by group so each prints as one section. The sort is stable.
     fn finish(mut self) -> Report {
         self.out.sort_by_key(|requirement| requirement.group as u8);
         Report {
@@ -380,7 +391,7 @@ impl<'a> Run<'a> {
     }
 
     /// The image and storage directories exist and the units can write
-    /// to them (SPEC 4.2 items 4 and 5).
+    /// to them (SPEC 4.1).
     fn directories(&mut self, config: &Config) {
         for (id, title, directory) in [
             ("image-dir", "Image directory", &config.image_dir),
@@ -437,8 +448,7 @@ impl<'a> Run<'a> {
         self.holders.get_or_insert_with(|| probe.port_holders())
     }
 
-    /// Binds one listen address (SPEC 4). A port that `bentod` already
-    /// holds is met: the check then runs next to a live deployment.
+    /// Binds one listen address (SPEC 3.3).
     fn bind_check(&mut self, id: &str, title: &str, listen: &str, field: &str) -> Requirement {
         let requirement = Requirement::new(id, Group::Ports, title, true);
         if !self.input.binds {
@@ -459,44 +469,9 @@ impl<'a> Run<'a> {
         match self.probe.bind(address) {
             Ok(()) => requirement.met(&format!("{address} is free.")),
             Err(error) => match error.kind() {
-                std::io::ErrorKind::AddrInUse => match self.holders().get(&address.port()) {
-                    Some(holder) if holder.comm == "bentod" => requirement.met(&format!(
-                        "{address} is in use by bentod (pid {}).",
-                        holder.pid
-                    )),
-                    Some(holder) => requirement.fail(
-                        &format!(
-                            "{address} is in use by {} (pid {}).",
-                            holder.comm, holder.pid
-                        ),
-                        Some(manual(&format!(
-                            "Stop {}, or change {field} (DEPLOYING.md section 2).",
-                            holder.comm
-                        ))),
-                    ),
-                    // A root bentod holds its ports, and a user that is
-                    // not root cannot see who holds them. That is the
-                    // usual state of a live deployment, so an observer
-                    // only warns.
-                    None if observer => {
-                        let mut requirement = requirement;
-                        requirement.fatal = false;
-                        requirement.fail(
-                            &format!(
-                                "{address} is in use by a process that this user cannot see. Run the check as root to see the holder."
-                            ),
-                            Some(manual(&format!(
-                                "If bentod does not hold the port, stop the holder, or change {field} (DEPLOYING.md section 2)."
-                            ))),
-                        )
-                    }
-                    None => requirement.fail(
-                        &format!("{address} is in use by a process that this user cannot see."),
-                        Some(manual(&format!(
-                            "Find the holder with ss -tlnp as root. Stop it, or change {field} (DEPLOYING.md section 2)."
-                        ))),
-                    ),
-                },
+                std::io::ErrorKind::AddrInUse => {
+                    self.port_in_use(requirement, address, field, observer)
+                }
                 // The units have CAP_NET_BIND_SERVICE as root.
                 std::io::ErrorKind::PermissionDenied if observer => requirement.skipped(&format!(
                     "Port {} needs CAP_NET_BIND_SERVICE, which this user does not have. The units run as root. {RUN_AS_ROOT}",
@@ -516,8 +491,55 @@ impl<'a> Run<'a> {
         }
     }
 
+    /// A busy port is met when `bentod` holds it, because the check then
+    /// runs next to a live deployment.
+    fn port_in_use(
+        &mut self,
+        mut requirement: Requirement,
+        address: SocketAddr,
+        field: &str,
+        observer: bool,
+    ) -> Requirement {
+        match self.holders().get(&address.port()) {
+            Some(holder) if holder.comm == "bentod" => requirement.met(&format!(
+                "{address} is in use by bentod (pid {}).",
+                holder.pid
+            )),
+            Some(holder) => requirement.fail(
+                &format!(
+                    "{address} is in use by {} (pid {}).",
+                    holder.comm, holder.pid
+                ),
+                Some(manual(&format!(
+                    "Stop {}, or change {field} (DEPLOYING.md section 2).",
+                    holder.comm
+                ))),
+            ),
+            // A root bentod holds its ports and a non-root user cannot see
+            // who holds them, the usual state of a live deployment, so an
+            // observer only warns.
+            None if observer => {
+                requirement.fatal = false;
+                requirement.fail(
+                    &format!(
+                        "{address} is in use by a process that this user cannot see. Run the check as root to see the holder."
+                    ),
+                    Some(manual(&format!(
+                        "If bentod does not hold the port, stop the holder, or change {field} (DEPLOYING.md section 2)."
+                    ))),
+                )
+            }
+            None => requirement.fail(
+                &format!("{address} is in use by a process that this user cannot see."),
+                Some(manual(&format!(
+                    "Find the holder with ss -tlnp as root. Stop it, or change {field} (DEPLOYING.md section 2)."
+                ))),
+            ),
+        }
+    }
+
     /// Binds each port of the proxy range on the HTTPS address. The proxy
-    /// fails when one port of the range is busy (SPEC 9.1, DEPLOYING.md
+    /// fails when one port of the range is busy (SPEC 11.3, DEPLOYING.md
     /// section 2).
     fn proxy_high_ports(&mut self, config: &Config) -> Requirement {
         let requirement =
@@ -728,12 +750,12 @@ fn install(package: &str, fedora: bool) -> Fix {
     }
 }
 
-/// ksmtuned turns KSM on when memory gets low (SPEC 5.4). Fedora has it as
+/// ksmtuned turns KSM on when memory gets low (SPEC 6.5). Fedora has it as
 /// a package. Elsewhere the name of the package can be different.
 fn ksm_fix(fedora: bool) -> Fix {
     if fedora {
         root_fix(
-            "Install and start ksmtuned to get the memory sharing of SPEC 5.4.",
+            "Install and start ksmtuned to get the memory sharing of SPEC 6.5.",
             &[
                 &["dnf", "install", "-y", "ksmtuned"],
                 &["systemctl", "enable", "--now", "ksmtuned"],
@@ -741,7 +763,7 @@ fn ksm_fix(fedora: bool) -> Fix {
         )
     } else {
         manual(
-            "Install the ksmtuned package with the package manager of this distribution. Then start the ksmtuned service (SPEC 5.4).",
+            "Install the ksmtuned package with the package manager of this distribution. Then start the ksmtuned service (SPEC 6.5).",
         )
     }
 }
@@ -766,7 +788,7 @@ pub fn fedora_like(os_release: &str) -> bool {
 }
 
 /// The Unix socket of a libvirt URI: an explicit `?socket=` overrides the
-/// default socket (SPEC 4.1).
+/// default socket (SPEC 5).
 pub fn libvirt_socket_path(uri: &str) -> PathBuf {
     url::Url::parse(uri)
         .ok()
@@ -803,7 +825,7 @@ fn kvm_device(probe: &dyn Probe) -> Requirement {
     }
 }
 
-/// KSM only saves memory, so a host without it still starts (SPEC 5.4).
+/// KSM only saves memory, so a host without it still starts (SPEC 6.5).
 fn ksm(fedora: bool, probe: &dyn Probe) -> Requirement {
     let requirement = Requirement::new("ksm", Group::Host, "KSM", false);
     match probe.read_file(Path::new(KSM_RUN)) {
@@ -813,21 +835,20 @@ fn ksm(fedora: bool, probe: &dyn Probe) -> Requirement {
         )),
         Ok(_) => requirement.fail(
             &format!(
-                "{KSM_RUN} is 0. KSM does not share memory between guests, so the host holds fewer guests (SPEC 5.4)."
+                "{KSM_RUN} is 0. KSM does not share memory between guests, so the host holds fewer guests (SPEC 6.5)."
             ),
             Some(ksm_fix(fedora)),
         ),
         Err(error) => requirement.fail(
             &format!(
-                "Cannot read {KSM_RUN}: {error}. This kernel possibly does not have KSM (SPEC 5.4)."
+                "Cannot read {KSM_RUN}: {error}. This kernel possibly does not have KSM (SPEC 6.5)."
             ),
             Some(ksm_fix(fedora)),
         ),
     }
 }
 
-/// Checked only when an instance asks for nested virtualization (SPEC 4.2
-/// item 7).
+/// Checked only when an instance asks for nested virtualization (SPEC 4.2).
 fn nested_virtualization(probe: &dyn Probe) -> Requirement {
     use bento_hypervisor::NestedState;
     let requirement = Requirement::new(
@@ -1220,7 +1241,7 @@ fn ip_forward(probe: &dyn Probe) -> Requirement {
 }
 
 /// The proxy binds every port of its range, so a control plane inside it
-/// takes a port from the proxy (SPEC 9.1).
+/// takes a port from the proxy (SPEC 11.3).
 fn control_plane_outside_range(config: &Config) -> Requirement {
     let requirement = Requirement::new(
         "control-plane-outside-range",
@@ -1308,7 +1329,7 @@ fn base_domain(config: &Config) -> Requirement {
 }
 
 /// The proxy serves plain HTTP; a TLS terminator in front of Bento owns
-/// the certificate (SPEC 8). A public bind and keys left from the time the
+/// the certificate (SPEC 11.1). A public bind and keys left from the time the
 /// proxy terminated TLS only warn: the proxy starts with either.
 fn front_proxy(config: &Config) -> Requirement {
     let mut requirement = Requirement::new(
@@ -1335,12 +1356,12 @@ fn front_proxy(config: &Config) -> Requirement {
     }
     if !config.retired_keys.is_empty() {
         let keys = config.retired_keys.join(" and ");
-        problems.push(format!("{keys} no longer have an effect (SPEC 8)."));
+        problems.push(format!("{keys} no longer have an effect (SPEC 11.1)."));
         fixes.push(format!("Remove {keys} from the configuration."));
     }
     if problems.is_empty() {
         return requirement.met(&format!(
-            "Plain HTTP on {}. The TLS terminator owns the certificate (SPEC 8).",
+            "Plain HTTP on {}. The TLS terminator owns the certificate (SPEC 11.1).",
             config.listen.https
         ));
     }
@@ -1372,7 +1393,7 @@ fn oidc_settings(config: &Config) -> Requirement {
     }
     requirement.fail(
         &format!(
-            "{} is empty. Bento starts, but nobody can sign in to the dashboard (SPEC 13).",
+            "{} is empty. Bento starts, but nobody can sign in to the dashboard (SPEC 13.1).",
             missing.join(", ")
         ),
         Some(manual(&format!(
@@ -1464,7 +1485,7 @@ fn image_allowlist(config: &Config) -> Requirement {
     let requirement = Requirement::new("image-allowlist", Group::Images, "Image allowlist", false);
     if config.images.is_empty() {
         return requirement.fail(
-            "The configuration has no [[images]] entry. Bento starts, but nobody can make an instance (SPEC 5.1).",
+            "The configuration has no [[images]] entry. Bento starts, but nobody can make an instance (SPEC 7.1).",
             Some(manual("Add an [[images]] entry (DEPLOYING.md section 4).")),
         );
     }
@@ -1485,7 +1506,7 @@ fn foreign_arch_words(arch: Arch) -> &'static [&'static str] {
 }
 
 /// Each source's URL must not name the other architecture, and some image
-/// must have a source for this machine's architecture (SPEC 5.1). Both
+/// must have a source for this machine's architecture (SPEC 7.4). Both
 /// problems go in one requirement, so the id stays unique.
 fn image_arch(config: &Config, machine: Option<Arch>) -> Requirement {
     let requirement = Requirement::new("image-arch", Group::Images, "Image architecture", false);
@@ -1539,7 +1560,7 @@ fn offers(config: &Config, arch: Arch) -> bool {
 }
 
 /// Only a file count. A machine fetches only sources of its own
-/// architecture, so each file here is a version for it (SPEC 5.1). The
+/// architecture, so each file here is a version for it (SPEC 7.4). The
 /// versions that each entry needs are rows of the database, which this
 /// check does not open; the monitor reads them read-only.
 fn machine_offers(config: &Config, probe: &dyn Probe) -> bool {
@@ -1571,7 +1592,7 @@ fn images_fetched(config: &Config, config_path: Option<&Path>, probe: &dyn Probe
     }
     let mut argv: Vec<String> = vec!["bentod".to_string()];
     if let Some(path) = config_path {
-        argv.push("-config".to_string());
+        argv.push("--config".to_string());
         argv.push(path.display().to_string());
     }
     argv.push("fetch-images".to_string());
@@ -1581,7 +1602,7 @@ fn images_fetched(config: &Config, config_path: Option<&Path>, probe: &dyn Probe
             config.image_dir
         ),
         Some(Fix {
-            summary: "Download the allowlisted images (SPEC 5.1).".to_string(),
+            summary: "Download the allowlisted images (SPEC 7.1).".to_string(),
             commands: vec![argv],
             root: true,
         }),

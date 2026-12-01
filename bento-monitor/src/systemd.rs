@@ -12,7 +12,7 @@ pub const SSHD: &str = "bentod-sshd.service";
 pub const RUNNER: &str = "bentod-runner.service";
 
 /// One unit of the deployment. The binary holds every process as a
-/// subcommand (SPEC 4), so the units differ only in that subcommand, in
+/// subcommand (SPEC 3.1), so the units differ only in that subcommand, in
 /// what they wait for, and in the descriptor limit the proxy needs.
 #[derive(Debug, Clone, Copy)]
 pub struct Unit {
@@ -59,7 +59,7 @@ pub const UNITS: [Unit; 4] = [
         description: "Bento runner service",
         // It waits for nothing else Bento runs. A machine that only holds
         // guests runs this unit alone: the control plane, the proxy, and
-        // the SSH frontend live on the controller (MULTI-NODE 19).
+        // the SSH frontend live on the controller (SPEC 3.4).
         after: &[],
         service_lines: &[],
     },
@@ -82,7 +82,7 @@ pub fn unit_file(unit: &Unit, binary: &str, config: Option<&str>) -> String {
     ];
     after.extend(unit.after.iter().map(|name| (*name).to_string()));
     let exec = match config {
-        Some(path) => format!("{binary} -config {path} {}", unit.subcommand),
+        Some(path) => format!("{binary} --config {path} {}", unit.subcommand),
         None => format!("{binary} {}", unit.subcommand),
     };
     let mut text = format!(
@@ -123,7 +123,7 @@ pub struct UnitStatus {
     pub result: String,
     /// Microseconds since boot at which the unit went active.
     pub active_since_monotonic: Option<u64>,
-    /// Whether this machine's role runs this unit (MULTI-NODE 19). A
+    /// Whether this machine's role runs this unit (SPEC 3.4). A
     /// unit that is not wanted here is still shown, because one left
     /// running on a machine that should not have it is worth seeing.
     pub wanted: bool,
@@ -297,7 +297,7 @@ mod tests {
     fn a_configuration_path_reaches_the_exec_line() {
         let text = unit_file(&UNITS[2], "/usr/local/bin/bentod", Some("/srv/bento.toml"));
         assert!(
-            text.contains("ExecStart=/usr/local/bin/bentod -config /srv/bento.toml sshd"),
+            text.contains("ExecStart=/usr/local/bin/bentod --config /srv/bento.toml sshd"),
             "{text}"
         );
     }

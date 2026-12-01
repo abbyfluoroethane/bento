@@ -388,6 +388,7 @@ dependencies = [
  "ratatui",
  "rusqlite",
  "tempfile",
+ "thiserror 2.0.20",
  "time",
  "tokio",
  "url",
@@ -419,6 +420,7 @@ dependencies = [
  "rustls",
  "serde",
  "serde_json",
+ "thiserror 2.0.20",
  "tokio",
  "url",
 ]

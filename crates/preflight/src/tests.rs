@@ -20,7 +20,7 @@ name = "debian-13"
 arch = "x86_64"
 url = "https://cloud.example.org/debian-13-genericcloud-amd64.qcow2"
 
-# Private, behind the TLS terminator (SPEC 8). The port stays 443 so the
+# Private, behind the TLS terminator (SPEC 11.1). The port stays 443 so the
 # privileged-port checks still apply.
 [listen]
 https = "127.0.0.1:443"
@@ -265,7 +265,7 @@ fn hypervisor_failures_keep_their_severity_and_get_a_fix() {
     );
     assert_eq!(
         ksm.detail,
-        "/sys/kernel/mm/ksm/run is 0. KSM does not share memory between guests, so the host holds fewer guests (SPEC 5.4)."
+        "/sys/kernel/mm/ksm/run is 0. KSM does not share memory between guests, so the host holds fewer guests (SPEC 6.5)."
     );
     assert!(report.ok());
 
@@ -764,7 +764,7 @@ fn plain_http_on_a_public_address_warns() {
     );
 }
 
-/// Keys from the Bento that terminated TLS still load (SPEC 8), and the
+/// Keys from the Bento that terminated TLS still load (SPEC 11.1), and the
 /// check asks for their removal without stopping startup.
 #[test]
 fn retired_tls_keys_warn() {
@@ -911,7 +911,12 @@ fn unfetched_images_suggest_fetch_images_with_the_config_path() {
     assert_eq!(requirement.title, "Image files present");
     assert_eq!(
         fix_argv(requirement),
-        argv(&["bentod", "-config", "/etc/bento/bento.toml", "fetch-images"])
+        argv(&[
+            "bentod",
+            "--config",
+            "/etc/bento/bento.toml",
+            "fetch-images"
+        ])
     );
 
     let mut no_path = input(&config);
@@ -955,16 +960,20 @@ fn report_ok_unmet_and_counts_follow_the_statuses() {
 }
 
 #[test]
-fn detect_role_needs_an_underlay_listener_and_no_runner_list() {
-    assert_eq!(detect_role(None), Role::Controller);
-    assert_eq!(detect_role(Some(&config(""))), Role::Controller);
+fn detect_role_needs_an_underlay_listener_no_runner_list_and_no_serve_unit() {
+    assert_eq!(detect_role(None, false), Role::Controller);
+    assert_eq!(detect_role(Some(&config("")), false), Role::Controller);
     let runner = config("[runner]\nlisten = \"192.0.2.10:10443\"\n");
-    assert_eq!(detect_role(Some(&runner)), Role::Runner);
+    assert_eq!(detect_role(Some(&runner), false), Role::Runner);
+    assert_eq!(detect_role(Some(&runner), true), Role::Controller);
+    let probe = FakeProbe::healthy().with_file("/etc/systemd/system/bentod-serve.service", "");
+    assert!(probe.unit_installed(SERVE_UNIT));
+    assert!(!FakeProbe::healthy().unit_installed(SERVE_UNIT));
     let controller = config(
         "[runner]\nlisten = \"192.0.2.10:10443\"\n\n\
          [[runners]]\nname = \"r1\"\nendpoint = \"192.0.2.11:10443\"\n",
     );
-    assert_eq!(detect_role(Some(&controller)), Role::Controller);
+    assert_eq!(detect_role(Some(&controller), false), Role::Controller);
 }
 
 #[test]

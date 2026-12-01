@@ -13,7 +13,10 @@ use std::time::Duration;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
 
-use bento_types::Arch;
+use bento_types::{Arch, error_chain};
+
+/// Where an installed Bento unit file lives.
+const UNIT_DIRS: [&str; 2] = ["/etc/systemd/system", "/usr/lib/systemd/system"];
 
 /// The kind of filesystem entry that [`Probe::stat`] found.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -39,6 +42,19 @@ pub enum NftOutcome {
     Refused(String),
 }
 
+/// Why an HTTP probe got no response. The text carries the whole cause
+/// chain, because the top of a reqwest error never says whether DNS, the
+/// connection, or TLS failed.
+#[derive(Debug, thiserror::Error)]
+pub enum HttpError {
+    #[error("{0}")]
+    Runtime(#[from] io::Error),
+    #[error("{}", error_chain(.0))]
+    Request(#[from] reqwest::Error),
+    #[error("the HTTP probe thread panicked")]
+    Panicked,
+}
+
 /// The process that holds a listening TCP port.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Holder {
@@ -60,6 +76,12 @@ pub trait Probe: Send + Sync {
     fn ping_unix(&self, path: &Path) -> io::Result<()>;
     fn read_file(&self, path: &Path) -> io::Result<Vec<u8>>;
     fn exists(&self, path: &Path) -> bool;
+    /// Whether a systemd unit file of that name is installed.
+    fn unit_installed(&self, unit: &str) -> bool {
+        UNIT_DIRS
+            .iter()
+            .any(|directory| self.exists(&Path::new(directory).join(unit)))
+    }
     /// The entry names of a directory.
     fn list_dir(&self, path: &Path) -> io::Result<Vec<String>>;
     /// Runs `nft -c -f -` with [`NFT_PROBE_RULESET`] on standard input.
@@ -71,9 +93,9 @@ pub trait Probe: Send + Sync {
     /// it reads every file descriptor of every process.
     fn port_holders(&self) -> HashMap<u16, Holder>;
     /// A GET with a timeout. Returns the status and the body.
-    fn http_get(&self, url: &str, timeout: Duration) -> Result<(u16, Vec<u8>), String>;
+    fn http_get(&self, url: &str, timeout: Duration) -> Result<(u16, Vec<u8>), HttpError>;
     /// Resolves a host name through the system resolver.
-    fn resolve(&self, host: &str) -> Result<(), String>;
+    fn resolve(&self, host: &str) -> io::Result<()>;
     /// The CPU architecture, or `None` on one that Bento does not support.
     fn arch(&self) -> Option<Arch>;
 }
@@ -211,7 +233,7 @@ impl Probe for HostProbe {
         holders
     }
 
-    fn http_get(&self, url: &str, timeout: Duration) -> Result<(u16, Vec<u8>), String> {
+    fn http_get(&self, url: &str, timeout: Duration) -> Result<(u16, Vec<u8>), HttpError> {
         // A caller may already run inside a Tokio runtime, where a second
         // runtime cannot block. A scoped thread owns a small runtime of its
         // own, so this stays a plain blocking call for every caller.
@@ -221,60 +243,30 @@ impl Probe for HostProbe {
                     let _ = rustls::crypto::ring::default_provider().install_default();
                     let runtime = tokio::runtime::Builder::new_current_thread()
                         .enable_all()
-                        .build()
-                        .map_err(|error| error.to_string())?;
+                        .build()?;
                     runtime.block_on(async {
-                        let client = reqwest::Client::builder()
-                            .timeout(timeout)
-                            .build()
-                            .map_err(|error| error.to_string())?;
-                        let response = client
-                            .get(url)
-                            .send()
-                            .await
-                            .map_err(|error| error_chain(&error))?;
+                        let client = reqwest::Client::builder().timeout(timeout).build()?;
+                        let response = client.get(url).send().await?;
                         let status = response.status().as_u16();
-                        let body = response
-                            .bytes()
-                            .await
-                            .map_err(|error| error_chain(&error))?;
+                        let body = response.bytes().await?;
                         Ok((status, body.to_vec()))
                     })
                 })
                 .join()
-                .unwrap_or_else(|_| Err("the HTTP probe thread panicked".to_string()))
+                .unwrap_or(Err(HttpError::Panicked))
         })
     }
 
-    fn resolve(&self, host: &str) -> Result<(), String> {
-        let mut addresses = (host, 443).to_socket_addrs().map_err(|e| e.to_string())?;
-        match addresses.next() {
+    fn resolve(&self, host: &str) -> io::Result<()> {
+        match (host, 443).to_socket_addrs()?.next() {
             Some(_) => Ok(()),
-            None => Err("no address".to_string()),
+            None => Err(io::Error::new(io::ErrorKind::NotFound, "no address")),
         }
     }
 
     fn arch(&self) -> Option<Arch> {
         Arch::host()
     }
-}
-
-/// An error and each of its sources, joined with ": ". The top of a
-/// reqwest error says only "error sending request"; the sources say
-/// whether DNS, the connection, or TLS failed.
-pub fn error_chain(error: &dyn std::error::Error) -> String {
-    let mut text = error.to_string();
-    let mut source = error.source();
-    while let Some(cause) = source {
-        let cause_text = cause.to_string();
-        // Some layers repeat the text of their source.
-        if !text.ends_with(&cause_text) {
-            text.push_str(": ");
-            text.push_str(&cause_text);
-        }
-        source = cause.source();
-    }
-    text
 }
 
 /// The local port and socket inode of each LISTEN row (state `0A`) of
@@ -481,19 +473,21 @@ impl Probe for FakeProbe {
         self.holders.clone().into_iter().collect()
     }
 
-    fn http_get(&self, url: &str, _timeout: Duration) -> Result<(u16, Vec<u8>), String> {
+    fn http_get(&self, url: &str, _timeout: Duration) -> Result<(u16, Vec<u8>), HttpError> {
         match self.http.get(url) {
             Some(Ok((status, body))) => Ok((*status, body.clone().into_bytes())),
-            Some(Err(error)) => Err(error.clone()),
-            None => Err("connection refused".to_string()),
+            Some(Err(error)) => Err(io::Error::other(error.clone()).into()),
+            None => Err(io::Error::from(io::ErrorKind::ConnectionRefused).into()),
         }
     }
 
-    fn resolve(&self, host: &str) -> Result<(), String> {
+    fn resolve(&self, host: &str) -> io::Result<()> {
         if self.resolvable.contains(host) {
             Ok(())
         } else {
-            Err("failed to lookup address information: Name or service not known".to_string())
+            Err(io::Error::other(
+                "failed to lookup address information: Name or service not known",
+            ))
         }
     }
 
@@ -519,36 +513,6 @@ mod tests {
         let text = "header\n\
            0: 00000000000000000000000000000000:2382 00000000000000000000000000000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 777 1 0000000000000000 100 0 0 10 0\n";
         assert_eq!(parse_listeners(text), vec![(9090, 777)]);
-    }
-
-    #[test]
-    fn an_error_chain_names_every_source_once() {
-        #[derive(Debug)]
-        struct Layer(&'static str, Option<Box<Layer>>);
-        impl std::fmt::Display for Layer {
-            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str(self.0)
-            }
-        }
-        impl std::error::Error for Layer {
-            fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-                self.1.as_deref().map(|layer| layer as _)
-            }
-        }
-        let error = Layer(
-            "error sending request",
-            Some(Box::new(Layer(
-                "client error (Connect)",
-                Some(Box::new(Layer(
-                    "dns error",
-                    Some(Box::new(Layer("dns error", None))),
-                ))),
-            ))),
-        );
-        assert_eq!(
-            error_chain(&error),
-            "error sending request: client error (Connect): dns error"
-        );
     }
 
     #[test]

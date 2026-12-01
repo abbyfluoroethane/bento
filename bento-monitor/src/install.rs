@@ -1,37 +1,31 @@
-//! Bringing a host from nothing to three running units, in the order of
-//! DEPLOYING.md sections 4 and 6.
-//!
-//! Each step reports whether the host already has it, and answers with the
-//! commands that would do it. The monitor never does the work itself, so
-//! an operator can read the list, run it here, or copy it into a runbook.
+//! Bringing a host from nothing to running units, in the order of
+//! DEPLOYING.md sections 4 and 6. Each step reports whether the host has
+//! it and the commands that would do it. The monitor never does the work
+//! itself; the operator reads the commands and runs them.
 
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use crate::role::Role;
+use crate::role::{Role, RoleExt};
 use crate::run::Cmd;
 use crate::systemd::{self, UnitStatus};
 
 pub const DEFAULT_BINARY: &str = "/usr/local/bin/bentod";
-/// The monitor installs itself beside `bentod`. Without this step the
-/// screen an operator drives the deployment from is the one binary the
-/// deployment never updates, and it silently keeps reporting a host it
-/// no longer describes.
+/// The monitor installs itself beside `bentod`, or it would be the one
+/// binary the deployment never updates.
 pub const DEFAULT_MONITOR: &str = "/usr/local/bin/bento-monitor";
 pub const DEFAULT_CONFIG: &str = "/etc/bento/bento.toml";
 pub const UNIT_DIR: &str = "/etc/systemd/system";
 
-/// Why the unit and enable steps wait while the configuration file is
-/// there and does not parse. The role, and so the list of units, comes
-/// from that file (MULTI-NODE 4): a runner whose file has a typo would
-/// otherwise read as a controller and be offered the controller units.
+/// Why the unit and enable steps wait while the configuration exists and
+/// does not parse. The role comes from that file (SPEC 3.4), so a runner
+/// with a typo would read as a controller and be offered its units.
 pub const CONFIG_DOES_NOT_LOAD: &str = "configuration does not load";
 
-/// Every path the monitor installs to or reads from. The state
-/// directories come from the configuration when it loads, and from the
-/// SPEC defaults when it does not, so a host with no configuration yet
-/// still gets a correct directory step.
+/// Every path the monitor installs to or reads from. The state directories
+/// come from the configuration when it loads and from the defaults when it
+/// does not.
 #[derive(Debug, Clone)]
 pub struct Paths {
     pub binary: PathBuf,
@@ -120,9 +114,40 @@ pub struct Step {
     pub kind: StepKind,
     pub title: String,
     pub detail: String,
-    pub done: bool,
-    /// Why the step cannot run yet, when it cannot.
-    pub blocked: Option<String>,
+    pub state: StepState,
+}
+
+/// Where a step stands. A done step is never blocked: what blocks a step is
+/// what it still needs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StepState {
+    Done,
+    Ready,
+    /// Why the step cannot run yet.
+    Blocked(String),
+}
+
+impl StepState {
+    fn of(done: bool, blocked: Option<String>) -> Self {
+        match (done, blocked) {
+            (true, _) => StepState::Done,
+            (false, Some(reason)) => StepState::Blocked(reason),
+            (false, None) => StepState::Ready,
+        }
+    }
+}
+
+impl Step {
+    pub fn done(&self) -> bool {
+        self.state == StepState::Done
+    }
+
+    pub fn blocked(&self) -> Option<&str> {
+        match &self.state {
+            StepState::Blocked(reason) => Some(reason),
+            _ => None,
+        }
+    }
 }
 
 /// What the host already has. The screen reads the filesystem through
@@ -177,12 +202,8 @@ fn file_name(path: &Path) -> String {
         .unwrap_or_else(|| path.display().to_string())
 }
 
-/// Whether `built` was produced after `installed` was put in place.
-///
-/// Modification time is the comparison rather than a version string,
-/// because every commit of one release carries the same version: an
-/// operator who rebuilds and forgets to install would read two identical
-/// version numbers and conclude the host was current.
+/// Whether `built` is newer than `installed`. Modification time, not the
+/// version string: every commit of one release has the same version.
 fn is_newer(built: &Path, installed: &Path) -> bool {
     let time = |path: &Path| -> Option<SystemTime> { path.metadata().ok()?.modified().ok() };
     match (time(built), time(installed)) {
@@ -191,9 +212,8 @@ fn is_newer(built: &Path, installed: &Path) -> bool {
     }
 }
 
-/// The state directories, in the order the screen lists them. The
-/// configuration directory is included: `bentod` reads its configuration
-/// from it, and the example copy needs it to exist first.
+/// The state directories in screen order, including the configuration
+/// directory, which the example copy needs first.
 fn directories(paths: &Paths) -> Vec<PathBuf> {
     let mut list = Vec::new();
     if let Some(parent) = paths.config.parent() {
@@ -209,7 +229,7 @@ fn directories(paths: &Paths) -> Vec<PathBuf> {
 /// `systemctl show` reading, which is what says whether a unit file is
 /// installed and enabled. `role` says which units this machine is meant
 /// to have, so a runner is not reported as a half-installed controller
-/// (MULTI-NODE 19).
+/// (SPEC 3.4).
 pub fn steps(
     paths: &Paths,
     facts: &HostFacts,
@@ -235,12 +255,12 @@ pub fn steps(
             kind: StepKind::Binary,
             title: "bentod and bento-monitor".to_string(),
             detail: binary_detail(paths, facts),
-            done: binaries_done,
-            // A step that is already done is never blocked: what blocks a
-            // step is what it still needs.
-            blocked: (!binaries_done && paths.source.is_none()).then(|| {
-                "no source tree found above the working directory; pass --source".to_string()
-            }),
+            state: StepState::of(
+                binaries_done,
+                paths.source.is_none().then(|| {
+                    "no source tree found above the working directory; pass --source".to_string()
+                }),
+            ),
         },
         Step {
             kind: StepKind::Directories,
@@ -253,8 +273,7 @@ pub fn steps(
             } else {
                 format!("missing: {}", missing.join(", "))
             },
-            done: missing.is_empty(),
-            blocked: None,
+            state: StepState::of(missing.is_empty(), None),
         },
         Step {
             kind: StepKind::Config,
@@ -268,9 +287,13 @@ pub fn steps(
                 ),
                 (true, None) => paths.config.display().to_string(),
             },
-            done: facts.config_installed,
-            blocked: (!facts.config_installed && paths.source.is_none())
-                .then(|| "no bento.example.toml to copy; pass --source".to_string()),
+            state: StepState::of(
+                facts.config_installed,
+                paths
+                    .source
+                    .is_none()
+                    .then(|| "no bento.example.toml to copy; pass --source".to_string()),
+            ),
         },
         Step {
             kind: StepKind::Units,
@@ -279,42 +302,41 @@ pub fn steps(
                 format!(
                     "{} for a {} in {}",
                     wanted.len(),
-                    role.label(),
+                    role.as_str(),
                     paths.unit_dir.display()
                 )
             } else {
                 format!("{installed_units} of {} installed", wanted.len())
             },
-            done: installed_units == wanted.len(),
-            blocked: if installed_units == wanted.len() {
-                None
-            } else if role_unsure {
-                Some(CONFIG_DOES_NOT_LOAD.to_string())
-            } else {
-                (!facts.missing_binaries.is_empty())
-                    .then(|| "install the binaries first".to_string())
-            },
+            state: StepState::of(
+                installed_units == wanted.len(),
+                if role_unsure {
+                    Some(CONFIG_DOES_NOT_LOAD.to_string())
+                } else {
+                    (!facts.missing_binaries.is_empty())
+                        .then(|| "install the binaries first".to_string())
+                },
+            ),
         },
         Step {
             kind: StepKind::Enable,
             title: "enabled at boot".to_string(),
             detail: format!("{enabled_units} of {} enabled", wanted.len()),
-            done: enabled_units == wanted.len(),
-            blocked: if enabled_units == wanted.len() {
-                None
-            } else if role_unsure {
-                Some(CONFIG_DOES_NOT_LOAD.to_string())
-            } else {
-                (installed_units != wanted.len())
-                    .then(|| "install the unit files first".to_string())
-            },
+            state: StepState::of(
+                enabled_units == wanted.len(),
+                if role_unsure {
+                    Some(CONFIG_DOES_NOT_LOAD.to_string())
+                } else {
+                    (installed_units != wanted.len())
+                        .then(|| "install the unit files first".to_string())
+                },
+            ),
         },
     ]
 }
 
-/// What the binary step says about itself. A stale copy is called out by
-/// name: "done" for a file that merely exists is how a host ends up
-/// running last week's build (DEPLOYING.md 4).
+/// What the binary step says about itself. A stale copy is named, so a
+/// file that merely exists is not "done" (DEPLOYING.md 4).
 fn binary_detail(paths: &Paths, facts: &HostFacts) -> String {
     let mut parts = Vec::new();
     if !facts.missing_binaries.is_empty() {
@@ -337,64 +359,43 @@ fn binary_detail(paths: &Paths, facts: &HostFacts) -> String {
     parts.join("; ")
 }
 
+/// Why a step has no commands to run.
+#[derive(Debug, thiserror::Error)]
+pub enum InstallError {
+    #[error("no source tree; pass --source")]
+    NoSource,
+    #[error("the install script needs bentod and bento-monitor side by side under those names")]
+    BinariesNotSideBySide,
+    #[error("every state directory exists already")]
+    DirectoriesExist,
+    #[error("no bento.example.toml; pass --source")]
+    NoExampleConfig,
+    #[error("{} exists already; this step never overwrites it. Edit it on the Config tab.", .0.display())]
+    ConfigExists(PathBuf),
+    #[error("staging {unit}: {source}")]
+    Staging {
+        unit: &'static str,
+        #[source]
+        source: io::Error,
+    },
+}
+
 /// The commands one step runs, in order. A step stops at the first
 /// command that fails.
 ///
 /// Writing a unit file needs privilege, so the text is rendered to a
 /// temporary file first and `install` moves it into place. That keeps
-/// every privileged act a command the operator saw.
-///
-/// `staging` holds the rendered unit files until the caller drops it, so
-/// the files live exactly as long as the prompt that shows them.
+/// every privileged act a command the operator saw. `staging` holds the
+/// rendered files as long as the prompt that shows them.
 pub fn commands(
     kind: StepKind,
     paths: &Paths,
     euid: u32,
     role: Role,
     staging: &mut Staging,
-) -> Result<Vec<Cmd>, String> {
+) -> Result<Vec<Cmd>, InstallError> {
     match kind {
-        StepKind::Binary => {
-            let source = paths
-                .source
-                .as_ref()
-                .ok_or("no source tree; pass --source")?;
-            // The build runs as the operator. Only the install into
-            // /usr/local/bin needs privilege, and a root-owned target
-            // directory would leave the tree unbuildable afterwards.
-            //
-            // The install is the one `sudo make install` runs, so the
-            // screen keeps the same way back: the old binaries and the
-            // database copy (DEPLOYING.md section 6). The script puts
-            // both binaries in one directory under their own names.
-            let bin_dir = paths.binary.parent().filter(|dir| {
-                paths.monitor.parent() == Some(*dir)
-                    && paths.binary.file_name() == Some("bentod".as_ref())
-                    && paths.monitor.file_name() == Some("bento-monitor".as_ref())
-            });
-            let bin_dir = bin_dir.ok_or(
-                "the install script needs bentod and bento-monitor side by side under those names",
-            )?;
-            let script = source.join("scripts/install.sh").display().to_string();
-            let release = source.join("target/release").display().to_string();
-            let install = if bin_dir == Path::new(DEFAULT_BINARY).parent().expect("absolute") {
-                Cmd::owned(script, vec![release])
-            } else {
-                // sudo clears the environment, so env sets it after.
-                Cmd::owned(
-                    "env",
-                    vec![
-                        format!("BENTO_BIN_DIR={}", bin_dir.display()),
-                        script,
-                        release,
-                    ],
-                )
-            };
-            Ok(vec![
-                Cmd::new("make", &["build"]).in_dir(source.display().to_string()),
-                install.privileged(euid),
-            ])
-        }
+        StepKind::Binary => binary_commands(paths, euid),
         StepKind::Directories => {
             let missing: Vec<PathBuf> = directories(paths)
                 .into_iter()
@@ -402,71 +403,116 @@ pub fn commands(
                 .collect();
             let commands = directory_commands(paths, &missing, euid);
             if commands.is_empty() {
-                return Err("every state directory exists already".to_string());
+                return Err(InstallError::DirectoriesExist);
             }
             Ok(commands)
         }
-        StepKind::Config => {
-            let example = paths
-                .example_config()
-                .ok_or("no bento.example.toml; pass --source")?;
-            // `install` overwrites. The live file carries the secrets
-            // (DEPLOYING.md 4), so a stale "not done" must never be able
-            // to replace it with the example.
-            if paths.config.symlink_metadata().is_ok() {
-                return Err(format!(
-                    "{} exists already; this step never overwrites it. Edit it on the Config tab.",
-                    paths.config.display()
-                ));
-            }
-            Ok(vec![
-                // 0600: the file carries the OIDC secret
-                // (DEPLOYING.md 4).
-                Cmd::owned(
-                    "install",
-                    vec![
-                        "-m".into(),
-                        "0600".into(),
-                        example.display().to_string(),
-                        paths.config.display().to_string(),
-                    ],
-                )
-                .privileged(euid),
-            ])
-        }
-        StepKind::Units => {
-            let mut commands = Vec::new();
-            for unit in role.units() {
-                let text = systemd::unit_file(
-                    unit,
-                    &paths.binary.display().to_string(),
-                    paths.config_flag(),
-                );
-                let staged = staging
-                    .stage(&format!("{}.staged", unit.name), &text)
-                    .map_err(|error| format!("staging {}: {error}", unit.name))?;
-                commands.push(
-                    Cmd::owned(
-                        "install",
-                        vec![
-                            "-m".into(),
-                            "0644".into(),
-                            staged.display().to_string(),
-                            paths.unit_dir.join(unit.name).display().to_string(),
-                        ],
-                    )
-                    .privileged(euid),
-                );
-            }
-            commands.push(systemd::daemon_reload(euid));
-            Ok(commands)
-        }
+        StepKind::Config => config_commands(paths, euid),
+        StepKind::Units => unit_commands(paths, euid, role, staging),
         StepKind::Enable => {
             let mut args = vec!["enable".to_string()];
             args.extend(role.units().iter().map(|unit| unit.name.to_string()));
             Ok(vec![Cmd::owned("systemctl", args).privileged(euid)])
         }
     }
+}
+
+/// Build as the operator, then run the install script with privilege: a
+/// root-owned `target/` would leave the tree unbuildable. The script is
+/// the one `sudo make install` runs, so the old binaries and the database
+/// copy stay available (DEPLOYING.md 6). It puts both binaries in one
+/// directory under their own names.
+fn binary_commands(paths: &Paths, euid: u32) -> Result<Vec<Cmd>, InstallError> {
+    let source = paths.source.as_ref().ok_or(InstallError::NoSource)?;
+    let bin_dir = paths
+        .binary
+        .parent()
+        .filter(|dir| {
+            paths.monitor.parent() == Some(*dir)
+                && paths.binary.file_name() == Some("bentod".as_ref())
+                && paths.monitor.file_name() == Some("bento-monitor".as_ref())
+        })
+        .ok_or(InstallError::BinariesNotSideBySide)?;
+    let script = source.join("scripts/install.sh").display().to_string();
+    let release = source.join("target/release").display().to_string();
+    let install = if bin_dir == Path::new(DEFAULT_BINARY).parent().expect("absolute") {
+        Cmd::owned(script, vec![release])
+    } else {
+        // sudo clears the environment, so env sets it after.
+        Cmd::owned(
+            "env",
+            vec![
+                format!("BENTO_BIN_DIR={}", bin_dir.display()),
+                script,
+                release,
+            ],
+        )
+    };
+    Ok(vec![
+        Cmd::new("make", &["build"]).in_dir(source.display().to_string()),
+        install.privileged(euid),
+    ])
+}
+
+/// `install` overwrites, and the live file carries the secrets
+/// (DEPLOYING.md 4), so a stale "not done" must never replace it with the
+/// example.
+fn config_commands(paths: &Paths, euid: u32) -> Result<Vec<Cmd>, InstallError> {
+    let example = paths
+        .example_config()
+        .ok_or(InstallError::NoExampleConfig)?;
+    if paths.config.symlink_metadata().is_ok() {
+        return Err(InstallError::ConfigExists(paths.config.clone()));
+    }
+    // 0600: the file carries the OIDC secret (DEPLOYING.md 4).
+    Ok(vec![
+        Cmd::owned(
+            "install",
+            vec![
+                "-m".into(),
+                "0600".into(),
+                example.display().to_string(),
+                paths.config.display().to_string(),
+            ],
+        )
+        .privileged(euid),
+    ])
+}
+
+fn unit_commands(
+    paths: &Paths,
+    euid: u32,
+    role: Role,
+    staging: &mut Staging,
+) -> Result<Vec<Cmd>, InstallError> {
+    let mut commands = Vec::new();
+    for unit in role.units() {
+        let text = systemd::unit_file(
+            unit,
+            &paths.binary.display().to_string(),
+            paths.config_flag(),
+        );
+        let staged = staging
+            .stage(&format!("{}.staged", unit.name), &text)
+            .map_err(|source| InstallError::Staging {
+                unit: unit.name,
+                source,
+            })?;
+        commands.push(
+            Cmd::owned(
+                "install",
+                vec![
+                    "-m".into(),
+                    "0644".into(),
+                    staged.display().to_string(),
+                    paths.unit_dir.join(unit.name).display().to_string(),
+                ],
+            )
+            .privileged(euid),
+        );
+    }
+    commands.push(systemd::daemon_reload(euid));
+    Ok(commands)
 }
 
 /// The commands that create the directories in `missing`, and only
@@ -542,6 +588,18 @@ fn stage_in(base: &Path, name: &str, text: &str) -> io::Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_done_step_is_never_blocked() {
+        let reason = || Some("why".to_string());
+        assert_eq!(StepState::of(true, reason()), StepState::Done);
+        assert_eq!(StepState::of(true, None), StepState::Done);
+        assert_eq!(
+            StepState::of(false, reason()),
+            StepState::Blocked("why".to_string())
+        );
+        assert_eq!(StepState::of(false, None), StepState::Ready);
+    }
     use crate::app::merge_units;
     use crate::systemd::{RUNNER, SERVE, UNITS};
 
@@ -559,7 +617,12 @@ mod tests {
     }
 
     /// A step that stages nothing, so the staging directory has no use.
-    fn cmds(kind: StepKind, paths: &Paths, euid: u32, role: Role) -> Result<Vec<Cmd>, String> {
+    fn cmds(
+        kind: StepKind,
+        paths: &Paths,
+        euid: u32,
+        role: Role,
+    ) -> Result<Vec<Cmd>, InstallError> {
         commands(kind, paths, euid, role, &mut Staging::default())
     }
 
@@ -689,7 +752,7 @@ mod tests {
         let facts = HostFacts::probe(&paths);
         assert_eq!(facts.stale_binaries, vec!["bento-monitor"]);
         let steps = steps(&paths, &facts, &[], Some(true), Role::Controller);
-        assert!(!steps[0].done);
+        assert!(!steps[0].done());
         assert!(
             steps[0].detail.contains("older than the built copy"),
             "{:?}",
@@ -698,7 +761,7 @@ mod tests {
         assert!(steps[0].detail.contains("bento-monitor"), "{:?}", steps[0]);
         // A stale binary is not a blocked step: the source tree is right
         // there and the step is what fixes it.
-        assert!(steps[0].blocked.is_none());
+        assert!(steps[0].blocked().is_none());
     }
 
     #[test]
@@ -715,7 +778,7 @@ mod tests {
             None,
             Role::Controller,
         );
-        assert!(steps[0].blocked.is_some());
+        assert!(steps[0].blocked().is_some());
     }
 
     #[test]
@@ -777,18 +840,18 @@ mod tests {
             .collect();
         let units = merge_units(&parsed, Role::Controller);
         let steps = steps(&paths(None), &ready(), &units, Some(true), Role::Controller);
-        assert!(steps.iter().all(|step| step.done), "{steps:?}");
-        assert!(steps.iter().all(|step| step.blocked.is_none()));
+        assert!(steps.iter().all(|step| step.done()), "{steps:?}");
+        assert!(steps.iter().all(|step| step.blocked().is_none()));
     }
 
     #[test]
     fn a_runner_with_its_one_unit_reports_every_step_done() {
         // The same machine read as a controller is three units short.
-        // This is the whole reason the role exists (MULTI-NODE 19).
+        // This is the whole reason the role exists (SPEC 3.4).
         let parsed = vec![installed_unit(RUNNER, true)];
         let runner = merge_units(&parsed, Role::Runner);
         let steps = steps(&paths(None), &ready(), &runner, Some(true), Role::Runner);
-        assert!(steps.iter().all(|step| step.done), "{steps:?}");
+        assert!(steps.iter().all(|step| step.done()), "{steps:?}");
         assert_eq!(steps[3].detail, "1 for a runner in /etc/systemd/system");
 
         let controller = merge_units(&parsed, Role::Controller);
@@ -799,7 +862,7 @@ mod tests {
             Some(true),
             Role::Controller,
         );
-        assert!(!as_controller[3].done);
+        assert!(!as_controller[3].done());
         assert_eq!(as_controller[3].detail, "1 of 4 installed");
     }
 
@@ -818,14 +881,14 @@ mod tests {
             Some(false),
             Role::Controller,
         );
-        assert!(steps.iter().all(|step| !step.done));
+        assert!(steps.iter().all(|step| !step.done()));
         assert_eq!(steps[1].detail, "missing: /var/lib/bento/storage");
         assert!(
-            steps[3].blocked.is_some(),
+            steps[3].blocked().is_some(),
             "no binary yet, so the units wait"
         );
         assert!(
-            steps[4].blocked.is_some(),
+            steps[4].blocked().is_some(),
             "no unit files yet, so enabling waits"
         );
     }
@@ -834,10 +897,10 @@ mod tests {
     fn a_half_installed_host_counts_what_it_has() {
         let units = merge_units(&[installed_unit(SERVE, false)], Role::Controller);
         let steps = steps(&paths(None), &ready(), &units, Some(true), Role::Controller);
-        assert!(!steps[3].done);
+        assert!(!steps[3].done());
         assert_eq!(steps[3].detail, "1 of 4 installed");
         assert_eq!(steps[4].detail, "0 of 4 enabled");
-        assert!(steps[4].blocked.is_some());
+        assert!(steps[4].blocked().is_some());
     }
 
     #[test]
@@ -848,7 +911,7 @@ mod tests {
             ..ready()
         };
         let steps = steps(&paths(None), &facts, &[], Some(false), Role::Controller);
-        assert!(steps[2].done);
+        assert!(steps[2].done());
         assert!(
             steps[2].detail.contains("does not load"),
             "{}",
@@ -885,7 +948,8 @@ mod tests {
         // Present, whatever the step flag says: no command at all.
         std::fs::write(&paths.config, "secret").expect("write");
         let error = cmds(StepKind::Config, &paths, 0, Role::Controller).unwrap_err();
-        assert!(error.contains("never overwrites"), "{error}");
+        assert!(matches!(error, InstallError::ConfigExists(_)), "{error}");
+        assert!(error.to_string().contains("never overwrites"));
     }
 
     #[test]
@@ -895,8 +959,8 @@ mod tests {
             ..ready()
         };
         let steps = steps(&paths(None), &facts, &[], Some(false), Role::Controller);
-        assert_eq!(steps[3].blocked.as_deref(), Some(CONFIG_DOES_NOT_LOAD));
-        assert_eq!(steps[4].blocked.as_deref(), Some(CONFIG_DOES_NOT_LOAD));
+        assert_eq!(steps[3].blocked(), Some(CONFIG_DOES_NOT_LOAD));
+        assert_eq!(steps[4].blocked(), Some(CONFIG_DOES_NOT_LOAD));
 
         // A host with no file yet is a fresh host, not a broken one.
         let fresh = HostFacts {
@@ -904,7 +968,7 @@ mod tests {
             ..ready()
         };
         let steps = super::steps(&paths(None), &fresh, &[], Some(false), Role::Controller);
-        assert_ne!(steps[3].blocked.as_deref(), Some(CONFIG_DOES_NOT_LOAD));
+        assert_ne!(steps[3].blocked(), Some(CONFIG_DOES_NOT_LOAD));
     }
 
     #[test]
