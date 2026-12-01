@@ -7,7 +7,7 @@ Bento has two test tiers. Both run on every push, on x86_64 and on arm64.
 | Unit | `make unit` | Each crate against fake seams, in one process |
 | End-to-end | `make e2e` | The shipped `bentod` binary, over real sockets |
 
-`make test` runs both. `make check` adds the lint.
+`make test` runs both. `make check` adds the format check, the lint, and the install script tests (`make script-test`, `scripts/install_test.sh`).
 
 ## The unit tier
 
@@ -17,10 +17,17 @@ injected command runners for `qemu-img` and `xorriso`, and injected clocks
 for anything that expires. `bento-monitor` follows the same rule from the
 other side: it parses `systemctl show` output and `/proc` text that the
 tests supply, and it builds each command as data and asserts on it rather
-than running it, so a test never touches the host it describes. Two crates keep golden files —
-`crates/cloudinit/testdata` and `crates/hypervisor/testdata` — so a change
-to generated cloud-init data or domain XML has to be stated, not slipped
-in.
+than running it, so a test never touches the host it describes. Three crates keep golden files: `crates/cloudinit/testdata`,
+`crates/hypervisor/testdata` (domain XML for both architectures), and
+`crates/network/testdata` (the nftables table and the network XML). A change
+to generated output has to be stated, not slipped in.
+
+The runner has its own tests (`crates/runner/src/tests.rs`: admission, outcomes,
+clock skew). The store tests cover two machines, slots, placement, and the
+migrations. `bentod` tests network sync, image sync, and the restore trigger
+with an in-memory runner client. A mixed-architecture fleet is tested with fake
+runners of two architectures: placement, per-architecture image sync, and the
+refusal of a foreign architecture.
 
 ## The end-to-end tier
 
@@ -41,7 +48,7 @@ Real, in every test:
 * the whole lifecycle path: the host capacity check, address allocation,
   overlay, seed, domain definition, the state poller, rename, and delete;
 
-The metrics sampler (SPEC 14.1) needs no host. The deltas, the ring
+The metrics sampler (SPEC 17.7) needs no host. The deltas, the ring
 buffers, and the per-account totals all take readings as arguments, so
 the tests supply them.
 
@@ -54,7 +61,7 @@ shows a wrong field width. `real_daemon_read_only_codec_validation` in
 sudo -E cargo test -p bento-hypervisor -- --ignored
 ```
 
-It only reads. Run it after any change to the wire format.
+It only reads. Run it after any change to the wire format. Nothing in CI runs it.
 * SIGTERM shutdown, which the suite asserts exits cleanly.
 
 Substituted, because a CI runner cannot supply them:
@@ -74,12 +81,12 @@ encoding mistake.
 No guest ever boots. Nothing verifies that a Debian image really comes up,
 that cloud-init really applies the seed, that the SSH frontend really
 reaches a guest, or that the nftables ruleset really isolates one user
-from another. Those need real hardware virtualization and real network
+from another, that routes and proxy ARP converge on two real machines, that a
+host firewall lets forwarded traffic through, or that an aarch64 guest boots. Those need real hardware virtualization and real network
 namespaces.
 
-`MULTI-NODE.md` section 23 lists the live acceptance items and says
-plainly that multi-node support cannot ship on fakes alone. This tier is
-not that. It is the layer below: everything up to the hypervisor and the
+SPEC 20 lists the live acceptance items. Multi-machine support does not
+ship on fakes alone. This tier is not that. It is the layer below: everything up to the hypervisor and the
 kernel, on any machine, in under a second.
 
 ## Running the end-to-end suite locally
@@ -107,14 +114,14 @@ own daemon, so the suite runs in parallel and leaves nothing behind.
 ## Continuous integration
 
 `.github/workflows/ci.yml` runs format, lint, unit, and end-to-end on two
-runners: `ubuntu-24.04` for x86_64 and `ubuntu-24.04-arm` for arm64. The
+runners (it does not run `make script-test`, which `make check` does): `ubuntu-24.04` for x86_64 and `ubuntu-24.04-arm` for arm64. The
 matrix does not fail fast, so one architecture failing still reports the
 other.
 
 One thing about the arm64 runner is worth knowing. GitHub's hosted arm64
 runners have no nested virtualization and therefore no `/dev/kvm`, while
 the x86_64 ones do. `bentod serve` treats a missing `/dev/kvm` as a fatal
-host requirement (SPEC 4.2 item 1), so the workflow creates a stub device
+host requirement (SPEC 4.2), so the workflow creates a stub device
 node when the real one is absent. Nothing in this tier opens the device —
 the fake libvirtd stands in for everything behind it — so the stub only
 satisfies the check that the host claims a KVM device.
@@ -128,7 +135,8 @@ self-hosted runner or a machine with working KVM.
 The pages are covered by in-process tests in `crates/api/src/pages/tests.rs`
 over the same fakes as the API. For a look at the real thing, and for the
 JavaScript-only parts (charts, dialogs, the account menu, HTMX polling),
-serve the pages over those fakes and drive them with Playwright:
+serve the pages over those fakes and drive them with Playwright. This is a
+development check only. The product needs no Node:
 
 ```
 BENTO_DEV_PORT=18080 cargo test -p bento-api dev_server -- --nocapture   # leave running
