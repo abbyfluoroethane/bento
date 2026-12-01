@@ -93,7 +93,8 @@ operators = []
 # Runner endpoints that the controller may call (SPEC 15.2). `underlay` is the
 # next hop other machines use for this machine's guests; it defaults to the
 # host of `endpoint` and must lie outside private_range. To make the controller
-# machine install routes, list it here under its kernel hostname (SPEC 3.4).
+# machine install routes, list it here under any name; the controller adopts the entry into its own
+# row on the first poll (SPEC 3.4).
 #[[runners]]
 #name = "runner-a.example.org"
 #endpoint = "http://192.168.50.10:10443"

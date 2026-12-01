@@ -165,16 +165,22 @@ must run `bentod runner`, for three reasons:
    its frontend through its `underlay` address (sections 9.4 and 9.7, R7). A
    machine with no `underlay` gets no route and the others get no frontend
    rule for it.
-3. The entry carries the controller machine's `endpoint` and `underlay`. The
-   `name` must equal the kernel hostname, because `register_runners` merges
-   the entry into the host row that `serve` already made for this machine. Any
-   other name makes a second row. That row answers with the machine ID of the
-   first and becomes `mismatched` (section 15.7).
+3. The entry carries the controller machine's `endpoint` and `underlay`. Its
+   `name` is free. `register_runners` makes a row for the entry, and when the
+   runner first answers with the machine ID of the row that `serve` made for
+   this machine, the controller adopts the entry: that row keeps its identity
+   and its own `name` (the hostname, a label) and takes the entry's `endpoint`
+   and `underlay`, and the entry's row is deleted. This happens only when the
+   controller's row has no endpoint and the entry's row holds no instance and
+   no slot. Otherwise the entry becomes `mismatched` (section 15.7). On later
+   starts `register_runners` finds the adopted row by its endpoint and
+   refreshes only its underlay. The config name is not stored on the adopted
+   row. An entry whose `name` is the hostname needs no adoption.
 
 `[runner] listen` of the controller machine must be an address that does not
 overlap the proxy's main listener. The default of both is `127.0.0.1:10443`.
 Config validation does not compare the two, so the second process fails to
-bind (KNOWN-ISSUES 13). KNOWN-ISSUES 12 records that this setup is manual.
+bind (KNOWN-ISSUES 13). The entry itself is manual (KNOWN-ISSUES 12).
 
 **Routes.** A machine needs routes and proxy ARP only when another machine owns
 a slot (section 9.4). Every 30 seconds `serve` converges the routes and the
@@ -2001,7 +2007,7 @@ Restart order: `serve`, then `proxy` and `sshd`, then each runner.
 2. On the controller, add `[[runners]]` with a `name` and an `endpoint`, and
    restart `serve`. The first answer supplies the machine ID. The first time a
    second machine joins, also list the controller machine itself, with its
-   kernel hostname as `name` and its `underlay`, and run `bentod runner` there
+   any `name` and its `underlay`, and run `bentod runner` there
    (section 3.4).
 3. Configure the host firewall on every machine (section 9.6).
 4. Give the machine a slot (section 9.1). Check `bentod slots plan MACHINE`

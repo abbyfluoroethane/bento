@@ -313,17 +313,15 @@ impl Bento {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
 
-        // The controller. Its own machine is listed under its hostname with
-        // a runner of its own, because placement reads each machine's health
-        // from a poll (SPEC 3.4, 8.2).
+        // The controller. Its own machine is listed under a name that is not
+        // its hostname, with a runner of its own, because placement reads
+        // each machine's health from a poll. The first poll adopts the entry
+        // into the controller's row (SPEC 3.4, 8.2).
         let port = free_port();
         let base_url = format!("http://127.0.0.1:{port}");
         let config = path.join("bento.toml");
         let own_port = free_port();
-        let own_name = std::fs::read_to_string("/proc/sys/kernel/hostname")
-            .expect("read the hostname")
-            .trim()
-            .to_owned();
+        let own_name = "controller.example.org";
         std::fs::write(
             &config,
             configuration_with(

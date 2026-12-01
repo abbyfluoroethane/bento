@@ -72,7 +72,7 @@ bentod runner   # on every other machine that holds guests; on the controller ma
 ```
 
 One machine needs no runner. With more than one machine, list every machine in
-`[[runners]]`, the controller machine included, and run `bentod runner` on each
+`[[runners]]`, the controller machine included (under any name), and run `bentod runner` on each
 (SPEC 3.4). `DEPLOYING.md` section 6 has the steps, and SPEC 9 and 15 have the
 network and the protocol.
 

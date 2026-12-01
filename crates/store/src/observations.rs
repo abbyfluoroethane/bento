@@ -51,6 +51,11 @@ enum Verdict {
     Unreachable,
     /// First contact: the row had no machine id, so the answer supplies it.
     Learn(String),
+    /// First contact, and the machine is the controller's own row, which
+    /// has no endpoint. The entry only says how to reach that machine, so
+    /// the controller's row takes its endpoint and underlay and the empty
+    /// entry row goes (SPEC 3.4).
+    Adopt(String),
     /// The answer matches the machine the row records.
     Confirmed,
     /// Another machine answered, or two rows claim one machine. The row
@@ -58,14 +63,30 @@ enum Verdict {
     Mismatch(Option<String>),
 }
 
+/// Another host row that holds the machine id a runner entry reported.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Claim {
+    id: HostId,
+    name: String,
+    has_endpoint: bool,
+    /// The entry's own row holds no instance and no slot, so deleting it
+    /// strands nothing.
+    entry_is_empty: bool,
+}
+
 impl Verdict {
-    /// Judges an answer against the row. `claimed_by` is the name of
-    /// another host row that already holds the reported machine id.
-    fn judge(known: Option<&str>, reported: Option<&str>, claimed_by: Option<&str>) -> Self {
+    /// Judges an answer against the row. `claimed_by` is another host row
+    /// that already holds the reported machine id.
+    fn judge(known: Option<&str>, reported: Option<&str>, claimed_by: Option<&Claim>) -> Self {
         match (known, reported) {
             (_, None) => Self::Unreachable,
             (None, Some(reported)) => match claimed_by {
-                Some(name) => Self::Mismatch(Some(format!(
+                Some(Claim {
+                    has_endpoint: false,
+                    entry_is_empty: true,
+                    ..
+                }) => Self::Adopt(reported.to_string()),
+                Some(Claim { name, .. }) => Self::Mismatch(Some(format!(
                     "machine id {reported} already belongs to host {name}"
                 ))),
                 None => Self::Learn(reported.to_string()),
@@ -78,10 +99,22 @@ impl Verdict {
     fn health(&self) -> HostHealth {
         match self {
             Self::Unreachable => HostHealth::Unreachable,
-            Self::Learn(_) | Self::Confirmed => HostHealth::Ok,
+            Self::Learn(_) | Self::Adopt(_) | Self::Confirmed => HostHealth::Ok,
             Self::Mismatch(_) => HostHealth::Mismatched,
         }
     }
+}
+
+/// True when no instance and no slot refers to the host.
+fn holds_nothing(tx: &rusqlite::Transaction<'_>, host_id: HostId) -> Result<bool> {
+    let refs: i64 = tx.query_row(
+        "SELECT (SELECT COUNT(*) FROM instances WHERE host_id = ?1) \
+              + (SELECT COUNT(*) FROM runner_slots WHERE owner_host_id = ?1 \
+                   OR source_host_id = ?1 OR destination_host_id = ?1)",
+        [host_id],
+        |row| row.get(0),
+    )?;
+    Ok(refs == 0)
 }
 
 impl Store {
@@ -104,26 +137,61 @@ impl Store {
             // The unique index on `machine_id` would fail the UPDATE and
             // roll the whole observation back, so look for the other row
             // first.
-            let claimed_by: Option<String> = match (&known, &seen.machine_id) {
+            let claimed_by: Option<Claim> = match (&known, &seen.machine_id) {
                 (None, Some(reported)) => tx
                     .query_row(
-                        "SELECT name FROM hosts WHERE machine_id = ? AND id <> ?",
+                        "SELECT id, name, endpoint IS NOT NULL FROM hosts \
+                         WHERE machine_id = ? AND id <> ?",
                         params![reported, host_id],
-                        |row| row.get(0),
+                        |row| {
+                            Ok(Claim {
+                                id: row.get(0)?,
+                                name: row.get(1)?,
+                                has_endpoint: row.get(2)?,
+                                entry_is_empty: false,
+                            })
+                        },
                     )
                     .optional()?,
                 _ => None,
             };
+            let claimed_by = claimed_by
+                .map(|claim| {
+                    Ok::<_, crate::Error>(Claim {
+                        entry_is_empty: holds_nothing(tx, host_id)?,
+                        ..claim
+                    })
+                })
+                .transpose()?;
             let verdict = Verdict::judge(
                 known.as_deref(),
                 seen.machine_id.as_deref(),
-                claimed_by.as_deref(),
+                claimed_by.as_ref(),
             );
-            if let Verdict::Learn(machine_id) = &verdict {
-                tx.execute(
-                    "UPDATE hosts SET machine_id = ? WHERE id = ?",
-                    params![machine_id, host_id],
-                )?;
+            let mut host_id = host_id;
+            match (&verdict, &claimed_by) {
+                (Verdict::Learn(machine_id), _) => {
+                    tx.execute(
+                        "UPDATE hosts SET machine_id = ? WHERE id = ?",
+                        params![machine_id, host_id],
+                    )?;
+                }
+                (Verdict::Adopt(_), Some(claim)) => {
+                    let (endpoint, underlay): (Option<String>, Option<String>) = tx.query_row(
+                        "SELECT endpoint, underlay FROM hosts WHERE id = ?",
+                        [host_id],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )?;
+                    // Delete first: the entry's row may hold the endpoint a
+                    // unique index covers.
+                    tx.execute("DELETE FROM hosts WHERE id = ?", [host_id])?;
+                    tx.execute(
+                        "UPDATE hosts SET endpoint = ?, underlay = ? WHERE id = ?",
+                        params![endpoint, underlay, claim.id],
+                    )?;
+                    host_id = claim.id;
+                }
+                _ => {}
             }
             let health = verdict.health();
             let ok = health == HostHealth::Ok;
@@ -319,9 +387,37 @@ mod verdict_tests {
         }
     }
 
+    fn claim(name: &str, has_endpoint: bool, entry_is_empty: bool) -> Claim {
+        Claim {
+            id: HostId(1),
+            name: name.into(),
+            has_endpoint,
+            entry_is_empty,
+        }
+    }
+
+    #[test]
+    fn the_controllers_own_row_is_adopted_only_by_an_empty_entry() {
+        let cases = [
+            (claim("alpha", false, true), true),
+            (claim("alpha", false, false), false),
+            (claim("alpha", true, true), false),
+        ];
+        for (claim, adopted) in cases {
+            let got = Verdict::judge(None, Some("a"), Some(&claim));
+            if adopted {
+                assert_eq!(got, Verdict::Adopt("a".into()));
+                assert_eq!(got.health(), HostHealth::Ok);
+            } else {
+                assert!(matches!(got, Verdict::Mismatch(Some(_))), "{got:?}");
+            }
+        }
+    }
+
     #[test]
     fn a_machine_another_row_already_holds_is_a_mismatch_with_a_reason() {
-        let got = Verdict::judge(None, Some("a"), Some("bravo"));
+        let claim = claim("bravo", true, true);
+        let got = Verdict::judge(None, Some("a"), Some(&claim));
         assert_eq!(got.health(), HostHealth::Mismatched);
         let Verdict::Mismatch(Some(reason)) = got else {
             panic!("no reason");
