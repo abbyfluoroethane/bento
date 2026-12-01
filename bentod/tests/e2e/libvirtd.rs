@@ -58,10 +58,11 @@ const DOMAIN_SHUTOFF: i32 = 5;
 const ERR_NO_DOMAIN: i32 = 42;
 const ERR_NO_NETWORK: i32 = 43;
 
-/// The host capabilities XML. Nothing in Bento parses it today; it is
-/// answered so a caller that starts to cannot hang.
-const CAPABILITIES: &str =
-    "<capabilities><host><cpu><arch>unused</arch></cpu></host></capabilities>";
+/// The host capabilities XML. A runner reads the architecture from it
+/// (SPEC 6.2).
+fn capabilities(arch: bento_types::Arch) -> String {
+    format!("<capabilities><host><cpu><arch>{arch}</arch></cpu></host></capabilities>")
+}
 
 // ---------------------------------------------------------------- XDR
 
@@ -181,6 +182,7 @@ pub struct Network {
 
 #[derive(Default)]
 struct Inner {
+    arch: Option<bento_types::Arch>,
     domains: HashMap<String, Domain>,
     networks: HashMap<String, Network>,
     calls: Vec<String>,
@@ -201,8 +203,19 @@ impl Drop for Libvirtd {
 impl Libvirtd {
     /// Binds `socket` and serves it until the returned handle is dropped.
     pub fn start(socket: &Path) -> std::io::Result<Self> {
+        Self::start_with_arch(
+            socket,
+            bento_types::Arch::host().expect("supported test host"),
+        )
+    }
+
+    /// Like [`Libvirtd::start`], reporting `arch` as the host CPU.
+    pub fn start_with_arch(socket: &Path, arch: bento_types::Arch) -> std::io::Result<Self> {
         let listener = UnixListener::bind(socket)?;
-        let inner = Arc::new(Mutex::new(Inner::default()));
+        let inner = Arc::new(Mutex::new(Inner {
+            arch: Some(arch),
+            ..Inner::default()
+        }));
         let task = tokio::spawn({
             let inner = inner.clone();
             async move {
@@ -400,7 +413,8 @@ fn dispatch(procedure: u32, payload: &[u8], inner: &Arc<Mutex<Inner>>) -> Answer
         PROC_CONNECT_GET_CAPABILITIES => {
             record!("capabilities");
             let mut writer = Writer::default();
-            writer.string(CAPABILITIES);
+            let arch = state.arch.expect("the fake knows its architecture");
+            writer.string(&capabilities(arch));
             Ok(writer.into_inner())
         }
 

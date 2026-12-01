@@ -63,6 +63,18 @@ sudo -E cargo test -p bento-hypervisor -- --ignored
 
 It only reads. Run it after any change to the wire format. Nothing in CI runs it.
 * SIGTERM shutdown, which the suite asserts exits cleanly.
+* A mixed-architecture deployment (`mixed.rs`): the controller, its own
+  `bentod runner`, and a second `bentod runner` whose fake libvirtd reports the
+  other architecture, each with its own directories, database, ports, and
+  machine ID (`BENTO_MACHINE_ID_FILE`). The image has a different source and
+  different bytes for each architecture. The test asserts that each machine
+  fetches only its own source (the image server records every path), that
+  `/api/images` shows one holder per architecture, that a create with
+  `arch` lands on the runner with the runner's checksum as the overlay base and
+  the runner's architecture in the domain XML, that a create with no `arch`
+  lands on the controller, that an image with a source for one architecture
+  goes to its holder, and that a request for an architecture nobody holds is
+  refused with the placement reason.
 
 Substituted, because a CI runner cannot supply them:
 
@@ -70,6 +82,7 @@ Substituted, because a CI runner cannot supply them:
 | --- | --- | --- |
 | libvirtd | `libvirtd.rs` | Speaks the libvirt RPC protocol on a Unix socket. `bentod` connects to it unmodified and cannot tell the difference. It records every procedure it answers, and the assertions read that recording. |
 | The image mirror | `imageserver.rs` | Serves one small qcow2 on loopback, so `fetch-images` runs its real download, checksum, and pin-verification path without the network. |
+| `ip`, `sysctl` | stubs on `PATH` | Routes and proxy ARP flags need `CAP_NET_ADMIN`. The stubs accept every change, so the mixed test proves placement and image handling, not routing between its two machines. |
 | `nft` | a stub on `PATH` | Loading a real ruleset needs `CAP_NET_ADMIN` and would rewrite the runner's own firewall. The stub records the ruleset instead, and the assertions read what would have been loaded. |
 
 The fake libvirtd writes out the wire encoding again rather than sharing

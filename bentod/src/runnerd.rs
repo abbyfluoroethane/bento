@@ -24,6 +24,8 @@ struct LocalHost {
     hypervisor: Arc<Client>,
     fence: Arc<Fence>,
     machine_id: String,
+    /// What libvirt says this machine runs (SPEC 6.2).
+    arch: Arch,
     hostname: String,
     storage_dir: PathBuf,
     /// Applies the whole nftables table in one transaction (SPEC 9.8).
@@ -47,6 +49,11 @@ where
 }
 
 impl LocalHost {
+    /// A runner builds only guests of its own architecture (SPEC 6.2).
+    fn check_arch(&self, requested: Arch) -> Result<(), HostError> {
+        check_arch(self.arch, requested)
+    }
+
     fn overlay_path(&self, uuid: InstanceId) -> PathBuf {
         self.storage_dir.join(format!("{uuid}.qcow2"))
     }
@@ -113,12 +120,11 @@ impl LocalHost {
     }
 }
 
-/// A runner builds only guests of its own architecture (SPEC 6.2).
-fn check_arch(requested: Arch) -> Result<(), HostError> {
-    match Arch::host() {
-        Some(host) if host == requested => Ok(()),
-        Some(host) => Err(HostError::WrongArch { host, requested }),
-        None => Err(HostError::UnsupportedArch),
+fn check_arch(host: Arch, requested: Arch) -> Result<(), HostError> {
+    if requested == host {
+        Ok(())
+    } else {
+        Err(HostError::WrongArch { host, requested })
     }
 }
 
@@ -170,7 +176,7 @@ impl Host for LocalHost {
             self.storage_dir.display()
         )))?;
         Ok(Capabilities {
-            arch: Arch::host().ok_or(HostError::UnsupportedArch)?,
+            arch: self.arch,
             cpu_count: u64::try_from(bento_hostinfo::cpu_count())
                 .map_err(failed("read the processor count"))?,
             memory_total_mib: memory.total / MIB,
@@ -247,7 +253,7 @@ impl Host for LocalHost {
     }
 
     async fn ensure_image(&self, image: &ImageRequest) -> Result<Reply, HostError> {
-        check_arch(image.arch)?;
+        self.check_arch(image.arch)?;
         let source = ImageSource {
             arch: image.arch,
             url: image.url.clone(),
@@ -275,7 +281,7 @@ impl Host for LocalHost {
             .await
             .map_err(failed(format!("release image {checksum}")))?;
         if deleted {
-            tracing::info!(%checksum, "runner: deleted an unused image version");
+            tracing::info!(%checksum, "deleted an unused image version");
         }
         Ok(deleted)
     }
@@ -345,7 +351,7 @@ impl Host for LocalHost {
             added = converged.added.len(),
             removed = converged.removed.len(),
             unchanged = converged.unchanged,
-            "runner: network applied"
+            "network applied"
         );
         Ok(Reply::NetworkApplied {
             bridges: networks.len(),
@@ -359,7 +365,7 @@ impl Host for LocalHost {
         &self,
         request: &bento_runner::ProvisionRequest,
     ) -> Result<Reply, HostError> {
-        check_arch(request.arch)?;
+        self.check_arch(request.arch)?;
         let uuid = request.instance.uuid;
         let overlay = self.overlay_path(uuid);
         let seed_iso = self.seed_iso_path(uuid);
@@ -415,7 +421,7 @@ impl Host for LocalHost {
             instance = %request.instance.name,
             uuid = %uuid,
             state = state.as_str(),
-            "runner: instance provisioned"
+            "instance provisioned"
         );
         Ok(Reply::Provisioned { state })
     }
@@ -462,7 +468,7 @@ impl Host for LocalHost {
     }
 
     async fn redefine(&self, request: &RedefineRequest) -> Result<State, HostError> {
-        check_arch(request.arch)?;
+        self.check_arch(request.arch)?;
         let uuid = request.instance.uuid;
         let with_seed_iso = self.seed_present(uuid).await;
         let xml = self.render(&DomainFacts::of(request, &request.instance, with_seed_iso))?;
@@ -494,18 +500,18 @@ impl Host for LocalHost {
         )
         .await
         .map_err(failed(format!("rename {uuid}")))?;
-        tracing::info!(from = %previous, to = %request.instance.name, uuid = %uuid, "runner: instance renamed");
+        tracing::info!(from = %previous, to = %request.instance.name, uuid = %uuid, "instance renamed");
         Ok(self.observed(&request.instance).await)
     }
 
     async fn remove_seed(&self, request: &RedefineRequest) -> Result<State, HostError> {
-        check_arch(request.arch)?;
+        self.check_arch(request.arch)?;
         let uuid = request.instance.uuid;
         let xml = self.render(&DomainFacts::of(request, &request.instance, false))?;
         detach_seed(self.hypervisor.as_ref(), &xml, &self.seed_iso_path(uuid))
             .await
             .map_err(failed(format!("remove the seed of {uuid}")))?;
-        tracing::info!(instance = %request.instance.name, uuid = %uuid, "runner: first boot complete, seed removed");
+        tracing::info!(instance = %request.instance.name, uuid = %uuid, "first boot complete, seed removed");
         Ok(self.observed(&request.instance).await)
     }
 
@@ -600,6 +606,33 @@ fn sweep_partial_fetches(directory: &Path) -> usize {
         .count()
 }
 
+/// Why a runner cannot tell which architecture it serves.
+#[derive(Debug, thiserror::Error)]
+enum ArchError {
+    #[error("read libvirt capabilities")]
+    Capabilities(#[source] bento_hypervisor::Error),
+    #[error(transparent)]
+    Unsupported(#[from] bento_hypervisor::UnsupportedHostArch),
+    #[error(
+        "libvirt names no host architecture and this binary's ({}) is not supported",
+        std::env::consts::ARCH
+    )]
+    Unknown,
+}
+
+/// The architecture libvirt says it runs; the binary's own only when libvirt
+/// names none (SPEC 6.2).
+async fn libvirt_arch(hypervisor: &Client) -> Result<Arch, ArchError> {
+    let capabilities = hypervisor
+        .capabilities()
+        .await
+        .map_err(ArchError::Capabilities)?;
+    match bento_hypervisor::host_arch(&capabilities)? {
+        Some(arch) => Ok(arch),
+        None => Arch::host().ok_or(ArchError::Unknown),
+    }
+}
+
 pub(crate) async fn run_runner(config: &Path, _args: &[OsString]) -> Result<()> {
     let app = App::new(config).await?;
     let result = runner_inner(&app).await;
@@ -615,9 +648,10 @@ async fn runner_inner(app: &App) -> Result<()> {
     // the controller stores the same value on its host row (SPEC 16.1).
     let machine_id = bento_hostinfo::read_machine_id().context("read the machine identity")?;
     let hostname = bento_hostinfo::read_hostname();
+    let arch = libvirt_arch(&hypervisor).await?;
     let swept = sweep_partial_fetches(Path::new(&app.cfg.image_dir));
     if swept > 0 {
-        tracing::info!(swept, "runner: removed downloads that an earlier run left");
+        tracing::info!(swept, "removed downloads that an earlier run left");
     }
 
     let fence_store = SqliteFence::open(&app.cfg.runner.fence_db)
@@ -635,6 +669,7 @@ async fn runner_inner(app: &App) -> Result<()> {
         hypervisor: hypervisor.clone(),
         fence: fence.clone(),
         machine_id: machine_id.clone(),
+        arch,
         hostname,
         storage_dir: PathBuf::from(&app.cfg.storage_dir),
         images: Arc::new(bento_images::Store::standalone(&app.cfg.image_dir)),
@@ -730,7 +765,7 @@ async fn rename_domain(
             tracing::error!(
                 instance = %previous,
                 error = %restore_error,
-                "runner: rename failed and the old domain could not be defined again"
+                "rename failed and the old domain could not be defined again"
             );
         }
         return Err(RenameError::Define(error));
@@ -781,6 +816,19 @@ mod tests {
             state,
             autostart: false,
         }
+    }
+
+    #[test]
+    fn a_runner_refuses_a_guest_of_another_architecture() {
+        assert!(check_arch(Arch::Aarch64, Arch::Aarch64).is_ok());
+        let error = check_arch(Arch::Aarch64, Arch::X86_64).unwrap_err();
+        assert!(matches!(
+            error,
+            HostError::WrongArch {
+                host: Arch::Aarch64,
+                requested: Arch::X86_64
+            }
+        ));
     }
 
     fn xml(name: &str) -> String {

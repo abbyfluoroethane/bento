@@ -48,8 +48,73 @@ pub struct Bento {
     /// `bento-user-0`.
     pub user_network: String,
     pub libvirtd: Libvirtd,
-    _images: ImageServer,
+    /// The second machine of a mixed deployment (SPEC 15).
+    pub runner: Option<Machine>,
+    /// The `bentod runner` of the controller's own machine, which a mixed
+    /// deployment lists in `[[runners]]` so the controller polls itself
+    /// (SPEC 3.4).
+    controller_runner: Option<std::process::Child>,
+    images: ImageServer,
 }
+
+/// A second machine: its own `bentod runner`, directories, and fake libvirtd.
+pub struct Machine {
+    dir: TempDir,
+    child: Option<std::process::Child>,
+    pub libvirtd: Libvirtd,
+    /// The name in the controller's `[[runners]]` entry.
+    pub name: String,
+    pub arch: bento_types::Arch,
+}
+
+impl Machine {
+    /// Where this machine keeps image versions.
+    pub fn image_dir(&self) -> PathBuf {
+        self.dir.path().join("images")
+    }
+
+    /// Where this machine keeps overlay disks and seed ISOs.
+    pub fn storage_dir(&self) -> PathBuf {
+        self.dir.path().join("storage")
+    }
+
+    /// The runner's stderr so far.
+    pub fn log(&self) -> String {
+        let text = std::fs::read_to_string(self.dir.path().join("runner.log")).unwrap_or_default();
+        format!("---- bentod runner log ----\n{text}---------------------------")
+    }
+
+    /// The file names in the image directory, sorted.
+    pub fn image_files(&self) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(self.image_dir())
+            .expect("read the runner image directory")
+            .filter_map(|entry| Some(entry.ok()?.file_name().to_string_lossy().into_owned()))
+            .filter(|name| name.ends_with(".qcow2"))
+            .collect();
+        names.sort();
+        names
+    }
+}
+
+impl Drop for Machine {
+    fn drop(&mut self) {
+        if let Some(child) = self.child.as_mut() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+/// Image bodies of the mixed deployment. Each differs in size, so each
+/// has its own checksum.
+const CONTROLLER_PATH: &str = "/controller-arch.qcow2";
+const RUNNER_PATH: &str = "/runner-arch.qcow2";
+const ONLY_PATH: &str = "/runner-only.qcow2";
+/// An image with a source for the runner's architecture alone.
+pub const RUNNER_ONLY_IMAGE: &str = "runner-only";
+/// The machine ID the second machine reports. Two `bentod` processes on one
+/// host would otherwise share `/etc/machine-id`.
+const RUNNER_MACHINE_ID: &str = "0123456789abcdef0123456789abcdef";
 
 impl Drop for Bento {
     fn drop(&mut self) {
@@ -58,6 +123,12 @@ impl Drop for Bento {
             let _ = child.kill();
             let _ = child.wait();
         }
+        if let Some(child) = self.controller_runner.as_mut() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        // The other machine's `Drop` stops it, after the controller stops
+        // calling it.
     }
 }
 
@@ -75,12 +146,12 @@ impl Bento {
         for name in ["images", "storage", "keys", "bin"] {
             std::fs::create_dir(path.join(name)).expect("create directory");
         }
-        write_nft_stub(&path.join("bin"));
+        write_stubs(&path.join("bin"));
 
         let socket = path.join("libvirt.sock");
         let libvirtd = Libvirtd::start(&socket).expect("start fake libvirtd");
 
-        let image_body = build_image(&path);
+        let image_body = build_image(&path, 64);
         let checksum = hex_digest(&image_body);
         let images = ImageServer::start(image_body)
             .await
@@ -98,7 +169,7 @@ impl Bento {
         let (token, user_subnet) = seed_account(&path.join("bento.db")).await;
         let user_network = network_name(&user_subnet);
 
-        run_to_completion(&config, &path, "fetch-images");
+        run_to_completion(&config, &path, &["fetch-images"]);
 
         let serve = spawn_serve(&config, &path);
         let http = reqwest::Client::builder()
@@ -116,10 +187,230 @@ impl Bento {
             user_subnet,
             user_network,
             libvirtd,
-            _images: images,
+            runner: None,
+            controller_runner: None,
+            images,
         };
         bento.wait_until_ready().await;
         bento
+    }
+
+    /// Brings up a controller of this machine's architecture and a runner
+    /// of the other one, each with its own fake libvirtd. The image has a
+    /// different source (and so different bytes) for each architecture.
+    /// The runner owns one slot, so it can take instances (SPEC 9.1).
+    ///
+    /// Not covered: routes between the two machines. A stub `ip` accepts
+    /// every route, so the runner never carries a packet.
+    pub async fn start_mixed() -> Self {
+        install_crypto_provider();
+        let controller_arch = bento_types::Arch::host().expect("supported test host");
+        let runner_arch = other_arch(controller_arch);
+        let dir = tempfile::Builder::new()
+            .prefix("bento-e2e-")
+            .tempdir()
+            .expect("create temporary directory");
+        let path = dir.path().to_path_buf();
+        for name in ["images", "storage", "keys", "bin"] {
+            std::fs::create_dir(path.join(name)).expect("create directory");
+        }
+        write_stubs(&path.join("bin"));
+        let socket = path.join("libvirt.sock");
+        let libvirtd =
+            Libvirtd::start_with_arch(&socket, controller_arch).expect("start fake libvirtd");
+
+        let bodies = [
+            (CONTROLLER_PATH, build_image(&path, 64)),
+            (RUNNER_PATH, build_image(&path, 65)),
+            (ONLY_PATH, build_image(&path, 66)),
+        ];
+        let sums: Vec<String> = bodies.iter().map(|(_, body)| hex_digest(body)).collect();
+        let images = ImageServer::start_paths(
+            bodies
+                .into_iter()
+                .map(|(path, body)| (path.to_owned(), body))
+                .collect(),
+        )
+        .await
+        .expect("start image server");
+        let source = |arch: bento_types::Arch, path: &str, sum: &str| {
+            format!(
+                "[[images.sources]]\narch = \"{arch}\"\nurl = \"{}\"\nchecksum = \"sha256-{sum}\"\n",
+                images.url_of(path)
+            )
+        };
+        let images_toml = format!(
+            "[[images]]\nname = \"{IMAGE_NAME}\"\n{}{}\n[[images]]\nname = \"{RUNNER_ONLY_IMAGE}\"\n{}",
+            source(controller_arch, CONTROLLER_PATH, &sums[0]),
+            source(runner_arch, RUNNER_PATH, &sums[1]),
+            source(runner_arch, ONLY_PATH, &sums[2]),
+        );
+
+        // The runner machine.
+        let runner_dir = tempfile::Builder::new()
+            .prefix("bento-e2e-runner-")
+            .tempdir()
+            .expect("create temporary directory");
+        let rpath = runner_dir.path().to_path_buf();
+        for name in ["images", "storage", "keys", "bin"] {
+            std::fs::create_dir(rpath.join(name)).expect("create directory");
+        }
+        write_stubs(&rpath.join("bin"));
+        std::fs::write(rpath.join("machine-id"), format!("{RUNNER_MACHINE_ID}\n"))
+            .expect("write machine id");
+        let runner_socket = rpath.join("libvirt.sock");
+        let runner_libvirtd = Libvirtd::start_with_arch(&runner_socket, runner_arch)
+            .expect("start the runner's fake libvirtd");
+        let runner_port = free_port();
+        let runner_name = "runner-b.example.org".to_owned();
+        let runner_config = rpath.join("bento.toml");
+        std::fs::write(
+            &runner_config,
+            configuration_with(
+                &rpath,
+                &runner_socket,
+                free_port(),
+                &images_toml,
+                &format!(
+                    "[runner]\nlisten = \"127.0.0.1:{runner_port}\"\nfence_db = \"{}/fence.db\"\n",
+                    rpath.display()
+                ),
+            ),
+        )
+        .expect("write the runner configuration");
+        let runner_log = std::fs::File::create(rpath.join("runner.log")).expect("create log");
+        let child = command(&runner_config, &rpath)
+            .env("BENTO_MACHINE_ID_FILE", rpath.join("machine-id"))
+            .arg("runner")
+            .stdout(Stdio::null())
+            .stderr(Stdio::from(runner_log))
+            .spawn()
+            .expect("spawn bentod runner");
+        let mut machine = Machine {
+            dir: runner_dir,
+            child: Some(child),
+            libvirtd: runner_libvirtd,
+            name: runner_name.clone(),
+            arch: runner_arch,
+        };
+        let deadline = Instant::now() + TIMEOUT;
+        while !machine.log().contains("runner listening") {
+            if let Some(child) = machine.child.as_mut()
+                && let Ok(Some(status)) = child.try_wait()
+            {
+                panic!(
+                    "bentod runner exited early with {status}\n{}",
+                    machine.log()
+                );
+            }
+            assert!(
+                Instant::now() < deadline,
+                "bentod runner never listened\n{}",
+                machine.log()
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+
+        // The controller. Its own machine is listed under its hostname with
+        // a runner of its own, because placement reads each machine's health
+        // from a poll (SPEC 3.4, 8.2).
+        let port = free_port();
+        let base_url = format!("http://127.0.0.1:{port}");
+        let config = path.join("bento.toml");
+        let own_port = free_port();
+        let own_name = std::fs::read_to_string("/proc/sys/kernel/hostname")
+            .expect("read the hostname")
+            .trim()
+            .to_owned();
+        std::fs::write(
+            &config,
+            configuration_with(
+                &path,
+                &socket,
+                port,
+                &images_toml,
+                &format!(
+                    "[runner]\nlisten = \"127.0.0.1:{own_port}\"\nfence_db = \"{}/fence.db\"\n\
+                     [[runners]]\nname = \"{own_name}\"\nendpoint = \"http://127.0.0.1:{own_port}\"\nunderlay = \"127.0.0.2\"\n\
+                     [[runners]]\nname = \"{runner_name}\"\nendpoint = \"http://127.0.0.1:{runner_port}\"\n",
+                    path.display()
+                ),
+            ),
+        )
+        .expect("write configuration");
+        let mut controller_runner = {
+            let log = std::fs::File::create(path.join("runner.log")).expect("create log");
+            command(&config, &path)
+                .arg("runner")
+                .stdout(Stdio::null())
+                .stderr(Stdio::from(log))
+                .spawn()
+                .expect("spawn the controller machine's runner")
+        };
+        let deadline = Instant::now() + TIMEOUT;
+        while !std::fs::read_to_string(path.join("runner.log"))
+            .unwrap_or_default()
+            .contains("runner listening")
+        {
+            if let Ok(Some(status)) = controller_runner.try_wait() {
+                panic!("the controller machine's runner exited early with {status}");
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the controller machine's runner never listened"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let (token, user_subnet) = seed_account(&path.join("bento.db")).await;
+        let user_network = network_name(&user_subnet);
+        run_to_completion(&config, &path, &["fetch-images"]);
+        let serve = spawn_serve(&config, &path);
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(20))
+            .build()
+            .expect("build HTTP client");
+        let mut bento = Self {
+            dir,
+            config,
+            base_url,
+            token,
+            http,
+            serve: Some(serve),
+            user_subnet,
+            user_network,
+            libvirtd,
+            runner: Some(machine),
+            controller_runner: Some(controller_runner),
+            images,
+        };
+        bento.wait_until_ready().await;
+        bento
+    }
+
+    /// The paths the image server was asked for, in order.
+    pub fn image_requests(&self) -> Vec<String> {
+        self.images.requests()
+    }
+
+    /// Where the source of each architecture is served, as the harness
+    /// configured it: the controller's, then the runner's, then the
+    /// runner-only image's.
+    pub fn source_paths() -> [&'static str; 3] {
+        [CONTROLLER_PATH, RUNNER_PATH, ONLY_PATH]
+    }
+
+    /// The machine's own architecture and the runner's.
+    pub fn arches() -> (bento_types::Arch, bento_types::Arch) {
+        let controller = bento_types::Arch::host().expect("supported test host");
+        (controller, other_arch(controller))
+    }
+
+    /// The first slot goes to the runner: halve each user /24, then give it
+    /// the second half (SPEC 9.1).
+    pub fn give_runner_a_slot(&self) {
+        let name = &self.runner.as_ref().expect("a mixed deployment").name;
+        self.run_subcommand(&["slots", "set-prefix", "25"]);
+        self.run_subcommand(&["slots", "give", "1", name]);
     }
 
     // ------------------------------------------------------------ HTTP
@@ -321,8 +612,8 @@ impl Bento {
     }
 
     /// Runs another `bentod` subcommand against the same deployment.
-    pub fn run_subcommand(&self, command: &str) -> String {
-        run_to_completion(&self.config, self.dir.path(), command)
+    pub fn run_subcommand(&self, args: &[&str]) -> String {
+        run_to_completion(&self.config, self.dir.path(), args)
     }
 }
 
@@ -361,6 +652,37 @@ impl Response {
 /// Writes the configuration. Every path points inside the temporary
 /// directory, so a test can never touch a real deployment.
 fn configuration(dir: &Path, socket: &Path, port: u16, image_url: &str, checksum: &str) -> String {
+    let images = format!(
+        r#"[[images]]
+name = "{IMAGE_NAME}"
+
+[[images.sources]]
+arch = "{host_arch}"
+url = "{image_url}"
+checksum = "sha256-{checksum}"
+
+# A source for the other architecture is never fetched here: this machine
+# is not that architecture (SPEC 7.3).
+[[images.sources]]
+arch = "{other_arch}"
+url = "http://127.0.0.1:1/other-arch.qcow2"
+"#,
+        host_arch = bento_types::Arch::host().expect("supported test host"),
+        other_arch = other_arch(bento_types::Arch::host().expect("supported test host")),
+    );
+    configuration_with(dir, socket, port, &images, "")
+}
+
+fn other_arch(arch: bento_types::Arch) -> bento_types::Arch {
+    match arch {
+        bento_types::Arch::Aarch64 => bento_types::Arch::X86_64,
+        bento_types::Arch::X86_64 => bento_types::Arch::Aarch64,
+    }
+}
+
+/// The configuration with the given `[[images]]` tables and any extra
+/// top-level tables (`[runner]`, `[[runners]]`).
+fn configuration_with(dir: &Path, socket: &Path, port: u16, images: &str, extra: &str) -> String {
     let dir = dir.display();
     format!(
         r#"base_domain = "e2e.test"
@@ -394,26 +716,9 @@ client_id = ""
 client_secret = ""
 allow_signup = false
 
-[[images]]
-name = "{IMAGE_NAME}"
-
-[[images.sources]]
-arch = "{host_arch}"
-url = "{image_url}"
-checksum = "sha256-{checksum}"
-
-# A source for the other architecture is never fetched here: this machine
-# is not that architecture (SPEC 7.3).
-[[images.sources]]
-arch = "{other_arch}"
-url = "http://127.0.0.1:1/other-arch.qcow2"
-"#,
+{images}
+{extra}"#,
         socket = socket.display(),
-        host_arch = bento_types::Arch::host().expect("supported test host"),
-        other_arch = match bento_types::Arch::host() {
-            Some(bento_types::Arch::Aarch64) => bento_types::Arch::X86_64,
-            _ => bento_types::Arch::Aarch64,
-        },
     )
 }
 
@@ -446,12 +751,12 @@ async fn seed_account(db_path: &Path) -> (String, String) {
 /// Builds the qcow2 that the image server hands out. It is real: the
 /// overlay step runs `qemu-img create -b` against it and would reject a
 /// file that is not an image.
-fn build_image(dir: &Path) -> Vec<u8> {
+fn build_image(dir: &Path, virtual_mib: u32) -> Vec<u8> {
     let path = dir.join("base.qcow2");
     let status = Command::new("qemu-img")
         .args(["create", "-f", "qcow2"])
         .arg(&path)
-        .arg("64M")
+        .arg(format!("{virtual_mib}M"))
         .stdout(Stdio::null())
         .status()
         .expect("run qemu-img create");
@@ -463,7 +768,10 @@ fn build_image(dir: &Path) -> Vec<u8> {
 
 /// Writes the `nft` stub. It appends each ruleset it is given, so the
 /// assertions can read what the control plane would have loaded.
-fn write_nft_stub(bin: &Path) {
+fn write_stubs(bin: &Path) {
+    // Routes need `CAP_NET_ADMIN` and would change the real routing table.
+    write_stub(&bin.join("ip"), "#!/bin/sh\nexit 0\n");
+    write_stub(&bin.join("sysctl"), "#!/bin/sh\nexit 0\n");
     write_stub(
         &bin.join("nft"),
         "#!/bin/sh\n\
@@ -511,9 +819,10 @@ fn command(config: &Path, dir: &Path) -> Command {
 
 /// Runs a one-shot subcommand and returns its output. A failure here is
 /// a test failure: these commands are part of what is under test.
-fn run_to_completion(config: &Path, dir: &Path, subcommand: &str) -> String {
+fn run_to_completion(config: &Path, dir: &Path, args: &[&str]) -> String {
+    let subcommand = args.join(" ");
     let output = command(config, dir)
-        .arg(subcommand)
+        .args(args)
         .output()
         .unwrap_or_else(|error| panic!("run bentod {subcommand}: {error}"));
     let combined = format!(
