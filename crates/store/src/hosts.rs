@@ -83,6 +83,12 @@ impl Store {
     /// The row exists before the machine is reachable, so it has no machine
     /// id yet. The runner reports one, and from then on the machine id is
     /// the identity and this name is a label (SPEC 15.7).
+    ///
+    /// An entry for the controller's own machine under a name other than its
+    /// hostname is adopted into the controller's row on first contact
+    /// (SPEC 3.4). That row then holds the endpoint and keeps its own name,
+    /// so a row found by endpoint is the entry's row and only its underlay
+    /// refreshes. This keeps a restart from recreating the empty entry.
     pub async fn register_runner(
         &self,
         name: impl Into<String>,
@@ -94,6 +100,24 @@ impl Store {
         let underlay = underlay.into();
         let clock = self.clock.clone();
         self.with_tx(move |tx| {
+            let adopted: Option<i64> = tx
+                .query_row(
+                    "SELECT id FROM hosts WHERE endpoint = ?",
+                    [&endpoint],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if let Some(id) = adopted {
+                tx.execute(
+                    "UPDATE hosts SET underlay = ? WHERE id = ?",
+                    params![underlay, id],
+                )?;
+                return Ok(tx.query_row(
+                    &format!("SELECT {HOST_COLUMNS} FROM hosts WHERE id = ?"),
+                    [id],
+                    scan_host,
+                )?);
+            }
             tx.execute(
                 "INSERT INTO hosts (name, libvirt_uri, endpoint, underlay, created_at) \
                  VALUES (?, '', ?, ?, ?) \
@@ -275,5 +299,111 @@ mod tests {
             None,
             "the pending runner has not reported its machine yet"
         );
+    }
+
+    #[tokio::test]
+    async fn a_restart_finds_the_row_an_entry_was_adopted_into() {
+        let store = new_test_store().await;
+        let own = store
+            .ensure_host(ALPHA, "alpha", "qemu:///system")
+            .await
+            .unwrap();
+        let entry = store
+            .register_runner("ctl", "https://192.0.2.96:10443", "192.0.2.96")
+            .await
+            .unwrap();
+        store.observe_host(entry.id, seen(ALPHA)).await.unwrap();
+        let again = store
+            .register_runner("ctl", "https://192.0.2.96:10443", "192.0.2.99")
+            .await
+            .unwrap();
+        assert_eq!(again.id, own.id);
+        assert_eq!(again.name, "alpha");
+        assert_eq!(again.underlay.as_deref(), Some("192.0.2.99"));
+        assert_eq!(store.hosts().await.unwrap().len(), 1);
+    }
+
+    fn seen(machine_id: &str) -> crate::HostSeen {
+        crate::HostSeen {
+            machine_id: Some(machine_id.into()),
+            ..crate::HostSeen::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn an_entry_for_the_controller_machine_is_adopted_into_its_row() {
+        let store = new_test_store().await;
+        let own = store
+            .ensure_host(ALPHA, "alpha", "qemu:///system")
+            .await
+            .unwrap();
+        let entry = store
+            .register_runner("ctl", "https://192.0.2.96:10443", "192.0.2.96")
+            .await
+            .unwrap();
+        let health = store.observe_host(entry.id, seen(ALPHA)).await.unwrap();
+        assert_eq!(health, bento_types::HostHealth::Ok);
+
+        let hosts = store.hosts().await.unwrap();
+        assert_eq!(hosts.len(), 1, "{hosts:?}");
+        let adopted = &hosts[0];
+        assert_eq!(adopted.id, own.id);
+        assert_eq!(adopted.name, "alpha");
+        assert_eq!(adopted.machine_id.as_deref(), Some(ALPHA));
+        assert_eq!(
+            adopted.endpoint.as_deref(),
+            Some("https://192.0.2.96:10443")
+        );
+        assert_eq!(adopted.underlay.as_deref(), Some("192.0.2.96"));
+        let observed = store.host_observation(own.id).await.unwrap().unwrap();
+        assert_eq!(observed.health, bento_types::HostHealth::Ok);
+        assert!(matches!(
+            store.host(entry.id).await,
+            Err(crate::Error::NotFound)
+        ));
+    }
+
+    #[tokio::test]
+    async fn an_entry_is_not_adopted_into_a_row_that_has_an_endpoint() {
+        let store = new_test_store().await;
+        store
+            .register_runner("bravo", "https://192.0.2.97:10443", "192.0.2.97")
+            .await
+            .unwrap();
+        let bravo = store.hosts().await.unwrap()[0].id;
+        store.observe_host(bravo, seen(BRAVO)).await.unwrap();
+        let copy = store
+            .register_runner("bravo-copy", "https://192.0.2.98:10443", "192.0.2.98")
+            .await
+            .unwrap();
+        let health = store.observe_host(copy.id, seen(BRAVO)).await.unwrap();
+        assert_eq!(health, bento_types::HostHealth::Mismatched);
+        assert_eq!(store.hosts().await.unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn an_entry_that_holds_a_slot_is_not_adopted() {
+        let store = new_test_store().await;
+        store
+            .ensure_host(ALPHA, "alpha", "qemu:///system")
+            .await
+            .unwrap();
+        let entry = store
+            .register_runner("ctl", "https://192.0.2.96:10443", "192.0.2.96")
+            .await
+            .unwrap();
+        store
+            .with_tx(move |tx| {
+                tx.execute(
+                    "INSERT INTO runner_slots (slot, owner_host_id) VALUES (7, ?)",
+                    [entry.id],
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let health = store.observe_host(entry.id, seen(ALPHA)).await.unwrap();
+        assert_eq!(health, bento_types::HostHealth::Mismatched);
+        assert_eq!(store.hosts().await.unwrap().len(), 2);
     }
 }

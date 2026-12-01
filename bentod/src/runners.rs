@@ -1108,6 +1108,13 @@ impl PollTask {
         let PolledHost { seen, boot_id } = self.poll_health(&host).await;
         let healthy = seen.error.is_none();
         let after = self.store.observe_host(host.id, seen).await?;
+        // First contact can fold this entry's row into the controller's own
+        // row (SPEC 3.4); the next poll finds that row.
+        match self.store.host(host.id).await {
+            Ok(_) => {}
+            Err(bento_store::Error::NotFound) => return Ok(None),
+            Err(error) => return Err(error),
+        }
         if before != after {
             // A stable poll stays quiet (SPEC 15.7).
             tracing::info!(

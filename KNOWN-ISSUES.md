@@ -84,7 +84,7 @@ start.
 **Fix.** Add `nft`, `nft -c`, and `ip` to the startup checks. `ip` is fatal only
 when another machine owns a slot (SPEC 4.1). Add `ip` to `bentod check`.
 
-## 12. The controller machine joins a multi-machine deployment by hand
+## 12. Fixed: the controller machine joins a multi-machine deployment by hand
 
 **What happens.** A deployment with one machine needs no `[[runners]]` entry and
 no `bentod runner`. When a second machine joins, a create is refused with
@@ -96,10 +96,11 @@ not observe its own machine in process. Placement weighs only machines that the
 poll observed (SPEC 8.2). The other machines get the next hop to the controller
 machine from its `underlay`, which only a `[[runners]]` entry sets (SPEC 3.4).
 
-**Fix.** The operator lists the controller machine in `[[runners]]`, with its
-kernel hostname as `name` and its `underlay`, and runs `bentod runner` there. A
-`name` that is not the kernel hostname makes a second host row, and that row
-reports `mismatched`. `[runner] listen` must not equal the proxy's main address.
+**Fixed.** The operator lists the controller machine in `[[runners]]`, with any
+`name` and its `underlay`, and runs `bentod runner` there. When the entry's runner
+first reports the controller's machine ID, the controller adopts the entry into its
+own host row (SPEC 3.4) and the entry's row goes. The entry itself is still manual.
+`[runner] listen` must not equal the proxy's main address.
 Config validation checks neither. A better fix is for `serve` to write the
 observation of its own machine, and to take the controller's underlay from a
 config key that needs no runner.

@@ -513,17 +513,19 @@ and nothing breaks if it never runs.
   answers, and a create fails with `never answered the controller`.
 * The other machines route to the guests of the controller machine, and admit
   the frontend, through its `underlay` address. With no entry they have neither.
-* The `name` of the entry must be the kernel hostname of the controller machine
-  (`hostname`). `serve` merges the entry into the host row that it made for its
-  own machine. Another name makes a second row that reports `mismatched`.
+* The `name` of the entry is free. On the first poll the controller adopts the
+  entry into the host row that `serve` made for its own machine. That row keeps
+  the hostname as its label, and the dashboard and `bento-monitor` show the
+  hostname, not the config name. Do not reuse the `endpoint` of the entry for
+  another name later: the endpoint finds the adopted row.
 * `[runner] listen` must be an address of its own, normally the underlay
   address. Its default, `127.0.0.1:10443`, is also the default of the proxy's
   main listener, and config validation does not compare the two
   (KNOWN-ISSUES 13).
 
 `serve` converges the routes and proxy ARP flags of its own machine itself, so
-a single-machine deployment runs no `ip` command (SPEC 3.4). KNOWN-ISSUES 12
-records that the entry is manual. Do not enable `bentod-serve`, `bentod-proxy`,
+a single-machine deployment runs no `ip` command (SPEC 3.4). The entry
+itself is manual (KNOWN-ISSUES 12). Do not enable `bentod-serve`, `bentod-proxy`,
 or `bentod-sshd` on any other machine: one deployment has
 one control plane, and a second `serve` against a second database would
 be a second Bento.
@@ -588,13 +590,13 @@ The machine ID is that machine's `/etc/machine-id`. It is the identity
 Bento keys the host row on, so a rename never makes a second row.
 
 **On the controller**, add the machine to the configuration. The first time you
-add a second machine, also add the controller machine itself, with its kernel
-hostname as the `name`, its own underlay address, and a `[runner] listen` of its
+add a second machine, also add the controller machine itself, under any `name`,
+with its own underlay address, and a `[runner] listen` of its
 own, and start `bentod-runner` there (see "Which units go where"):
 
 ```toml
 [[runners]]
-name = "controller.example.org"      # the output of `hostname` on the controller
+name = "controller.example.org"      # any name; the row keeps the hostname as its label
 endpoint = "http://10.0.0.188:10443"
 underlay = "10.0.0.188"
 
