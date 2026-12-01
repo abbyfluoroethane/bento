@@ -25,12 +25,13 @@ impl NetworkSync {
         match result {
             Ok(()) => {
                 if self.local_routed.load(std::sync::atomic::Ordering::Relaxed) {
-                    self.record_result(host_id, Ok(())).await;
+                    self.record_result(host_id, None).await;
                 }
             }
             Err(error) => {
                 tracing::warn!(%error, "routes of the controller machine not applied");
-                self.record_result(host_id, Err(format!("{error:#}"))).await;
+                self.record_result(host_id, Some(format!("{error:#}")))
+                    .await;
             }
         }
     }

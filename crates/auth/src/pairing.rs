@@ -201,7 +201,7 @@ impl Service {
                 );
             }
         };
-        if let Some(reason) = PairingState::of(&pairing, (self.now)()).refusal() {
+        if let Some(reason) = PairingState::of(&pairing, self.clock.now()).refusal() {
             return Resolved::Dead(reason);
         }
         Resolved::Live(Box::new((pairing, user)))

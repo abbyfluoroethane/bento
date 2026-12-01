@@ -3,22 +3,22 @@ use std::net::IpAddr;
 
 use bento_types::{InstanceId, Ipv4Prefix, MacAddr};
 
-/// The guest path of the DAMON_RECLAIM unit (SPEC 5.2).
+/// The guest path of the DAMON_RECLAIM unit (SPEC 6.3).
 pub const DAMON_UNIT_PATH: &str = "/etc/systemd/system/bento-damon-reclaim.service";
 
-/// Turns on DAMON_RECLAIM at every boot (SPEC 5.2, 5.3): it reclaims cold
+/// Turns on DAMON_RECLAIM at every boot (SPEC 6.3, 6.4): it reclaims cold
 /// page cache so free page reporting can return it to the host. Module
 /// parameters reset on boot and `runcmd` runs once per instance-id, hence a
 /// unit. Hand-applied instances carry the same bytes; edit the file, never
 /// a copy.
 pub const DAMON_UNIT: &str = include_str!("../guest/bento-damon-reclaim.service");
 
-/// The data for one NoCloud seed (SPEC 5.2, 6.2).
+/// The data for one NoCloud seed (SPEC 6.3, 9.2).
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Seed {
     /// Becomes the NoCloud instance-id. Use the instance UUID.
     pub instance_id: InstanceId,
-    /// The instance name (SPEC 5.2: host name = instance name).
+    /// The instance name (SPEC 6.3: host name = instance name).
     pub hostname: String,
     /// The one user account to create.
     pub user_name: String,
@@ -81,7 +81,7 @@ impl Seed {
         Ok(())
     }
 
-    /// Renders `meta-data`, `user-data` and `network-config` (SPEC 5.2).
+    /// Renders `meta-data`, `user-data` and `network-config` (SPEC 6.3).
     pub fn render(&self) -> Result<SeedFiles, SeedError> {
         self.validate()?;
         Ok(SeedFiles {
@@ -121,14 +121,14 @@ impl Seed {
         out.push_str("runcmd:\n");
         out.push_str("  - [systemctl, enable, --now, qemu-guest-agent]\n");
         // write_files runs after systemd loaded its units, so reload
-        // before the enable (SPEC 5.2).
+        // before the enable (SPEC 6.3).
         out.push_str("  - [systemctl, daemon-reload]\n");
         out.push_str("  - [systemctl, enable, --now, bento-damon-reclaim.service]\n");
         out
     }
 
     /// Netplan v2: the assigned static address, gateway and DNS, matched by
-    /// MAC so the guest interface name does not matter (SPEC 5.2, 6.2).
+    /// MAC so the guest interface name does not matter (SPEC 6.3, 9.2).
     fn network_config(&self) -> String {
         let mut out = String::from("version: 2\n");
         out.push_str("ethernets:\n");
@@ -255,7 +255,7 @@ pub(crate) mod tests {
         content
     }
 
-    /// SHA-256 of the unit on the hand-applied instance (SPEC 5.2).
+    /// SHA-256 of the unit on the hand-applied instance (SPEC 6.3).
     const DAMON_UNIT_SHA256: &str =
         "99ea853d56c94aad71ef3ee9aabd7f502d1e99a871491fda188467901e5f9c0a";
 

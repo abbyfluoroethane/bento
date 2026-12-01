@@ -345,7 +345,7 @@ mod tests {
         );
         assert!(here.routes().unwrap().is_empty());
         // No remote slot: nothing is admitted from the underlay.
-        assert!(!here.ruleset().render().unwrap().contains("rule 6"));
+        assert!(!here.ruleset().render().unwrap().contains("# R6:"));
         let _ = tsukasa;
     }
 
@@ -419,7 +419,7 @@ mod tests {
         assert!(here.frontends.is_empty());
         assert!(here.routes().unwrap().is_empty());
         let text = here.ruleset().render().unwrap();
-        assert!(!text.contains("rule 6"), "{text}");
+        assert!(!text.contains("# R6:"), "{text}");
         assert!(text.contains("policy drop;"));
     }
 }

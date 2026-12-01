@@ -430,20 +430,21 @@ impl NetworkSync {
         match self.sync_host(host).await {
             Ok(Applied::Unchanged) => true,
             Ok(Applied::Sent) => {
-                self.record_result(host.id, Ok(())).await;
+                self.record_result(host.id, None).await;
                 true
             }
             Err(error) => {
                 tracing::warn!(runner_id = host.id.0, runner = %host.name, error = %format!("{error:#}"), "runner network sync failed");
-                self.record_result(host.id, Err(format!("{error:#}"))).await;
+                self.record_result(host.id, Some(format!("{error:#}")))
+                    .await;
                 false
             }
         }
     }
 
     /// A failure to write the result is logged: the poll must go on.
-    async fn record_result(&self, host_id: HostId, result: std::result::Result<(), String>) {
-        if let Err(error) = self.store.record_network_result(host_id, result).await {
+    async fn record_result(&self, host_id: HostId, failure: Option<String>) {
+        if let Err(error) = self.store.record_network_result(host_id, failure).await {
             tracing::warn!(runner_id = host_id.0, %error, "could not record the network result");
         }
     }

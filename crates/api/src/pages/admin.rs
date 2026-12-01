@@ -96,7 +96,7 @@ pub(crate) async fn users(
         // A denominator names one machine, so only a one-machine deployment
         // has one (SPEC 8.1, 17.7).
         let host = (hosts.len() == 1).then(|| hosts[0].clone());
-        Ok::<_, crate::BoxError>((rows, host))
+        Ok::<_, crate::BackendError>((rows, host))
     }
     .await;
     Ok(match result {

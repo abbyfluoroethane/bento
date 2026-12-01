@@ -50,13 +50,13 @@ pub(crate) fn test_uuid(name: &str) -> InstanceId {
     )
 }
 
-fn not_found_error() -> BoxError {
-    Box::new(StoreError::NotFound)
+fn not_found_error() -> BackendError {
+    BackendError::from(StoreError::NotFound)
 }
 
 #[async_trait]
 impl Store for FakeStore {
-    async fn user_by_id(&self, id: UserId) -> Result<User, BoxError> {
+    async fn user_by_id(&self, id: UserId) -> Result<User, BackendError> {
         self.data
             .lock()
             .unwrap()
@@ -66,7 +66,7 @@ impl Store for FakeStore {
             .ok_or_else(not_found_error)
     }
 
-    async fn user_by_name(&self, name: &str) -> Result<User, BoxError> {
+    async fn user_by_name(&self, name: &str) -> Result<User, BackendError> {
         self.data
             .lock()
             .unwrap()
@@ -77,13 +77,13 @@ impl Store for FakeStore {
             .ok_or_else(not_found_error)
     }
 
-    async fn users(&self) -> Result<Vec<User>, BoxError> {
+    async fn users(&self) -> Result<Vec<User>, BackendError> {
         let mut users: Vec<User> = self.data.lock().unwrap().users.values().cloned().collect();
         users.sort_by(|a, b| a.name.cmp(&b.name));
         Ok(users)
     }
 
-    async fn usage_for(&self, user_id: UserId) -> Result<Usage, BoxError> {
+    async fn usage_for(&self, user_id: UserId) -> Result<Usage, BackendError> {
         let data = self.data.lock().unwrap();
         let mut usage = Usage::default();
         for instance in data
@@ -99,7 +99,7 @@ impl Store for FakeStore {
         Ok(usage)
     }
 
-    async fn instance(&self, uuid: InstanceId) -> Result<Instance, BoxError> {
+    async fn instance(&self, uuid: InstanceId) -> Result<Instance, BackendError> {
         self.data
             .lock()
             .unwrap()
@@ -109,7 +109,7 @@ impl Store for FakeStore {
             .ok_or_else(not_found_error)
     }
 
-    async fn instances_by_owner(&self, owner_id: UserId) -> Result<Vec<Instance>, BoxError> {
+    async fn instances_by_owner(&self, owner_id: UserId) -> Result<Vec<Instance>, BackendError> {
         Ok(self
             .data
             .lock()
@@ -121,7 +121,7 @@ impl Store for FakeStore {
             .collect())
     }
 
-    async fn instances_shared_with(&self, user_id: UserId) -> Result<Vec<Instance>, BoxError> {
+    async fn instances_shared_with(&self, user_id: UserId) -> Result<Vec<Instance>, BackendError> {
         let data = self.data.lock().unwrap();
         Ok(data
             .shares
@@ -131,7 +131,7 @@ impl Store for FakeStore {
             .collect())
     }
 
-    async fn instances(&self) -> Result<Vec<Instance>, BoxError> {
+    async fn instances(&self) -> Result<Vec<Instance>, BackendError> {
         Ok(self
             .data
             .lock()
@@ -142,7 +142,11 @@ impl Store for FakeStore {
             .collect())
     }
 
-    async fn add_share(&self, instance_uuid: InstanceId, user_id: UserId) -> Result<(), BoxError> {
+    async fn add_share(
+        &self,
+        instance_uuid: InstanceId,
+        user_id: UserId,
+    ) -> Result<(), BackendError> {
         let mut data = self.data.lock().unwrap();
         let shares = data.shares.entry(instance_uuid).or_default();
         if !shares.iter().any(|share| share.user_id == user_id) {
@@ -159,7 +163,7 @@ impl Store for FakeStore {
         &self,
         instance_uuid: InstanceId,
         user_id: UserId,
-    ) -> Result<(), BoxError> {
+    ) -> Result<(), BackendError> {
         let mut data = self.data.lock().unwrap();
         let Some(shares) = data.shares.get_mut(&instance_uuid) else {
             return Err(not_found_error());
@@ -172,7 +176,7 @@ impl Store for FakeStore {
         Ok(())
     }
 
-    async fn shares_for(&self, instance_uuid: InstanceId) -> Result<Vec<Share>, BoxError> {
+    async fn shares_for(&self, instance_uuid: InstanceId) -> Result<Vec<Share>, BackendError> {
         Ok(self
             .data
             .lock()
@@ -183,15 +187,15 @@ impl Store for FakeStore {
             .unwrap_or_default())
     }
 
-    async fn images(&self) -> Result<Vec<Image>, BoxError> {
+    async fn images(&self) -> Result<Vec<Image>, BackendError> {
         Ok(self.data.lock().unwrap().images.clone())
     }
 
-    async fn image_status(&self) -> Result<Vec<ImageStatus>, BoxError> {
+    async fn image_status(&self) -> Result<Vec<ImageStatus>, BackendError> {
         Ok(self.data.lock().unwrap().statuses.clone())
     }
 
-    async fn fleet_arches(&self) -> Result<Vec<Arch>, BoxError> {
+    async fn fleet_arches(&self) -> Result<Vec<Arch>, BackendError> {
         Ok(self.data.lock().unwrap().fleet_arches.clone())
     }
 
@@ -201,7 +205,7 @@ impl Store for FakeStore {
         public_key: &str,
         fingerprint: &str,
         comment: &str,
-    ) -> Result<i64, BoxError> {
+    ) -> Result<i64, BackendError> {
         let mut data = self.data.lock().unwrap();
         // Like the store: a fingerprint is registered once (SPEC 13).
         if data
@@ -210,7 +214,7 @@ impl Store for FakeStore {
             .flatten()
             .any(|key| key.fingerprint == fingerprint)
         {
-            return Err(Box::new(StoreError::SshKeyTaken));
+            return Err(BackendError::from(StoreError::SshKeyTaken));
         }
         data.next_key_id += 1;
         let id = data.next_key_id;
@@ -225,7 +229,7 @@ impl Store for FakeStore {
         Ok(id)
     }
 
-    async fn ssh_keys_for_user(&self, user_id: UserId) -> Result<Vec<SshKey>, BoxError> {
+    async fn ssh_keys_for_user(&self, user_id: UserId) -> Result<Vec<SshKey>, BackendError> {
         Ok(self
             .data
             .lock()
@@ -236,7 +240,7 @@ impl Store for FakeStore {
             .unwrap_or_default())
     }
 
-    async fn delete_ssh_key(&self, user_id: UserId, key_id: i64) -> Result<(), BoxError> {
+    async fn delete_ssh_key(&self, user_id: UserId, key_id: i64) -> Result<(), BackendError> {
         let mut data = self.data.lock().unwrap();
         let keys = data.keys.entry(user_id).or_default();
         let old_len = keys.len();
@@ -247,8 +251,8 @@ impl Store for FakeStore {
         Ok(())
     }
 
-    async fn dump_db(&self, destination: &std::path::Path) -> Result<(), BoxError> {
-        std::fs::write(destination, &self.dump_bytes).map_err(|error| Box::new(error) as BoxError)
+    async fn dump_db(&self, destination: &std::path::Path) -> Result<(), BackendError> {
+        std::fs::write(destination, &self.dump_bytes).map_err(BackendError::other)
     }
 }
 
@@ -283,23 +287,23 @@ impl FakeLifecycle {
         self.calls.lock().unwrap().push(call);
     }
 
-    fn error(&self) -> Option<BoxError> {
+    fn error(&self) -> Option<BackendError> {
         match self.failure.lock().unwrap().clone()? {
-            Failure::NoPlacement => Some(Box::new(StoreError::NoPlacement {
+            Failure::NoPlacement => Some(BackendError::from(StoreError::NoPlacement {
                 reasons: "runner-a.example.org: has 0 MiB left; runner-b.example.org: last seen unreachable".into(),
             })),
-            Failure::Capacity => Some(Box::new(StoreError::Capacity {
+            Failure::Capacity => Some(BackendError::from(StoreError::Capacity {
                 resource: "memory".to_string(),
                 used: 6144,
                 requested: 4096,
                 limit: 8192,
             })),
-            Failure::Cooldown => Some(Box::new(StoreError::NameCooldown {
+            Failure::Cooldown => Some(BackendError::from(StoreError::NameCooldown {
                 name: "api".to_string(),
                 remaining: Duration::from_secs(3 * 3600),
             })),
-            Failure::NameTaken => Some(Box::new(StoreError::NameTaken)),
-            Failure::Teapot => Some(Box::new(StatusError::new(
+            Failure::NameTaken => Some(BackendError::from(StoreError::NameTaken)),
+            Failure::Teapot => Some(BackendError::from(StatusError::new(
                 StatusCode::IM_A_TEAPOT,
                 "short and stout",
             ))),
@@ -309,7 +313,7 @@ impl FakeLifecycle {
 
 #[async_trait]
 impl Lifecycle for FakeLifecycle {
-    async fn create(&self, owner: User, spec: CreateSpec) -> Result<Instance, BoxError> {
+    async fn create(&self, owner: User, spec: CreateSpec) -> Result<Instance, BackendError> {
         self.record(format!("create {}", spec.name));
         self.created_arches.lock().unwrap().push(spec.arch);
         if let Some(error) = self.error() {
@@ -347,7 +351,7 @@ impl Lifecycle for FakeLifecycle {
         Ok(instance)
     }
 
-    async fn delete(&self, uuid: InstanceId) -> Result<(), BoxError> {
+    async fn delete(&self, uuid: InstanceId) -> Result<(), BackendError> {
         self.record(format!("delete {uuid}"));
         if let Some(error) = self.error() {
             return Err(error);
@@ -358,22 +362,22 @@ impl Lifecycle for FakeLifecycle {
         Ok(())
     }
 
-    async fn start(&self, uuid: InstanceId) -> Result<(), BoxError> {
+    async fn start(&self, uuid: InstanceId) -> Result<(), BackendError> {
         self.record(format!("start {uuid}"));
         self.error().map_or(Ok(()), Err)
     }
 
-    async fn stop(&self, uuid: InstanceId) -> Result<(), BoxError> {
+    async fn stop(&self, uuid: InstanceId) -> Result<(), BackendError> {
         self.record(format!("stop {uuid}"));
         self.error().map_or(Ok(()), Err)
     }
 
-    async fn restart(&self, uuid: InstanceId) -> Result<(), BoxError> {
+    async fn restart(&self, uuid: InstanceId) -> Result<(), BackendError> {
         self.record(format!("restart {uuid}"));
         self.error().map_or(Ok(()), Err)
     }
 
-    async fn rename(&self, uuid: InstanceId, new_name: &str) -> Result<(), BoxError> {
+    async fn rename(&self, uuid: InstanceId, new_name: &str) -> Result<(), BackendError> {
         self.record(format!("rename {uuid} {new_name}"));
         if let Some(error) = self.error() {
             return Err(error);
@@ -389,7 +393,7 @@ impl Lifecycle for FakeLifecycle {
         Ok(())
     }
 
-    async fn resize(&self, uuid: InstanceId, spec: ResizeSpec) -> Result<(), BoxError> {
+    async fn resize(&self, uuid: InstanceId, spec: ResizeSpec) -> Result<(), BackendError> {
         self.record(format!(
             "resize {uuid} vcpu={} mem={} disk={} nested={}",
             spec.vcpu, spec.memory_mib, spec.disk_gib, spec.nested
@@ -406,7 +410,7 @@ impl Lifecycle for FakeLifecycle {
         Ok(())
     }
 
-    async fn set_http_port(&self, uuid: InstanceId, port: u16) -> Result<(), BoxError> {
+    async fn set_http_port(&self, uuid: InstanceId, port: u16) -> Result<(), BackendError> {
         self.record(format!("port {uuid} {port}"));
         if let Some(error) = self.error() {
             return Err(error);
@@ -426,7 +430,7 @@ impl Lifecycle for FakeLifecycle {
         &self,
         uuid: InstanceId,
         visibility: Visibility,
-    ) -> Result<(), BoxError> {
+    ) -> Result<(), BackendError> {
         self.record(format!("visibility {uuid} {visibility}"));
         if let Some(error) = self.error() {
             return Err(error);
@@ -447,12 +451,12 @@ pub(crate) struct FakeAuth(pub(crate) Mutex<Option<User>>);
 
 #[async_trait]
 impl Authenticator for FakeAuth {
-    async fn user_from_headers(&self, _headers: &HeaderMap) -> Result<User, BoxError> {
+    async fn user_from_headers(&self, _headers: &HeaderMap) -> Result<User, BackendError> {
         self.0
             .lock()
             .unwrap()
             .clone()
-            .ok_or_else(|| Box::new(std::io::Error::other("no session")) as BoxError)
+            .ok_or_else(|| BackendError::other(std::io::Error::other("no session")))
     }
 }
 
@@ -1414,10 +1418,10 @@ async fn handler_error_maps_through_error_parts() {
     let teapot: HandlerError = StatusError::new(StatusCode::IM_A_TEAPOT, "short and stout").into();
     assert_eq!(teapot.into_response().status(), StatusCode::IM_A_TEAPOT);
 
-    let missing: HandlerError = BoxError::from(StoreError::NotFound).into();
+    let missing: HandlerError = BackendError::from(StoreError::NotFound).into();
     assert_eq!(missing.into_response().status(), StatusCode::NOT_FOUND);
 
-    let plain: HandlerError = BoxError::from("disk on fire").into();
+    let plain: HandlerError = BackendError::other("disk on fire").into();
     assert_eq!(
         plain.into_response().status(),
         StatusCode::INTERNAL_SERVER_ERROR
@@ -1478,4 +1482,82 @@ async fn a_json_handler_refuses_a_body_that_is_not_json() {
     )
     .await;
     assert_eq!(ok.status, StatusCode::OK);
+}
+
+#[test]
+fn error_parts_maps_each_backend_error_to_one_status() {
+    let cases: Vec<(BackendError, StatusCode, &str)> = vec![
+        (
+            StoreError::NotFound.into(),
+            StatusCode::NOT_FOUND,
+            "not found",
+        ),
+        (
+            StoreError::NameTaken.into(),
+            StatusCode::CONFLICT,
+            "that name is taken",
+        ),
+        (
+            StoreError::SshKeyTaken.into(),
+            StatusCode::CONFLICT,
+            "that SSH key is already registered",
+        ),
+        (
+            StoreError::NoPlacement {
+                reasons: "runner-a.example.org: full".into(),
+            }
+            .into(),
+            StatusCode::CONFLICT,
+            "no runner can take this instance: runner-a.example.org: full",
+        ),
+        (
+            StoreError::Capacity {
+                resource: "memory".into(),
+                used: 1,
+                requested: 2,
+                limit: 2,
+            }
+            .into(),
+            StatusCode::CONFLICT,
+            "the host has no room: the memory limit is 2, 1 provisioned, 2 requested",
+        ),
+        (
+            StoreError::NameCooldown {
+                name: "api".into(),
+                remaining: Duration::from_secs(3 * 3600),
+            }
+            .into(),
+            StatusCode::CONFLICT,
+            "the name api was released by another user and is in cooldown for about 3 h more",
+        ),
+        (
+            StatusError::new(StatusCode::IM_A_TEAPOT, "short and stout").into(),
+            StatusCode::IM_A_TEAPOT,
+            "short and stout",
+        ),
+        (
+            BackendError::other("disk on fire"),
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "disk on fire",
+        ),
+    ];
+    for (error, status, message) in cases {
+        assert_eq!(
+            error_parts(&error),
+            (status, message.to_string()),
+            "{error:?}"
+        );
+    }
+}
+
+#[test]
+fn a_server_fault_answers_with_its_whole_cause_chain() {
+    #[derive(Debug, thiserror::Error)]
+    #[error("write the overlay")]
+    struct Outer(#[source] std::io::Error);
+
+    let outer = Outer(std::io::Error::other("no space left"));
+    let (status, message) = error_parts(&BackendError::other(outer));
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(message, "write the overlay: no space left");
 }

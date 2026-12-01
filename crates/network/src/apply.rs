@@ -7,7 +7,7 @@ use tokio::process::Command;
 
 use crate::{Result, Ruleset};
 
-/// The one table Bento owns (SPEC 6.3).
+/// The one table Bento owns (SPEC 9.7).
 const BENTO_TABLE: &str = "bento";
 
 /// A failed `nft`, `ip`, or `sysctl` invocation.
@@ -42,7 +42,7 @@ pub trait Applier: Send + Sync {
 
 /// Feeds the ruleset to `nft -f -`. The text deletes and redefines the
 /// Bento table, and nft applies a file as one transaction, so the reload
-/// is atomic (SPEC 6.3).
+/// is atomic (SPEC 9.7).
 #[derive(Debug, Clone)]
 pub struct NftApplier {
     pub program: PathBuf,
@@ -69,7 +69,7 @@ impl NftApplier {
     ///
     /// A packet meets every base chain at a hook and a `drop` anywhere is
     /// final, so Bento's table cannot pass what another table rejects.
-    /// Across machines (MULTI-NODE 8.4) that looks exactly like a missing
+    /// Across machines (SPEC 9.4) that looks exactly like a missing
     /// route; naming the table gives the operator something to act on.
     pub async fn foreign_forward_filters(&self) -> Result<Vec<String>> {
         let output = run_program(&self.program, &["-j", "list", "chains"], None).await?;
@@ -104,7 +104,7 @@ fn parse_forward_filters(json: &str) -> Vec<String> {
 }
 
 /// Renders the ruleset and applies it as one atomic full-table reload
-/// (SPEC 6.3). Call it on every policy change; a partial update leaves a
+/// (SPEC 9.7). Call it on every policy change; a partial update leaves a
 /// window with the wrong policy.
 pub async fn reload<A: Applier + ?Sized>(applier: &A, ruleset: &Ruleset) -> Result<()> {
     let text = ruleset.render()?;

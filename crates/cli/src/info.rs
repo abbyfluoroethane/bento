@@ -19,7 +19,7 @@ impl Cli {
             Err(error) => return env.fail(error),
         };
         sort_instances(&mut own);
-        let now = (self.options.now)();
+        let now = self.options.clock.now();
         if own.is_empty() {
             let _ = writeln!(env.out, "no instances; create one with: new <name>");
         } else {
@@ -170,14 +170,14 @@ impl Cli {
         let target_name = &flags.positionals[1];
         let target = match self.store.user_by_name(target_name).await {
             Ok(user) => user,
-            Err(error) if is_not_found(error.as_ref()) => {
+            Err(error) if is_not_found(&error) => {
                 return env.fail_message(format!("share: no such user: {target_name}"));
             }
             Err(error) => return env.fail(error),
         };
         if revoke {
             if let Err(error) = self.store.remove_share(instance.uuid, target.id).await {
-                if is_not_found(error.as_ref()) {
+                if is_not_found(&error) {
                     return env.fail_message(format!(
                         "share: {} has no share on {}",
                         target.name, instance.name
@@ -302,7 +302,7 @@ impl Cli {
                     }
                 };
                 if let Err(error) = self.store.delete_ssh_key(env.user.id, id).await {
-                    if is_not_found(error.as_ref()) {
+                    if is_not_found(&error) {
                         return env.fail_message(format!("ssh-key: you have no key with id {id}"));
                     }
                     return env.fail(error);
@@ -342,7 +342,7 @@ impl Cli {
         if raw.trim().is_empty() {
             let mut limited = env.input.take(64 * 1024);
             if let Err(error) = limited.read_to_string(&mut raw) {
-                return env.fail(Box::new(error));
+                return env.fail(crate::BackendError::other(error));
             }
         }
         let key = match parse_authorized_key(&raw) {

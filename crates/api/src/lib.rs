@@ -24,7 +24,6 @@ pub use placeholder::PlaceholderMetrics;
 #[cfg(test)]
 pub(crate) mod tests;
 
-use std::error::Error as StdError;
 use std::sync::Arc;
 
 #[cfg(test)]
@@ -126,7 +125,7 @@ async fn authenticate(
 /// instance, so it answers like an unknown one.
 pub(crate) fn instance_id(text: &str) -> Result<InstanceId, HandlerError> {
     text.parse()
-        .map_err(|_| HandlerError::Failure(Box::new(StoreError::NotFound)))
+        .map_err(|_| HandlerError::Failure(StoreError::NotFound.into()))
 }
 
 async fn not_found() -> Response {
@@ -157,9 +156,9 @@ pub(crate) fn json_response<T: Serialize>(status: StatusCode, value: &T) -> Resp
 /// The HTTP status and message an error maps to, shared by the JSON
 /// contract and the HTML pages. The cooldown detail is folded into the
 /// message here; the JSON mapping keeps it separately.
-pub(crate) fn error_parts(error: &BoxError) -> (StatusCode, String) {
-    if let Some(store_error) = find_error::<StoreError>(error.as_ref()) {
-        return match store_error {
+pub(crate) fn error_parts(error: &BackendError) -> (StatusCode, String) {
+    match error {
+        BackendError::Store(store_error) => match store_error {
             StoreError::NotFound => (StatusCode::NOT_FOUND, "not found".to_string()),
             StoreError::NameTaken => (StatusCode::CONFLICT, "that name is taken".to_string()),
             StoreError::SshKeyTaken => (
@@ -176,17 +175,20 @@ pub(crate) fn error_parts(error: &BoxError) -> (StatusCode, String) {
                     pages::cooldown_text(remaining.as_secs())
                 ),
             ),
-        };
+        },
+        BackendError::Status(status_error) => {
+            (status_error.http_status(), status_error.to_string())
+        }
+        BackendError::Other(source) => {
+            // A 500 is a server fault. Log it here, the one place every
+            // handler passes through, so the journal holds the cause the
+            // client saw. Display names one layer; the client and the
+            // journal get the chain.
+            let message = bento_types::error_chain(source.as_ref());
+            tracing::error!(error = %message, "request failed with 500");
+            (StatusCode::INTERNAL_SERVER_ERROR, message)
+        }
     }
-    if let Some(status_error) = find_error::<StatusError>(error.as_ref()) {
-        return (status_error.http_status(), status_error.to_string());
-    }
-    // A 500 is a server fault. Log it here, the one place every handler
-    // passes through, so the journal holds the cause the client saw.
-    // Display names one layer. The client and the journal get the chain.
-    let message = bento_types::error_chain(error.as_ref());
-    tracing::error!(error = %message, "request failed with 500");
-    (StatusCode::INTERNAL_SERVER_ERROR, message)
 }
 
 pub(crate) fn error_response(status: StatusCode, message: impl Into<String>) -> Response {
@@ -199,22 +201,9 @@ pub(crate) fn error_response(status: StatusCode, message: impl Into<String>) -> 
     )
 }
 
-fn find_error<'a, E: StdError + 'static>(error: &'a (dyn StdError + 'static)) -> Option<&'a E> {
-    let mut current = Some(error);
-    while let Some(candidate) = current {
-        if let Some(found) = candidate.downcast_ref::<E>() {
-            return Some(found);
-        }
-        current = candidate.source();
-    }
-    None
-}
-
 /// Maps persistence and lifecycle failures to the established HTTP contract.
-pub(crate) fn mapped_error(error: BoxError) -> Response {
-    if let Some(store_error) = find_error::<StoreError>(error.as_ref())
-        && let StoreError::NameCooldown { remaining, .. } = store_error
-    {
+pub(crate) fn mapped_error(error: BackendError) -> Response {
+    if let BackendError::Store(store_error @ StoreError::NameCooldown { remaining, .. }) = &error {
         return json_response(
             StatusCode::CONFLICT,
             &ErrorBody {
@@ -223,8 +212,8 @@ pub(crate) fn mapped_error(error: BoxError) -> Response {
             },
         );
     }
-    // JSON and HTML use one status decision. This keeps the fleet gate at
-    // HTTP 409 in both paths (SPEC 8.2).
+    // JSON and HTML share one status decision, so a placement refusal is
+    // HTTP 409 on both paths (SPEC 8.2).
     let (status, message) = error_parts(&error);
     error_response(status, message)
 }
@@ -295,25 +284,25 @@ fn bad_body(error: impl std::fmt::Display) -> HandlerError {
 
 /// What a handler returns in its `Err` arm, so that it can use `?`.
 ///
-/// The JSON handlers carry a [`BoxError`], which [`IntoResponse`] maps
+/// The JSON handlers carry a [`BackendError`], which [`IntoResponse`] maps
 /// through [`mapped_error`] and so through [`error_parts`], the one place
 /// an error becomes a status. The page handlers carry a page they already
 /// rendered, such as an error inside the dashboard shell.
 #[derive(Debug)]
 pub(crate) enum HandlerError {
-    Failure(BoxError),
+    Failure(BackendError),
     Page(Box<Response>),
 }
 
-impl From<BoxError> for HandlerError {
-    fn from(error: BoxError) -> Self {
+impl From<BackendError> for HandlerError {
+    fn from(error: BackendError) -> Self {
         Self::Failure(error)
     }
 }
 
 impl From<StatusError> for HandlerError {
     fn from(error: StatusError) -> Self {
-        Self::Failure(Box::new(error))
+        Self::Failure(error.into())
     }
 }
 
@@ -332,9 +321,6 @@ impl IntoResponse for HandlerError {
     }
 }
 
-pub(crate) fn is_not_found(error: &BoxError) -> bool {
-    matches!(
-        find_error::<StoreError>(error.as_ref()),
-        Some(StoreError::NotFound)
-    )
+pub(crate) fn is_not_found(error: &BackendError) -> bool {
+    matches!(error, BackendError::Store(StoreError::NotFound))
 }

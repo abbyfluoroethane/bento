@@ -21,7 +21,7 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use bento_api::{BoxError, HostMetrics, InstanceMetrics, Metrics, Point, UserMetrics};
+use bento_api::{BackendError, HostMetrics, InstanceMetrics, Metrics, Point, UserMetrics};
 use bento_hostinfo::CpuTimes;
 use bento_hypervisor::{DomainSample, DomainSampler};
 use bento_lifecycle::Manager;
@@ -563,7 +563,7 @@ impl Sampler {
 
 #[async_trait]
 impl Metrics for Sampler {
-    async fn hosts(&self, window: Duration) -> Result<Vec<HostMetrics>, BoxError> {
+    async fn hosts(&self, window: Duration) -> Result<Vec<HostMetrics>, BackendError> {
         Ok(self.host_series(window))
     }
 
@@ -571,11 +571,11 @@ impl Metrics for Sampler {
         &self,
         uuid: InstanceId,
         window: Duration,
-    ) -> Result<InstanceMetrics, BoxError> {
+    ) -> Result<InstanceMetrics, BackendError> {
         Ok(self.instance_series(uuid, window))
     }
 
-    async fn user(&self, user_id: UserId) -> Result<UserMetrics, BoxError> {
+    async fn user(&self, user_id: UserId) -> Result<UserMetrics, BackendError> {
         Ok(self.user_totals(user_id))
     }
 }

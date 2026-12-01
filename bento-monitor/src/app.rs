@@ -929,7 +929,7 @@ mod tests {
             &[UnitStatus {
                 name: systemd::SERVE.to_string(),
                 load_state: "loaded".to_string(),
-                fragment_path: format!("{UNIT_DIR}/{}", systemd::SERVE),
+                fragment_path: Some(format!("{UNIT_DIR}/{}", systemd::SERVE)),
                 active_state: "active".to_string(),
                 ..Default::default()
             }],
@@ -1296,7 +1296,7 @@ mod tests {
             &[UnitStatus {
                 name: systemd::PROXY.to_string(),
                 load_state: "loaded".to_string(),
-                fragment_path: format!("{UNIT_DIR}/{}", systemd::PROXY),
+                fragment_path: Some(format!("{UNIT_DIR}/{}", systemd::PROXY)),
                 active_state: "inactive".to_string(),
                 ..Default::default()
             }],
@@ -1404,7 +1404,7 @@ mod tests {
         // serve went active 900 s ago; the binary was written just now.
         app.host.uptime = Some(Duration::from_secs(1000));
         app.units[0] = UnitStatus {
-            fragment_path: format!("{UNIT_DIR}/{}", systemd::SERVE),
+            fragment_path: Some(format!("{UNIT_DIR}/{}", systemd::SERVE)),
             load_state: "loaded".to_string(),
             ..running(systemd::SERVE, 100)
         };

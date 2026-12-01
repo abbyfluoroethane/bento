@@ -43,7 +43,7 @@ fn test_uuid(name: &str) -> InstanceId {
 
 #[async_trait]
 impl Store for FakeStore {
-    async fn user_by_id(&self, id: UserId) -> Result<User, BoxError> {
+    async fn user_by_id(&self, id: UserId) -> Result<User, BackendError> {
         self.0
             .lock()
             .unwrap()
@@ -53,7 +53,7 @@ impl Store for FakeStore {
             .ok_or_else(not_found)
     }
 
-    async fn user_by_name(&self, name: &str) -> Result<User, BoxError> {
+    async fn user_by_name(&self, name: &str) -> Result<User, BackendError> {
         self.0
             .lock()
             .unwrap()
@@ -64,7 +64,7 @@ impl Store for FakeStore {
             .ok_or_else(not_found)
     }
 
-    async fn instance_by_name(&self, name: &str) -> Result<Instance, BoxError> {
+    async fn instance_by_name(&self, name: &str) -> Result<Instance, BackendError> {
         self.0
             .lock()
             .unwrap()
@@ -75,7 +75,7 @@ impl Store for FakeStore {
             .ok_or_else(not_found)
     }
 
-    async fn instances_by_owner(&self, owner_id: UserId) -> Result<Vec<Instance>, BoxError> {
+    async fn instances_by_owner(&self, owner_id: UserId) -> Result<Vec<Instance>, BackendError> {
         Ok(self
             .0
             .lock()
@@ -87,15 +87,15 @@ impl Store for FakeStore {
             .collect())
     }
 
-    async fn instances_shared_with(&self, _user_id: UserId) -> Result<Vec<Instance>, BoxError> {
+    async fn instances_shared_with(&self, _user_id: UserId) -> Result<Vec<Instance>, BackendError> {
         Ok(self.0.lock().unwrap().shared.clone())
     }
 
-    async fn instances(&self) -> Result<Vec<Instance>, BoxError> {
+    async fn instances(&self) -> Result<Vec<Instance>, BackendError> {
         Ok(self.0.lock().unwrap().instances.clone())
     }
 
-    async fn has_access(&self, uuid: InstanceId, user_id: UserId) -> Result<bool, BoxError> {
+    async fn has_access(&self, uuid: InstanceId, user_id: UserId) -> Result<bool, BackendError> {
         let data = self.0.lock().unwrap();
         Ok(data
             .instances
@@ -107,12 +107,12 @@ impl Store for FakeStore {
                 .is_some_and(|ids| ids.contains(&user_id)))
     }
 
-    async fn add_share(&self, uuid: InstanceId, user_id: UserId) -> Result<(), BoxError> {
+    async fn add_share(&self, uuid: InstanceId, user_id: UserId) -> Result<(), BackendError> {
         self.0.lock().unwrap().added_shares.push((uuid, user_id));
         Ok(())
     }
 
-    async fn remove_share(&self, uuid: InstanceId, user_id: UserId) -> Result<(), BoxError> {
+    async fn remove_share(&self, uuid: InstanceId, user_id: UserId) -> Result<(), BackendError> {
         let mut data = self.0.lock().unwrap();
         if data
             .shares
@@ -126,7 +126,7 @@ impl Store for FakeStore {
         }
     }
 
-    async fn shares_for(&self, uuid: InstanceId) -> Result<Vec<Share>, BoxError> {
+    async fn shares_for(&self, uuid: InstanceId) -> Result<Vec<Share>, BackendError> {
         Ok(self
             .0
             .lock()
@@ -143,7 +143,7 @@ impl Store for FakeStore {
         public_key: &str,
         fingerprint: &str,
         comment: &str,
-    ) -> Result<i64, BoxError> {
+    ) -> Result<i64, BackendError> {
         let mut data = self.0.lock().unwrap();
         // Like the store: a fingerprint is registered once (SPEC 13).
         if data
@@ -151,7 +151,7 @@ impl Store for FakeStore {
             .iter()
             .any(|key| key.fingerprint == fingerprint)
         {
-            return Err(Box::new(StoreError::SshKeyTaken));
+            return Err(BackendError::from(StoreError::SshKeyTaken));
         }
         data.added_keys.push(SshKey {
             id: 0,
@@ -164,11 +164,11 @@ impl Store for FakeStore {
         Ok(data.added_keys.len() as i64)
     }
 
-    async fn ssh_keys_for_user(&self, _user_id: UserId) -> Result<Vec<SshKey>, BoxError> {
+    async fn ssh_keys_for_user(&self, _user_id: UserId) -> Result<Vec<SshKey>, BackendError> {
         Ok(self.0.lock().unwrap().keys.clone())
     }
 
-    async fn delete_ssh_key(&self, _user_id: UserId, key_id: i64) -> Result<(), BoxError> {
+    async fn delete_ssh_key(&self, _user_id: UserId, key_id: i64) -> Result<(), BackendError> {
         let mut data = self.0.lock().unwrap();
         if data.keys.iter().any(|key| key.id == key_id) {
             data.deleted_keys.push(key_id);
@@ -178,7 +178,7 @@ impl Store for FakeStore {
         }
     }
 
-    async fn image_status(&self) -> Result<Vec<ImageStatus>, BoxError> {
+    async fn image_status(&self) -> Result<Vec<ImageStatus>, BackendError> {
         Ok(self.0.lock().unwrap().images.clone())
     }
 }
@@ -210,7 +210,7 @@ struct LifecycleData {
 struct FakeLifecycle(Mutex<LifecycleData>);
 
 impl FakeLifecycle {
-    fn failure(&self) -> Option<BoxError> {
+    fn failure(&self) -> Option<BackendError> {
         self.0
             .lock()
             .unwrap()
@@ -218,9 +218,9 @@ impl FakeLifecycle {
             .clone()
             .map(|failure| match failure {
                 Failure::Cooldown { name, remaining } => {
-                    Box::new(StoreError::NameCooldown { name, remaining }) as BoxError
+                    BackendError::from(StoreError::NameCooldown { name, remaining })
                 }
-                Failure::Capacity => Box::new(StoreError::Capacity {
+                Failure::Capacity => BackendError::from(StoreError::Capacity {
                     resource: "memory",
                     used: 6144,
                     requested: 4096,
@@ -232,7 +232,7 @@ impl FakeLifecycle {
 
 #[async_trait]
 impl Lifecycle for FakeLifecycle {
-    async fn create(&self, request: CreateRequest) -> Result<Instance, BoxError> {
+    async fn create(&self, request: CreateRequest) -> Result<Instance, BackendError> {
         if let Some(error) = self.failure() {
             return Err(error);
         }
@@ -250,7 +250,7 @@ impl Lifecycle for FakeLifecycle {
         ))
     }
 
-    async fn start(&self, instance: Instance) -> Result<(), BoxError> {
+    async fn start(&self, instance: Instance) -> Result<(), BackendError> {
         self.0.lock().unwrap().started.push(instance.name);
         if let Some(error) = self.failure() {
             Err(error)
@@ -259,7 +259,7 @@ impl Lifecycle for FakeLifecycle {
         }
     }
 
-    async fn stop(&self, instance: Instance) -> Result<StopResult, BoxError> {
+    async fn stop(&self, instance: Instance) -> Result<StopResult, BackendError> {
         if let Some(error) = self.failure() {
             return Err(error);
         }
@@ -268,7 +268,7 @@ impl Lifecycle for FakeLifecycle {
         Ok(data.stop_result.unwrap_or(StopResult::Graceful))
     }
 
-    async fn restart(&self, instance: Instance) -> Result<(), BoxError> {
+    async fn restart(&self, instance: Instance) -> Result<(), BackendError> {
         self.0.lock().unwrap().restarted.push(instance.name);
         if let Some(error) = self.failure() {
             Err(error)
@@ -277,7 +277,7 @@ impl Lifecycle for FakeLifecycle {
         }
     }
 
-    async fn remove(&self, instance: Instance) -> Result<(), BoxError> {
+    async fn remove(&self, instance: Instance) -> Result<(), BackendError> {
         if let Some(error) = self.failure() {
             return Err(error);
         }
@@ -285,7 +285,7 @@ impl Lifecycle for FakeLifecycle {
         Ok(())
     }
 
-    async fn rename(&self, instance: Instance, new_name: &str) -> Result<(), BoxError> {
+    async fn rename(&self, instance: Instance, new_name: &str) -> Result<(), BackendError> {
         if let Some(error) = self.failure() {
             return Err(error);
         }
@@ -297,7 +297,11 @@ impl Lifecycle for FakeLifecycle {
         Ok(())
     }
 
-    async fn copy(&self, _source: Instance, request: CreateRequest) -> Result<Instance, BoxError> {
+    async fn copy(
+        &self,
+        _source: Instance,
+        request: CreateRequest,
+    ) -> Result<Instance, BackendError> {
         if let Some(error) = self.failure() {
             return Err(error);
         }
@@ -315,7 +319,11 @@ impl Lifecycle for FakeLifecycle {
         ))
     }
 
-    async fn resize(&self, _instance: Instance, request: ResizeRequest) -> Result<(), BoxError> {
+    async fn resize(
+        &self,
+        _instance: Instance,
+        request: ResizeRequest,
+    ) -> Result<(), BackendError> {
         if let Some(error) = self.failure() {
             return Err(error);
         }
@@ -323,7 +331,11 @@ impl Lifecycle for FakeLifecycle {
         Ok(())
     }
 
-    async fn console(&self, instance: Instance, _rw: &mut dyn ReadWrite) -> Result<(), BoxError> {
+    async fn console(
+        &self,
+        instance: Instance,
+        _rw: &mut dyn ReadWrite,
+    ) -> Result<(), BackendError> {
         self.0.lock().unwrap().consoled.push(instance.name);
         if let Some(error) = self.failure() {
             Err(error)
@@ -332,7 +344,7 @@ impl Lifecycle for FakeLifecycle {
         }
     }
 
-    async fn set_http_port(&self, instance: Instance, port: u16) -> Result<(), BoxError> {
+    async fn set_http_port(&self, instance: Instance, port: u16) -> Result<(), BackendError> {
         if let Some(error) = self.failure() {
             return Err(error);
         }
@@ -344,7 +356,7 @@ impl Lifecycle for FakeLifecycle {
         &self,
         instance: Instance,
         visibility: Visibility,
-    ) -> Result<(), BoxError> {
+    ) -> Result<(), BackendError> {
         if let Some(error) = self.failure() {
             return Err(error);
         }
@@ -353,12 +365,20 @@ impl Lifecycle for FakeLifecycle {
     }
 }
 
-fn not_found() -> BoxError {
-    Box::new(StoreError::NotFound)
+fn not_found() -> BackendError {
+    BackendError::from(StoreError::NotFound)
 }
 
 fn test_time() -> OffsetDateTime {
     time::macros::datetime!(2026-08-10 12:00 UTC)
+}
+
+struct FixedClock;
+
+impl bento_types::Clock for FixedClock {
+    fn now(&self) -> OffsetDateTime {
+        test_time()
+    }
 }
 
 fn user(id: i64, name: &str) -> User {
@@ -467,7 +487,7 @@ fn fixture() -> (Arc<FakeStore>, Arc<FakeLifecycle>, Cli) {
             instance_domain: "example.org".into(),
             reserved_names: vec!["www".into(), "bento".into()],
             default_image: Some("debian-13".into()),
-            now: Arc::new(test_time),
+            clock: Arc::new(FixedClock),
             ..Options::default()
         },
     );
@@ -1057,12 +1077,8 @@ async fn help_on_no_args() {
     assert!(output.contains("ssh bento.example.org <command>"));
 }
 
-/// The help screen used to be one preformatted string built with `\`
-/// line continuations, which silently ate the indent of every line: it
-/// compiled to text flush against the left margin, with the descriptions of
-/// the three long entries stranded on their own unindented lines. Only the
-/// header was asserted, so nothing caught it. This rebuilds the expected
-/// layout from the table and compares it, so any drift shows up as a diff.
+/// Rebuilds the expected help layout from the command table and compares it,
+/// so a lost indent or a stranded description shows up as a diff.
 #[tokio::test]
 async fn help_lines_up_in_one_column() {
     let (_, _, cli) = fixture();
@@ -1126,4 +1142,52 @@ fn every_command_parses_from_its_own_name_and_has_a_help_line() {
     }
     assert_eq!(Command::parse("help"), None);
     assert_eq!(Command::parse("LS"), None);
+}
+
+#[test]
+fn fail_words_each_backend_error() {
+    let cases: Vec<(BackendError, &str)> = vec![
+        (
+            StoreError::NameCooldown {
+                name: "web".into(),
+                remaining: std::time::Duration::from_secs(3 * 3600),
+            }
+            .into(),
+            "bento: the name \"web\" was released by another user and is in cooldown; try again in 3h\n",
+        ),
+        (
+            StoreError::Capacity {
+                resource: "memory",
+                used: 1,
+                requested: 2,
+                limit: 2,
+            }
+            .into(),
+            "bento: the host has no room: the memory limit is 2, 1 provisioned, 2 requested\n",
+        ),
+        (
+            StoreError::SshKeyTaken.into(),
+            "bento: that SSH key is already registered\n",
+        ),
+        (
+            StoreError::NameTaken.into(),
+            "bento: that name is taken by an existing instance\n",
+        ),
+        (StoreError::NotFound.into(), "bento: not found\n"),
+        (BackendError::other("disk on fire"), "bento: disk on fire\n"),
+    ];
+    for (error, expected) in cases {
+        let mut input: &[u8] = b"";
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let mut env = Env {
+            user: user(1, "amber"),
+            args: &[],
+            input: &mut input,
+            out: &mut out,
+            err: &mut err,
+        };
+        assert_eq!(env.fail(error), 1);
+        assert_eq!(String::from_utf8(err).unwrap(), expected);
+    }
 }

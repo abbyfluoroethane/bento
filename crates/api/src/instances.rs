@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use std::net::Ipv4Addr;
 
 use crate::{
-    AppState, BAD_NAME, BoxError, CreateSpec, HandlerError, Lifecycle, ResizeSpec, StatusError,
+    AppState, BAD_NAME, BackendError, CreateSpec, HandlerError, Lifecycle, ResizeSpec, StatusError,
     decode_json, error_response, json_response, optional_rfc3339, rfc3339, valid_name,
 };
 
@@ -269,7 +269,7 @@ impl Action {
         self,
         lifecycle: &dyn Lifecycle,
         uuid: InstanceId,
-    ) -> Result<(), BoxError> {
+    ) -> Result<(), BackendError> {
         match self {
             Self::Start => lifecycle.start(uuid).await,
             Self::Stop => lifecycle.stop(uuid).await,

@@ -81,7 +81,7 @@ impl SessionStore for MemorySessionStore {
 impl Service {
     /// Creates and stores a new session for `user_id`.
     pub(crate) async fn new_session(&self, user_id: UserId) -> crate::Result<Session> {
-        let now = (self.now)();
+        let now = self.clock.now();
         let session = Session {
             id: random_token(),
             user_id,
@@ -101,7 +101,7 @@ impl Service {
             return None;
         }
         let session = self.sessions.get(id).await?;
-        if session.expires_at <= (self.now)() {
+        if session.expires_at <= self.clock.now() {
             self.sessions.delete(id).await;
             return None;
         }

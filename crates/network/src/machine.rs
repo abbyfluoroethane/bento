@@ -1,8 +1,8 @@
-//! The complete desired network state of one machine (MULTI-NODE 8).
+//! The complete desired network state of one machine (SPEC 9).
 //!
 //! The controller applies its own copy and sends each runner that
 //! machine's copy; both render bridges, routes, proxy ARP, and firewall
-//! from it (MULTI-NODE 11.2). Applying is a full re-render, so applying
+//! from it (SPEC 15.2). Applying is a full re-render, so applying
 //! the same state twice changes nothing and a machine recovers by
 //! re-applying rather than by replaying history.
 
@@ -24,22 +24,22 @@ use crate::{
 pub struct MachineNetwork {
     /// The whole private range. Egress leaving it is masqueraded; traffic
     /// inside it is routed between machines with the guest source address
-    /// kept (MULTI-NODE 8.4).
+    /// kept (SPEC 9.4).
     pub private_range: Ipv4Prefix,
-    /// How each user `/24` divides into runner slots (MULTI-NODE 7.1).
+    /// How each user `/24` divides into runner slots (SPEC 9.1).
     pub runner_prefix: u8,
     /// Every user network. A machine carries a bridge for every user, so
     /// the `.1` gateway exists wherever a guest is placed later
-    /// (MULTI-NODE 7.2).
+    /// (SPEC 9.1).
     pub users: Vec<MachineUser>,
     /// Every slot this machine does not own. Routes are the product of
-    /// this and [`Self::users`] (MULTI-NODE 8.2).
+    /// this and [`Self::users`] (SPEC 9.4).
     pub remote_slots: Vec<RemoteSlot>,
     /// Frontend addresses on other machines that may reach an instance
     /// here; empty on the machine running the frontend.
     pub frontends: Vec<Ipv4Addr>,
     /// Addresses a guest must never reach: every machine's endpoint and
-    /// underlay address (MULTI-NODE 11.1). Absent in older descriptions.
+    /// underlay address (SPEC 15.1). Absent in older descriptions.
     #[serde(default)]
     pub management: Vec<Ipv4Addr>,
 }
@@ -60,7 +60,7 @@ pub struct MachineUser {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RemoteSlot {
     pub slot: SlotNumber,
-    /// Where to send that slot's traffic (MULTI-NODE 8.5).
+    /// Where to send that slot's traffic (SPEC 9.5).
     pub next_hop: Ipv4Addr,
 }
 
@@ -77,12 +77,12 @@ impl MachineNetwork {
     /// A guest ARPs for an address it thinks is on-link, and the kernel
     /// answers only because a more specific route sends it through the
     /// underlay. Host-wide proxy ARP would answer for unrouted addresses
-    /// (MULTI-NODE 8.3).
+    /// (SPEC 9.4).
     pub fn proxy_arp_bridges(&self) -> Vec<String> {
         self.networks().into_iter().map(|net| net.bridge).collect()
     }
 
-    /// One route per user `/24` and remote slot (MULTI-NODE 8.2).
+    /// One route per user `/24` and remote slot (SPEC 9.4).
     ///
     /// None for a slot this machine owns: the bridge's connected route
     /// already covers it. At `/24` there is one slot and a slot route would
@@ -106,7 +106,7 @@ impl MachineNetwork {
         Ok(routes)
     }
 
-    /// The firewall policy for this machine (SPEC 6.3, MULTI-NODE 8.4).
+    /// The firewall policy for this machine (SPEC 9.7).
     pub fn ruleset(&self) -> Ruleset {
         let users = self
             .networks()
@@ -128,7 +128,7 @@ impl MachineNetwork {
     }
 
     /// Refuses a plan that would black-hole traffic while the machine
-    /// looks healthy (MULTI-NODE 8.3). Runs before anything is applied.
+    /// looks healthy (SPEC 9.4). Runs before anything is applied.
     pub fn check(&self) -> Result<()> {
         let slots = Slots::new(self.runner_prefix)?;
         if self.private_range.bits > 24 {
@@ -155,7 +155,7 @@ impl MachineNetwork {
                 return Err(Error::DuplicateSlot(remote.slot));
             }
             // A next hop inside the range would be reached through the
-            // routes being installed (MULTI-NODE 8.5).
+            // routes being installed (SPEC 9.5).
             self.refuse_inside_range("next hop", remote.next_hop)?;
         }
         for frontend in &self.frontends {
@@ -270,7 +270,7 @@ mod tests {
         plan.remote_slots.clear();
         assert!(plan.routes().unwrap().is_empty());
         let text = plan.ruleset().render().unwrap();
-        assert!(!text.contains("rule 6"), "{text}");
+        assert!(!text.contains("# R6:"), "{text}");
     }
 
     #[test]

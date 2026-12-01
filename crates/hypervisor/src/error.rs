@@ -46,7 +46,7 @@ pub enum Error {
     #[error("invalid domain spec: {0}")]
     InvalidSpec(SpecError),
     #[error("invalid domain xml: {0}")]
-    InvalidDomainXml(String),
+    InvalidDomainXml(#[from] XmlError),
     /// A start failed and the cleanup that follows it failed too, so the
     /// domain may still exist.
     #[error("{start}; cleanup failed ({})", .cleanup.join("; "))]
@@ -84,4 +84,62 @@ pub(crate) fn operation_error(operation: impl Into<String>, source: ApiError) ->
         ApiError::Io(source) => Error::Io { operation, source },
         ApiError::Protocol(message) => Error::Protocol { operation, message },
     }
+}
+
+/// Why a domain XML document was refused. The messages are what an
+/// operator reads in a log line.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum XmlError {
+    #[error("document has no root element")]
+    NoRoot,
+    #[error("document has more than one root element")]
+    ManyRoots,
+    #[error("root element is not domain")]
+    RootNotDomain,
+    #[error("domain xml missing {0}")]
+    Missing(String),
+    #[error("domain xml has unclosed {0}")]
+    Unclosed(String),
+    #[error("domain uuid: {0}")]
+    Uuid(String),
+    #[error("missing name")]
+    MissingName,
+    #[error("text outside the root element")]
+    TextOutsideRoot,
+    #[error("unclosed XML comment")]
+    UnclosedComment,
+    #[error("unclosed XML processing instruction")]
+    UnclosedInstruction,
+    #[error("invalid XML end tag")]
+    InvalidEndTag,
+    #[error("unexpected </{0}>")]
+    UnexpectedEndTag(String),
+    #[error("mismatched XML tags: <{open}> and </{close}>")]
+    MismatchedTags { open: String, close: String },
+    #[error("invalid XML element name {0:?}")]
+    InvalidElementName(String),
+    #[error("unclosed XML element <{0}>")]
+    UnclosedElement(String),
+    #[error("unclosed XML tag")]
+    UnclosedTag,
+    #[error("invalid XML attribute name {0:?}")]
+    InvalidAttributeName(String),
+    #[error("attribute {0} has no equals sign")]
+    AttributeWithoutEquals(String),
+    #[error("attribute {0} is not quoted")]
+    AttributeNotQuoted(String),
+    #[error("attribute {0} has no closing quote")]
+    AttributeUnterminated(String),
+    #[error("attribute {0} contains an unescaped <")]
+    AttributeContainsMarkup(String),
+    #[error("text contains ]]> outside CDATA")]
+    CdataEnd,
+    #[error("unclosed XML entity")]
+    UnclosedEntity,
+    #[error("invalid XML entity &{0};")]
+    InvalidEntity(String),
+    #[error("invalid XML code point &{0};")]
+    InvalidCodePoint(String),
+    #[error("unknown XML entity &{0};")]
+    UnknownEntity(String),
 }

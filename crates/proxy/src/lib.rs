@@ -1,10 +1,10 @@
 //! Hostname-based routing, visibility enforcement, and streaming HTTP
 //! forwarding for instances (SPEC sections 9 and 14.5).
 //!
-//! The proxy resolves the instance name on every request (SPEC 7.1), reads
-//! the instance address assigned at creation (SPEC 6.2), and forwards over
+//! The proxy resolves the instance name on every request (SPEC 10.1), reads
+//! the instance address assigned at creation (SPEC 9.2), and forwards over
 //! plain HTTP on the private network. The listeners speak plain HTTP too:
-//! a TLS terminator in front of Bento owns the certificate (SPEC 8).
+//! a TLS terminator in front of Bento owns the certificate (SPEC 11.1).
 
 use std::convert::Infallible;
 use std::error::Error as StdError;
@@ -30,21 +30,21 @@ mod pages;
 
 use tokio_util::sync::CancellationToken;
 
-pub use listen::{BoxIo, ListenFunc, Listener, listen_fn};
+pub use listen::{Binder, BoxIo, Listener, TcpBinder};
 
-/// The default main port: requests go to the instance's HTTP port (SPEC 9.1).
+/// The default main port: requests go to the instance's HTTP port (SPEC 11.3).
 /// [`ProxyConfig::main_port`] moves it to where the TLS terminator forwards
-/// (SPEC 8); routing rules follow the listener, not this number.
+/// (SPEC 11.1); routing rules follow the listener, not this number.
 pub const DEFAULT_PORT: u16 = 443;
 
 /// The extra listener range. A request on port N goes to port N on the
-/// instance and is always private, regardless of visibility (SPEC 9.1,
+/// instance and is always private, regardless of visibility (SPEC 11.3,
 /// 9.2).
 pub const HIGH_PORT_MIN: u16 = 3000;
 pub const HIGH_PORT_MAX: u16 = 9999;
 
 /// How often an upgraded connection, such as a WebSocket, is authorized again
-/// (SPEC 9.2, 13), so it cannot outlive a visibility change, removed share, or
+/// (SPEC 11.4, 13), so it cannot outlive a visibility change, removed share, or
 /// revoked session.
 pub const TUNNEL_REVALIDATE_INTERVAL: Duration = Duration::from_secs(30);
 
@@ -67,7 +67,7 @@ pub type ProxyBody = BoxBody<Bytes, BoxError>;
 
 /// Resolves an instance name to its current row. `None` covers a name that
 /// never existed, a deleted one, and one in cooldown, so the response is
-/// uniform (SPEC 9.2).
+/// uniform (SPEC 11.4).
 #[async_trait]
 pub trait InstanceSource: Send + Sync + 'static {
     async fn instance_by_name(&self, name: &str) -> Result<Option<Instance>, StoreError>;
@@ -77,7 +77,7 @@ pub trait InstanceSource: Send + Sync + 'static {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Access {
     /// The request carries no valid session or token. Private instances
-    /// redirect this request to the login page (SPEC 9.2).
+    /// redirect this request to the login page (SPEC 11.4).
     Unauthenticated,
     /// The caller is authenticated but neither owns the instance nor holds
     /// a share keyed on its UUID (SPEC 13). The uniform 404 hides it.
@@ -95,7 +95,7 @@ pub trait SessionChecker: Send + Sync + 'static {
 }
 
 /// Records a forwarded HTTP request against `instances.last_seen_at`
-/// (SPEC 12: the column records the last SSH connection or HTTP request).
+/// (SPEC 16.1: the column records the last SSH connection or HTTP request).
 #[async_trait]
 pub trait LastSeenRecorder: Send + Sync + 'static {
     async fn touch_last_seen(&self, uuid: InstanceId) -> Result<(), StoreError>;
@@ -111,26 +111,17 @@ pub trait Transport: Send + Sync + 'static {
     ) -> Result<Response<ProxyBody>, TransportError>;
 }
 
-/// Future returned by a control-plane handler.
-pub type HandlerFuture = Pin<Box<dyn Future<Output = Response<ProxyBody>> + Send>>;
-
-/// The handler used for the dashboard and OIDC flow on the base domain.
-pub type ControlHandler = Arc<dyn Fn(Request<ProxyBody>) -> HandlerFuture + Send + Sync>;
-
-/// Boxes an async function as a [`ControlHandler`].
-pub fn control_handler<F, Fut>(handler: F) -> ControlHandler
-where
-    F: Fn(Request<ProxyBody>) -> Fut + Send + Sync + 'static,
-    Fut: Future<Output = Response<ProxyBody>> + Send + 'static,
-{
-    Arc::new(move |request| Box::pin(handler(request)))
+/// Answers the dashboard and OIDC flow on the base domain.
+#[async_trait]
+pub trait ControlPlane: Send + Sync + 'static {
+    async fn handle(&self, request: Request<ProxyBody>) -> Response<ProxyBody>;
 }
 
 /// Everything a [`Proxy`] needs; [`Proxy::new`] validates it.
 pub struct ProxyConfig {
-    /// Requests for this host go to `control` (SPEC 9).
+    /// Requests for this host go to `control` (SPEC 11.2).
     pub base_domain: String,
-    /// The domain instances publish under (SPEC 7.1); `None` means the base
+    /// The domain instances publish under (SPEC 10.1); `None` means the base
     /// domain.
     pub instance_domain: Option<String>,
     pub instances: Arc<dyn InstanceSource>,
@@ -138,21 +129,21 @@ pub struct ProxyConfig {
     /// unauthenticated.
     pub sessions: Option<Arc<dyn SessionChecker>>,
     /// The dashboard and OIDC handler for the base domain.
-    pub control: Option<ControlHandler>,
+    pub control: Option<Arc<dyn ControlPlane>>,
     /// Where private instances send an unauthenticated caller; `None` means
     /// `https://<base domain>/login`.
     pub login_url: Option<String>,
     pub transport: Arc<dyn Transport>,
-    /// Records every forwarded request against the instance (SPEC 12).
+    /// Records every forwarded request against the instance (SPEC 16.1).
     pub last_seen: Option<Arc<dyn LastSeenRecorder>>,
     /// How often an upgraded connection is authorized again
     /// ([`TUNNEL_REVALIDATE_INTERVAL`] by default).
     pub tunnel_interval: Duration,
     /// Carries the base domain and an instance's default HTTP port. It follows
-    /// the TLS terminator (SPEC 8), and every rule decided from the listener
-    /// port moves with it (SPEC 9.2). [`DEFAULT_PORT`] by default.
+    /// the TLS terminator (SPEC 11.1), and every rule decided from the listener
+    /// port moves with it (SPEC 11.4). [`DEFAULT_PORT`] by default.
     pub main_port: u16,
-    /// The always-private extra ports (SPEC 9.1).
+    /// The always-private extra ports (SPEC 11.3).
     pub high_ports: std::ops::RangeInclusive<u16>,
 }
 
@@ -162,7 +153,7 @@ pub struct Proxy {
     instance_domain: String,
     instances: Arc<dyn InstanceSource>,
     sessions: Option<Arc<dyn SessionChecker>>,
-    control: Option<ControlHandler>,
+    control: Option<Arc<dyn ControlPlane>>,
     login_url: String,
     transport: Arc<dyn Transport>,
     last_seen: Option<Arc<dyn LastSeenRecorder>>,
@@ -220,7 +211,7 @@ impl Proxy {
     }
 
     /// Every port bound by [`Proxy::serve`]: the main port followed by the
-    /// high range (SPEC 9, 9.1).
+    /// high range (SPEC 11.2, 11.3).
     pub fn ports(&self) -> Vec<u16> {
         let mut ports = Vec::with_capacity(usize::from(self.high_max - self.high_min) + 2);
         ports.push(self.main_port);
@@ -252,13 +243,13 @@ impl Proxy {
         let host = request_host(&request);
 
         // Base domain first: it can itself sit under the instance domain
-        // (`bento.foid.space` under `foid.space`) (SPEC 9).
+        // (`bento.foid.space` under `foid.space`) (SPEC 11.2).
         if host == self.base_domain {
             // The control plane answers on the main port only.
             if listener_port == self.main_port
                 && let Some(control) = &self.control
             {
-                return control(request).await;
+                return control.handle(request).await;
             }
             return pages::not_found();
         }
@@ -287,7 +278,7 @@ impl Proxy {
             Verdict::Allowed => {}
             Verdict::NotFound => return pages::not_found(),
             Verdict::Login => return self.redirect_to_login(&request),
-            // Answer at once, never wait for the instance (SPEC 9.3).
+            // Answer at once, never wait for the instance (SPEC 11.5).
             Verdict::Unavailable => return pages::unavailable(&instance),
         }
         let target_port = if listener_port == self.main_port {
@@ -297,7 +288,7 @@ impl Proxy {
         };
 
         // A recording failure must not take a healthy instance offline
-        // (SPEC 12).
+        // (SPEC 16.1).
         if let Some(last_seen) = &self.last_seen {
             let _ = last_seen.touch_last_seen(instance.uuid).await;
         }
@@ -423,7 +414,7 @@ impl Proxy {
                 *request.uri_mut() = uri;
                 // Only the loopback TLS terminator may say what the client
                 // used; from any other peer these headers are replaced
-                // (SPEC 8, 9).
+                // (SPEC 11.1, 11.2).
                 let trusted = forwarded_by_terminator(remote_addr.ip());
                 let proto = trusted
                     .then(|| forwarded_proto(request.headers()))
@@ -466,7 +457,7 @@ impl Proxy {
 
 /// Sends `request` through `transport` and, when client and upstream agree
 /// on an upgrade such as a WebSocket, joins the two upgraded connections (the
-/// web terminal uses this, SPEC 14.6). `prepare` runs after hop-by-hop
+/// web terminal uses this, SPEC 17.6). `prepare` runs after hop-by-hop
 /// headers are removed, so the client's `Connection` header cannot name its
 /// headers away.
 pub async fn send_upgradable(
@@ -481,7 +472,7 @@ pub async fn send_upgradable(
 pub type Revalidate =
     Arc<dyn Fn() -> Pin<Box<dyn Future<Output = TunnelStanding> + Send>> + Send + Sync>;
 
-/// Whether an upgraded connection may stay open (SPEC 9.2, 13).
+/// Whether an upgraded connection may stay open (SPEC 11.4, 13).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TunnelStanding {
     Open,
@@ -493,7 +484,7 @@ pub enum TunnelStanding {
 enum Recheck {
     /// Still the same instance: authorize it again.
     Authorize(Box<Instance>),
-    /// The name is gone or now belongs to another UUID (SPEC 7.1).
+    /// The name is gone or now belongs to another UUID (SPEC 10.1).
     Revoked,
     /// A lookup failure keeps the tunnel; a database blip is not a revoked
     /// grant.
@@ -510,7 +501,7 @@ impl Recheck {
     }
 }
 
-/// Limits the life of an upgraded connection (SPEC 9.2, 13).
+/// Limits the life of an upgraded connection (SPEC 11.4, 13).
 #[derive(Clone)]
 pub struct TunnelGuard {
     /// Called every `interval`; the tunnel ends on `Revoked`. `None` leaves
@@ -636,13 +627,13 @@ async fn send_guarded(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Verdict {
     Allowed,
-    /// The uniform 404 (SPEC 9.2).
+    /// The uniform 404 (SPEC 11.4).
     NotFound,
     Login,
     Unavailable,
 }
 
-/// The per-request decision (SPEC 9.2, 13), shared by a new request and by
+/// The per-request decision (SPEC 11.4, 13), shared by a new request and by
 /// the later checks of an upgraded connection.
 async fn authorize(
     sessions: Option<&Arc<dyn SessionChecker>>,
@@ -653,12 +644,12 @@ async fn authorize(
 ) -> Verdict {
     if instance.visibility == Visibility::Off {
         // Missing, cooldown, and visibility-off answer identically so names
-        // cannot be probed (SPEC 9.2, 7.3).
+        // cannot be probed (SPEC 11.4, 10.3).
         return Verdict::NotFound;
     }
 
     // High ports are always private; `public` covers only the default
-    // port (SPEC 9.2). A user without access gets the missing-name 404.
+    // port (SPEC 11.4). A user without access gets the missing-name 404.
     let private = instance.visibility == Visibility::Private || listener_port != main_port;
     if private {
         let access = match sessions {
@@ -679,7 +670,7 @@ async fn authorize(
 
 /// Prefix of every Bento cookie and API token. Repeated from the auth crate
 /// (`TOKEN_PREFIX`, `SESSION_COOKIE_NAME`, the OIDC flow cookies), which the
-/// proxy does not depend on; keep them in step (SPEC 9.2, 13).
+/// proxy does not depend on; keep them in step (SPEC 11.4, 13).
 const BENTO_CREDENTIAL_PREFIX: &str = "bento_";
 
 /// Drops cookies named `bento_*` and a Bento bearer token from a request
@@ -746,7 +737,7 @@ pub fn http_transport() -> Arc<dyn Transport> {
 
 fn default_transport() -> Arc<dyn Transport> {
     let mut connector = HttpConnector::new();
-    // Short timeout: a dead target gets the 503 page quickly (SPEC 9.3).
+    // Short timeout: a dead target gets the 503 page quickly (SPEC 11.5).
     connector.set_connect_timeout(Some(Duration::from_secs(3)));
     connector.set_keepalive(Some(Duration::from_secs(90)));
     let client = Client::builder(TokioExecutor::new())
@@ -823,7 +814,7 @@ fn internal_error() -> Response<ProxyBody> {
     response
 }
 
-// The Host header names the instance (SPEC 9). Port, case, and one trailing
+// The Host header names the instance (SPEC 11.2). Port, case, and one trailing
 // dot are stripped.
 fn request_host(request: &Request<ProxyBody>) -> String {
     let host = original_host(request);
@@ -852,7 +843,7 @@ fn strip_host_port(host: &str) -> &str {
     }
 }
 
-/// Whether `peer` is the TLS terminator: it forwards from loopback (SPEC 8).
+/// Whether `peer` is the TLS terminator: it forwards from loopback (SPEC 11.1).
 fn forwarded_by_terminator(peer: IpAddr) -> bool {
     match peer {
         IpAddr::V4(v4) => v4.is_loopback(),

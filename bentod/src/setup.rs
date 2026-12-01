@@ -233,15 +233,11 @@ pub(crate) fn control_url(listen: &str) -> Result<String> {
     ))
 }
 
-/// The host half of a listen address for the proxy's port fan-out; empty means
-/// every interface.
-pub(crate) fn bind_host(listen: &str) -> Result<String> {
+/// The host half of a listen address for the proxy's port fan-out; `None`
+/// means every interface.
+pub(crate) fn bind_host(listen: &str) -> Result<Option<std::net::IpAddr>> {
     let address = bento_config::resolve_listen_addr(listen)?;
-    Ok(if address.ip().is_unspecified() {
-        String::new()
-    } else {
-        address.ip().to_string()
-    })
+    Ok((!address.ip().is_unspecified()).then(|| address.ip()))
 }
 
 /// The proxy's main port: where the TLS terminator in front of Bento
@@ -278,8 +274,11 @@ mod tests {
             "http://127.0.0.1:8080"
         );
         assert_eq!(control_url(":8080").unwrap(), "http://127.0.0.1:8080");
-        assert_eq!(bind_host(":443").unwrap(), "");
-        assert_eq!(bind_host("192.0.2.1:443").unwrap(), "192.0.2.1");
+        assert_eq!(bind_host(":443").unwrap(), None);
+        assert_eq!(
+            bind_host("192.0.2.1:443").unwrap(),
+            Some("192.0.2.1".parse().unwrap())
+        );
         assert_eq!(main_port(":443").unwrap(), 443);
         assert!(main_port("nonsense").is_err());
     }

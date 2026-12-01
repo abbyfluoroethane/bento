@@ -15,7 +15,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::mpsc;
 
 use super::{Viewer, readable_instance};
-use crate::{AppState, BoxError, ConsoleEnd, ConsoleTerminal, StatusError, TerminalSize};
+use crate::{AppState, BackendError, ConsoleEnd, ConsoleTerminal, StatusError, TerminalSize};
 
 /// The largest size a page may ask for, in each direction (SPEC 17.6).
 const MAX_CELLS: u32 = 1000;
@@ -59,7 +59,7 @@ fn clamped(cols: Option<u32>, rows: Option<u32>) -> TerminalSize {
     }
 }
 
-fn refuse(error: BoxError) -> Response {
+fn refuse(error: BackendError) -> Response {
     let (status, message) = crate::error_parts(&error);
     (status, message).into_response()
 }
@@ -83,7 +83,7 @@ pub(crate) async fn socket(
         .and_then(|value| value.to_str().ok());
     if origin != Some(expected.as_str()) {
         tracing::warn!(user = %user.name, %uuid, ?origin, "web terminal: origin refused");
-        return refuse(Box::new(StatusError::new(
+        return refuse(BackendError::from(StatusError::new(
             StatusCode::FORBIDDEN,
             "the terminal only opens from the dashboard",
         )));
@@ -92,7 +92,7 @@ pub(crate) async fn socket(
     // UUID that does not exist.
     let instance = match readable_instance(&state, &uuid, &user).await {
         Ok(Some(instance)) => instance,
-        Ok(None) => return refuse(Box::new(crate::StoreError::NotFound)),
+        Ok(None) => return refuse(BackendError::from(crate::StoreError::NotFound)),
         Err(error) => return refuse(error),
     };
     let upgrade = match upgrade {

@@ -1,7 +1,7 @@
 use bento_types::{InstanceId, MacAddr};
 use sha2::{Digest, Sha256};
 
-/// Derives the MAC of an instance from its UUID (SPEC 5, 6.2). Bento
+/// Derives the MAC of an instance from its UUID (SPEC 6.1, 9.2). Bento
 /// assigns it, libvirt never does. It is stable across restarts and
 /// redefines, which keeps the guest interface name stable.
 pub fn mac(instance: InstanceId) -> MacAddr {

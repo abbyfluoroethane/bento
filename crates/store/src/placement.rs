@@ -380,7 +380,7 @@ mod tests {
         );
 
         store
-            .record_network_result(bravo, Err("route add failed".into()))
+            .record_network_result(bravo, Some("route add failed".into()))
             .await
             .unwrap();
         let Err(Error::NoPlacement { reasons }) = store.choose_host(want(512, 5), 1.0).await else {
@@ -410,7 +410,7 @@ mod tests {
             Some("route add failed")
         );
 
-        store.record_network_result(bravo, Ok(())).await.unwrap();
+        store.record_network_result(bravo, None).await.unwrap();
         assert_eq!(
             store.choose_host(want(512, 5), 1.0).await.unwrap().host.id,
             bravo
@@ -429,7 +429,7 @@ mod tests {
             .await
             .unwrap();
         store
-            .record_network_result(alpha, Err("local apply failed".into()))
+            .record_network_result(alpha, Some("local apply failed".into()))
             .await
             .unwrap();
         assert_eq!(
@@ -447,7 +447,7 @@ mod tests {
             .unwrap();
         assert!(store.host_network(runner.id).await.unwrap().is_none());
         store
-            .record_network_result(runner.id, Err("down".into()))
+            .record_network_result(runner.id, Some("down".into()))
             .await
             .unwrap();
         assert_eq!(

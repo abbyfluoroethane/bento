@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use async_trait::async_trait;
 use bento_types::{InstanceId, State};
 
-use crate::{DomainInfo, Error, Hypervisor, StopResult};
+use crate::{DomainInfo, Error, Hypervisor, StopResult, XmlError};
 
 /// One domain held by [`Fake`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -13,7 +13,7 @@ pub struct FakeDomain {
     pub uuid: InstanceId,
     pub xml: String,
     pub state: State,
-    /// Create always clears this flag (SPEC 11.2), so it remains false
+    /// Create always clears this flag (SPEC 14.5), so it remains false
     /// unless a test seeds another value.
     pub autostart: bool,
 }
@@ -68,7 +68,7 @@ impl Fake {
     }
 
     /// Seeds a domain directly for tests that need a preexisting state,
-    /// such as host-reboot restoration (SPEC 11.2).
+    /// such as host-reboot restoration (SPEC 14.5).
     pub fn set_domain(&self, domain: FakeDomain) {
         self.lock().domains.insert(domain.name.clone(), domain);
     }
@@ -104,7 +104,7 @@ impl Hypervisor for Fake {
     async fn create(&self, xml: &str) -> Result<(), Error> {
         let (name, uuid) = crate::xml::domain_identity(xml)?;
         if name.is_empty() {
-            return Err(Error::InvalidDomainXml("missing name".to_string()));
+            return Err(Error::InvalidDomainXml(XmlError::MissingName));
         }
 
         let mut inner = self.lock();

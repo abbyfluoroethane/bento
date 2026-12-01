@@ -247,7 +247,9 @@ impl Env {
             manager: self.manager.clone(),
             store: self.store.clone(),
             host_id: self.host_id,
-            frontend_key: frontend_key.into(),
+            frontend_key: Some(frontend_key)
+                .filter(|key| !key.is_empty())
+                .map(String::from),
             firewall: None,
         })
     }
@@ -332,9 +334,9 @@ fn client_refusals_from_lifecycle_are_not_server_errors() {
     for (error, expected) in cases {
         let text = error.to_string();
         let mapped = api_lifecycle_error(error);
-        let status = mapped
-            .downcast_ref::<bento_api::StatusError>()
-            .unwrap_or_else(|| panic!("no status for {text}"));
+        let bento_api::BackendError::Status(status) = &mapped else {
+            panic!("no status for {text}");
+        };
         assert_eq!(status.http_status(), expected, "{text}");
         assert_eq!(status.to_string(), text);
     }
@@ -369,11 +371,9 @@ fn a_wrapped_placement_refusal_keeps_each_runner_reason() {
         reasons: reasons.into(),
     };
     let error = api_lifecycle_error(bento_lifecycle::Error::Store(Box::new(source)));
-    let translated = error
-        .downcast_ref::<bento_api::StoreError>()
-        .expect("typed API error");
     assert!(
-        matches!(translated, bento_api::StoreError::NoPlacement { reasons: actual } if actual == reasons)
+        matches!(&error, bento_api::BackendError::Store(bento_api::StoreError::NoPlacement { reasons: actual }) if actual == reasons),
+        "{error:?}"
     );
 }
 
@@ -986,7 +986,7 @@ async fn api_and_cli_changes_reload_firewall() {
         manager: env.manager.clone(),
         store: env.store.clone(),
         host_id: env.host_id,
-        frontend_key: String::new(),
+        frontend_key: None,
         firewall: Some(firewall.clone()),
     });
     let instance = env.create(&cli, &owner, "web").await;
@@ -1006,7 +1006,7 @@ async fn api_and_cli_changes_reload_firewall() {
         manager: env.manager.clone(),
         store: env.store.clone(),
         host_id: env.host_id,
-        frontend_key: String::new(),
+        frontend_key: None,
         firewall: Some(firewall),
     });
     api.set_http_port(instance.uuid, 3000).await.unwrap();
@@ -1043,7 +1043,7 @@ async fn cli_runner_writes_output_from_inside_the_runtime() {
         manager: env.manager.clone(),
         store: env.store.clone(),
         host_id: env.host_id,
-        frontend_key: String::new(),
+        frontend_key: None,
         firewall: None,
     }));
     let cli = crate::adapters::CliRunner(Arc::new(bento_cli::Cli::new(
@@ -1245,18 +1245,17 @@ fn channel_reader_reports_eof_when_the_sender_is_gone() {
 }
 
 /// Wraps a fleet failure the way the manager does, then translates it for the API.
-fn through_manager(error: bento_lifecycle::SeamError) -> bento_api::BoxError {
+fn through_manager(error: bento_lifecycle::SeamError) -> bento_api::BackendError {
     api_lifecycle_error(bento_lifecycle::Error::Fleet(error))
 }
 
 #[test]
 fn a_missing_host_in_the_fleet_is_not_found_not_a_server_fault() {
-    // `RunnerFleet` boxes the store error as it is. Before, it flattened
-    // the error to a string and the API answered 500.
+    // `RunnerFleet` boxes the store error as it is, so the API still sees it.
     let error = through_manager(Box::new(StoreError::NotFound));
     assert!(matches!(
-        error.downcast_ref::<bento_api::StoreError>(),
-        Some(bento_api::StoreError::NotFound)
+        error,
+        bento_api::BackendError::Store(bento_api::StoreError::NotFound)
     ));
 }
 
@@ -1267,8 +1266,8 @@ fn an_anyhow_context_chain_from_a_runner_keeps_the_store_error() {
     let failure = anyhow::Error::new(StoreError::NameTaken).context("overlay for web");
     let error = through_manager(bento_lifecycle::SeamError::from(failure));
     assert!(matches!(
-        error.downcast_ref::<bento_api::StoreError>(),
-        Some(bento_api::StoreError::NameTaken)
+        error,
+        bento_api::BackendError::Store(bento_api::StoreError::NameTaken)
     ));
 }
 
@@ -1276,7 +1275,7 @@ fn an_anyhow_context_chain_from_a_runner_keeps_the_store_error() {
 fn an_anyhow_chain_without_a_store_error_keeps_its_context_text() {
     let failure = anyhow::anyhow!("connection refused").context("machine b has no endpoint");
     let error = through_manager(bento_lifecycle::SeamError::from(failure));
-    let text = bento_types::error_chain(error.as_ref());
+    let text = bento_types::error_chain(&error);
     assert!(text.contains("machine b has no endpoint"), "{text}");
     assert!(text.contains("connection refused"), "{text}");
 }

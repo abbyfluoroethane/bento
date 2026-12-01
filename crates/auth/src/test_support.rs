@@ -3,7 +3,7 @@ use std::io;
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use bento_types::{InstanceId, Pairing, Token, User, UserId};
+use bento_types::{Clock, InstanceId, Pairing, Token, User, UserId};
 use time::{Duration, OffsetDateTime, macros::datetime};
 
 use crate::{
@@ -22,13 +22,15 @@ impl FakeClock {
         Self(Arc::new(Mutex::new(now)))
     }
 
-    pub(crate) fn now(&self) -> OffsetDateTime {
-        *self.0.lock().unwrap()
-    }
-
     pub(crate) fn advance(&self, duration: Duration) {
         let mut now = self.0.lock().unwrap();
         *now += duration;
+    }
+}
+
+impl Clock for FakeClock {
+    fn now(&self) -> OffsetDateTime {
+        *self.0.lock().unwrap()
     }
 }
 
@@ -342,7 +344,7 @@ pub(crate) fn new_test_service(
         tokens.clone(),
     );
     let service_clock = clock.clone();
-    let service = service.with_clock(move || service_clock.now());
+    let service = service.with_clock(Arc::new(service_clock));
     (service, users, access, tokens)
 }
 
