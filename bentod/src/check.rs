@@ -92,7 +92,10 @@ fn run_check_with(
         config: config.as_ref(),
         config_error,
         config_path: fix_config_path(config_path),
-        role: bento_preflight::detect_role(config.as_ref()),
+        role: bento_preflight::detect_role(
+            config.as_ref(),
+            probe.unit_installed(bento_preflight::SERVE_UNIT),
+        ),
         online: flags.online,
         // The instances that request nested virtualization live in the
         // database. Opening it can migrate it, so the nested check stays
@@ -376,7 +379,7 @@ mod tests {
             fetch["fix"]["commands"][0],
             serde_json::json!([
                 "/opt/bento/bentod",
-                "-config",
+                "--config",
                 config.display().to_string(),
                 "fetch-images"
             ])

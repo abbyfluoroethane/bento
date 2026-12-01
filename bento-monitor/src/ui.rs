@@ -69,7 +69,7 @@ fn draw_header(frame: &mut Frame, app: &App, area: Rect) {
         Paragraph::new(Line::from(vec![
             // The role decides which units this machine is meant to run,
             // so it belongs where it is read on every screen.
-            Span::styled(app.role.label(), Style::new().fg(Color::Cyan)),
+            Span::styled(app.role.as_str(), Style::new().fg(Color::Cyan)),
             Span::styled("  ", Style::new()),
             who,
             Span::raw(" "),
@@ -85,7 +85,7 @@ fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
             "s start  t stop  r restart  e enable  d disable  l logs  f follow  D daemon-reload"
         }
         // A runner has no fleet to act on: the controller holds the
-        // lease and the slot table (MULTI-NODE 11.3).
+        // lease and the slot table (SPEC 15.4).
         Tab::Fleet if app.role == Role::Runner => "F5 refresh now",
         Tab::Fleet => "s slots  p slot plan for the selected machine  c reconcile",
         Tab::Install => "enter open step  a open every missing step",
@@ -131,10 +131,7 @@ fn draw_services(frame: &mut Frame, app: &App, area: Rect) {
     }
     if let Some(error) = &app.systemctl_error {
         rows.push(Line::from(""));
-        rows.push(Line::from(Span::styled(
-            format!(" systemctl: {error}"),
-            Style::new().fg(BAD),
-        )));
+        rows.push(tinted(format!(" systemctl: {error}"), BAD));
     }
     frame.render_widget(
         Paragraph::new(rows).block(Block::bordered().title(" Units ")),
@@ -144,23 +141,9 @@ fn draw_services(frame: &mut Frame, app: &App, area: Rect) {
     let unit = app.selected_unit();
     let mut lines = vec![
         field("unit", unit.name.clone()),
-        field(
-            "description",
-            if unit.description.is_empty() {
-                "-".to_string()
-            } else {
-                unit.description.clone()
-            },
-        ),
+        field("description", or_text(&unit.description, "-")),
         field("state", unit_state(unit)),
-        field(
-            "at boot",
-            if unit.file_state.is_empty() {
-                "not installed".to_string()
-            } else {
-                unit.file_state.clone()
-            },
-        ),
+        field("at boot", or_text(&unit.file_state, "not installed")),
     ];
     if let Some(uptime) = app.host.uptime.and_then(|host| unit.uptime(host)) {
         lines.push(field("active for", human_duration(uptime)));
@@ -175,23 +158,10 @@ fn draw_services(frame: &mut Frame, app: &App, area: Rect) {
         lines.push(field("tasks", tasks.to_string()));
     }
     lines.push(field("restarts", unit.restarts.to_string()));
-    lines.push(field(
-        "unit file",
-        if unit.fragment_path.is_empty() {
-            "none".to_string()
-        } else {
-            unit.fragment_path.clone()
-        },
-    ));
+    lines.push(field("unit file", or_none(&unit.fragment_path)));
     if unit.failed() {
-        lines.push(Line::from(Span::styled(
-            format!(" last result: {}", unit.result),
-            Style::new().fg(BAD),
-        )));
-        lines.push(Line::from(Span::styled(
-            " press l to read the last 200 log lines",
-            Style::new().fg(MUTED),
-        )));
+        lines.push(tinted(format!(" last result: {}", unit.result), BAD));
+        lines.push(tinted(" press l to read the last 200 log lines", MUTED));
     }
     frame.render_widget(
         Paragraph::new(lines)
@@ -201,7 +171,7 @@ fn draw_services(frame: &mut Frame, app: &App, area: Rect) {
     );
 }
 
-/// Every machine of the deployment (MULTI-NODE 20).
+/// Every machine of the deployment (SPEC 19.4).
 ///
 /// A machine that does not answer keeps its row. It shows the size it
 /// last reported and what is provisioned on it, because a runner that
@@ -209,9 +179,13 @@ fn draw_services(frame: &mut Frame, app: &App, area: Rect) {
 fn draw_fleet(frame: &mut Frame, app: &App, area: Rect) {
     match &app.fleet {
         View::Controller(Ok(fleet)) => draw_fleet_table(frame, app, fleet, area),
-        View::Controller(Err(error)) => frame.render_widget(note(" Fleet ", error, WARN), area),
+        View::Controller(Err(error)) => {
+            frame.render_widget(note(" Fleet ", &error.to_string(), WARN), area)
+        }
         View::Runner(Ok(fence)) => frame.render_widget(runner_widget(fence), area),
-        View::Runner(Err(error)) => frame.render_widget(note(" This runner ", error, WARN), area),
+        View::Runner(Err(error)) => {
+            frame.render_widget(note(" This runner ", &error.to_string(), WARN), area)
+        }
     }
 }
 
@@ -265,10 +239,7 @@ fn draw_fleet_table(frame: &mut Frame, app: &App, fleet: &Fleet, area: Rect) {
         ]));
     }
     if fleet.runners.is_empty() {
-        rows.push(Line::from(Span::styled(
-            " no machines registered yet. `bentod serve` writes one row for each\n              [[runners]] entry when it starts.",
-            Style::new().fg(WARN),
-        )));
+        rows.push(tinted(" no machines registered yet. `bentod serve` writes one row for each\n              [[runners]] entry when it starts.", WARN));
     }
     frame.render_widget(
         Paragraph::new(rows)
@@ -279,10 +250,7 @@ fn draw_fleet_table(frame: &mut Frame, app: &App, fleet: &Fleet, area: Rect) {
 
     let lines = match app.selected_runner() {
         Some(runner) => runner_lines(runner, fleet),
-        None => vec![Line::from(Span::styled(
-            " nothing to show",
-            Style::new().fg(MUTED),
-        ))],
+        None => vec![tinted(" nothing to show", MUTED)],
     };
     frame.render_widget(
         Paragraph::new(lines)
@@ -298,9 +266,8 @@ fn deployment_widget(fleet: &Fleet) -> Paragraph<'static> {
     let now = time::OffsetDateTime::now_utc();
     let lease = match &fleet.lease {
         Some(lease) => {
-            // The lease is renewed on a tick, so an expiry in the past is
-            // a control plane that has stopped dispatching, not a clock
-            // to read carefully (MULTI-NODE 11.3).
+            // An expiry in the past is a control plane that stopped
+            // dispatching (SPEC 15.4).
             let (word, color) = if lease.expires_at > now {
                 ("holds", GOOD)
             } else {
@@ -322,13 +289,11 @@ fn deployment_widget(fleet: &Fleet) -> Paragraph<'static> {
                 ),
             ])
         }
-        None => Line::from(vec![
-            Span::styled(" lease         ", Style::new().fg(MUTED)),
-            Span::styled(
-                "nobody holds it: no control plane is dispatching",
-                Style::new().fg(WARN),
-            ),
-        ]),
+        None => tinted_field(
+            "lease",
+            "nobody holds it: no control plane is dispatching",
+            WARN,
+        ),
     };
     let mut counts = format!(
         "{}  {}  {}",
@@ -357,9 +322,7 @@ fn deployment_widget(fleet: &Fleet) -> Paragraph<'static> {
 fn runner_lines(runner: &fleet::Runner, fleet: &Fleet) -> Vec<Line<'static>> {
     let now = time::OffsetDateTime::now_utc();
     let mut lines = vec![
-        // The row id is shown because the controller logs it as
-        // `runner_id` on every distributed action (MULTI-NODE 20), and
-        // matching a log line to a machine is what an operator does next.
+        // The controller logs the row id as `runner_id` (SPEC 17.7).
         field(
             "machine",
             if runner.is_local {
@@ -401,30 +364,21 @@ fn runner_lines(runner: &fleet::Runner, fleet: &Fleet) -> Vec<Line<'static>> {
         ),
     ]));
     lines.push(match runner.refusal() {
-        Some(reason) => Line::from(vec![
-            Span::styled(" placement     ", Style::new().fg(MUTED)),
-            Span::styled(
-                format!("takes nothing new: {reason}"),
-                Style::new().fg(WARN),
-            ),
-        ]),
+        Some(reason) => tinted_field("placement", format!("takes nothing new: {reason}"), WARN),
         None => field("placement", "takes new instances".to_string()),
     });
 
-    // The runner records the highest controller epoch it has accepted. A
-    // runner behind the lease has not been reached since the controller
-    // last restarted (MULTI-NODE 11.3).
+    // A runner behind the lease epoch has not been reached since the
+    // controller last restarted (SPEC 15.4).
     let epoch = match &fleet.lease {
-        Some(lease) if runner.accepted_epoch < lease.epoch => Line::from(vec![
-            Span::styled(" epoch         ", Style::new().fg(MUTED)),
-            Span::styled(
-                format!(
-                    "accepted {}, controller is at {}",
-                    runner.accepted_epoch, lease.epoch
-                ),
-                Style::new().fg(WARN),
+        Some(lease) if runner.accepted_epoch < lease.epoch => tinted_field(
+            "epoch",
+            format!(
+                "accepted {}, controller is at {}",
+                runner.accepted_epoch, lease.epoch
             ),
-        ]),
+            WARN,
+        ),
         _ => field("epoch", format!("accepted {}", runner.accepted_epoch)),
     };
     lines.push(epoch);
@@ -446,9 +400,7 @@ fn runner_lines(runner: &fleet::Runner, fleet: &Fleet) -> Vec<Line<'static>> {
         "instances",
         format!("{} rows, {} running", runner.instances, runner.running),
     ));
-    // Provisioned against what the machine reported. There is no
-    // deployment total: memory added across machines that cannot share it
-    // describes a machine that does not exist (MULTI-NODE 20).
+    // No deployment total: memory cannot be added across machines (SPEC 19.4).
     lines.push(field(
         "provisioned",
         format!(
@@ -481,23 +433,19 @@ fn runner_lines(runner: &fleet::Runner, fleet: &Fleet) -> Vec<Line<'static>> {
     if let Some(version) = &runner.hypervisor_version {
         lines.push(field("hypervisor", version.clone()));
     }
-    lines.push(Line::from(vec![
-        Span::styled(" images        ", Style::new().fg(MUTED)),
-        Span::styled(
-            format!("{} of {} ready", runner.images_ready, runner.images_wanted),
-            Style::new().fg(if runner.images_ready == runner.images_wanted {
-                GOOD
-            } else {
-                WARN
-            }),
-        ),
-    ]));
+    let images_color = if runner.images_ready == runner.images_wanted {
+        GOOD
+    } else {
+        WARN
+    };
+    lines.push(tinted_field(
+        "images",
+        format!("{} of {} ready", runner.images_ready, runner.images_wanted),
+        images_color,
+    ));
     if let Some(error) = &runner.last_error {
         lines.push(Line::from(""));
-        lines.push(Line::from(Span::styled(
-            format!(" last error: {error}"),
-            Style::new().fg(BAD),
-        )));
+        lines.push(tinted(format!(" last error: {error}"), BAD));
     }
     lines
 }
@@ -507,14 +455,14 @@ fn runner_lines(runner: &fleet::Runner, fleet: &Fleet) -> Vec<Line<'static>> {
 fn runner_widget(fence: &Fence) -> Paragraph<'static> {
     let now = time::OffsetDateTime::now_utc();
     let mut lines = vec![
-        Line::from(Span::styled(
+        tinted(
             " This machine holds guests for a controller elsewhere. The fleet, the",
-            Style::new().fg(MUTED),
-        )),
-        Line::from(Span::styled(
+            MUTED,
+        ),
+        tinted(
             " slots, and the placement rules are the controller's to report.",
-            Style::new().fg(MUTED),
-        )),
+            MUTED,
+        ),
         Line::from(""),
         field(
             "machine id",
@@ -538,14 +486,21 @@ fn runner_widget(fence: &Fence) -> Paragraph<'static> {
     ];
     if fence.accepted_epoch == 0 {
         lines.push(Line::from(""));
-        lines.push(Line::from(Span::styled(
-            " No controller has changed anything here yet. Until one does, this\n              machine has accepted no epoch and holds no guests it was told to build.",
-            Style::new().fg(WARN),
-        )));
+        lines.push(tinted(" No controller has changed anything here yet. Until one does, this\n              machine has accepted no epoch and holds no guests it was told to build.", WARN));
     }
     Paragraph::new(lines)
         .block(Block::bordered().title(" This runner "))
         .wrap(Wrap { trim: false })
+}
+
+/// A line of one color.
+fn tinted(text: impl Into<String>, color: Color) -> Line<'static> {
+    Line::from(Span::styled(text.into(), Style::new().fg(color)))
+}
+
+/// `value`, or `empty` when it is blank.
+fn or_text(value: &str, empty: &str) -> String {
+    if value.is_empty() { empty } else { value }.to_string()
 }
 
 fn note(title: &'static str, body: &str, color: Color) -> Paragraph<'static> {
@@ -610,9 +565,9 @@ fn draw_install(frame: &mut Frame, app: &App, area: Rect) {
         if selected {
             style = style.add_modifier(Modifier::REVERSED);
         }
-        let (mark, color) = if step.done {
+        let (mark, color) = if step.done() {
             ("[done]   ", GOOD)
-        } else if step.blocked.is_some() {
+        } else if step.blocked().is_some() {
             ("[waits]  ", MUTED)
         } else {
             ("[missing]", WARN)
@@ -625,33 +580,30 @@ fn draw_install(frame: &mut Frame, app: &App, area: Rect) {
             Span::styled(format!(" {:<26}", step.title), style),
             Span::styled(step.detail.clone(), Style::new().fg(MUTED)),
         ]));
-        if let Some(reason) = &step.blocked {
-            lines.push(Line::from(Span::styled(
-                format!("                   {reason}"),
-                Style::new().fg(MUTED),
-            )));
+        if let Some(reason) = step.blocked() {
+            lines.push(tinted(format!("                   {reason}"), MUTED));
         }
     }
     lines.push(Line::from(""));
-    lines.push(Line::from(Span::styled(
+    lines.push(tinted(
         format!("   binary   {}", app.paths.binary.display()),
-        Style::new().fg(MUTED),
-    )));
-    lines.push(Line::from(Span::styled(
+        MUTED,
+    ));
+    lines.push(tinted(
         format!("   monitor  {}", app.paths.monitor.display()),
-        Style::new().fg(MUTED),
-    )));
-    lines.push(Line::from(Span::styled(
+        MUTED,
+    ));
+    lines.push(tinted(
         format!("   config   {}", app.paths.config.display()),
-        Style::new().fg(MUTED),
-    )));
-    lines.push(Line::from(Span::styled(
+        MUTED,
+    ));
+    lines.push(tinted(
         match &app.paths.source {
             Some(source) => format!("   source   {}", source.display()),
             None => "   source   none found; --source names the tree to build from".to_string(),
         },
-        Style::new().fg(MUTED),
-    )));
+        MUTED,
+    ));
     frame.render_widget(
         Paragraph::new(lines).block(Block::bordered().title(" Install ")),
         area,
@@ -662,14 +614,14 @@ fn draw_config(frame: &mut Frame, app: &App, area: Rect) {
     let block = Block::bordered().title(format!(" {} ", app.paths.config.display()));
     let lines = match &app.config {
         Err(error) => vec![
-            Line::from(Span::styled(" does not load", Style::new().fg(BAD))),
+            tinted(" does not load", BAD),
             Line::from(""),
             Line::from(Span::raw(format!(" {error}"))),
             Line::from(""),
-            Line::from(Span::styled(
+            tinted(
                 " press e to edit it, or install it from the Install tab",
-                Style::new().fg(MUTED),
-            )),
+                MUTED,
+            ),
         ],
         Ok(config) => config_lines(config),
     };
@@ -706,14 +658,7 @@ fn config_lines(config: &Config) -> Vec<Line<'static>> {
         field("name cooldown", human_duration(config.name_cooldown.0)),
         field("restore batch", config.restore_batch_size.to_string()),
         field("private range", config.private_range.to_string()),
-        field(
-            "operators",
-            if config.operators.is_empty() {
-                "none".to_string()
-            } else {
-                config.operators.join(", ")
-            },
-        ),
+        field("operators", or_none(&config.operators.join(", "))),
         field(
             "oidc issuer",
             or_none(config.oidc.issuer.as_deref().unwrap_or_default()),
@@ -849,23 +794,17 @@ fn census_widget(app: &App, room: usize) -> Paragraph<'static> {
                 report.names.len()
             };
             for (name, state) in report.names.iter().take(shown) {
-                lines.push(Line::from(Span::styled(
-                    format!("   {name} ({state})"),
-                    Style::new().fg(MUTED),
-                )));
+                lines.push(tinted(format!("   {name} ({state})"), MUTED));
             }
             if shown < report.names.len() {
-                lines.push(Line::from(Span::styled(
+                lines.push(tinted(
                     format!("   and {} more", report.names.len() - shown),
-                    Style::new().fg(MUTED),
-                )));
+                    MUTED,
+                ));
             }
             lines
         }
-        Err(error) => vec![Line::from(Span::styled(
-            format!(" {error}"),
-            Style::new().fg(WARN),
-        ))],
+        Err(error) => vec![tinted(format!(" {error}"), WARN)],
     };
     Paragraph::new(lines)
         .block(Block::bordered().title(" libvirt "))
@@ -874,11 +813,8 @@ fn census_widget(app: &App, room: usize) -> Paragraph<'static> {
 
 fn checks_widget(app: &App) -> Paragraph<'static> {
     if app.checks.is_empty() {
-        return Paragraph::new(Line::from(Span::styled(
-            " no configuration, so nothing to check",
-            Style::new().fg(MUTED),
-        )))
-        .block(Block::bordered().title(" Requirements (SPEC 4.2) "));
+        return Paragraph::new(tinted(" no configuration, so nothing to check", MUTED))
+            .block(Block::bordered().title(" Requirements (SPEC 4.2) "));
     }
     let lines = app
         .checks
@@ -945,7 +881,7 @@ fn modal_layout(modal: &Modal, area: Rect) -> ModalLayout {
                 }
                 if let Some(dir) = &command.dir {
                     for part in wrap(&format!("      in {dir}"), inner) {
-                        lines.push(Line::from(Span::styled(part, Style::new().fg(MUTED))));
+                        lines.push(tinted(part, MUTED));
                     }
                 }
             }
@@ -1043,10 +979,7 @@ fn draw_modal(frame: &mut Frame, modal: &Modal, scroll: u16, area: Rect) {
     ])
     .areas(inner);
     frame.render_widget(Paragraph::new(layout.body).scroll((scroll, 0)), body);
-    frame.render_widget(
-        Paragraph::new(Line::from(Span::styled(footer, Style::new().fg(MUTED)))),
-        footer_area,
-    );
+    frame.render_widget(Paragraph::new(tinted(footer, MUTED)), footer_area);
 }
 
 fn help_text() -> String {
@@ -1058,7 +991,7 @@ fn help_text() -> String {
         "",
         "The header names this machine's role. A controller runs serve, the",
         "proxy, the SSH frontend, and its own runner; a runner runs the runner",
-        "service alone (MULTI-NODE 19). Each screen counts only the units the",
+        "service alone (SPEC 3.4). Each screen counts only the units the",
         "role calls for.",
         "",
         "  tab / shift-tab / 1-5   move between screens",
@@ -1151,6 +1084,14 @@ fn field(name: &str, value: String) -> Line<'static> {
     ])
 }
 
+/// A field whose value has a color.
+fn tinted_field(name: &str, value: impl Into<String>, color: Color) -> Line<'static> {
+    Line::from(vec![
+        Span::styled(format!(" {name:<14}"), Style::new().fg(MUTED)),
+        Span::styled(value.into(), Style::new().fg(color)),
+    ])
+}
+
 fn or_none(value: &str) -> String {
     if value.is_empty() {
         "none".to_string()
@@ -1198,7 +1139,7 @@ fn unit_state(unit: &UnitStatus) -> String {
     if !unit.wanted {
         // Installed where the role does not call for it. Worth seeing:
         // two control planes on one deployment fence each other out
-        // (MULTI-NODE 11.3).
+        // (SPEC 15.4).
         return format!("{} (not for this machine)", unit.active_state);
     }
     if unit.sub_state.is_empty() {
@@ -1231,7 +1172,7 @@ mod tests {
 
     #[test]
     fn a_unit_the_role_does_not_run_reads_as_that_and_not_as_missing() {
-        // A runner is not a half-installed controller (MULTI-NODE 19).
+        // A runner is not a half-installed controller (SPEC 3.4).
         let mut unit = UnitStatus {
             name: SERVE.to_string(),
             wanted: false,

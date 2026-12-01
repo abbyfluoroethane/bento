@@ -1,21 +1,17 @@
 //! `bento-monitor`: a terminal screen over the systemd units that run
 //! Bento on one host (DEPLOYING.md sections 4 and 6).
 //!
-//! It is a shim, on purpose. It installs the two binaries, the
-//! directories, the configuration, and the units this machine's role
-//! calls for; it starts, stops, restarts, enables, and disables them; and
-//! it reports what systemd, libvirt, the host, and the controller say. It
-//! holds no state of its own and it changes nothing behind the operator:
-//! every action is shown as the command it is, and that command runs in
-//! this terminal, where `sudo` can still ask for a password and the
-//! operator can read what happened.
+//! A shim over `systemctl`. It installs the binaries, directories,
+//! configuration, and units that this machine's role needs, and it starts,
+//! stops, enables, and disables them. Every action shows as the command it
+//! is and runs in this terminal, so `sudo` can ask for a password and the
+//! operator can read the result. It keeps no state of its own.
 //!
-//! It reads the fleet as well as the machine it runs on (MULTI-NODE 20).
-//! It never dispatches to a runner: the controller holds the lease, and
-//! taking one would fence the running control plane out of its own
-//! deployment. See `fleet.rs`.
+//! It also reads the fleet (SPEC 19.4). It never dispatches to a runner:
+//! taking the lease would fence the running control plane out (SPEC 15.4).
 
 mod app;
+mod error;
 mod fleet;
 mod host;
 mod install;

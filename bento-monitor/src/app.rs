@@ -11,17 +11,19 @@ use bento_config::Config;
 use bento_preflight::{Privilege, Requirement};
 use ratatui::layout::Rect;
 
+use crate::error::ReadError;
 use crate::fleet::{self, View};
 use crate::host::HostSample;
-use crate::install::{self, CONFIG_DOES_NOT_LOAD, HostFacts, Paths, Staging, Step, StepKind};
+use crate::install::{
+    self, CONFIG_DOES_NOT_LOAD, HostFacts, Paths, Staging, Step, StepKind, StepState,
+};
 use crate::libvirt::{self, Census};
-use crate::role::Role;
+use crate::role::{Role, RoleExt};
 use crate::run::Cmd;
 use crate::systemd::{self, UNITS, UnitAction, UnitStatus};
 use crate::ui;
 
-/// The Fleet screen sits beside Services because both report what is
-/// running rather than what has to be installed (MULTI-NODE 20).
+/// Screens (SPEC 19.4).
 pub const TABS: [&str; 5] = ["Services", "Fleet", "Install", "Config", "Host"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -71,6 +73,15 @@ pub enum Modal {
     },
 }
 
+impl Modal {
+    fn message(title: impl Into<String>, body: impl Into<String>) -> Modal {
+        Modal::Message {
+            title: title.into(),
+            body: body.into(),
+        }
+    }
+}
+
 /// What the caller does after a key.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Outcome {
@@ -86,17 +97,13 @@ pub enum Outcome {
 pub struct App {
     pub paths: Paths,
     pub euid: u32,
-    /// This machine's own identity (MULTI-NODE 16). The hostname drifts;
-    /// this is what a host row is keyed on, so it is what says which row
-    /// of the fleet is this machine.
+    /// The key of this machine's host row, not its drifting hostname
+    /// (SPEC 16.1).
     pub machine_id: Option<String>,
-    /// What this machine is meant to run. It decides which units the
-    /// Services and Install tabs expect, and which fleet view the Fleet
-    /// tab can show.
+    /// Decides the units the Services and Install tabs expect and the
+    /// fleet view.
     pub role: Role,
-    /// The role that the last configuration that loaded decided. A
-    /// configuration that stops loading keeps it (see
-    /// [`Role::next_role`]).
+    /// The role the last loading configuration decided ([`Role::next_role`]).
     settled_role: Option<Role>,
     pub tab: Tab,
     pub units: Vec<UnitStatus>,
@@ -104,21 +111,19 @@ pub struct App {
     pub unit_cursor: usize,
     pub steps: Vec<Step>,
     pub step_cursor: usize,
-    pub config: Result<Config, String>,
+    pub config: Result<Config, ReadError>,
     pub checks: Vec<Requirement>,
-    pub census: Result<Census, String>,
+    pub census: Result<Census, ReadError>,
     pub host: HostSample,
     pub fleet: View,
     pub runner_cursor: usize,
     pub modal: Option<Modal>,
     /// How many lines the open modal is scrolled down.
     pub modal_scroll: u16,
-    /// The size of the terminal, set by the caller before each key. A
-    /// modal that is taller than it has to scroll, and what counts as
-    /// "read to the end" depends on it.
+    /// The terminal size, set before each key; "read to the end" of a modal
+    /// depends on it.
     pub screen: Rect,
-    /// The unit files that the open prompt shows, rendered for `install`
-    /// to copy from. They live as long as the prompt does.
+    /// Unit files rendered for the open prompt's `install` to copy from.
     pub staging: Staging,
     /// The last thing that happened, shown along the bottom.
     pub status: String,
@@ -138,11 +143,11 @@ impl App {
             unit_cursor: 0,
             steps: Vec::new(),
             step_cursor: 0,
-            config: Err("not read yet".to_string()),
+            config: Err(ReadError::NotRead),
             checks: Vec::new(),
-            census: Err("not read yet".to_string()),
+            census: Err(ReadError::NotRead),
             host: HostSample::default(),
-            fleet: View::Controller(Err("not read yet".to_string())),
+            fleet: View::Controller(Err(ReadError::NotRead)),
             runner_cursor: 0,
             modal: None,
             modal_scroll: 0,
@@ -201,7 +206,7 @@ impl App {
             }
         };
 
-        self.config = Config::load(&self.paths.config).map_err(|error| error.to_string());
+        self.config = Config::load(&self.paths.config).map_err(ReadError::from);
         // A configuration that loads moves the state directories, so the
         // paths follow it rather than staying at the defaults.
         if let Ok(config) = &self.config {
@@ -214,7 +219,7 @@ impl App {
         // this machine already carries, so it is read after both and
         // before anything that counts units.
         (self.role, self.settled_role) =
-            Role::next_role(self.settled_role, self.config.as_ref().ok(), &parsed);
+            crate::role::next_role(self.settled_role, self.config.as_ref().ok(), &parsed);
         self.units = merge_units(&parsed, self.role);
 
         let facts = HostFacts::probe(&self.paths);
@@ -402,38 +407,9 @@ impl App {
             }
             _ => return Outcome::None,
         };
-        let selected = self.selected_unit();
-        let unit = selected.name.clone();
-        // A left-over unit file for a unit the role does not run can be
-        // stopped, disabled, and read, but never started: a proxy on a
-        // runner is what DEPLOYING.md 6 rules out (MULTI-NODE 19).
-        if !selected.wanted
-            && matches!(
-                action,
-                UnitAction::Start | UnitAction::Enable | UnitAction::Restart
-            )
-        {
-            self.modal = Some(Modal::Message {
-                title: format!("not a {} unit", self.role.label()),
-                body: self.role.not_here(&unit),
-            });
-            return Outcome::None;
-        }
-        if !selected.installed() && !matches!(action, UnitAction::Logs) {
-            let (title, body) = if selected.wanted {
-                (
-                    "no unit file".to_string(),
-                    format!(
-                        "{unit} is not installed. Run the unit-file step on the Install tab first."
-                    ),
-                )
-            } else {
-                (
-                    format!("not a {} unit", self.role.label()),
-                    self.role.not_here(&unit),
-                )
-            };
-            self.modal = Some(Modal::Message { title, body });
+        let unit = self.selected_unit().name.clone();
+        if let Some(refusal) = self.refuse_unit_action(action) {
+            self.modal = Some(refusal);
             return Outcome::None;
         }
         self.confirm(
@@ -443,20 +419,55 @@ impl App {
         Outcome::None
     }
 
+    /// Why the selected unit cannot take `action`, if it cannot. A
+    /// left-over unit file of a unit the role does not run can be stopped,
+    /// disabled, and read, but never started: a proxy on a runner is what
+    /// DEPLOYING.md 6 rules out (SPEC 3.4).
+    fn refuse_unit_action(&self, action: UnitAction) -> Option<Modal> {
+        let unit = self.selected_unit();
+        let not_this_role = || {
+            Modal::message(
+                format!("not a {} unit", self.role.as_str()),
+                self.role.not_here(&unit.name),
+            )
+        };
+        let starts = matches!(
+            action,
+            UnitAction::Start | UnitAction::Enable | UnitAction::Restart
+        );
+        if !unit.wanted && starts {
+            return Some(not_this_role());
+        }
+        if unit.installed() || matches!(action, UnitAction::Logs) {
+            return None;
+        }
+        Some(if unit.wanted {
+            Modal::message(
+                "no unit file",
+                format!(
+                    "{} is not installed. Run the unit-file step on the Install tab first.",
+                    unit.name
+                ),
+            )
+        } else {
+            not_this_role()
+        })
+    }
+
     /// The Fleet tab reads; it does not dispatch. Every change to a
     /// runner goes through the controller, which holds the lease
-    /// (MULTI-NODE 11.3), so what the keys here offer is the operator
+    /// (SPEC 15.4), so what the keys here offer is the operator
     /// command that reports more than one screen can hold.
     fn on_fleet_key(&mut self, key: Key) -> Outcome {
         let Key::Char(c) = key else {
             return Outcome::None;
         };
         if self.role == Role::Runner {
-            self.modal = Some(Modal::Message {
-                title: "no fleet here".to_string(),
-                body: "This machine holds guests for a controller elsewhere. Slots and\n                       placement are the controller's to report; run bentod there."
-                    .to_string(),
-            });
+            self.modal = Some(Modal::message(
+                "no fleet here",
+                "This machine holds guests for a controller elsewhere. Slots and\n\
+                 placement are the controller's to report; run bentod there.",
+            ));
             return Outcome::None;
         }
         match c {
@@ -465,27 +476,15 @@ impl App {
                 vec![self.bentod("slots", Vec::new())],
             ),
             'p' => {
-                let machine = self
-                    .selected_runner()
-                    .map(|runner| runner.name.clone())
-                    .unwrap_or_default();
-                let args = if machine.is_empty() {
-                    Vec::new()
-                } else {
-                    vec![machine.clone()]
+                let mut args = vec!["plan".to_string()];
+                let title = match self.selected_runner() {
+                    Some(runner) => {
+                        args.push(runner.name.clone());
+                        format!("the slot plan for {}", runner.name)
+                    }
+                    None => "the slot plan".to_string(),
                 };
-                self.confirm(
-                    if machine.is_empty() {
-                        "the slot plan".to_string()
-                    } else {
-                        format!("the slot plan for {machine}")
-                    },
-                    vec![self.bentod("slots", {
-                        let mut rest = vec!["plan".to_string()];
-                        rest.extend(args);
-                        rest
-                    })],
-                );
+                self.confirm(title, vec![self.bentod("slots", args)]);
             }
             'c' => self.confirm(
                 "report libvirt and database disagreements".to_string(),
@@ -510,30 +509,32 @@ impl App {
         Outcome::None
     }
 
+    fn say(&mut self, title: impl Into<String>, body: impl Into<String>) {
+        self.modal = Some(Modal::message(title, body));
+    }
+
     fn run_step(&mut self, step: &Step) {
         let title = &step.title;
-        if let Some(reason) = &step.blocked {
-            self.modal = Some(Modal::Message {
-                title: format!("cannot run: {title}"),
-                body: reason.clone(),
-            });
-            return;
-        }
-        // A step that is done does not run again. Each one can replace
-        // what the host has now: the configuration step would put the
-        // example over the live file and its secrets. What a done step
-        // lacks the operator changes on purpose, by hand or from the
-        // Config tab.
-        if step.done {
-            self.modal = Some(Modal::Message {
-                title: format!("already done: {title}"),
-                body: format!(
-                    "{}\n\nThis step does not run again, because it could replace what \
-                     the host has now.",
-                    step.detail
-                ),
-            });
-            return;
+        match &step.state {
+            StepState::Blocked(reason) => {
+                self.say(format!("cannot run: {title}"), reason.clone());
+                return;
+            }
+            // A done step does not run again: each one can replace what
+            // the host has now, and the configuration step would put the
+            // example over the live file and its secrets.
+            StepState::Done => {
+                self.say(
+                    format!("already done: {title}"),
+                    format!(
+                        "{}\n\nThis step does not run again, because it could replace what \
+                         the host has now.",
+                        step.detail
+                    ),
+                );
+                return;
+            }
+            StepState::Ready => {}
         }
         self.staging = Staging::default();
         match install::commands(
@@ -546,10 +547,7 @@ impl App {
             Ok(commands) => self.confirm(title.clone(), commands),
             Err(error) => {
                 self.staging.clear();
-                self.modal = Some(Modal::Message {
-                    title: format!("cannot run: {title}"),
-                    body: error,
-                });
+                self.say(format!("cannot run: {title}"), error.to_string());
             }
         }
     }
@@ -561,31 +559,25 @@ impl App {
         let pending: Vec<StepKind> = self
             .steps
             .iter()
-            .filter(|step| !step.done)
+            .filter(|step| !step.done())
             .map(|step| step.kind)
             .collect();
         if pending.is_empty() {
-            self.modal = Some(Modal::Message {
-                title: "nothing to install".to_string(),
-                body: "Every step is done.".to_string(),
-            });
+            self.say("nothing to install", "Every step is done.");
             return;
         }
-        // A blocked step normally waits for an earlier one in this list.
-        // One that waits for the configuration to load does not: the role
-        // is not known, so the units are not either.
+        // A step that waits for the configuration to load does not wait
+        // for an earlier step: the role, and so the units, are unknown.
         if let Some(step) = self
             .steps
             .iter()
-            .find(|step| step.blocked.as_deref() == Some(CONFIG_DOES_NOT_LOAD))
+            .find(|step| step.blocked() == Some(CONFIG_DOES_NOT_LOAD))
         {
-            self.modal = Some(Modal::Message {
-                title: "cannot install everything".to_string(),
-                body: format!(
-                    "{}: {CONFIG_DOES_NOT_LOAD}. Fix it on the Config tab first.",
-                    step.title
-                ),
-            });
+            let body = format!(
+                "{}: {CONFIG_DOES_NOT_LOAD}. Fix it on the Config tab first.",
+                step.title
+            );
+            self.say("cannot install everything", body);
             return;
         }
         self.staging = Staging::default();
@@ -595,10 +587,7 @@ impl App {
                 Ok(mut list) => commands.append(&mut list),
                 Err(error) => {
                     self.staging.clear();
-                    self.modal = Some(Modal::Message {
-                        title: "cannot install everything".to_string(),
-                        body: error,
-                    });
+                    self.say("cannot install everything", error.to_string());
                     return;
                 }
             }
@@ -611,7 +600,7 @@ impl App {
     fn bentod(&self, subcommand: &str, extra: Vec<String>) -> Cmd {
         let mut args = Vec::new();
         if let Some(path) = self.paths.config_flag() {
-            args.push("-config".to_string());
+            args.push("--config".to_string());
             args.push(path.to_string());
         }
         args.push(subcommand.to_string());
@@ -643,71 +632,89 @@ impl App {
                 vec![bentod("reconcile")],
             ),
             'i' => self.confirm("list the stored images".to_string(), vec![bentod("images")]),
-            'b' => match self.database_path() {
-                Some(db) => {
-                    let stale = self.units_older_than_binary();
-                    if !stale.is_empty() {
-                        self.modal = Some(Modal::Message {
-                            title: "Backup".to_string(),
-                            body: format!(
-                                "The installed bentod is newer than the running {}.\n\n\
-                                 A backup runs the installed bentod, and opening the database \
-                                 applies its migrations under the process that still runs. \
-                                 Restart those units first, or use the copy that the install \
-                                 script made in /var/lib/bento/rollback/ (DEPLOYING.md 6).",
-                                stale.join(", ")
-                            ),
-                        });
-                        return Outcome::None;
-                    }
-                    let destination = format!("{db}.backup-{}", timestamp());
-                    self.confirm(
-                        format!("copy the database to {destination}"),
-                        vec![bentod_with("dump-db", vec![destination])],
-                    );
+            'b' => match self.backup_plan() {
+                BackupPlan::NoConfig => self.modal = Some(no_configuration("Backup")),
+                BackupPlan::StaleUnits(stale) => {
+                    self.modal = Some(Modal::message(
+                        "Backup",
+                        format!(
+                            "The installed bentod is newer than the running {}.\n\n\
+                             A backup runs the installed bentod, and opening the database \
+                             applies its migrations under the process that still runs. \
+                             Restart those units first, or use the copy that the install \
+                             script made in /var/lib/bento/rollback/ (DEPLOYING.md 6).",
+                            stale.join(", ")
+                        ),
+                    ));
                 }
-                None => self.modal = Some(no_configuration("Backup")),
+                BackupPlan::Ready { destination } => self.confirm(
+                    format!("copy the database to {destination}"),
+                    vec![bentod_with("dump-db", vec![destination])],
+                ),
             },
-            // A restore needs a file to restore from, and the screen has
-            // nowhere to type one. It offers the newest copy beside the
-            // database, and the confirmation shows the whole command, so
-            // an operator who wants a different file can read the shape
-            // and run it themselves.
-            'r' => match self.database_path() {
-                Some(_) if !self.running_units().is_empty() => {
-                    // A restore does not coordinate with a writer
-                    // (DEPLOYING.md 8): the units stop first.
-                    self.modal = Some(Modal::Message {
-                        title: "Restore".to_string(),
-                        body: format!(
+            // The screen has nowhere to type a path, so a restore offers the
+            // newest copy beside the database. The prompt shows the whole
+            // command for an operator who wants another file.
+            'r' => match self.restore_plan() {
+                RestorePlan::NoConfig => self.modal = Some(no_configuration("Restore")),
+                // A restore does not coordinate with a writer (DEPLOYING.md 8).
+                RestorePlan::UnitsRunning(running) => {
+                    self.modal = Some(Modal::message(
+                        "Restore",
+                        format!(
                             "Stop these units first: {}.\n\n\
                              A restore replaces the database under any process that has it \
                              open. Start them again after it.",
-                            self.running_units().join(", ")
+                            running.join(", ")
                         ),
-                    });
+                    ));
                 }
-                Some(db) => match newest_backup(&db) {
-                    Some(source) => self.confirm(
-                        format!("replace {db} with {source}"),
-                        vec![bentod_with("restore-db", vec![source])],
-                    ),
-                    None => {
-                        self.modal = Some(Modal::Message {
-                            title: "Restore".to_string(),
-                            body: format!(
-                                "No copy to restore from sits beside {db}.\n\n\
-                                 Press b to make one, or run restore-db yourself with\n\
-                                 the path of the copy you want."
-                            ),
-                        });
-                    }
-                },
-                None => self.modal = Some(no_configuration("Restore")),
+                RestorePlan::NoCopy { db } => {
+                    self.modal = Some(Modal::message(
+                        "Restore",
+                        format!(
+                            "No copy to restore from sits beside {db}.\n\n\
+                             Press b to make one, or run restore-db yourself with\n\
+                             the path of the copy you want."
+                        ),
+                    ));
+                }
+                RestorePlan::Ready { db, source } => self.confirm(
+                    format!("replace {db} with {source}"),
+                    vec![bentod_with("restore-db", vec![source])],
+                ),
             },
             _ => {}
         }
         Outcome::None
+    }
+
+    fn backup_plan(&self) -> BackupPlan {
+        let Some(db) = self.database_path() else {
+            return BackupPlan::NoConfig;
+        };
+        let stale = self.units_older_than_binary();
+        if stale.is_empty() {
+            BackupPlan::Ready {
+                destination: format!("{db}.backup-{}", timestamp()),
+            }
+        } else {
+            BackupPlan::StaleUnits(stale)
+        }
+    }
+
+    fn restore_plan(&self) -> RestorePlan {
+        let Some(db) = self.database_path() else {
+            return RestorePlan::NoConfig;
+        };
+        let running = self.running_units();
+        if !running.is_empty() {
+            return RestorePlan::UnitsRunning(running);
+        }
+        match newest_backup(&db) {
+            Some(source) => RestorePlan::Ready { db, source },
+            None => RestorePlan::NoCopy { db },
+        }
     }
 
     /// The units that run now, by name. A unit the role does not want
@@ -739,6 +746,26 @@ impl App {
         self.modal_scroll = 0;
         self.modal = Some(Modal::Confirm { title, commands });
     }
+}
+
+/// What the Backup key can do now. Each refusal is a state of its own.
+#[derive(Debug, PartialEq, Eq)]
+enum BackupPlan {
+    NoConfig,
+    /// Running units that started before the installed `bentod` was written.
+    StaleUnits(Vec<String>),
+    Ready {
+        destination: String,
+    },
+}
+
+/// What the Restore key can do now.
+#[derive(Debug, PartialEq, Eq)]
+enum RestorePlan {
+    NoConfig,
+    UnitsRunning(Vec<String>),
+    NoCopy { db: String },
+    Ready { db: String, source: String },
 }
 
 /// What an action says when it needs the database and no configuration
@@ -814,7 +841,7 @@ pub fn units_older_than(
 ///
 /// `role` marks which of them this machine is meant to run. Every unit
 /// keeps its row either way: a controller unit left running on a runner
-/// is exactly what an operator has to see (MULTI-NODE 19).
+/// is exactly what an operator has to see (SPEC 3.4).
 pub fn merge_units(parsed: &[UnitStatus], role: Role) -> Vec<UnitStatus> {
     UNITS
         .iter()
@@ -1075,7 +1102,7 @@ mod tests {
         };
         assert_eq!(
             commands[0].display(),
-            "sudo /usr/local/bin/bentod -config /srv/bento.toml fetch-images"
+            "sudo /usr/local/bin/bentod --config /srv/bento.toml fetch-images"
         );
     }
 
@@ -1141,7 +1168,7 @@ mod tests {
     fn an_action_that_needs_the_database_says_when_no_configuration_loaded() {
         let mut app = app();
         app.tab = Tab::Config;
-        app.config = Err("no such file".to_string());
+        app.config = Err(ReadError::NotRead);
         for key in ['b', 'r'] {
             app.on_key(Key::Char(key));
             assert!(
@@ -1186,7 +1213,7 @@ mod tests {
         with_config_installed(&mut app);
         app.tab = Tab::Install;
         app.step_cursor = 2; // the configuration file, which the host has
-        assert!(app.steps[2].done);
+        assert!(app.steps[2].done());
         assert_eq!(app.on_key(Key::Enter), Outcome::None);
         let (title, _) = message(&app);
         assert!(title.starts_with("already done"), "{title}");
@@ -1256,8 +1283,8 @@ mod tests {
         assert_eq!(app.modal, before);
         // Nothing was reread: the configuration is still unread.
         assert_eq!(
-            app.config.as_ref().err().map(String::as_str),
-            Some("not read yet")
+            app.config.as_ref().err().map(ToString::to_string),
+            Some("not read yet".to_string())
         );
         assert_eq!(app.role, Role::Runner);
     }
