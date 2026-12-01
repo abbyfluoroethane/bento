@@ -450,10 +450,7 @@ impl Manager {
         }
         let nested = config.nested_enabled.unwrap_or_else(|| {
             Arc::new(|| {
-                let state = bento_hypervisor::nested_enabled(
-                    bento_hypervisor::CheckConfig::default(),
-                    &bento_hypervisor::default_check_deps(),
-                );
+                let state = bento_hypervisor::host_nested_state();
                 (
                     state.is_enabled(),
                     state

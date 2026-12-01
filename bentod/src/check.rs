@@ -20,13 +20,17 @@ struct Flags {
     online: bool,
 }
 
-fn parse_flags(args: &[OsString]) -> Result<Flags, String> {
+#[derive(Debug, thiserror::Error)]
+#[error("flag provided but not defined: {0}")]
+struct UnknownFlag(String);
+
+fn parse_flags(args: &[OsString]) -> Result<Flags, UnknownFlag> {
     let mut flags = Flags::default();
     for arg in args {
         match arg.to_string_lossy().as_ref() {
             "-json" | "--json" => flags.json = true,
             "-online" | "--online" => flags.online = true,
-            other => return Err(format!("check: flag provided but not defined: {other}")),
+            other => return Err(UnknownFlag(other.to_string())),
         }
     }
     Ok(flags)
@@ -74,7 +78,9 @@ fn run_check_with(
     let flags = match parse_flags(args) {
         Ok(flags) => flags,
         Err(error) => {
-            eprintln!("bentod {error}\nUsage: bentod [-config path] check [-json] [-online]");
+            eprintln!(
+                "bentod check: {error}\nUsage: bentod [-config path] check [-json] [-online]"
+            );
             return 2;
         }
     };
@@ -253,7 +259,10 @@ mod tests {
                 online: true
             }
         );
-        assert!(parse_flags(&args(&["-fix"])).is_err());
+        assert_eq!(
+            parse_flags(&args(&["-fix"])).unwrap_err().to_string(),
+            "flag provided but not defined: -fix"
+        );
     }
 
     #[test]
@@ -340,7 +349,7 @@ mod tests {
         let config = directory.path().join("bento.toml");
         std::fs::write(
             &config,
-            "base_domain = \"example.org\"\n",
+            "base_domain = \"example.org\"\n\n[[images]]\nname = \"debian-13\"\n\n[[images.sources]]\narch = \"x86_64\"\nurl = \"https://cloud.example.org/debian-13-amd64.qcow2\"\n",
         )
         .unwrap();
         // No image file yet, so images-fetched offers fetch-images.

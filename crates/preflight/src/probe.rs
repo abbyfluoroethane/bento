@@ -1,17 +1,26 @@
 //! Every host touch of the preflight, behind one trait, with the real
 //! host and an in-memory fake.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::io::{self, Write};
 use std::net::{SocketAddr, TcpListener, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use bento_hypervisor::{CheckDeps, FileKind};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::net::UnixStream;
+
+use bento_types::Arch;
+
+/// The kind of filesystem entry that [`Probe::stat`] found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileKind {
+    File,
+    Directory,
+}
 
 /// The ruleset that `nft -c` parses. Check mode needs the same netlink
 /// access as a real load, so it answers the permission question without
@@ -40,11 +49,15 @@ pub struct Holder {
 
 /// Every touch of the host that the preflight makes. None changes a host
 /// setting: a bind closes at once, `nft` runs in check mode, and the write
-/// probe of [`Probe::check_deps`] deletes the file it makes.
+/// probe of [`Probe::write_probe`] deletes the file it makes.
 pub trait Probe: Send + Sync {
-    /// The hooks of the SPEC 4.2 host checks, which this crate reuses
-    /// from `bento-hypervisor`. `look_path` also answers for `nft`.
-    fn check_deps(&self) -> CheckDeps;
+    fn stat(&self, path: &Path) -> io::Result<FileKind>;
+    /// The path of an executable on `PATH`.
+    fn look_path(&self, name: &str) -> io::Result<PathBuf>;
+    /// Makes and deletes `.bento-write-probe` in a directory.
+    fn write_probe(&self, directory: &Path) -> io::Result<()>;
+    /// Whether a Unix socket accepts a connection.
+    fn ping_unix(&self, path: &Path) -> io::Result<()>;
     fn read_file(&self, path: &Path) -> io::Result<Vec<u8>>;
     fn exists(&self, path: &Path) -> bool;
     /// The entry names of a directory.
@@ -61,8 +74,8 @@ pub trait Probe: Send + Sync {
     fn http_get(&self, url: &str, timeout: Duration) -> Result<(u16, Vec<u8>), String>;
     /// Resolves a host name through the system resolver.
     fn resolve(&self, host: &str) -> Result<(), String>;
-    /// The CPU architecture, as `std::env::consts::ARCH` names it.
-    fn arch(&self) -> String;
+    /// The CPU architecture, or `None` on one that Bento does not support.
+    fn arch(&self) -> Option<Arch>;
 }
 
 /// The real host.
@@ -70,8 +83,41 @@ pub trait Probe: Send + Sync {
 pub struct HostProbe;
 
 impl Probe for HostProbe {
-    fn check_deps(&self) -> CheckDeps {
-        bento_hypervisor::default_check_deps()
+    fn stat(&self, path: &Path) -> io::Result<FileKind> {
+        Ok(if fs::metadata(path)?.is_dir() {
+            FileKind::Directory
+        } else {
+            FileKind::File
+        })
+    }
+
+    fn look_path(&self, name: &str) -> io::Result<PathBuf> {
+        let path = std::env::var_os("PATH")
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "PATH is not set"))?;
+        std::env::split_paths(&path)
+            .map(|directory| directory.join(name))
+            .find(|candidate| {
+                fs::metadata(candidate)
+                    .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+            })
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::NotFound, format!("{name} not found in PATH"))
+            })
+    }
+
+    fn write_probe(&self, directory: &Path) -> io::Result<()> {
+        let probe = directory.join(".bento-write-probe");
+        fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&probe)?;
+        fs::remove_file(probe)
+    }
+
+    fn ping_unix(&self, path: &Path) -> io::Result<()> {
+        UnixStream::connect(path).map(drop)
     }
 
     fn read_file(&self, path: &Path) -> io::Result<Vec<u8>> {
@@ -208,8 +254,8 @@ impl Probe for HostProbe {
         }
     }
 
-    fn arch(&self) -> String {
-        std::env::consts::ARCH.to_string()
+    fn arch(&self) -> Option<Arch> {
+        Arch::host()
     }
 }
 
@@ -285,7 +331,7 @@ pub struct FakeProbe {
     pub http: BTreeMap<String, Result<(u16, String), String>>,
     /// Host names that resolve.
     pub resolvable: BTreeSet<String>,
-    pub arch: String,
+    pub arch: Option<Arch>,
     holder_scans: AtomicUsize,
 }
 
@@ -295,7 +341,7 @@ impl FakeProbe {
     /// socket, run as root outside a container.
     pub fn healthy() -> Self {
         let mut probe = FakeProbe {
-            arch: "x86_64".to_string(),
+            arch: Some(Arch::X86_64),
             ..Default::default()
         };
         for (path, content) in [
@@ -358,60 +404,46 @@ impl FakeProbe {
 }
 
 impl Probe for FakeProbe {
-    fn check_deps(&self) -> CheckDeps {
-        let files: HashMap<PathBuf, Vec<u8>> = self.files.clone().into_iter().collect();
-        let dirs: HashSet<PathBuf> = self.dirs.keys().cloned().collect();
-        let sockets: HashSet<PathBuf> = self.sockets.iter().cloned().collect();
-        let unwritable: HashSet<PathBuf> = self.unwritable.iter().cloned().collect();
-        let binaries: HashSet<String> = self.binaries.iter().cloned().collect();
-        let files = Arc::new(files);
-        let stat_files = files.clone();
-        CheckDeps {
-            stat: Arc::new(move |path| {
-                if dirs.contains(path) {
-                    Ok(FileKind::Directory)
-                } else if stat_files.contains_key(path) {
-                    Ok(FileKind::File)
-                } else {
-                    Err(io::Error::from(io::ErrorKind::NotFound))
-                }
-            }),
-            read_file: Arc::new(move |path| {
-                files
-                    .get(path)
-                    .cloned()
-                    .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))
-            }),
-            look_path: Arc::new(move |name| {
-                if binaries.contains(name) {
-                    Ok(PathBuf::from(format!("/usr/bin/{name}")))
-                } else {
-                    Err(io::Error::new(
-                        io::ErrorKind::NotFound,
-                        format!("{name} not found in PATH"),
-                    ))
-                }
-            }),
-            write_probe: Arc::new(move |path| {
-                if unwritable.contains(path) {
-                    Err(io::Error::new(
-                        io::ErrorKind::PermissionDenied,
-                        "Permission denied (os error 13)",
-                    ))
-                } else {
-                    Ok(())
-                }
-            }),
-            ping_libvirt: Arc::new(move |path| {
-                if sockets.contains(path) {
-                    Ok(())
-                } else {
-                    Err(io::Error::new(
-                        io::ErrorKind::NotFound,
-                        "No such file or directory (os error 2)",
-                    ))
-                }
-            }),
+    fn stat(&self, path: &Path) -> io::Result<FileKind> {
+        if self.dirs.contains_key(path) {
+            Ok(FileKind::Directory)
+        } else if self.files.contains_key(path) {
+            Ok(FileKind::File)
+        } else {
+            Err(io::Error::from(io::ErrorKind::NotFound))
+        }
+    }
+
+    fn look_path(&self, name: &str) -> io::Result<PathBuf> {
+        if self.binaries.contains(name) {
+            Ok(PathBuf::from(format!("/usr/bin/{name}")))
+        } else {
+            Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("{name} not found in PATH"),
+            ))
+        }
+    }
+
+    fn write_probe(&self, directory: &Path) -> io::Result<()> {
+        if self.unwritable.contains(directory) {
+            Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "Permission denied (os error 13)",
+            ))
+        } else {
+            Ok(())
+        }
+    }
+
+    fn ping_unix(&self, path: &Path) -> io::Result<()> {
+        if self.sockets.contains(path) {
+            Ok(())
+        } else {
+            Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "No such file or directory (os error 2)",
+            ))
         }
     }
 
@@ -465,8 +497,8 @@ impl Probe for FakeProbe {
         }
     }
 
-    fn arch(&self) -> String {
-        self.arch.clone()
+    fn arch(&self) -> Option<Arch> {
+        self.arch
     }
 }
 

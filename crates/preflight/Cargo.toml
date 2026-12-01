@@ -8,6 +8,7 @@ repository.workspace = true
 [dependencies]
 bento-config = { workspace = true }
 bento-hypervisor = { workspace = true }
+bento-types = { workspace = true }
 reqwest = { workspace = true }
 rustls = { workspace = true }
 serde = { workspace = true }

@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use bento_config::Config;
-use bento_hypervisor::{CheckConfig, CheckResult};
+use bento_preflight::{Privilege, Requirement};
 use ratatui::layout::Rect;
 
 use crate::fleet::{self, View};
@@ -105,7 +105,7 @@ pub struct App {
     pub steps: Vec<Step>,
     pub step_cursor: usize,
     pub config: Result<Config, String>,
-    pub checks: Vec<CheckResult>,
+    pub checks: Vec<Requirement>,
     pub census: Result<Census, String>,
     pub host: HostSample,
     pub fleet: View,
@@ -235,9 +235,9 @@ impl App {
         let socket = self
             .config
             .as_ref()
-            .map(|config| libvirt::socket_path(&config.libvirt_uri))
+            .map(|config| bento_preflight::libvirt_socket_path(&config.libvirt_uri))
             .unwrap_or_default();
-        self.checks = self.host_checks(&socket);
+        self.checks = self.host_checks();
         self.census = runtime.block_on(libvirt::census(&socket));
         self.fleet = View::read(
             runtime,
@@ -250,22 +250,20 @@ impl App {
             .min(self.runner_count().saturating_sub(1));
     }
 
-    /// The SPEC 4.2 requirement checks, the same ones `bentod serve` runs
-    /// before it starts.
-    fn host_checks(&self, socket: &std::path::Path) -> Vec<CheckResult> {
+    /// The SPEC 4.2 requirements, the same ones `bentod serve` checks before
+    /// it starts. The monitor is not root, so a failure that only root
+    /// would fix shows as skipped.
+    fn host_checks(&self) -> Vec<Requirement> {
         let Ok(config) = &self.config else {
             return Vec::new();
         };
-        bento_hypervisor::check(
-            CheckConfig {
-                socket_path: socket.to_path_buf(),
-                image_dir: PathBuf::from(&config.image_dir),
-                storage_dir: PathBuf::from(&config.storage_dir),
-                ..Default::default()
-            },
-            &bento_hypervisor::default_check_deps(),
+        bento_preflight::host_requirements(
+            config,
+            false,
+            Privilege::Observer,
+            &bento_preflight::HostProbe,
         )
-        .results
+        .requirements
     }
 
     /// Applies one key. `char` keys are matched first, then the named

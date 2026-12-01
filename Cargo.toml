@@ -6,6 +6,7 @@ members = [
     "crates/hostinfo",
     "crates/store",
     "crates/hypervisor",
+    "crates/preflight",
     "crates/images",
     "crates/cloudinit",
     "crates/network",
@@ -35,6 +36,7 @@ bento-config = { path = "crates/config" }
 bento-hostinfo = { path = "crates/hostinfo" }
 bento-store = { path = "crates/store" }
 bento-hypervisor = { path = "crates/hypervisor" }
+bento-preflight = { path = "crates/preflight" }
 bento-images = { path = "crates/images" }
 bento-cloudinit = { path = "crates/cloudinit" }
 bento-network = { path = "crates/network" }

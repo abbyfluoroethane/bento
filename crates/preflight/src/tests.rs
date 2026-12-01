@@ -15,6 +15,9 @@ client_secret = "secret"
 
 [[images]]
 name = "debian-13"
+
+[[images.sources]]
+arch = "x86_64"
 url = "https://cloud.example.org/debian-13-genericcloud-amd64.qcow2"
 
 # Private, behind the TLS terminator (SPEC 8). The port stays 443 so the
@@ -486,11 +489,6 @@ fn a_refused_nft_check_is_fatal_and_a_missing_nft_is_skipped() {
 
     let report = check(&config, &probe().without("nft"));
     assert_eq!(find(&report, "nft-permitted").status, Status::Skipped);
-    assert_eq!(
-        check_nft_permitted(&refused).status,
-        Status::Unmet,
-        "serve uses the same decision"
-    );
 }
 
 #[test]
@@ -853,21 +851,51 @@ fn an_empty_allowlist_only_warns() {
 }
 
 #[test]
-fn an_image_for_the_other_architecture_warns() {
+fn image_arch_checks_each_source_url_and_the_machine_architecture() {
     let config = config("");
-    let mut probe = probe();
-    probe.arch = "aarch64".into();
-    let requirement = find(&check(&config, &probe), "image-arch").clone();
-    assert_eq!(requirement.status, Status::Warn);
-    assert!(requirement.detail.contains("debian-13"));
+    let healthy = find(&check(&config, &probe()), "image-arch").clone();
+    assert_eq!(healthy.status, Status::Met);
 
-    let arm = config_from(&HEALTHY.replace("amd64", "arm64"));
-    assert_eq!(find(&check(&arm, &probe), "image-arch").status, Status::Met);
-    probe.arch = "x86_64".into();
-    assert_eq!(
-        find(&check(&arm, &probe), "image-arch").status,
-        Status::Warn
+    // A source that declares aarch64 but names amd64.
+    let mislabeled = config_from(&HEALTHY.replace("x86_64", "aarch64"));
+    let mut arm = probe();
+    arm.arch = Some(Arch::Aarch64);
+    let requirement = find(&check(&mislabeled, &arm), "image-arch").clone();
+    assert_eq!(requirement.status, Status::Warn);
+    assert!(requirement.detail.contains("debian-13 (aarch64)"));
+
+    // Only an x86_64 source, on an aarch64 machine.
+    let requirement = find(&check(&config, &arm), "image-arch").clone();
+    assert_eq!(requirement.status, Status::Warn);
+    assert!(
+        requirement
+            .detail
+            .contains("No image has a source for aarch64")
     );
+    assert_eq!(
+        find(&check(&config, &arm), "images-fetched").status,
+        Status::Skipped
+    );
+
+    // Two sources, each right for its architecture.
+    let both = config_from(&HEALTHY.replace(
+        "[listen]",
+        "[[images.sources]]\narch = \"aarch64\"\nurl = \"https://cloud.example.org/debian-13-arm64.qcow2\"\n\n[listen]",
+    ));
+    assert_eq!(find(&check(&both, &arm), "image-arch").status, Status::Met);
+    assert_eq!(
+        find(&check(&both, &probe()), "image-arch").status,
+        Status::Met
+    );
+}
+
+#[test]
+fn an_unsupported_machine_architecture_warns() {
+    let mut unknown = probe();
+    unknown.arch = None;
+    let requirement = find(&check(&config(""), &unknown), "image-arch").clone();
+    assert_eq!(requirement.status, Status::Warn);
+    assert!(requirement.detail.contains("not supported"));
 }
 
 #[test]
@@ -991,7 +1019,7 @@ fn a_met_image_check_says_that_it_only_counts_files() {
     assert!(
         requirement
             .detail
-            .contains("The Images step of the Install tab checks each allowlist entry"),
+            .contains("only finds one or more image files"),
         "{}",
         requirement.detail
     );
@@ -1008,10 +1036,7 @@ fn unprivileged(mut probe: FakeProbe) -> FakeProbe {
     probe.nft = NftOutcome::Refused(
         "netlink: Error: cache initialization failed: Operation not permitted".into(),
     );
-    for directory in [
-        "/var/lib/bento/images",
-        "/var/lib/bento/storage",
-    ] {
+    for directory in ["/var/lib/bento/images", "/var/lib/bento/storage"] {
         probe.unwritable.insert(directory.into());
     }
     probe.bind_errors.insert(22, ErrorKind::PermissionDenied);
@@ -1172,4 +1197,69 @@ fn a_run_without_binds_skips_every_port_bind() {
         assert!(requirement.detail.contains("F5"), "{id}");
     }
     assert!(report.ok());
+}
+
+#[test]
+fn startup_requirements_are_the_spec_4_2_list_and_refuse_on_a_fatal_failure() {
+    let config = config("");
+    let startup = |probe: &FakeProbe| host_requirements(&config, true, Privilege::Actual, probe);
+
+    let report = startup(&probe());
+    assert!(report.ok());
+    let ids: Vec<&str> = report.requirements.iter().map(|r| r.id.as_str()).collect();
+    assert_eq!(
+        ids,
+        [
+            "kvm-device",
+            "ksm",
+            "nested-virtualization",
+            "qemu-img",
+            "xorriso",
+            "libvirt-socket",
+            "image-dir",
+            "image-dir-writable",
+            "storage-dir",
+            "storage-dir-writable",
+        ]
+    );
+
+    for (case, broken) in [
+        ("kvm-device", probe().without("/dev/kvm")),
+        (
+            "libvirt-socket",
+            probe().without(bento_hypervisor::DEFAULT_SOCKET_PATH),
+        ),
+        ("xorriso", probe().without("xorriso")),
+        (
+            "storage-dir",
+            probe().without(bento_config::defaults::STORAGE_DIR),
+        ),
+    ] {
+        let report = startup(&broken);
+        assert!(!report.ok(), "{case} must refuse startup");
+        assert_eq!(find(&report, case).status, Status::Unmet);
+    }
+    let mut unwritable = probe();
+    unwritable
+        .unwritable
+        .insert(bento_config::defaults::IMAGE_DIR.into());
+    assert_eq!(
+        find(&startup(&unwritable), "image-dir-writable").status,
+        Status::Unmet
+    );
+
+    let ksm_off = startup(&probe().with_file("/sys/kernel/mm/ksm/run", "0\n"));
+    assert!(ksm_off.ok(), "KSM only warns");
+    assert_eq!(find(&ksm_off, "ksm").status, Status::Warn);
+}
+
+#[test]
+fn only_an_explicit_socket_query_overrides_the_default_libvirt_socket() {
+    let default = PathBuf::from(bento_hypervisor::DEFAULT_SOCKET_PATH);
+    assert_eq!(libvirt_socket_path("qemu:///system"), default);
+    assert_eq!(libvirt_socket_path(""), default);
+    assert_eq!(
+        libvirt_socket_path("qemu:///system?socket=/run/libvirt/virtqemud-sock"),
+        PathBuf::from("/run/libvirt/virtqemud-sock")
+    );
 }
