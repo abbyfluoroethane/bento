@@ -11,7 +11,9 @@ use std::net::Ipv4Addr;
 use anyhow::Result;
 use bento_network::{MachineNetwork, MachineUser, Plan, PortRange, PublishedInstance, RemoteSlot};
 use bento_store::Store;
-use bento_types::{Host, HostId, SlotState, UserId, Visibility};
+#[cfg(test)]
+use bento_types::{Handover, SlotNumber, SlotState};
+use bento_types::{Host, HostId, UserId, Visibility};
 
 /// Why a slot gets no route on a machine. A guessed route black-holes the
 /// traffic while the machine looks healthy (MULTI-NODE 8.3), so each case
@@ -20,10 +22,8 @@ use bento_types::{Host, HostId, SlotState, UserId, Visibility};
 enum Unrouted {
     #[error("its machine has no underlay address")]
     NoUnderlay,
-    #[error("slot is moving and has no single owner (MULTI-NODE 17)")]
+    #[error("slot is moving and has no single owner (SPEC 9.1)")]
     Moving,
-    #[error("slot number is too large for a route")]
-    NumberTooLarge,
 }
 
 fn underlay_address(host: &Host) -> Option<Ipv4Addr> {
@@ -34,11 +34,11 @@ fn route_to(
     slot: &bento_types::Slot,
     owner_underlay: Option<Ipv4Addr>,
 ) -> Result<RemoteSlot, Unrouted> {
-    if slot.state == SlotState::Moving {
+    if slot.state.is_moving() {
         return Err(Unrouted::Moving);
     }
     Ok(RemoteSlot {
-        slot: u32::try_from(slot.slot).map_err(|_| Unrouted::NumberTooLarge)?,
+        slot: slot.number,
         next_hop: owner_underlay.ok_or(Unrouted::NoUnderlay)?,
     })
 }
@@ -69,7 +69,7 @@ pub(crate) async fn machine_network(
         match route_to(&slot, underlay_address(owner)) {
             Ok(remote) => remote_slots.push(remote),
             Err(reason) => {
-                tracing::warn!(slot = slot.slot, owner = %owner.name, %reason, "slot gets no route");
+                tracing::warn!(slot = %slot.number, owner = %owner.name, %reason, "slot gets no route");
             }
         }
     }
@@ -218,7 +218,7 @@ mod tests {
             .await
             .unwrap();
         store.set_runner_prefix(25).await.unwrap();
-        store.claim_slot(1, tsukasa.id).await.unwrap();
+        store.claim_slot(SlotNumber(1), tsukasa.id).await.unwrap();
         for name in ["riley", "abby"] {
             store
                 .register_user(name, format!("{name}@example.org"), None, plan().range())
@@ -237,7 +237,7 @@ mod tests {
             .unwrap();
         assert_eq!(here.runner_prefix, 25);
         assert_eq!(here.remote_slots.len(), 1);
-        assert_eq!(here.remote_slots[0].slot, 1);
+        assert_eq!(here.remote_slots[0].slot, SlotNumber(1));
         assert_eq!(
             here.remote_slots[0].next_hop.to_string(),
             "10.0.0.97",
@@ -248,7 +248,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(there.remote_slots.len(), 1);
-        assert_eq!(there.remote_slots[0].slot, 0);
+        assert_eq!(there.remote_slots[0].slot, SlotNumber(0));
         assert_eq!(there.remote_slots[0].next_hop.to_string(), "10.0.0.188");
 
         // Two users, so two routes on each machine.
@@ -352,30 +352,27 @@ mod tests {
     #[test]
     fn a_slot_is_routed_only_to_an_owner_with_an_underlay_while_it_is_not_moving() {
         let underlay = Some(Ipv4Addr::new(10, 0, 0, 97));
-        let slot = |number: u64, state| bento_types::Slot {
-            slot: number,
+        let slot = |number: u32, state| bento_types::Slot {
             state,
-            owner_host_id: HostId(2),
             ownership_epoch: 1,
-            source_host_id: None,
-            destination_host_id: None,
-            operation_id: None,
+            ..bento_types::Slot::new(SlotNumber(number), HostId(2))
         };
+        let moving = SlotState::Moving(Handover {
+            source: HostId(2),
+            destination: HostId(1),
+            operation_id: "op".into(),
+        });
         let routed = route_to(&slot(1, SlotState::Active), underlay).unwrap();
-        assert_eq!(routed.slot, 1);
+        assert_eq!(routed.slot, SlotNumber(1));
         assert_eq!(routed.next_hop, Ipv4Addr::new(10, 0, 0, 97));
         assert!(route_to(&slot(1, SlotState::Draining), underlay).is_ok());
         assert!(matches!(
-            route_to(&slot(1, SlotState::Moving), underlay),
+            route_to(&slot(1, moving), underlay),
             Err(Unrouted::Moving)
         ));
         assert!(matches!(
             route_to(&slot(1, SlotState::Active), None),
             Err(Unrouted::NoUnderlay)
-        ));
-        assert!(matches!(
-            route_to(&slot(u64::MAX, SlotState::Active), underlay),
-            Err(Unrouted::NumberTooLarge)
         ));
     }
 

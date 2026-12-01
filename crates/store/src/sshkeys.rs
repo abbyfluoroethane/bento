@@ -15,17 +15,24 @@ impl Store {
         let public_key = public_key.into();
         let fingerprint = fingerprint.into();
         let comment = comment.into();
-        let now = self.clock();
+        let clock = self.clock.clone();
         self.with_conn(move |conn| {
-            insert_ssh_key(conn, user_id, &public_key, &fingerprint, &comment, now())?;
+            insert_ssh_key(
+                conn,
+                user_id,
+                &public_key,
+                &fingerprint,
+                &comment,
+                clock.now(),
+            )?;
             Ok(conn.last_insert_rowid())
         })
         .await
     }
 
     /// Hot-path lookup run by the SSH frontend on every connection;
-    /// `idx_ssh_keys_fingerprint` backs it (SPEC 12). The index is unique
-    /// (SPEC 13), so at most one row, and one user, matches. The lookup
+    /// `idx_ssh_keys_fingerprint` backs it (SPEC 16.1). The index is unique
+    /// (SPEC 13.2), so at most one row, and one user, matches. The lookup
     /// never chooses between users.
     pub async fn ssh_key_by_fingerprint(&self, fingerprint: impl Into<String>) -> Result<SshKey> {
         let fingerprint = fingerprint.into();
@@ -74,7 +81,7 @@ impl Store {
 
 /// The one insert for `ssh_keys`, shared with `link_pairing`. The unique
 /// index on `fingerprint` is the check, so two racing requests cannot
-/// both pass it (SPEC 13).
+/// both pass it (SPEC 13.2).
 pub(crate) fn insert_ssh_key(
     conn: &rusqlite::Connection,
     user_id: UserId,
@@ -114,7 +121,7 @@ fn scan_ssh_key(row: &rusqlite::Row<'_>) -> rusqlite::Result<SshKey> {
 mod tests {
     use crate::Error;
     use crate::tests::{
-        FakeClock, new_test_store, new_test_store_with_clock, seed_store, test_range,
+        new_test_store, new_test_store_with_clock, seed_store, test_clock, test_range,
     };
     use bento_types::UserId;
 
@@ -184,7 +191,7 @@ mod tests {
         assert_eq!(key.user_id, alice.id);
     }
 
-    /// SPEC 13: a repeat registration by the same user is refused, not
+    /// SPEC 13.2: a repeat registration by the same user is refused, not
     /// ignored, so the caller learns the key is already there.
     #[tokio::test]
     async fn the_same_user_cannot_register_a_key_twice() {
@@ -205,7 +212,7 @@ mod tests {
 
     #[tokio::test]
     async fn linking_a_pairing_for_a_taken_key_is_refused_and_the_pairing_stays_open() {
-        let clock = FakeClock::new();
+        let clock = test_clock();
         let store = new_test_store_with_clock(clock.clone()).await;
         let (alice, _) = seed_store(&store).await;
         let bob = store

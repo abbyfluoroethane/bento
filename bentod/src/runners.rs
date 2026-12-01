@@ -1758,7 +1758,7 @@ mod tests {
                 visibility: bento_types::Visibility::Off,
                 created_at: time::OffsetDateTime::UNIX_EPOCH,
                 last_seen_at: None,
-                slot: Some(1),
+                slot: Some(bento_types::SlotNumber(1)),
             },
             network: "bento-user-0".into(),
             seed: bento_cloudinit::Seed {

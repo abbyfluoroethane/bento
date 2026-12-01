@@ -1,34 +1,19 @@
-use std::ops::Deref;
-use std::sync::{Arc, Mutex};
-
 use std::net::Ipv4Addr;
+use std::ops::Deref;
 
 use bento_types::{
     Arch, Checksum, DesiredState, Host, Image, ImageSource, ImageVersion, Instance, InstanceId,
     Ipv4Prefix, MacAddr, State, User, Visibility,
 };
 use rusqlite::Connection;
+use time::OffsetDateTime;
 use time::macros::datetime;
-use time::{Duration, OffsetDateTime};
 
-use crate::{SCHEMA_SQL, Store};
+use crate::{Clock, SCHEMA_SQL, Store};
 
-#[derive(Clone)]
-pub(crate) struct FakeClock(Arc<Mutex<OffsetDateTime>>);
-
-impl FakeClock {
-    pub(crate) fn new() -> Self {
-        Self(Arc::new(Mutex::new(datetime!(2026-01-01 0:00 UTC))))
-    }
-
-    pub(crate) fn now(&self) -> OffsetDateTime {
-        *self.0.lock().unwrap()
-    }
-
-    pub(crate) fn advance(&self, duration: Duration) {
-        let mut value = self.0.lock().unwrap();
-        *value += duration;
-    }
+/// A clock that stands still until a test moves it.
+pub(crate) fn test_clock() -> Clock {
+    Clock::manual(datetime!(2026-01-01 0:00 UTC))
 }
 
 pub(crate) struct TestStore {
@@ -55,14 +40,11 @@ pub(crate) async fn new_test_store() -> TestStore {
     }
 }
 
-pub(crate) async fn new_test_store_with_clock(clock: FakeClock) -> TestStore {
+pub(crate) async fn new_test_store_with_clock(clock: Clock) -> TestStore {
     let directory = tempfile::tempdir().unwrap();
-    let clock_for_store = clock.clone();
-    let store = Store::open_with_clock(directory.path().join("bento.db"), move || {
-        clock_for_store.now()
-    })
-    .await
-    .unwrap();
+    let store = Store::open_with_clock(directory.path().join("bento.db"), clock)
+        .await
+        .unwrap();
     TestStore {
         store,
         _directory: directory,
@@ -296,7 +278,7 @@ async fn a_read_only_store_reads_a_live_database_and_writes_nothing() {
 
     let writer = Store::open(&path).await.unwrap();
     writer
-        .register_runner("runner-a", "http://10.0.0.21:10443", "10.0.0.21")
+        .register_runner("runner-a", "http://192.0.2.21:10443", "192.0.2.21")
         .await
         .unwrap();
 
@@ -310,7 +292,7 @@ async fn a_read_only_store_reads_a_live_database_and_writes_nothing() {
     // plane that owns the file.
     assert!(
         reader
-            .register_runner("runner-b", "http://10.0.0.22:10443", "10.0.0.22")
+            .register_runner("runner-b", "http://192.0.2.22:10443", "192.0.2.22")
             .await
             .is_err()
     );

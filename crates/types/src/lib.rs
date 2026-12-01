@@ -16,7 +16,7 @@ mod ids;
 mod net;
 mod wire;
 
-pub use ids::{HostId, InstanceId, UserId};
+pub use ids::{HostId, InstanceId, SlotNumber, UserId};
 pub use net::{Ipv4Prefix, MacAddr, PrefixError};
 pub use wire::ParseError;
 
@@ -163,9 +163,9 @@ pub struct Instance {
     /// column; it only helps a user find a forgotten instance (SPEC 12).
     #[serde(with = "time::serde::rfc3339::option")]
     pub last_seen_at: Option<OffsetDateTime>,
-    /// The runner slot that supplied `address` (MULTI-NODE 16). `None`
-    /// until slot-aware allocation places it (MULTI-NODE 22 step 6).
-    pub slot: Option<u64>,
+    /// The runner slot that supplied `address` (SPEC 9.1). `None` until
+    /// `bentod reconcile` places an instance from an older database.
+    pub slot: Option<SlotNumber>,
 }
 
 /// The guest port that receives HTTP when an instance sets none (SPEC 9.1).
@@ -390,32 +390,84 @@ pub struct Placing {
     pub arch: Option<Arch>,
 }
 
-/// One runner slot: the same subprefix of every user `/24` (MULTI-NODE 7.2).
+/// One runner slot: the same subprefix of every user `/24` (SPEC 9.1).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Slot {
-    pub slot: u64,
-    pub state: SlotState,
+    pub number: SlotNumber,
     pub owner_host_id: HostId,
     /// Increases every time the slot changes hands. A runner refuses an
-    /// ownership claim older than the one it holds (MULTI-NODE 11.3).
+    /// ownership claim older than the one it holds (SPEC 15.4).
     pub ownership_epoch: i64,
-    pub source_host_id: Option<HostId>,
-    pub destination_host_id: Option<HostId>,
-    pub operation_id: Option<String>,
+    pub state: SlotState,
 }
 
-wire_enum! {
-    /// Where a runner slot stands in a handover (MULTI-NODE 11).
-    #[derive(Default)]
-    pub enum SlotState("slot state") {
-        #[default]
-        Active = "active",
-        Draining = "draining",
-        Moving = "moving",
+/// Where a slot stands. Only `Moving` carries a handover, so a stored
+/// `moving` row without one cannot be built.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SlotState {
+    Active,
+    /// Still routed to its owner, which is being emptied.
+    Draining,
+    /// Has no single owner, so no machine gets a route to it (SPEC 9.1).
+    Moving(Handover),
+}
+
+/// The parties and operation of a slot that is moving between machines.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Handover {
+    pub source: HostId,
+    pub destination: HostId,
+    pub operation_id: String,
+}
+
+impl SlotState {
+    /// The name stored in the `state` column and shown to operators.
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::Active => "active",
+            Self::Draining => "draining",
+            Self::Moving(_) => "moving",
+        }
+    }
+
+    pub fn is_active(&self) -> bool {
+        matches!(self, Self::Active)
+    }
+
+    pub fn is_moving(&self) -> bool {
+        matches!(self, Self::Moving(_))
     }
 }
 
-/// The controller lease (MULTI-NODE 11.3). Only its holder may dispatch.
+impl Slot {
+    /// A slot nobody has held before.
+    pub fn new(number: SlotNumber, owner_host_id: HostId) -> Self {
+        Self {
+            number,
+            owner_host_id,
+            ownership_epoch: 0,
+            state: SlotState::Active,
+        }
+    }
+
+    /// The slot after `host` claims it. The current owner keeps it as it
+    /// is; any other host takes it active, with a higher epoch and no
+    /// handover.
+    #[must_use]
+    pub fn given_to(&self, host: HostId) -> Self {
+        if self.owner_host_id == host {
+            return self.clone();
+        }
+        Self {
+            number: self.number,
+            owner_host_id: host,
+            ownership_epoch: self.ownership_epoch + 1,
+            state: SlotState::Active,
+        }
+    }
+}
+
+/// The controller lease (SPEC 15.4). Only its holder may dispatch.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Lease {
     /// Random, one for each controller process.
@@ -435,8 +487,14 @@ pub struct Deployment {
 
 impl Deployment {
     /// How many slots the prefix divides a user `/24` into: 1, 2, 4, or 8.
-    pub fn slot_count(&self) -> u64 {
+    pub fn slot_count(&self) -> u32 {
         1 << (self.runner_prefix.saturating_sub(24)).min(3)
+    }
+
+    /// The slot whose subprefix holds `address`, from its host octet.
+    pub fn slot_of(&self, address: Ipv4Addr) -> SlotNumber {
+        let shift = 8 - self.runner_prefix.saturating_sub(24).min(3);
+        SlotNumber(u32::from(address.octets()[3]) >> shift)
     }
 }
 
@@ -791,10 +849,42 @@ mod tests {
             check(&v, v.as_str());
             assert_eq!(v.as_str().parse::<Placement>().unwrap(), v);
         }
-        for v in [SlotState::Active, SlotState::Draining, SlotState::Moving] {
-            check(&v, v.as_str());
-            assert_eq!(v.as_str().parse::<SlotState>().unwrap(), v);
-        }
+    }
+
+    #[test]
+    fn the_host_octet_names_the_slot() {
+        let at = |prefix, octet| {
+            Deployment {
+                runner_prefix: prefix,
+            }
+            .slot_of(Ipv4Addr::new(10, 1, 2, octet))
+        };
+        assert_eq!(at(24, 200), SlotNumber(0));
+        assert_eq!(at(25, 127), SlotNumber(0));
+        assert_eq!(at(25, 128), SlotNumber(1));
+        assert_eq!(at(26, 200), SlotNumber(3));
+        assert_eq!(at(27, 255), SlotNumber(7));
+    }
+
+    #[test]
+    fn claiming_a_slot_by_its_owner_changes_nothing() {
+        let slot = Slot::new(SlotNumber(1), HostId(7));
+        assert_eq!(slot.given_to(HostId(7)), slot);
+    }
+
+    #[test]
+    fn claiming_a_slot_for_another_host_raises_the_epoch_and_ends_a_handover() {
+        let mut slot = Slot::new(SlotNumber(1), HostId(7));
+        slot.state = SlotState::Moving(Handover {
+            source: HostId(7),
+            destination: HostId(8),
+            operation_id: "op".into(),
+        });
+        let next = slot.given_to(HostId(9));
+        assert_eq!(next.owner_host_id, HostId(9));
+        assert_eq!(next.ownership_epoch, 1);
+        assert_eq!(next.state, SlotState::Active);
+        assert_eq!(next.number, SlotNumber(1));
     }
 
     #[test]

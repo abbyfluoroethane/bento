@@ -13,7 +13,7 @@ mod subnet;
 use std::net::Ipv4Addr;
 
 pub use apply::{Applier, ApplyError, NftApplier, reload};
-pub use bento_types::{Ipv4Prefix, MacAddr};
+pub use bento_types::{Ipv4Prefix, MacAddr, SlotNumber};
 pub use libvirt::UserNetwork;
 pub use mac::mac;
 pub use machine::{MachineNetwork, MachineUser, RemoteSlot};
@@ -56,9 +56,9 @@ pub enum Error {
     #[error("runner slot prefix /{0} is outside /{MIN_SLOT_BITS}-/{MAX_SLOT_BITS}")]
     SlotPrefix(u8),
     #[error("slot {slot} does not exist at /{bits}")]
-    NoSuchSlot { slot: u32, bits: u8 },
+    NoSuchSlot { slot: SlotNumber, bits: u8 },
     #[error("slot {0} has more than one next hop; two machines cannot own one slot")]
-    DuplicateSlot(u32),
+    DuplicateSlot(SlotNumber),
     #[error("{what} {address} is inside the private range {range}")]
     InsidePrivateRange {
         what: &'static str,

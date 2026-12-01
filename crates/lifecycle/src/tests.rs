@@ -16,7 +16,7 @@ use std::net::Ipv4Addr;
 
 use bento_types::{
     Arch, Capacity, Checksum, Deployment, DesiredState, Image, ImageSource, ImageVersion, Instance,
-    InstanceId, Placing, Slot, SlotState, State, User, UserId,
+    InstanceId, Placing, Slot, SlotNumber, SlotState, State, User, UserId,
 };
 use tempfile::TempDir;
 use time::macros::datetime;
@@ -64,15 +64,7 @@ impl Default for StoreData {
             placeable_hosts: 1,
             chosen_host: None,
             capacities: HashMap::new(),
-            slots: vec![Slot {
-                slot: 0,
-                state: SlotState::Active,
-                owner_host_id: HostId(1),
-                ownership_epoch: 0,
-                source_host_id: None,
-                destination_host_id: None,
-                operation_id: None,
-            }],
+            slots: vec![Slot::new(SlotNumber(0), HostId(1))],
             instances: Vec::new(),
             users: HashMap::new(),
             images: HashMap::new(),
@@ -969,7 +961,7 @@ async fn a_new_instance_records_the_slot_its_address_came_from() {
     let f = fixture(false, false);
     let instance = setup(&f).await;
     assert_eq!(instance.address, Ipv4Addr::new(10, 77, 0, 2));
-    assert_eq!(instance.slot, Some(0));
+    assert_eq!(instance.slot, Some(SlotNumber(0)));
 }
 
 #[tokio::test]
@@ -982,22 +974,14 @@ async fn a_new_instance_allocates_inside_its_machines_slot() {
         let mut data = f.store.data();
         data.runner_prefix = 25;
         data.slots[0].owner_host_id = HostId(2);
-        data.slots.push(Slot {
-            slot: 1,
-            state: SlotState::Active,
-            owner_host_id: HostId(1),
-            ownership_epoch: 0,
-            source_host_id: None,
-            destination_host_id: None,
-            operation_id: None,
-        });
+        data.slots.push(Slot::new(SlotNumber(1), HostId(1)));
     }
     let owner = f.store.add_user(UserId(1), "amber", "10.77.0.0/24");
     f.store.add_image(Some(0xaa));
 
     let instance = f.manager.create(request(owner, "web")).await.unwrap();
     assert_eq!(instance.address, Ipv4Addr::new(10, 77, 0, 129));
-    assert_eq!(instance.slot, Some(1));
+    assert_eq!(instance.slot, Some(SlotNumber(1)));
 
     // The guest is still configured /24 and keeps the .1 gateway, so it
     // treats the whole user network as on-link (MULTI-NODE 8.1).
@@ -1033,15 +1017,7 @@ async fn a_second_machine_receives_the_instance_placement_chose() {
         data.placeable_hosts = 2;
         data.chosen_host = Some(HostId(2));
         data.runner_prefix = 25;
-        data.slots.push(Slot {
-            slot: 1,
-            state: SlotState::Active,
-            owner_host_id: HostId(2),
-            ownership_epoch: 0,
-            source_host_id: None,
-            destination_host_id: None,
-            operation_id: None,
-        });
+        data.slots.push(Slot::new(SlotNumber(1), HostId(2)));
     }
     let owner = f.store.add_user(UserId(1), "amber", "10.77.0.0/24");
     f.store.add_image(Some(0xaa));
@@ -1061,7 +1037,7 @@ async fn a_second_machine_receives_the_instance_placement_chose() {
     // The address came from the slot that machine owns, so the address
     // alone says where the instance runs (MULTI-NODE 7.2).
     assert_eq!(instance.address, Ipv4Addr::new(10, 77, 0, 129));
-    assert_eq!(instance.slot, Some(1));
+    assert_eq!(instance.slot, Some(SlotNumber(1)));
 }
 
 #[tokio::test]
