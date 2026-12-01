@@ -17,7 +17,7 @@ pub enum PrefixError {
     BadAddress(String),
     #[error("{0:?} is not a prefix length")]
     BadLength(String),
-    /// SPEC 7.1 leaves IPv6 out of version 1.
+    /// IPv6 is a non-goal (SPEC 2.2).
     #[error("must be an IPv4 range, got {0:?}")]
     NotIpv4(String),
     #[error("prefix length /{0} exceeds /32")]
@@ -25,7 +25,7 @@ pub enum PrefixError {
 }
 
 /// An IPv4 network in CIDR form, as `private_range` and a user's subnet
-/// carry it. This is the one CIDR parser in the workspace (SPEC 6.2).
+/// carry it. This is the one CIDR parser in the workspace (SPEC 9.2).
 /// An address with host bits set is allowed, because a guest address is
 /// written as `10.100.0.5/24`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

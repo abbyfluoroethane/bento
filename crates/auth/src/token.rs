@@ -43,7 +43,7 @@ impl Service {
     /// expire.
     pub async fn mint_token(&self, user_id: UserId, ttl: Duration) -> Result<(String, Token)> {
         let plaintext = format!("{TOKEN_PREFIX}{}", random_token());
-        let expires_at = ttl.is_positive().then(|| (self.now)() + ttl);
+        let expires_at = ttl.is_positive().then(|| self.clock.now() + ttl);
         let token = self
             .tokens
             .create_token(user_id, &hash_token(&plaintext), expires_at)
@@ -69,7 +69,7 @@ impl Service {
             TokenLookup::Found(token) => token,
             TokenLookup::NotFound => return Err(Error::Unauthenticated),
         };
-        if token.expires_at.is_some_and(|at| at <= (self.now)()) {
+        if token.expires_at.is_some_and(|at| at <= self.clock.now()) {
             return Err(Error::TokenExpired);
         }
         Ok(token)

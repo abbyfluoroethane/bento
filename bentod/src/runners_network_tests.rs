@@ -200,7 +200,7 @@ async fn a_skipped_send_leaves_a_recorded_error_in_place() {
     // Something else recorded an error. A skip must not clear it, and
     // must not write at all.
     store
-        .record_network_result(runner.id, Err("route table full".into()))
+        .record_network_result(runner.id, Some("route table full".into()))
         .await
         .unwrap();
     let before = store.host_network(runner.id).await.unwrap().unwrap();

@@ -149,7 +149,7 @@ pub(crate) trait SessionExit: Send + Sync {
 
     /// Ends a session the frontend could not join; the message is already on
     /// stderr. SSH exits 1; the web terminal reports the message so the page
-    /// can tell a failure from a guest exit status (SPEC 14.6).
+    /// can tell a failure from a guest exit status (SPEC 17.6).
     async fn fail(&self, message: &str) {
         let _ = message;
         self.exit(1).await;
@@ -174,11 +174,11 @@ pub(crate) struct SessionParts {
     pub(crate) command: Vec<String>,
     pub(crate) pty: Option<PtyRequest>,
     /// The latest window size. A sender never waits, so a session that does
-    /// not read sizes (CLI, link offer) cannot stall the forwarder (SPEC 10).
+    /// not read sizes (CLI, link offer) cannot stall the forwarder (SPEC 12).
     pub(crate) windows: watch::Receiver<Option<Window>>,
     /// Fires on Close or connection end, not on EOF: `ssh host cmd < file`
     /// sends EOF and still wants the output. `None` for the web terminal,
-    /// which drops the whole session instead (SPEC 14.6).
+    /// which drops the whole session instead (SPEC 17.6).
     pub(crate) client_gone: Option<oneshot::Receiver<()>>,
     pub(crate) stdin: SessionInput,
     pub(crate) stdout: SessionOutput,
@@ -403,7 +403,7 @@ async fn dispatch(server: &Server, authenticated: Authenticated, session: Box<dy
     }
 }
 
-/// Implements SPEC 10 steps 4-6: the SSH user name is the instance name,
+/// Implements SPEC 12 steps 4-6: the SSH user name is the instance name,
 /// resolved to a UUID, and the connecting user must own it or hold a share on
 /// that UUID.
 async fn resolve_instance(server: &Server, name: &str, user_id: UserId) -> Option<Instance> {
@@ -417,10 +417,10 @@ async fn resolve_instance(server: &Server, name: &str, user_id: UserId) -> Optio
     }
 }
 
-/// Implements SPEC 10 steps 7-10 for one resolved connection.
+/// Implements SPEC 12 steps 7-10 for one resolved connection.
 ///
 /// `user_id` is rechecked after the sshd wait, which can last minutes while
-/// the instance is removed, unshared, or its address reused (SPEC 10 steps
+/// the instance is removed, unshared, or its address reused (SPEC 12 steps
 /// 5-6). The web terminal passes `None`: its caller checked access, so only
 /// the identity is compared.
 pub(crate) async fn proxy(
@@ -430,7 +430,7 @@ pub(crate) async fn proxy(
     mut session: SessionParts,
 ) {
     // Step 7 starts a stopped instance without changing desired state. The
-    // Starter interface has no operation that could change it (SPEC 11.2).
+    // Starter interface has no operation that could change it (SPEC 14.2).
     if instance.state == State::Stopped {
         let _ = session
             .stdout
@@ -468,7 +468,7 @@ pub(crate) async fn proxy(
 
     // Re-read the instance: same UUID, address, and access, or a reused
     // address could join this user to another instance. One message for
-    // every cause (SPEC 10 steps 5-6).
+    // every cause (SPEC 12 steps 5-6).
     if !still_the_same(server, &instance, user_id).await {
         session
             .refuse(format!("bento: {} was not found", instance.name))
@@ -476,7 +476,7 @@ pub(crate) async fn proxy(
         return;
     }
 
-    // SPEC 12: last_seen_at records the last SSH connection.
+    // SPEC 16.1: last_seen_at records the last SSH connection.
     let _ = server.instances.touch_last_seen(instance.uuid).await;
 
     // Steps 9 and 10 open the guest session and join both directions.
@@ -532,7 +532,7 @@ async fn wait_ssh(
     }
 }
 
-/// The step of joining a guest that failed (SPEC 10 steps 9-10).
+/// The step of joining a guest that failed (SPEC 12 steps 9-10).
 #[derive(Clone, Copy, Debug)]
 enum JoinStep {
     Connect,
@@ -1836,7 +1836,7 @@ mod tests {
         }
     }
 
-    /// SPEC 10 steps 5-6: the access check and the address both belong to
+    /// SPEC 12 steps 5-6: the access check and the address both belong to
     /// the instance the user named, so a change during the wait ends the
     /// session before any dial result is used.
     #[tokio::test]

@@ -191,13 +191,13 @@ impl Store {
     }
 
     /// Records whether the last network apply to a host worked (SPEC 9.8,
-    /// 15.7). `Err(text)` makes placement refuse the host until a later
-    /// call records `Ok`. `observe_host` never changes it, so a poll that
+    /// 15.7). `Some(text)` makes placement refuse the host until a later
+    /// call records `None`. `observe_host` never changes it, so a poll that
     /// finds the runner reachable does not hide a failed apply.
     pub async fn record_network_result(
         &self,
         host_id: HostId,
-        result: std::result::Result<(), String>,
+        error: Option<String>,
     ) -> Result<()> {
         let clock = self.clock.clone();
         self.with_tx(move |tx| {
@@ -207,7 +207,7 @@ impl Store {
                  ON CONFLICT(host_id) DO UPDATE SET \
                    network_error = excluded.network_error, \
                    network_checked_at = excluded.network_checked_at",
-                params![host_id, result.err(), format_time(clock.now())?],
+                params![host_id, error, format_time(clock.now())?],
             )?;
             Ok(())
         })

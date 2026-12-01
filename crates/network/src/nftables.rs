@@ -9,7 +9,7 @@ use crate::subnet::{masked, require_slash_24};
 use crate::{Error, Ipv4Prefix, Result, UserNetwork, check_interface_name};
 
 /// An inclusive TCP port range the host may reach on an instance, such as
-/// the 3000-9999 proxy range (SPEC 9.1).
+/// the 3000-9999 proxy range (SPEC 11.3).
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
 )]
@@ -35,7 +35,7 @@ pub struct FirewallUser {
 }
 
 /// The complete input for the one Bento nftables table, whose rules Bento
-/// owns entirely (SPEC 6.3).
+/// owns entirely (SPEC 9.7).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Ruleset {
     /// The whole private range; egress leaving it is masqueraded.
@@ -44,19 +44,19 @@ pub struct Ruleset {
     /// by bridge name.
     pub users: Vec<FirewallUser>,
     /// Frontend addresses on other machines that may reach a local
-    /// instance's published ports (MULTI-NODE 8.4). A local frontend needs
+    /// instance's published ports (SPEC 9.4). A local frontend needs
     /// no entry: it reaches a guest through the `output` chain.
     pub frontends: Vec<Ipv4Addr>,
-    /// How each user `/24` divides into runner slots (MULTI-NODE 7.1).
+    /// How each user `/24` divides into runner slots (SPEC 9.1).
     pub runner_prefix: u8,
     /// The slots this machine does not own; every other slot is local.
     /// Anti-spoofing and the underlay rules read ownership from here
-    /// (MULTI-NODE 9). Non-empty means guests of these users also run on
+    /// (SPEC 9.7, rule G1). Non-empty means guests of these users also run on
     /// another machine, so packets can arrive over the underlay
-    /// (MULTI-NODE 8.4).
+    /// (SPEC 9.4).
     pub remote_slots: Vec<SlotNumber>,
     /// Addresses a guest must never reach: every runner endpoint and
-    /// underlay address and the controller (MULTI-NODE 11.1). They sit
+    /// underlay address and the controller (SPEC 15.1). They sit
     /// outside the private range, so the egress accept alone would pass
     /// them.
     pub management: Vec<Ipv4Addr>,
@@ -81,24 +81,16 @@ macro_rules! line {
 impl Ruleset {
     /// Renders the nftables text. It deletes and redefines the whole table
     /// in one nft transaction, so `nft -f -` is an atomic full reload and a
-    /// partial update never leaves the wrong policy (SPEC 6.3).
+    /// partial update never leaves the wrong policy (SPEC 9.7).
     ///
-    /// The rules of SPEC 6.3 plus the guard rules of MULTI-NODE 9:
-    ///
-    /// 1. Host to instance on port 22 and the published HTTP ports.
-    /// 2. Instance egress to the internet.
-    /// 3. Drop between the bridges of two different users.
-    /// 4. Permit within a user's bridge (the isolation boundary is the
-    ///    user, not the instance).
-    /// 5. Masquerade instance egress behind the host address.
-    ///
-    /// Rule 3 precedes rule 2: the egress accept matches any traffic from a
-    /// user bridge, so cross-bridge traffic must be dropped first.
+    /// Renders rules R1-R7 and G1-G3 (SPEC 9.7). R3 precedes R2: the egress
+    /// accept matches any traffic from a user bridge, so cross-bridge traffic
+    /// must be dropped first.
     pub fn render(&self) -> Result<String> {
         let plan = self.validate()?;
         let mut text = String::new();
         text.push_str(
-            "# Bento nftables table. Bento owns every rule here; do not edit by hand (SPEC 6.3).\n",
+            "# Bento nftables table. Bento owns every rule here; do not edit by hand (SPEC 9.7).\n",
         );
         text.push_str(
             "# The whole table is deleted and redefined in one transaction on every change.\n",
@@ -181,7 +173,7 @@ impl Checked<'_> {
     fn output_chain(&self, text: &mut String) {
         text.push_str("\tchain output {\n");
         text.push_str("\t\ttype filter hook output priority filter; policy accept;\n");
-        text.push_str("\t\t# rule 1: host to instance on port 22 and the published HTTP ports\n");
+        text.push_str("\t\t# R1: host to instance on port 22 and the published HTTP ports\n");
         for user in &self.users {
             let bridge = &user.network.bridge;
             for instance in &user.instances {
@@ -197,15 +189,15 @@ impl Checked<'_> {
         text.push_str("\t}\n");
     }
 
-    // A guest has no DHCP and no host resolver (SPEC 6.2), so it needs
+    // A guest has no DHCP and no host resolver (SPEC 9.3), so it needs
     // little from the host's own addresses: ICMP for gateway ping and path
-    // MTU, and TCP 80/443 for public ingress (SPEC 9.2). Everything else,
-    // such as the runner port, is dropped (MULTI-NODE 11.1).
+    // MTU, and TCP 80/443 for public ingress (SPEC 11.4). Everything else,
+    // such as the runner port, is dropped (SPEC 15.1).
     fn input_chain(&self, text: &mut String) {
         text.push_str("\tchain input {\n");
         text.push_str("\t\ttype filter hook input priority filter; policy accept;\n");
         text.push_str("\t\tct state established,related accept\n");
-        text.push_str("\t\t# rule 8: a guest cannot reach the host's own addresses\n");
+        text.push_str("\t\t# G3: a guest cannot reach the host's own addresses\n");
         for user in &self.users {
             let bridge = &user.network.bridge;
             line!(
@@ -213,7 +205,7 @@ impl Checked<'_> {
                 "\t\tiifname {bridge:?} icmp type {{ echo-request, destination-unreachable, time-exceeded }} accept"
             );
             // A VM calling its own public URL reaches the host by hairpin
-            // NAT; the proxy enforces visibility per instance (SPEC 9.2).
+            // NAT; the proxy enforces visibility per instance (SPEC 11.4).
             line!(
                 text,
                 "\t\tiifname {bridge:?} tcp dport {{ 80, 443 }} accept"
@@ -229,8 +221,8 @@ impl Checked<'_> {
         text.push_str("\t\tct state established,related accept\n");
         // Anti-spoofing precedes every accept, so no later rule passes a
         // source claimed from another user or another machine's slot
-        // (MULTI-NODE 9).
-        text.push_str("\t\t# rule 9: a guest uses only its own source address\n");
+        // (SPEC 9.7, rule G1).
+        text.push_str("\t\t# G1: a guest uses only its own source address\n");
         for user in &self.users {
             let local = self.local_prefixes(user.network.subnet)?;
             line!(
@@ -241,7 +233,7 @@ impl Checked<'_> {
             );
         }
         if !self.management.is_empty() {
-            text.push_str("\t\t# rule 10: a guest cannot reach a management address\n");
+            text.push_str("\t\t# G2: a guest cannot reach a management address\n");
             for user in &self.users {
                 line!(
                     text,
@@ -251,7 +243,7 @@ impl Checked<'_> {
                 );
             }
         }
-        text.push_str("\t\t# rule 3: drop traffic between the bridges of two different users\n");
+        text.push_str("\t\t# R3: drop traffic between the bridges of two different users\n");
         for user in &self.users {
             for other in &self.users {
                 if user.network.bridge != other.network.bridge {
@@ -270,7 +262,7 @@ impl Checked<'_> {
         if !self.rules.frontends.is_empty() {
             self.frontend_access(text);
         }
-        text.push_str("\t\t# rule 4: permit traffic within a user's bridge\n");
+        text.push_str("\t\t# R4: permit traffic within a user's bridge\n");
         for user in &self.users {
             let bridge = &user.network.bridge;
             line!(text, "\t\tiifname {bridge:?} oifname {bridge:?} accept");
@@ -278,10 +270,8 @@ impl Checked<'_> {
         if self.underlay_peers() {
             // The slot route sends a packet for a remote guest out the
             // underlay; only the user's own network may take that path
-            // (MULTI-NODE 9, predicate 2).
-            text.push_str(
-                "\t\t# rule 2b: same user, different machines, leaving over the underlay\n",
-            );
+            // (SPEC 9.7, rule R2b).
+            text.push_str("\t\t# R2b: same user, different machines, leaving over the underlay\n");
             for user in &self.users {
                 line!(
                     text,
@@ -292,8 +282,8 @@ impl Checked<'_> {
             }
         }
         // Nothing inside the private range is reachable except through
-        // rules 4, 2b, and 6 (MULTI-NODE 9, predicate 5).
-        text.push_str("\t\t# rule 2: permit instance egress to the internet\n");
+        // rules R4, R2b, and R6 (SPEC 9.7).
+        text.push_str("\t\t# R2: permit instance egress to the internet\n");
         for user in &self.users {
             line!(
                 text,
@@ -308,13 +298,13 @@ impl Checked<'_> {
 
     // A guest of this user may run on another machine. Its packets arrive
     // over the underlay, where the bridge-to-bridge rules never see them
-    // (MULTI-NODE 8.4). The source must lie in a remote slot and the
+    // (SPEC 9.4). The source must lie in a remote slot and the
     // destination in a local slot of the same user network, which keeps the
     // underlay from carrying traffic between two users. No setting names the
     // underlay interface, so the match is on what the packet is not: it did
-    // not come from a user bridge, and rule 9 already pins those.
+    // not come from a user bridge, and G1 already pins those.
     fn underlay_ingress(&self, text: &mut String) -> Result<()> {
-        text.push_str("\t\t# rule 6: same user, different machines, arriving over the underlay\n");
+        text.push_str("\t\t# R6: same user, different machines, arriving over the underlay\n");
         let bridge_set = self
             .users
             .iter()
@@ -339,10 +329,10 @@ impl Checked<'_> {
     }
 
     // A frontend on another machine reaches a guest here by a forwarded
-    // packet, which the `output` rule does not cover (MULTI-NODE 8.4). Only
+    // packet, which the `output` rule does not cover (SPEC 9.4). Only
     // the named frontends and the published ports pass.
     fn frontend_access(&self, text: &mut String) {
-        text.push_str("\t\t# rule 7: a frontend on another machine reaching an instance\n");
+        text.push_str("\t\t# R7: a frontend on another machine reaching an instance\n");
         for user in &self.users {
             for instance in &user.instances {
                 for frontend in &self.rules.frontends {
@@ -361,7 +351,7 @@ impl Checked<'_> {
     fn postrouting_chain(&self, text: &mut String) {
         text.push_str("\tchain postrouting {\n");
         text.push_str("\t\ttype nat hook postrouting priority srcnat; policy accept;\n");
-        text.push_str("\t\t# rule 5: masquerade instance egress behind the host address\n");
+        text.push_str("\t\t# R5: masquerade instance egress behind the host address\n");
         for user in &self.users {
             line!(
                 text,
@@ -478,7 +468,7 @@ pub(crate) mod tests {
     }
 
     /// The same two users, with a second machine running guests for them
-    /// and the frontend elsewhere (MULTI-NODE 8.4).
+    /// and the frontend elsewhere (SPEC 9.4).
     fn multi_node_ruleset() -> Ruleset {
         Ruleset {
             frontends: vec![Ipv4Addr::new(10, 0, 0, 188)],
@@ -492,8 +482,8 @@ pub(crate) mod tests {
     #[test]
     fn one_machine_alone_admits_nothing_from_outside_a_bridge() {
         let text = two_user_ruleset().render().unwrap();
-        assert!(!text.contains("rule 6"), "{text}");
-        assert!(!text.contains("rule 7"), "{text}");
+        assert!(!text.contains("# R6:"), "{text}");
+        assert!(!text.contains("# R7:"), "{text}");
         assert!(text.contains("type filter hook forward priority filter; policy drop;"));
     }
 
@@ -544,9 +534,9 @@ pub(crate) mod tests {
 
     #[test]
     fn guest_to_guest_across_machines_is_not_masqueraded() {
-        // The destination is inside the private range, so rule 5 does not
+        // The destination is inside the private range, so R5 does not
         // match it and the guest source address survives the hop
-        // (MULTI-NODE 8.4).
+        // (SPEC 9.4).
         let text = multi_node_ruleset().render().unwrap();
         assert!(
             text.contains("ip saddr 10.77.2.0/24 ip daddr != 10.77.0.0/16 masquerade"),
@@ -568,7 +558,7 @@ pub(crate) mod tests {
     fn a_guest_cannot_reach_the_host_itself() {
         // Without an input chain a guest reaches every service the host
         // listens on, including the unauthenticated runner port
-        // (MULTI-NODE 11.1).
+        // (SPEC 15.1).
         let text = two_user_ruleset().render().unwrap();
         let input = chain(&text, "input");
         assert!(input.contains("hook input"), "{text}");
@@ -628,7 +618,7 @@ pub(crate) mod tests {
     #[test]
     fn egress_leaves_the_private_range_only() {
         // The bare `iifname accept` also passed every address inside the
-        // private range and on the LAN (MULTI-NODE 9, predicate 5).
+        // private range and on the LAN (SPEC 9.7, rule R2).
         let text = two_user_ruleset().render().unwrap();
         assert!(
             text.contains("iifname \"bento1\" ip daddr != 10.77.0.0/16 accept"),
@@ -639,8 +629,8 @@ pub(crate) mod tests {
 
     #[test]
     fn a_bridge_carries_only_its_own_source_addresses() {
-        // Rule 2 accepted any source from a bridge. The source check
-        // stops a guest claiming another user's address (MULTI-NODE 9).
+        // G1 drops a source outside the bridge's own slots, so a guest cannot
+        // claim another user's address (SPEC 9.7, rule G1).
         let text = two_user_ruleset().render().unwrap();
         let forward = chain(&text, "forward");
         for (bridge, subnet) in [("bento1", "10.77.1.0/24"), ("bento2", "10.77.2.0/24")] {
@@ -675,10 +665,7 @@ pub(crate) mod tests {
         let text = multi_node_ruleset().render().unwrap();
         let rule = "iifname != { \"bento1\", \"bento2\" } ip saddr 10.77.1.128/25 \
                     ip daddr 10.77.1.0/25 oifname \"bento1\" accept";
-        assert!(
-            text.contains(rule),
-            "rule 6 lacks an ingress match:\n{text}"
-        );
+        assert!(text.contains(rule), "R6 lacks an ingress match:\n{text}");
         // Every underlay accept names an ingress.
         for line in forward_lines(&text, "ip saddr 10.77.") {
             if !line.contains("tcp dport") {

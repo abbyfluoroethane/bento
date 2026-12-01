@@ -14,7 +14,7 @@ use axum::http::{HeaderMap, Method, Request, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::Response;
 
-use crate::{BoxError, StatusError, error_parts, error_response};
+use crate::{BackendError, StatusError, error_parts, error_response};
 
 /// The origin of the dashboard as a browser writes it in an `Origin`
 /// header. The scheme is always `https`: behind a TLS terminator the
@@ -51,7 +51,7 @@ async fn check(State(base_domain): State<String>, request: Request<Body>, next: 
         origin = ?request.headers().get(header::ORIGIN),
         "cross-site request refused"
     );
-    let error: BoxError = Box::new(StatusError::new(
+    let error: BackendError = BackendError::from(StatusError::new(
         StatusCode::FORBIDDEN,
         "a request that changes state must come from the dashboard",
     ));

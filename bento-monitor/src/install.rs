@@ -826,7 +826,7 @@ mod tests {
         UnitStatus {
             name: name.to_string(),
             load_state: "loaded".to_string(),
-            fragment_path: format!("{UNIT_DIR}/{name}"),
+            fragment_path: Some(format!("{UNIT_DIR}/{name}")),
             file_state: if enabled { "enabled" } else { "disabled" }.to_string(),
             ..Default::default()
         }

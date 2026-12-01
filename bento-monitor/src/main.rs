@@ -199,9 +199,17 @@ struct Options {
     paths: Paths,
 }
 
+#[derive(Debug, thiserror::Error)]
+enum UsageError {
+    #[error("flag needs an argument: {0}")]
+    MissingValue(String),
+    #[error("flag provided but not defined: {0}")]
+    UnknownFlag(String),
+}
+
 /// Reads the flags. They follow `bentod`: one leading dash or two, and a
 /// value either after a space or after `=`.
-fn parse_args(args: Vec<OsString>) -> Result<Option<Options>, String> {
+fn parse_args(args: Vec<OsString>) -> Result<Option<Options>, UsageError> {
     let mut config = PathBuf::from(DEFAULT_CONFIG);
     let mut binary = PathBuf::from(DEFAULT_BINARY);
     let mut monitor = PathBuf::from(DEFAULT_MONITOR);
@@ -216,13 +224,13 @@ fn parse_args(args: Vec<OsString>) -> Result<Option<Options>, String> {
             Some((name, value)) => (name.to_string(), Some(value.to_string())),
             None => (text.clone(), None),
         };
-        let mut value = || -> Result<String, String> {
+        let mut value = || -> Result<String, UsageError> {
             match inline.clone() {
                 Some(value) => Ok(value),
                 None => iter
                     .next()
                     .map(|arg| arg.to_string_lossy().into_owned())
-                    .ok_or_else(|| format!("flag needs an argument: {name}")),
+                    .ok_or_else(|| UsageError::MissingValue(name.clone())),
             }
         };
         match name.as_str() {
@@ -230,7 +238,7 @@ fn parse_args(args: Vec<OsString>) -> Result<Option<Options>, String> {
             "-binary" | "--binary" => binary = PathBuf::from(value()?),
             "-monitor" | "--monitor" => monitor = PathBuf::from(value()?),
             "-source" | "--source" => source = Some(PathBuf::from(value()?)),
-            other => return Err(format!("flag provided but not defined: {other}")),
+            other => return Err(UsageError::UnknownFlag(other.to_string())),
         }
     }
 
@@ -291,7 +299,7 @@ fn usage(writer: &mut dyn Write) {
 mod tests {
     use super::*;
 
-    fn parse(args: &[&str]) -> Result<Option<Options>, String> {
+    fn parse(args: &[&str]) -> Result<Option<Options>, UsageError> {
         parse_args(args.iter().map(OsString::from).collect())
     }
 

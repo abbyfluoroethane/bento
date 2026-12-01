@@ -55,13 +55,15 @@ async fn proxy_inner(app: &App) -> Result<()> {
     let ports = proxy.ports();
     let bind = bind_host(&app.cfg.listen.https)?;
     tracing::info!(
-        bind = %bind,
+        bind = %bind.map_or_else(|| "*".to_string(), |host| host.to_string()),
         main_port = ports[0],
         high_ports = %format!("{}-{}", ports[1], ports[ports.len() - 1]),
         control = %control,
         "proxy listening"
     );
-    let result = proxy.serve(&bind, None, shutdown_signal()).await;
+    let result = proxy
+        .serve(bind, Arc::new(bento_proxy::TcpBinder), shutdown_signal())
+        .await;
     match result {
         Ok(()) | Err(bento_proxy::Error::Shutdown) => Ok(()),
         Err(error) => Err(error.into()),
@@ -74,7 +76,7 @@ fn serves_publicly(listen: &str) -> bool {
     bento_config::resolve_listen_addr(listen).is_ok_and(|address| !address.ip().is_loopback())
 }
 
-fn control_proxy(base: &str) -> Result<bento_proxy::ControlHandler> {
+fn control_proxy(base: &str) -> Result<Arc<dyn bento_proxy::ControlPlane>> {
     let base: Uri = base.parse()?;
     let authority = base
         .authority()
@@ -84,32 +86,45 @@ fn control_proxy(base: &str) -> Result<bento_proxy::ControlHandler> {
     // The upgrade-aware send: the web terminal is a WebSocket on the base
     // domain, and a bare request would return the 101 without joining the
     // connections (SPEC 17.6).
-    let transport = bento_proxy::http_transport();
-    Ok(bento_proxy::control_handler(move |request| {
-        let transport = transport.clone();
-        let authority = authority.clone();
-        let scheme = scheme.clone();
-        async move {
-            let path = request
-                .uri()
-                .path_and_query()
-                .cloned()
-                .unwrap_or_else(|| http::uri::PathAndQuery::from_static("/"));
-            let uri = Uri::builder()
-                .scheme(scheme)
-                .authority(authority)
-                .path_and_query(path)
-                .build();
-            let Ok(uri) = uri else {
-                return empty_response(StatusCode::BAD_GATEWAY);
-            };
-            bento_proxy::send_upgradable(transport.as_ref(), request, |request| {
-                *request.uri_mut() = uri;
-            })
-            .await
-            .unwrap_or_else(|_| empty_response(StatusCode::BAD_GATEWAY))
-        }
+    Ok(Arc::new(ControlRelay {
+        transport: bento_proxy::http_transport(),
+        authority,
+        scheme,
     }))
+}
+
+/// Relays base-domain requests to the control plane's own listener.
+struct ControlRelay {
+    transport: Arc<dyn bento_proxy::Transport>,
+    authority: http::uri::Authority,
+    scheme: http::uri::Scheme,
+}
+
+#[async_trait::async_trait]
+impl bento_proxy::ControlPlane for ControlRelay {
+    async fn handle(
+        &self,
+        request: http::Request<bento_proxy::ProxyBody>,
+    ) -> Response<bento_proxy::ProxyBody> {
+        let path = request
+            .uri()
+            .path_and_query()
+            .cloned()
+            .unwrap_or_else(|| http::uri::PathAndQuery::from_static("/"));
+        let uri = Uri::builder()
+            .scheme(self.scheme.clone())
+            .authority(self.authority.clone())
+            .path_and_query(path)
+            .build();
+        let Ok(uri) = uri else {
+            return empty_response(StatusCode::BAD_GATEWAY);
+        };
+        bento_proxy::send_upgradable(self.transport.as_ref(), request, |request| {
+            *request.uri_mut() = uri;
+        })
+        .await
+        .unwrap_or_else(|_| empty_response(StatusCode::BAD_GATEWAY))
+    }
 }
 
 fn empty_response(status: StatusCode) -> Response<bento_proxy::ProxyBody> {
@@ -205,7 +220,7 @@ mod tests {
                     body.map_err(|error| -> bento_proxy::BoxError { Box::new(error) })
                         .boxed()
                 });
-                control(request).await
+                control.handle(request).await
             }
         })
         .await;

@@ -158,9 +158,18 @@ fn draw_services(frame: &mut Frame, app: &App, area: Rect) {
         lines.push(field("tasks", tasks.to_string()));
     }
     lines.push(field("restarts", unit.restarts.to_string()));
-    lines.push(field("unit file", or_none(&unit.fragment_path)));
+    lines.push(field(
+        "unit file",
+        or_none(unit.fragment_path.as_deref().unwrap_or_default()),
+    ));
     if unit.failed() {
-        lines.push(tinted(format!(" last result: {}", unit.result), BAD));
+        lines.push(tinted(
+            format!(
+                " last result: {}",
+                unit.result.as_deref().unwrap_or_default()
+            ),
+            BAD,
+        ));
         lines.push(tinted(" press l to read the last 200 log lines", MUTED));
     }
     frame.render_widget(
@@ -1142,10 +1151,10 @@ fn unit_state(unit: &UnitStatus) -> String {
         // (SPEC 15.4).
         return format!("{} (not for this machine)", unit.active_state);
     }
-    if unit.sub_state.is_empty() {
-        return unit.active_state.clone();
+    match &unit.sub_state {
+        None => unit.active_state.clone(),
+        Some(sub_state) => format!("{} ({})", unit.active_state, sub_state),
     }
-    format!("{} ({})", unit.active_state, unit.sub_state)
 }
 
 #[cfg(test)]
@@ -1162,9 +1171,9 @@ mod tests {
         };
         assert_eq!(unit_state(&unit), "not installed");
         unit.load_state = "loaded".to_string();
-        unit.fragment_path = "/etc/systemd/system/bentod-serve.service".to_string();
+        unit.fragment_path = Some("/etc/systemd/system/bentod-serve.service".to_string());
         unit.active_state = "active".to_string();
-        unit.sub_state = "running".to_string();
+        unit.sub_state = Some("running".to_string());
         assert_eq!(unit_state(&unit), "active (running)");
         assert_eq!(unit_mark(&unit).0, "[*]");
         assert_eq!(short_name(&unit.name), "bentod-serve");
@@ -1184,7 +1193,7 @@ mod tests {
         // One that is nonetheless running here is called out rather than
         // shown as an ordinary healthy unit.
         unit.load_state = "loaded".to_string();
-        unit.fragment_path = "/etc/systemd/system/bentod-serve.service".to_string();
+        unit.fragment_path = Some("/etc/systemd/system/bentod-serve.service".to_string());
         unit.active_state = "active".to_string();
         assert_eq!(unit_state(&unit), "active (not for this machine)");
     }

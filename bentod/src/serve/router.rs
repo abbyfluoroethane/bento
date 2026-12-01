@@ -63,7 +63,7 @@ pub(super) async fn build(
             manager,
             store: app.store.clone(),
             host_id,
-            frontend_key: frontend_public,
+            frontend_key: Some(frontend_public),
             firewall: Some(firewall),
         })),
         auth: Arc::new(Authenticator {

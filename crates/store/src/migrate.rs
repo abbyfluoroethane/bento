@@ -690,10 +690,10 @@ fn host_network_result(tx: &Transaction<'_>) -> rusqlite::Result<()> {
 /// Gives every image one source per architecture and every version, current
 /// pointer, and instance an architecture (SPEC 7.2, 8.2).
 ///
-/// Until now each version was fetched for the controller's architecture:
-/// the fleet gate made every machine hold the same checksum. So a version
-/// takes the architecture observed on a machine that holds it, else the
-/// architecture of the controller that runs this migration. The old
+/// Older databases fetched every version for the controller's architecture,
+/// and every machine held the same checksum. A version therefore takes the
+/// architecture observed on a machine that holds it, else the architecture
+/// of the controller that runs this migration. The old
 /// `images.url` becomes the source for that architecture, and the old
 /// `current_checksum` becomes `current` on each machine that holds it (a
 /// machine that holds only other versions gets its newest). Checksums are

@@ -1,7 +1,7 @@
-//! A guest shell for a transport other than SSH (SPEC 14.6).
+//! A guest shell for a transport other than SSH (SPEC 17.6).
 //!
 //! The web terminal is equal to `ssh $NAME@bento.foid.space`, so it takes the
-//! same path through SPEC 10 steps 7 to 10 as an SSH session: the same start,
+//! same path through SPEC 12 steps 7 to 10 as an SSH session: the same start,
 //! the same wait for sshd, the same frontend key, and the same join. Only the
 //! bytes on the near side come from somewhere else. The caller has done steps
 //! 1 to 6 already: it knows the user and has checked the access.
@@ -41,9 +41,9 @@ pub struct Terminal {
     /// Guest output. With a PTY the guest joins stdout and stderr, so one
     /// stream is enough.
     pub output: Pin<Box<dyn AsyncWrite + Send>>,
-    /// Starts a stopped instance first (SPEC 10 step 7). The web terminal
+    /// Starts a stopped instance first (SPEC 12 step 7). The web terminal
     /// sets this only after a click, because a page load must not start an
-    /// instance (SPEC 14.6).
+    /// instance (SPEC 17.6).
     pub start: bool,
 }
 
@@ -62,7 +62,7 @@ pub enum Attached {
 impl Server {
     /// A frontend that only attaches terminals: it serves no SSH listener,
     /// knows no client keys, and runs no command line interface. The control
-    /// plane uses it for the web terminal (SPEC 14.6). The guest key stands
+    /// plane uses it for the web terminal (SPEC 17.6). The guest key stands
     /// in for the host key, which [`Server::serve`] alone presents; do not
     /// serve this value.
     pub fn for_guests(
@@ -87,7 +87,7 @@ impl Server {
         .expect("the default dial timing is above zero")
     }
 
-    /// Joins `terminal` to a shell in `instance`. This is SPEC 10 steps 7
+    /// Joins `terminal` to a shell in `instance`. This is SPEC 12 steps 7
     /// to 10, the same function an SSH session uses.
     pub async fn attach(&self, instance: Instance, terminal: Terminal) -> Attached {
         if instance.state == State::Stopped && !terminal.start {
@@ -101,7 +101,7 @@ impl Server {
             ..
         } = terminal;
 
-        // Latest size wins and the sender never waits (SPEC 14.6).
+        // Latest size wins and the sender never waits (SPEC 17.6).
         let (window_sender, windows) = watch::channel(None);
         tokio::spawn(async move {
             while let Some(size) = resizes.recv().await {
@@ -123,7 +123,7 @@ impl Server {
             }),
             windows,
             // Closing the page drops this future, which drops the guest
-            // connection, so no separate signal is needed (SPEC 14.6).
+            // connection, so no separate signal is needed (SPEC 17.6).
             client_gone: None,
             stdin: input,
             stdout: Box::pin(output.clone()),

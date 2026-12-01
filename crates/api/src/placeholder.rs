@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 
-use crate::{BoxError, HostMetrics, InstanceMetrics, Metrics, Point, UserMetrics};
+use crate::{BackendError, HostMetrics, InstanceMetrics, Metrics, Point, UserMetrics};
 
 /// Placeholder host sizes. A small home server.
 const HOST_MEMORY_MIB: u64 = 16 * 1024;
@@ -60,7 +60,7 @@ fn series(seed: u64, window: Duration, lo: f64, hi: f64) -> Vec<Point> {
 
 #[async_trait]
 impl Metrics for PlaceholderMetrics {
-    async fn hosts(&self, window: Duration) -> Result<Vec<HostMetrics>, BoxError> {
+    async fn hosts(&self, window: Duration) -> Result<Vec<HostMetrics>, BackendError> {
         let seed = hash("host");
         let now = time::OffsetDateTime::now_utc().unix_timestamp();
         Ok(vec![HostMetrics {
@@ -80,7 +80,7 @@ impl Metrics for PlaceholderMetrics {
         &self,
         uuid: InstanceId,
         window: Duration,
-    ) -> Result<InstanceMetrics, BoxError> {
+    ) -> Result<InstanceMetrics, BackendError> {
         let seed = hash(&uuid.to_string());
         let now = time::OffsetDateTime::now_utc().unix_timestamp();
         Ok(InstanceMetrics {
@@ -91,7 +91,7 @@ impl Metrics for PlaceholderMetrics {
         })
     }
 
-    async fn user(&self, user_id: UserId) -> Result<UserMetrics, BoxError> {
+    async fn user(&self, user_id: UserId) -> Result<UserMetrics, BackendError> {
         let seed = hash(&format!("user:{user_id}"));
         let now = time::OffsetDateTime::now_utc().unix_timestamp();
         Ok(UserMetrics {

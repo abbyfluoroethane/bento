@@ -9,8 +9,7 @@ use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 
 /// The protocol this build speaks. A runner accepts only this version
-/// (SPEC 15.9). Version 3 adds `ReleaseImage` and `RemoveSeed`, and a
-/// seed flag on each inventory domain.
+/// (SPEC 15.9).
 pub const PROTOCOL_VERSION: u32 = 3;
 
 /// One request from the controller to one runner. Every field outside `op`

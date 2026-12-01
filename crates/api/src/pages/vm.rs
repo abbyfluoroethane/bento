@@ -12,7 +12,7 @@ use super::{
     NameRefused, Page, Params, Shell, Viewer, VmView, checked, checked_name, done, error_page,
     failed, json, readable_instance, render, shell, urlencode, vm_view,
 };
-use crate::{Action, AppState, BoxError, HandlerError, ResizeSpec, error_parts};
+use crate::{Action, AppState, BackendError, HandlerError, ResizeSpec, error_parts};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -457,7 +457,7 @@ pub(crate) async fn save_settings(
     let lifecycle = &state.0.lifecycle;
     let id = instance.uuid;
     let mut changed = Vec::new();
-    let mut step = async |label: &'static str, result: Result<(), BoxError>| match result {
+    let mut step = async |label: &'static str, result: Result<(), BackendError>| match result {
         Ok(()) => {
             changed.push(label);
             None

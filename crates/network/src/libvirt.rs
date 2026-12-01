@@ -1,7 +1,7 @@
 use crate::subnet::{gateway, require_slash_24};
 use crate::{Error, Ipv4Prefix, Plan, Result, check_interface_name};
 
-/// One per-user libvirt network (SPEC 6.2). Every instance of the user
+/// One per-user libvirt network (SPEC 9.1). Every instance of the user
 /// attaches to its bridge.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct UserNetwork {
@@ -29,7 +29,7 @@ impl UserNetwork {
 
     /// Renders the libvirt network definition. `forward mode="open"` makes
     /// libvirt create the bridge and install no firewall rules, so Bento
-    /// owns the policy; there is no `dhcp` element (SPEC 6.2). The `ip`
+    /// owns the policy; there is no `dhcp` element (SPEC 9.3). The `ip`
     /// element puts the `.1` gateway on the host side of the bridge.
     pub fn xml(&self) -> Result<String> {
         if self.name.is_empty() {

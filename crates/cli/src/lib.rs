@@ -9,22 +9,17 @@ mod info;
 mod instance;
 mod parse;
 
-pub use backend::{BoxError, CreateRequest, Lifecycle, ReadWrite, ResizeRequest, Store};
+pub use backend::{BackendError, CreateRequest, Lifecycle, ReadWrite, ResizeRequest, Store};
 
-use std::error::Error as StdError;
 use std::fmt;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::sync::Arc;
 use std::time::Duration;
 
 use bento_store::Error as StoreError;
-use bento_types::{Instance, User};
-use time::OffsetDateTime;
+use bento_types::{Clock, Instance, SystemClock, User};
 
 use parse::format_cooldown;
-
-/// Time source for last-use rendering; tests fix it.
-pub type Clock = Arc<dyn Fn() -> OffsetDateTime + Send + Sync>;
 
 /// Configuration for the command line.
 #[derive(Clone)]
@@ -50,7 +45,8 @@ pub struct Options {
     /// store enforces it. Zero means no cooldown.
     pub name_cooldown: Duration,
     /// Time source for last-use formatting.
-    pub now: Clock,
+    /// Time source for last-use rendering; tests fix it.
+    pub clock: Arc<dyn Clock>,
 }
 
 impl Default for Options {
@@ -64,7 +60,7 @@ impl Default for Options {
             default_memory_mib: bento_config::defaults::MEMORY_MIB,
             default_disk_gib: bento_config::defaults::DISK_GIB,
             name_cooldown: bento_config::defaults::NAME_COOLDOWN,
-            now: Arc::new(OffsetDateTime::now_utc),
+            clock: Arc::new(SystemClock),
         }
     }
 }
@@ -323,8 +319,8 @@ impl Env<'_> {
         2
     }
 
-    fn fail(&mut self, error: BoxError) -> i32 {
-        if let Some(error) = error.downcast_ref::<StoreError>() {
+    fn fail(&mut self, error: BackendError) -> i32 {
+        if let BackendError::Store(error) = &error {
             match error {
                 StoreError::NameCooldown { name, remaining } => {
                     let _ = writeln!(
@@ -360,11 +356,7 @@ impl Env<'_> {
                 _ => {}
             }
         }
-        let _ = writeln!(
-            self.err,
-            "bento: {}",
-            bento_types::error_chain(error.as_ref())
-        );
+        let _ = writeln!(self.err, "bento: {}", bento_types::error_chain(&error));
         1
     }
 
@@ -380,11 +372,8 @@ impl Env<'_> {
     }
 }
 
-fn is_not_found(error: &(dyn StdError + 'static)) -> bool {
-    matches!(
-        error.downcast_ref::<StoreError>(),
-        Some(StoreError::NotFound)
-    )
+fn is_not_found(error: &BackendError) -> bool {
+    matches!(error, BackendError::Store(StoreError::NotFound))
 }
 
 fn confirm(input: &mut dyn Read, out: &mut dyn Write, prompt: &str) -> bool {

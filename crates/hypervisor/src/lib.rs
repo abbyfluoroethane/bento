@@ -15,7 +15,7 @@ pub use client::{
     AutostartClearer, Client, Definer, DomainInfo, DomainSample, DomainSampler, Hypervisor,
     NetworkManager, StopResult,
 };
-pub use error::{ERR_NO_DOMAIN, ERR_NO_NETWORK, Error, LibvirtError};
+pub use error::{ERR_NO_DOMAIN, ERR_NO_NETWORK, Error, LibvirtError, XmlError};
 pub use fake::{Fake, FakeDomain};
 pub use nested::{NESTED_PATHS, NestedState, host_nested_state, nested_state};
 pub use xml::{DomainSpec, SpecError, domain_xml};

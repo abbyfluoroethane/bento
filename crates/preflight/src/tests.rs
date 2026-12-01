@@ -146,7 +146,7 @@ fn groups_are_contiguous_and_in_enum_order() {
 fn a_missing_configuration_runs_only_the_checks_that_need_none() {
     let input = Input {
         config: None,
-        config_error: Some("config: base_domain is required".into()),
+        config_error: Some("base_domain is required".into()),
         config_path: None,
         role: Role::Controller,
         online: true,
@@ -158,7 +158,7 @@ fn a_missing_configuration_runs_only_the_checks_that_need_none() {
     let loads = find(&report, "config-loads");
     assert_eq!(loads.status, Status::Unmet);
     assert!(loads.fatal);
-    assert_eq!(loads.detail, "config: base_domain is required");
+    assert_eq!(loads.detail, "base_domain is required");
     assert!(!report.ok());
     for id in [
         "kvm-device",
@@ -809,7 +809,7 @@ fn oidc_discovery_runs_only_online_and_warns_on_failure() {
 
     let url = "https://id.example.org/.well-known/openid-configuration";
     for response in [
-        Err("connection refused".to_string()),
+        Err(std::io::ErrorKind::ConnectionRefused),
         Ok((404, String::new())),
         Ok((200, "<html>".to_string())),
         Ok((200, r#"{"issuer":"https://other.example.org"}"#.to_string())),

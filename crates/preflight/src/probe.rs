@@ -320,7 +320,7 @@ pub struct FakeProbe {
     pub bind_errors: BTreeMap<u16, io::ErrorKind>,
     pub holders: BTreeMap<u16, Holder>,
     /// Responses by URL. A URL not here fails to connect.
-    pub http: BTreeMap<String, Result<(u16, String), String>>,
+    pub http: BTreeMap<String, Result<(u16, String), io::ErrorKind>>,
     /// Host names that resolve.
     pub resolvable: BTreeSet<String>,
     pub arch: Option<Arch>,
@@ -476,7 +476,7 @@ impl Probe for FakeProbe {
     fn http_get(&self, url: &str, _timeout: Duration) -> Result<(u16, Vec<u8>), HttpError> {
         match self.http.get(url) {
             Some(Ok((status, body))) => Ok((*status, body.clone().into_bytes())),
-            Some(Err(error)) => Err(io::Error::other(error.clone()).into()),
+            Some(Err(kind)) => Err(io::Error::from(*kind).into()),
             None => Err(io::Error::from(io::ErrorKind::ConnectionRefused).into()),
         }
     }

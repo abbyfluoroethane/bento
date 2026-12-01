@@ -9,14 +9,14 @@ use crate::slot::Slots;
 use crate::{DynError, Error, Ipv4Prefix, Result};
 
 /// Host `.1` of a user `/24` is the bridge address and every instance's
-/// gateway (SPEC 6.2).
+/// gateway (SPEC 9.2).
 const GATEWAY_HOST: u32 = 1;
 
 /// Resolvers written into guest network config. No resolver runs on the
 /// user bridges, so guests use public ones.
 pub const DEFAULT_DNS: [IpAddr; 2] = bento_config::defaults::DNS;
 
-/// Carves the private range into per-user `/24` subnets (SPEC 6.2).
+/// Carves the private range into per-user `/24` subnets (SPEC 9.2).
 /// Index 0 is the first `/24` of the range, index 1 the second, and so on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Plan {
@@ -105,9 +105,9 @@ pub trait AddressStore: Send + Sync {
     ) -> std::result::Result<Vec<Ipv4Addr>, DynError>;
 }
 
-/// Picks the lowest free address inside one runner slot (SPEC 6.2; no
+/// Picks the lowest free address inside one runner slot (SPEC 9.1; no
 /// DHCP). The slot bounds the choice so the address alone names the owning
-/// runner (MULTI-NODE 7.3). [`Slots::assignable`] holds the exclusions.
+/// runner (SPEC 9.1). [`Slots::assignable`] holds the exclusions.
 pub async fn allocate_address<S: AddressStore + ?Sized>(
     store: &S,
     subnet: Ipv4Prefix,
@@ -134,7 +134,7 @@ pub fn gateway(subnet: Ipv4Prefix) -> Ipv4Addr {
     Ipv4Addr::from(u32::from(masked(subnet).addr) + GATEWAY_HOST)
 }
 
-/// What cloud-init writes into one guest's network config (SPEC 5.2, 6.2).
+/// What cloud-init writes into one guest's network config (SPEC 6.3, 9.3).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GuestNetwork {
     /// The instance address with the `/24` prefix length.
@@ -342,7 +342,7 @@ mod tests {
 
     #[tokio::test]
     async fn allocate_address_stays_inside_its_slot() {
-        // MULTI-NODE 7.1: at /25 the slots never hand out each other's
+        // SPEC 9.1: at /25 the slots never hand out each other's
         // addresses or a subprefix boundary.
         let subnet = prefix("10.100.1.0/24");
         let slots = Slots::new(25).unwrap();

@@ -9,14 +9,14 @@ use crate::slot::{MAX_SLOT_BITS, MIN_SLOT_BITS};
 use crate::{Error, Ipv4Prefix, Result, check_interface_name};
 
 /// One route to a guest subprefix owned by another machine
-/// (MULTI-NODE 8.2).
+/// (SPEC 9.4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Route {
     pub destination: Ipv4Prefix,
     pub next_hop: Ipv4Addr,
 }
 
-/// A per-bridge sysctl that Bento turns on (MULTI-NODE 8.3).
+/// A per-bridge sysctl that Bento turns on (SPEC 9.4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InterfaceFlag {
     Forwarding,
@@ -33,7 +33,7 @@ impl InterfaceFlag {
 }
 
 /// Routes for remotely owned guest subprefixes, and the bridge flags needed
-/// to reach them (MULTI-NODE 8.2, 8.3).
+/// to reach them (SPEC 9.4).
 #[async_trait]
 pub trait RouteApplier: Send + Sync {
     /// Every guest-subprefix route currently installed.
@@ -45,13 +45,13 @@ pub trait RouteApplier: Send + Sync {
     async fn enable_interface_flag(&self, interface: &str, flag: InterfaceFlag) -> Result<()>;
 }
 
-/// Applies guest routes with the `ip` command (MULTI-NODE 8.2).
+/// Applies guest routes with the `ip` command (SPEC 9.4).
 #[derive(Debug, Clone)]
 pub struct IpRouteApplier {
     pub program: PathBuf,
     /// The whole private range. [`RouteApplier::installed`] reports only
     /// routes inside it, so [`converge`] never deletes a static route the
-    /// operator installed for something else (MULTI-NODE 8.2).
+    /// operator installed for something else (SPEC 9.4).
     pub private_range: Ipv4Prefix,
 }
 
@@ -89,7 +89,7 @@ impl RouteApplier for IpRouteApplier {
     }
 
     async fn enable_interface_flag(&self, interface: &str, flag: InterfaceFlag) -> Result<()> {
-        // The name becomes part of a sysctl key (MULTI-NODE 8.3).
+        // The name becomes part of a sysctl key (SPEC 9.4).
         check_interface_name(interface)?;
         let assignment = format!("net.ipv4.conf.{interface}.{}=1", flag.sysctl_key());
         run_program("sysctl".as_ref(), &["-w", &assignment], None).await?;
@@ -99,7 +99,7 @@ impl RouteApplier for IpRouteApplier {
 
 /// Reads `ip -4 route show` and keeps Bento's guest routes: a runner-slot
 /// prefix inside `private_range` with a next hop. That excludes the default
-/// route, connected routes, and the operator's own (MULTI-NODE 8.2).
+/// route, connected routes, and the operator's own (SPEC 9.4).
 fn parse_routes(text: &str, private_range: Ipv4Prefix) -> Vec<Route> {
     text.lines()
         .filter_map(|line| {
@@ -130,7 +130,7 @@ pub struct Converged {
     pub unchanged: usize,
 }
 
-/// Brings the installed guest routes to exactly `desired` (MULTI-NODE 8.2).
+/// Brings the installed guest routes to exactly `desired` (SPEC 9.4).
 pub async fn converge<A: RouteApplier + ?Sized>(
     applier: &A,
     desired: &[Route],

@@ -11,7 +11,7 @@ use std::sync::{Arc, PoisonError, RwLock};
 
 use async_trait::async_trait;
 use base64::Engine;
-use bento_types::{InstanceId, Token, User, UserId};
+use bento_types::{Clock, InstanceId, SystemClock, Token, User, UserId};
 use http::header::{CONTENT_TYPE, COOKIE, HeaderValue, LOCATION, SET_COOKIE};
 use http::{HeaderMap, Response, StatusCode};
 use percent_encoding::{AsciiSet, CONTROLS, percent_decode_str, utf8_percent_encode};
@@ -137,8 +137,6 @@ pub trait InstanceNames: Send + Sync {
     async fn exists(&self, name: &str) -> bool;
 }
 
-type Clock = Arc<dyn Fn() -> OffsetDateTime + Send + Sync>;
-
 /// Ties sessions, OIDC login, authorization, and API tokens together.
 pub struct Service {
     base_domain: String,
@@ -158,7 +156,7 @@ pub struct Service {
     provisioner: Option<Arc<dyn Provisioner>>,
     pairings: Option<Arc<dyn PairingStore>>,
     /// Wall-clock source; tests replace it to move time.
-    now: Clock,
+    clock: Arc<dyn Clock>,
     session_ttl: Duration,
     login_path: String,
     /// What the sign-in button names, e.g. the provider's host.
@@ -253,7 +251,7 @@ impl Service {
             })),
             provisioner: config.provisioner,
             pairings: config.pairings,
-            now: Arc::new(OffsetDateTime::now_utc),
+            clock: Arc::new(SystemClock),
             session_ttl: config.session_ttl,
             login_path: config.login_path,
             provider_name: config.provider_name.filter(|name| !name.is_empty()),
@@ -304,11 +302,8 @@ impl Service {
         })
     }
 
-    pub(crate) fn with_clock(
-        mut self,
-        now: impl Fn() -> OffsetDateTime + Send + Sync + 'static,
-    ) -> Self {
-        self.now = Arc::new(now);
+    pub(crate) fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
+        self.clock = clock;
         self
     }
 

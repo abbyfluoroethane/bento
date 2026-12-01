@@ -3,7 +3,7 @@
 use std::path::Path;
 
 use async_trait::async_trait;
-use bento_api::{BoxError as ApiError, StoreError as ApiStoreError};
+use bento_api::{BackendError as ApiError, StoreError as ApiStoreError};
 use bento_store::{Error as StoreError, Store};
 use bento_types::{Image, Instance, InstanceId, Share, SshKey, User, UserId};
 
@@ -11,33 +11,40 @@ use bento_types::{Image, Instance, InstanceId, Share, SshKey, User, UserId};
 pub(crate) struct ApiStore(pub(crate) Store);
 
 /// The API's own error for a store error that has its own HTTP answer
-/// (404, 409, and so on). Any other store error travels as itself and
-/// becomes a 500.
-pub(super) fn api_store_error_ref(error: &StoreError) -> Option<ApiError> {
+/// (404, 409, and so on). Any other store error has none and becomes a 500.
+pub(super) fn api_store_error(error: &StoreError) -> Option<ApiStoreError> {
     Some(match error {
-        StoreError::NotFound => Box::new(ApiStoreError::NotFound),
-        StoreError::NameTaken => Box::new(ApiStoreError::NameTaken),
-        StoreError::SshKeyTaken => Box::new(ApiStoreError::SshKeyTaken),
-        StoreError::NoPlacement { reasons } => Box::new(ApiStoreError::NoPlacement {
+        StoreError::NotFound => ApiStoreError::NotFound,
+        StoreError::NameTaken => ApiStoreError::NameTaken,
+        StoreError::SshKeyTaken => ApiStoreError::SshKeyTaken,
+        StoreError::NoPlacement { reasons } => ApiStoreError::NoPlacement {
             reasons: reasons.clone(),
-        }),
+        },
         StoreError::Capacity {
             resource,
             used,
             requested,
             limit,
-        } => Box::new(ApiStoreError::Capacity {
+        } => ApiStoreError::Capacity {
             resource: resource.to_string(),
             used: *used,
             requested: *requested,
             limit: *limit,
-        }),
-        StoreError::NameCooldown { name, remaining } => Box::new(ApiStoreError::NameCooldown {
+        },
+        StoreError::NameCooldown { name, remaining } => ApiStoreError::NameCooldown {
             name: name.clone(),
             remaining: *remaining,
-        }),
+        },
         _ => return None,
     })
+}
+
+/// A store error as the API's backend error.
+pub(super) fn backend_error(error: StoreError) -> ApiError {
+    match api_store_error(&error) {
+        Some(translated) => ApiError::Store(translated),
+        None => ApiError::other(error),
+    }
 }
 
 /// `store_call().await.api()` turns a store error into the API's.
@@ -47,7 +54,7 @@ trait IntoApi<T> {
 
 impl<T> IntoApi<T> for Result<T, StoreError> {
     fn api(self) -> Result<T, ApiError> {
-        self.map_err(|error| api_store_error_ref(&error).unwrap_or_else(|| Box::new(error)))
+        self.map_err(backend_error)
     }
 }
 

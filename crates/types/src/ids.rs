@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use crate::ParseError;
 
 /// The key of an instance: a UUID, written hyphenated and lower case. The
-/// name is a label that can change (SPEC 7.2).
+/// name is a label that can change (SPEC 10.2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct InstanceId(uuid::Uuid);
 
@@ -128,16 +128,16 @@ macro_rules! integer_id {
 }
 
 integer_id!(
-    /// The key of a host (SPEC 12).
+    /// The key of a host (SPEC 16.1).
     HostId
 );
 integer_id!(
-    /// The key of a user (SPEC 12).
+    /// The key of a user (SPEC 16.1).
     UserId
 );
 
 /// One runner slot: a subprefix of every user `/24`, numbered from 0
-/// (SPEC 6.2). At most 8 exist, so it is a small integer.
+/// (SPEC 9.2). At most 8 exist, so it is a small integer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct SlotNumber(pub u32);

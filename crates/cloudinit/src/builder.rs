@@ -107,7 +107,7 @@ impl Builder {
     /// Writes the NoCloud ISO at `iso_path`. The volume label `cidata` is
     /// what makes cloud-init take the disk as a seed. The ISO holds the
     /// owner's public keys; the caller detaches it and calls [`delete`]
-    /// after the first successful boot (SPEC 5.2).
+    /// after the first successful boot (SPEC 6.3).
     pub async fn build(&self, seed: &Seed, iso_path: impl AsRef<Path>) -> Result<(), Error> {
         let iso_path = iso_path.as_ref();
         let files = seed.render()?;
@@ -142,7 +142,7 @@ impl Builder {
 }
 
 /// The ISO under construction, `<final name>.partial`. The lifecycle
-/// treats "the ISO exists" as "the seed is complete" (SPEC 5.2), so the
+/// treats "the ISO exists" as "the seed is complete" (SPEC 6.3), so the
 /// final path only ever appears through [`PartialFile::commit`]. Dropping
 /// the file without committing (error, cancelled future) removes it.
 struct PartialFile {

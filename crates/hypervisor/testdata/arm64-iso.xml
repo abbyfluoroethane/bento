@@ -27,7 +27,7 @@
       <readonly/>
     </disk>
     <!-- The aarch64 virt machine has no SATA controller, so the seed
-         CD-ROM of SPEC 5.2 hangs off virtio-scsi instead. -->
+         CD-ROM of SPEC 6.3 hangs off virtio-scsi instead. -->
     <controller type='scsi' index='0' model='virtio-scsi'/>
     <interface type='network'>
       <mac address='52:54:00:ab:cd:ef'/>

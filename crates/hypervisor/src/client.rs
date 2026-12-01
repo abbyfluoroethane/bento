@@ -13,9 +13,9 @@ use crate::rpc::RpcApi;
 
 const DEFAULT_STOP_TIMEOUT: Duration = Duration::from_secs(60);
 const DEFAULT_POLL_INTERVAL: Duration = Duration::from_millis(500);
-// Every domain boots UEFI through OVMF (SPEC 5), so it owns an NVRAM
+// Every domain boots UEFI through OVMF (SPEC 6.1), so it owns an NVRAM
 // file. Removing that file with the definition is part of the four-step
-// removal in SPEC 11.1.
+// removal in SPEC 14.2.
 const DOMAIN_UNDEFINE_NVRAM: u32 = 4;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -79,7 +79,7 @@ pub(crate) trait NetworkApi: Send + Sync {
     async fn network_set_autostart(&self, network: &Network, value: i32) -> Result<(), ApiError>;
 }
 
-/// Reports which path a stop took (SPEC 11.1).
+/// Reports which path a stop took (SPEC 14.2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StopResult {
     /// The guest honored the ACPI shutdown request.
@@ -99,7 +99,7 @@ pub struct DomainInfo {
 }
 
 /// The consumer-facing libvirt surface. Every method maps to the action
-/// table in SPEC 11.1.
+/// table in SPEC 14.2.
 #[async_trait]
 pub trait Hypervisor: Send + Sync {
     /// Defines a domain, clears libvirt autostart, and starts it.
@@ -119,7 +119,7 @@ pub trait Hypervisor: Send + Sync {
 }
 
 /// One reading of what a domain is using, for the dashboard charts
-/// (SPEC 14.4).
+/// (SPEC 17.7).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct DomainSample {
     /// Cumulative processor time since the domain started, in
@@ -136,7 +136,7 @@ pub struct DomainSample {
     pub rss_kib: Option<u64>,
 }
 
-/// Optional capability for reading what a domain is using (SPEC 14.4).
+/// Optional capability for reading what a domain is using (SPEC 17.7).
 #[async_trait]
 pub trait DomainSampler: Send + Sync {
     /// Reads one domain. A domain that is not running has no sample.
@@ -150,20 +150,20 @@ pub trait Definer: Send + Sync {
 }
 
 /// Optional capability for making the control plane the only reboot
-/// restorer (SPEC 11.2).
+/// restorer (SPEC 14.5).
 #[async_trait]
 pub trait AutostartClearer: Send + Sync {
     async fn clear_autostart(&self, name: &str) -> Result<(), Error>;
 }
 
-/// Optional capability for per-user libvirt networks (SPEC 6.2).
+/// Optional capability for per-user libvirt networks (SPEC 9.1).
 #[async_trait]
 pub trait NetworkManager: Send + Sync {
     async fn ensure_network(&self, name: &str, xml: &str) -> Result<(), Error>;
 }
 
 /// A client for the libvirt XDR RPC protocol on a local Unix socket
-/// (SPEC 4.1).
+/// (SPEC 5).
 pub struct Client {
     api: Arc<dyn LibvirtApi>,
     network_api: Arc<dyn NetworkApi>,
@@ -257,7 +257,7 @@ impl Client {
 impl Hypervisor for Client {
     /// A failed start undefines the new definition so a retry cannot hit a
     /// stale domain. Autostart is cleared first because Bento restores the
-    /// desired state after a host reboot (SPEC 11.2).
+    /// desired state after a host reboot (SPEC 14.5).
     async fn create(&self, xml: &str) -> Result<(), Error> {
         let domain = self
             .api
@@ -277,7 +277,7 @@ impl Hypervisor for Client {
         if let Err(error) = self.api.domain_create(&domain).await {
             // A lost reply does not mean the start failed: QEMU may be
             // running, and undefining an active domain leaves it running
-            // while the caller deletes its disks. Destroy it first (SPEC 11.1).
+            // while the caller deletes its disks. Destroy it first (SPEC 14.2).
             let mut cleanup = Vec::new();
             if matches!(error, ApiError::Io(_)) {
                 match self.domain_state(&domain).await {
@@ -387,7 +387,7 @@ impl Hypervisor for Client {
             let state = match self.domain_state(&domain).await {
                 Ok(state) => state,
                 // The domain was removed after the list call. One vanished
-                // entry must not fail the whole poll (SPEC 12).
+                // entry must not fail the whole poll (SPEC 14.6).
                 Err(error) if error.is_libvirt_code(ERR_NO_DOMAIN) => continue,
                 Err(error) => return Err(error),
             };
@@ -501,7 +501,7 @@ impl NetworkManager for Client {
 fn state_from_libvirt(state: i32) -> State {
     match state {
         // running, blocked, paused, shutdown, and pmsuspended all have a
-        // live QEMU process. Only its absence counts as stopped (SPEC 11.1).
+        // live QEMU process. Only its absence counts as stopped (SPEC 14.2).
         1 | 2 | 3 | 4 | 7 => State::Running,
         // nostate, shutoff, and crashed.
         0 | 5 | 6 => State::Stopped,
@@ -1004,7 +1004,7 @@ mod tests {
     async fn a_guest_that_reports_no_memory_still_yields_processor_time() {
         // The balloon driver is absent or has never pushed statistics.
         // Processor time comes from the host either way, so the sample
-        // is still worth having (SPEC 14.4).
+        // is still worth having (SPEC 17.7).
         let api = Arc::new(FakeApi::default());
         api.add("web", DOMAIN_RUNNING);
         api.lock().rss_kib = None;

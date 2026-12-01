@@ -3,15 +3,15 @@
 use std::{io, sync::Arc};
 
 use async_trait::async_trait;
-use bento_api::{BoxError as ApiError, StatusError as ApiStatusError};
-use bento_cli::{BoxError as CliError, ReadWrite};
+use bento_api::{BackendError as ApiError, StatusError as ApiStatusError};
+use bento_cli::{BackendError as CliError, ReadWrite};
 use bento_hypervisor::StopResult;
 use bento_lifecycle::{Manager, NewRequest};
 use bento_store::{Error as StoreError, Store};
 use bento_types::{HostId, Instance, InstanceId, User, UserId, Visibility};
 use http::StatusCode;
 
-use super::api_store::api_store_error_ref;
+use super::api_store::{api_store_error, backend_error};
 use crate::firewall::Firewall;
 
 /// What the command line and the HTTP API share: the lifecycle manager and
@@ -20,7 +20,8 @@ pub(crate) struct Backend {
     pub(crate) manager: Arc<Manager>,
     pub(crate) store: Store,
     pub(crate) host_id: HostId,
-    pub(crate) frontend_key: String,
+    /// The public key that lets the SSH frontend reach every guest.
+    pub(crate) frontend_key: Option<String>,
     pub(crate) firewall: Option<Arc<Firewall>>,
 }
 
@@ -30,6 +31,18 @@ pub(crate) struct Backend {
 pub(crate) struct FirewallReloadFailed {
     change: &'static str,
     source: anyhow::Error,
+}
+
+impl From<FirewallReloadFailed> for ApiError {
+    fn from(error: FirewallReloadFailed) -> Self {
+        Self::other(error)
+    }
+}
+
+impl From<FirewallReloadFailed> for CliError {
+    fn from(error: FirewallReloadFailed) -> Self {
+        Self::other(error)
+    }
 }
 
 impl Backend {
@@ -51,7 +64,7 @@ impl Backend {
         &self,
         owner_id: UserId,
         spec: bento_api::CreateSpec,
-    ) -> anyhow::Result<NewRequest> {
+    ) -> Result<NewRequest, StoreError> {
         let bento_api::CreateSpec {
             name,
             image,
@@ -68,9 +81,7 @@ impl Backend {
             .into_iter()
             .map(|key| key.public_key)
             .collect::<Vec<_>>();
-        if !self.frontend_key.is_empty() {
-            ssh_keys.push(self.frontend_key.clone());
-        }
+        ssh_keys.extend(self.frontend_key.clone());
         Ok(NewRequest {
             name,
             owner,
@@ -113,31 +124,56 @@ impl bento_cli::Lifecycle for CliBackend {
     async fn create(&self, request: bento_cli::CreateRequest) -> Result<Instance, CliError> {
         let (owner_id, spec) = create_spec(request);
         let request = self.0.new_request(owner_id, spec).await?;
-        let instance = self.0.manager.create(request).await?;
+        let instance = self
+            .0
+            .manager
+            .create(request)
+            .await
+            .map_err(CliError::other)?;
         self.0.reload_firewall_after("instance created").await?;
         Ok(instance)
     }
 
     async fn start(&self, instance: Instance) -> Result<(), CliError> {
-        Ok(self.0.manager.start(instance.uuid).await?)
+        self.0
+            .manager
+            .start(instance.uuid)
+            .await
+            .map_err(CliError::other)
     }
 
     async fn stop(&self, instance: Instance) -> Result<StopResult, CliError> {
-        Ok(self.0.manager.stop(instance.uuid).await?)
+        self.0
+            .manager
+            .stop(instance.uuid)
+            .await
+            .map_err(CliError::other)
     }
 
     async fn restart(&self, instance: Instance) -> Result<(), CliError> {
-        Ok(self.0.manager.restart(instance.uuid).await?)
+        self.0
+            .manager
+            .restart(instance.uuid)
+            .await
+            .map_err(CliError::other)
     }
 
     async fn remove(&self, instance: Instance) -> Result<(), CliError> {
-        self.0.manager.remove(instance.uuid).await?;
+        self.0
+            .manager
+            .remove(instance.uuid)
+            .await
+            .map_err(CliError::other)?;
         self.0.reload_firewall_after("instance removed").await?;
         Ok(())
     }
 
     async fn rename(&self, instance: Instance, new_name: &str) -> Result<(), CliError> {
-        Ok(self.0.manager.rename(instance.uuid, new_name).await?)
+        self.0
+            .manager
+            .rename(instance.uuid, new_name)
+            .await
+            .map_err(CliError::other)
     }
 
     async fn copy(
@@ -147,7 +183,12 @@ impl bento_cli::Lifecycle for CliBackend {
     ) -> Result<Instance, CliError> {
         let (owner_id, spec) = create_spec(request);
         let request = self.0.new_request(owner_id, spec).await?;
-        let instance = self.0.manager.copy(source.uuid, request).await?;
+        let instance = self
+            .0
+            .manager
+            .copy(source.uuid, request)
+            .await
+            .map_err(CliError::other)?;
         self.0.reload_firewall_after("instance copied").await?;
         Ok(instance)
     }
@@ -166,16 +207,16 @@ impl bento_cli::Lifecycle for CliBackend {
                 disk_gib: request.disk_gib.unwrap_or(instance.disk_gib),
                 nested: request.nested.unwrap_or(instance.nested),
             })
-            .await?;
+            .await
+            .map_err(CliError::other)?;
         Ok(())
     }
 
     async fn console(&self, _instance: Instance, _rw: &mut dyn ReadWrite) -> Result<(), CliError> {
         // The serial console is future work (SPEC 21.9).
-        Err(
-            io::Error::other("the serial console is not available; connect with ssh instead")
-                .into(),
-        )
+        Err(CliError::other(io::Error::other(
+            "the serial console is not available; connect with ssh instead",
+        )))
     }
 
     async fn set_http_port(&self, instance: Instance, port: u16) -> Result<(), CliError> {
@@ -202,9 +243,10 @@ impl bento_cli::Lifecycle for CliBackend {
 pub(crate) struct ApiBackend(pub(crate) Backend);
 
 /// Translates a lifecycle failure into the API's vocabulary. The lifecycle
-/// seam boxes the store's errors, so without this a capacity refusal, a
-/// taken name, or a missing row would reach the client as 500 instead of
-/// 409 or 404 (SPEC 8.1, 10.2, 14.2).
+/// seam boxes the store's and the machine adapters' errors, so this walks the
+/// source chain for them: without it a capacity refusal, a taken name, or a
+/// missing row would reach the client as 500 instead of 409 or 404
+/// (SPEC 8.1, 10.2, 14.2).
 pub(crate) fn api_lifecycle_error(error: bento_lifecycle::Error) -> ApiError {
     use bento_lifecycle::Error as E;
     // A request that conflicts with the instance or the host is 409; a disk
@@ -223,24 +265,34 @@ pub(crate) fn api_lifecycle_error(error: bento_lifecycle::Error) -> ApiError {
         _ => None,
     };
     if let Some(status) = status {
-        return Box::new(ApiStatusError::new(status, error.to_string()));
+        return ApiError::Status(ApiStatusError::new(status, error.to_string()));
     }
     let mut candidate: Option<&(dyn std::error::Error + 'static)> = Some(&error);
     while let Some(current) = candidate {
         if let Some(store_error) = current.downcast_ref::<StoreError>()
-            && let Some(translated) = api_store_error_ref(store_error)
+            && let Some(translated) = api_store_error(store_error)
         {
-            return translated;
+            return ApiError::Store(translated);
+        }
+        if let Some(status_error) = current.downcast_ref::<ApiStatusError>() {
+            return ApiError::Status(ApiStatusError::new(
+                status_error.http_status(),
+                status_error.to_string(),
+            ));
         }
         candidate = current.source();
     }
-    Box::new(error)
+    ApiError::other(error)
 }
 
 #[async_trait]
 impl bento_api::Lifecycle for ApiBackend {
     async fn create(&self, owner: User, spec: bento_api::CreateSpec) -> Result<Instance, ApiError> {
-        let request = self.0.new_request(owner.id, spec).await?;
+        let request = self
+            .0
+            .new_request(owner.id, spec)
+            .await
+            .map_err(backend_error)?;
         let instance = self
             .0
             .manager
@@ -303,7 +355,11 @@ impl bento_api::Lifecycle for ApiBackend {
         Ok(())
     }
     async fn set_http_port(&self, uuid: InstanceId, port: u16) -> Result<(), ApiError> {
-        self.0.store.set_http_port(uuid, port).await?;
+        self.0
+            .store
+            .set_http_port(uuid, port)
+            .await
+            .map_err(backend_error)?;
         self.0.reload_firewall_after("port stored").await?;
         Ok(())
     }
@@ -312,7 +368,11 @@ impl bento_api::Lifecycle for ApiBackend {
         uuid: InstanceId,
         visibility: Visibility,
     ) -> Result<(), ApiError> {
-        self.0.store.set_visibility(uuid, visibility).await?;
+        self.0
+            .store
+            .set_visibility(uuid, visibility)
+            .await
+            .map_err(backend_error)?;
         self.0.reload_firewall_after("visibility stored").await?;
         Ok(())
     }

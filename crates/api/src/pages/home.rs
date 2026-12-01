@@ -135,7 +135,7 @@ async fn usage_tiles(
     state: &AppState,
     user: &User,
     hosts: &[crate::HostMetrics],
-) -> Result<Vec<UsageTile>, crate::BoxError> {
+) -> Result<Vec<UsageTile>, crate::BackendError> {
     let host = (hosts.len() == 1).then(|| &hosts[0]);
     let usage = state.0.store.usage_for(user.id).await?;
     let tile = |label, used: u64, max: Option<u64>, fmt: fn(u64) -> String| UsageTile {
@@ -208,7 +208,7 @@ fn host_figures(all: &[bento_types::Instance], host: &crate::HostMetrics) -> Hos
 async fn views(
     state: &AppState,
     user: &User,
-) -> Result<(Vec<VmView>, StateCounts), crate::BoxError> {
+) -> Result<(Vec<VmView>, StateCounts), crate::BackendError> {
     let mut views = Vec::new();
     let mut counts = StateCounts::default();
     for instance in visible_instances(state, user).await? {
@@ -252,7 +252,7 @@ pub(crate) async fn home(
             },
             hosts,
         };
-        Ok::<_, crate::BoxError>(render(StatusCode::OK, "home.html", &Page { shell, data }))
+        Ok::<_, crate::BackendError>(render(StatusCode::OK, "home.html", &Page { shell, data }))
     }
     .await;
     match result {
@@ -343,8 +343,8 @@ pub(crate) async fn host_metrics(
                 .and_then(|host_id| hosts.into_iter().find(|host| host.host_id == host_id)),
             None => hosts.into_iter().next(),
         }
-        .ok_or_else(|| Box::new(crate::StoreError::NotFound) as crate::BoxError)?;
-        Ok::<_, crate::BoxError>(host)
+        .ok_or_else(|| crate::BackendError::from(crate::StoreError::NotFound))?;
+        Ok::<_, crate::BackendError>(host)
     }
     .await;
     match result {
@@ -419,7 +419,7 @@ impl NewForm {
     }
 }
 
-async fn image_names(state: &AppState) -> Result<Vec<String>, crate::BoxError> {
+async fn image_names(state: &AppState) -> Result<Vec<String>, crate::BackendError> {
     Ok(state
         .0
         .store
@@ -431,7 +431,7 @@ async fn image_names(state: &AppState) -> Result<Vec<String>, crate::BoxError> {
         .collect())
 }
 
-async fn arch_choices(state: &AppState) -> Result<Vec<String>, crate::BoxError> {
+async fn arch_choices(state: &AppState) -> Result<Vec<String>, crate::BackendError> {
     let arches = state.0.store.fleet_arches().await?;
     Ok(if arches.len() > 1 {
         arches.iter().map(ToString::to_string).collect()
@@ -456,7 +456,7 @@ async fn render_new(
             form,
             error,
         };
-        Ok::<_, crate::BoxError>(render(status, "new.html", &Page { shell, data }))
+        Ok::<_, crate::BackendError>(render(status, "new.html", &Page { shell, data }))
     }
     .await;
     match result {

@@ -275,12 +275,12 @@ pub(crate) async fn dump_db(
     let directory = tempfile::Builder::new()
         .prefix("bento-dump-")
         .tempdir()
-        .map_err(|error| HandlerError::from(crate::BoxError::from(error)))?;
+        .map_err(|error| HandlerError::from(crate::BackendError::other(error)))?;
     let destination = directory.path().join("bento.db");
     state.0.store.dump_db(&destination).await?;
     let bytes = tokio::fs::read(&destination)
         .await
-        .map_err(|error| HandlerError::from(crate::BoxError::from(error)))?;
+        .map_err(|error| HandlerError::from(crate::BackendError::other(error)))?;
     let content_length = bytes.len();
     let timestamp = OffsetDateTime::now_utc()
         .format(time::macros::format_description!(

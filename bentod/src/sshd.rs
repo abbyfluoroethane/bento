@@ -54,7 +54,7 @@ async fn sshd_inner(app: &App) -> Result<()> {
         manager: manager.clone(),
         store: app.store.clone(),
         host_id: host.id,
-        frontend_key: frontend_public,
+        frontend_key: Some(frontend_public),
         firewall: Some(firewall.clone()),
     }));
     let cli = Arc::new(bento_cli::Cli::new(

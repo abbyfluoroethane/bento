@@ -30,7 +30,10 @@ fn host_metrics(host_id: i64, host_name: &str, memory_total_mib: u64) -> crate::
 
 #[async_trait::async_trait]
 impl crate::Metrics for TwoHostMetrics {
-    async fn hosts(&self, _window: Duration) -> Result<Vec<crate::HostMetrics>, crate::BoxError> {
+    async fn hosts(
+        &self,
+        _window: Duration,
+    ) -> Result<Vec<crate::HostMetrics>, crate::BackendError> {
         // Machine 1 is the one the fixture instances sit on. Machine 12
         // holds nothing, which is what makes the per-machine figures
         // visible.
@@ -44,11 +47,11 @@ impl crate::Metrics for TwoHostMetrics {
         &self,
         _uuid: InstanceId,
         _window: Duration,
-    ) -> Result<crate::InstanceMetrics, crate::BoxError> {
+    ) -> Result<crate::InstanceMetrics, crate::BackendError> {
         Ok(crate::InstanceMetrics::default())
     }
 
-    async fn user(&self, _user_id: UserId) -> Result<crate::UserMetrics, crate::BoxError> {
+    async fn user(&self, _user_id: UserId) -> Result<crate::UserMetrics, crate::BackendError> {
         Ok(crate::UserMetrics::default())
     }
 }

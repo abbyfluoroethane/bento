@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use bento_api::BoxError as ApiError;
+use bento_api::BackendError as ApiError;
 use bento_auth::{BackendError, TokenLookup};
 use bento_store::{Error as StoreError, Store};
 use bento_types::{InstanceId, Token, User, UserId};
@@ -144,13 +144,25 @@ impl bento_api::Authenticator for Authenticator {
         // A bearer token wins over a cookie, and a bad one is refused rather
         // than replaced by the cookie (SPEC 13.4).
         if let Some(plaintext) = bento_auth::bearer_token(headers) {
-            let token = self.service.authenticate_token(plaintext).await?;
-            return Ok(self.store.user_by_id(token.user_id).await?);
+            let token = self
+                .service
+                .authenticate_token(plaintext)
+                .await
+                .map_err(ApiError::other)?;
+            return self
+                .store
+                .user_by_id(token.user_id)
+                .await
+                .map_err(super::api_store::backend_error);
         }
         if let Some(session) = self.service.session_from_headers(headers).await {
-            return Ok(self.store.user_by_id(session.user_id).await?);
+            return self
+                .store
+                .user_by_id(session.user_id)
+                .await
+                .map_err(super::api_store::backend_error);
         }
-        Err(Box::new(bento_auth::Error::Unauthenticated))
+        Err(ApiError::other(bento_auth::Error::Unauthenticated))
     }
 }
 

@@ -30,7 +30,7 @@ use minijinja::{Environment, Value};
 use serde::Serialize;
 use time::OffsetDateTime;
 
-use crate::{AppState, BoxError, Config, error_parts, is_operator, valid_name};
+use crate::{AppState, BackendError, Config, error_parts, is_operator, valid_name};
 
 /// Builds the page router over a [`Config`] shared with the API router.
 pub fn router(config: Arc<Config>) -> Router {
@@ -337,7 +337,7 @@ pub(crate) fn toast_from(params: &HashMap<String, String>) -> Option<Toast> {
 pub(crate) async fn visible_instances(
     state: &AppState,
     user: &User,
-) -> Result<Vec<Instance>, BoxError> {
+) -> Result<Vec<Instance>, BackendError> {
     let mut instances = state.0.store.instances_by_owner(user.id).await?;
     instances.extend(state.0.store.instances_shared_with(user.id).await?);
     instances.sort_by(|left, right| left.name.cmp(&right.name));
@@ -349,7 +349,7 @@ pub(crate) async fn shell(
     user: &User,
     path: &str,
     params: &HashMap<String, String>,
-) -> Result<Shell, BoxError> {
+) -> Result<Shell, BackendError> {
     let vms = visible_instances(state, user)
         .await?
         .into_iter()
@@ -394,7 +394,12 @@ pub(crate) fn error_page(shell: Shell, status: StatusCode, message: impl Into<St
 
 /// Maps an adapter error to an error page inside the shell. When even the
 /// shell cannot be built (the store is down), a bare page still says so.
-pub(crate) async fn failed(state: &AppState, user: &User, path: &str, error: BoxError) -> Response {
+pub(crate) async fn failed(
+    state: &AppState,
+    user: &User,
+    path: &str,
+    error: BackendError,
+) -> Response {
     let (status, message) = error_parts(&error);
     match shell(state, user, path, &HashMap::new()).await {
         Ok(shell) => error_page(shell, status, message),
@@ -499,7 +504,7 @@ pub(crate) async fn readable_instance(
     state: &AppState,
     uuid: &str,
     user: &User,
-) -> Result<Option<Instance>, BoxError> {
+) -> Result<Option<Instance>, BackendError> {
     match uuid.parse() {
         Ok(uuid) => readable_instance_by_id(state, uuid, user).await,
         Err(_) => Ok(None),
@@ -510,7 +515,7 @@ pub(crate) async fn readable_instance_by_id(
     state: &AppState,
     uuid: InstanceId,
     user: &User,
-) -> Result<Option<Instance>, BoxError> {
+) -> Result<Option<Instance>, BackendError> {
     let instance = match state.0.store.instance(uuid).await {
         Ok(instance) => instance,
         Err(error) if crate::is_not_found(&error) => return Ok(None),
