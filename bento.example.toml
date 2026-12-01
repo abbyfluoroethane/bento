@@ -6,7 +6,7 @@
 # callback all answer here (SPEC 1). Required.
 base_domain = "bento.example.org"
 
-# The domain instances publish at, as $NAME.<instance_domain> (SPEC 7.1).
+# The domain instances publish at, as $NAME.<instance_domain> (SPEC 10.1).
 # The default is base_domain, which is what a single-domain deployment
 # wants. Set it to a parent of base_domain to publish instances under
 # shorter names: with the pair below, the dashboard stays at
@@ -14,55 +14,56 @@ base_domain = "bento.example.org"
 # stays free either way, so another service can keep it.
 #instance_domain = "example.org"
 
-# Names an instance may not take (SPEC 7.4). Add any name the DNS zone
+# Names an instance may not take (SPEC 10.4). Add any name the DNS zone
 # already answers for, so nobody creates an instance whose name resolves
 # somewhere else. The first label of base_domain is reserved on top of this
 # list when base_domain sits one label under instance_domain.
 #reserved_names = ["www", "bento"]
 
-# libvirt connection URI (SPEC 4).
+# libvirt connection URI (SPEC 5). On a modern distribution, point it at the virtqemud socket.
 #libvirt_uri = "qemu:///system"
 
-# Content-addressed image store (SPEC 5.1). Never move this directory
+# Content-addressed image store (SPEC 7.2). Never move this directory
 # after the first instance exists.
 #image_dir = "/var/lib/bento/images"
 
 # Instance overlay disks live here. Back up this directory together with
-# the image directory (SPEC 12.1).
+# the image directory (SPEC 16.3).
 #storage_dir = "/var/lib/bento/storage"
 
-# SQLite database path (SPEC 12.1). Use `bentod dump-db` for backups,
+# SQLite database path (SPEC 16.3). Use `bentod dump-db` for backups,
 # never a direct file copy.
 #db_path = "/var/lib/bento/bento.db"
 
-# Memory overcommit ratio (SPEC 5.3). 1.0 means no overcommit. Give the
+# Memory overcommit ratio (SPEC 6.4). 1.0 means no overcommit. Give the
 # host swap or zram before raising this. This also sets the memory
-# ceiling on a create or a resize (SPEC 6.1): host memory times this
-# ratio. There is no per-user quota.
+# ceiling on a create or a resize (SPEC 8.1): the machine's memory times
+# this ratio, for each machine. There is no per-user quota.
 #overcommit_ratio = 1.0
 
 # How long a released instance name is held before another user may take
-# it (SPEC 7.2). The previous owner may retake it at once.
+# it (SPEC 10.2). The previous owner may retake it at once.
 #name_cooldown = "24h"
 
 # How many instances start at once during the host reboot restore
-# (SPEC 11.2).
+# (SPEC 14.5).
 #restore_batch_size = 4
 
-# Private IPv4 range carved into one /24 per user (SPEC 6.2). Must be /24
+# Private IPv4 range carved into one /24 per user (SPEC 9.1). Must be /24
 # or wider.
 #private_range = "10.100.0.0/16"
 
 # The SSH frontend host key and the key the frontend presents to the
-# guests live here (SPEC 10). Both are generated on first use.
+# guests live here (SPEC 12). Both are generated on first use.
 #key_dir = "/var/lib/bento/keys"
 
 # Resolvers written into every instance's network configuration
-# (SPEC 6.2). Empty selects the built-in defaults (1.1.1.1, 9.9.9.9).
+# (SPEC 9.3). Empty selects the built-in defaults (1.1.1.1, 9.9.9.9).
 #dns = ["1.1.1.1", "9.9.9.9"]
 
 # User names with access to the operator-only dashboard controls, such
-# as the database download (SPEC 12.1).
+# as the database download, the users page, and the configuration page
+# (SPEC 19.6). It does not grant root.
 operators = []
 
 [listen]
@@ -71,25 +72,28 @@ operators = []
 # every port of that range.
 #http = "127.0.0.1:10080"
 # HTTP proxy main listener. It speaks plain HTTP: a TLS terminator such
-# as Caddy goes in front and forwards here (SPEC 8, DEPLOYING.md section
+# as Caddy goes in front and forwards here (SPEC 11.1, DEPLOYING.md section
 # 5). Bind it to a private address.
 #https = "127.0.0.1:10443"
 # SSH frontend.
 #ssh = ":22"
-# Extra proxy port range (SPEC 9.1). Always private.
+# Extra proxy port range (SPEC 11.3). Always private.
 #proxy_port_min = 3000
 #proxy_port_max = 9999
 
 [runner]
-# Runner management listener (MULTI-NODE 11.1). Set this to this
+# Runner management listener (SPEC 15.1). Set this to this
 # machine's protected LAN or routed VPN address. Never use a wildcard.
 #listen = "192.168.50.10:10443"
-# Durable controller epoch and request outcomes (MULTI-NODE 11.3).
+# Durable controller epoch and request outcomes (SPEC 15.5).
 #fence_db = "/var/lib/bento/runner.db"
 # Stop when the controller and runner clocks differ by more than this.
 #max_clock_skew = "60s"
 
-# Runner endpoints that the controller may call (MULTI-NODE 11.2).
+# Runner endpoints that the controller may call (SPEC 15.2). `underlay` is the
+# next hop other machines use for this machine's guests; it defaults to the
+# host of `endpoint` and must lie outside private_range. To make the controller
+# machine install routes, list it here under its kernel hostname (SPEC 3.4).
 #[[runners]]
 #name = "runner-a.example.org"
 #endpoint = "http://192.168.50.10:10443"
@@ -99,7 +103,7 @@ operators = []
 #name = "runner-b.example.org"
 #endpoint = "http://192.168.50.11:10443"
 
-# The shape of a `new` without flags (SPEC 15). An empty image selects
+# The shape of a `new` without flags (SPEC 18.1). An empty image selects
 # the first [[images]] entry below.
 [defaults]
 #image = "debian-13"
@@ -108,7 +112,7 @@ operators = []
 #disk_gib = 20
 
 [oidc]
-# OIDC provider (SPEC 13). Pocket ID is suitable. This is the only thing
+# OIDC provider (SPEC 13.1). Pocket ID is suitable. This is the only thing
 # that creates accounts, so `serve` cannot admit anyone without it --
 # not even over SSH, where linking a key requires a session first.
 issuer = "https://id.example.org"
@@ -119,7 +123,7 @@ client_secret = ""
 # refuse those logins and freeze the user list at whoever exists now.
 allow_signup = true
 
-# Operator image allowlist (SPEC 5.1). One source for each architecture the
+# Operator image allowlist (SPEC 7.1). One source for each architecture the
 # image is offered for. Each machine fetches the source for its own
 # architecture with `bentod fetch-images`, verifies it, and stores it by
 # checksum. Omit checksum to trust on first use.

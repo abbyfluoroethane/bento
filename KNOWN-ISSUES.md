@@ -1,112 +1,139 @@
 # Known issues
 
-Things found on the running deployment that are not yet fixed. Each entry
-says what happens, what causes it, and what the fix is. Remove an entry
-when its fix lands.
+Problems that are true at the current commit. Each entry says what happens, why,
+and what the fix is. Remove an entry when its fix lands. The numbers are cited
+from SPEC.md.
 
-## 2. A create that reaches the host ceiling only says so at the end
+## 1. The controller machine reaches remote slots only through a hostname-named runner entry
 
-**What happens.** A create returns 409 with
-`the host has no room: the disk limit is 160, 152 provisioned, N
-requested`. The user learns the limit only after filling in the form.
+**What happens.** A guest on another machine is reachable from the proxy and the
+SSH frontend only if the controller machine has a route to that machine's slot.
+`serve` installs no routes and no proxy ARP. Only `bentod runner` does.
 
-**Cause.** This is the SPEC 6.1 ceiling working as designed, not a defect.
-There is no per-user quota (issue #22), so the host is the only limit. The
-create form does not show what is left, and does not cap its own inputs.
+**Cause.** `serve` drives local libvirt in process and writes the local nftables
+table. It sends `ApplyNetwork` only to hosts that have an endpoint. The row of
+the controller machine has none. The one way to give it one is a `[[runners]]`
+entry whose `name` equals the kernel hostname, with `bentod runner` running on
+the controller machine. A different name makes a second row for the same machine
+and the controller marks it `mismatched`. The hostname is the transient name,
+which this project says never to key on.
 
-**Fix.** Show remaining headroom in the create form and bound the vCPU,
-memory, and disk inputs by it. The front page already draws provisioned
-against the host; the form should use the same numbers.
+**Fix.** Apply routes and proxy ARP in `serve` for its own machine, or key the
+`[[runners]]` entry for the controller machine on the machine ID. Verify on two
+real machines.
 
-**The real fix is more than one runner.** One host has one ceiling. This
-is the pressure that MULTI-NODE.md answers, and it is why the multi-node
-work matters more than the form change.
+**Meanwhile.** Follow SPEC 3.4. The cause is read from the code. It is not tested
+on two machines.
 
-## 3. Duplicate host rows on the running deployment
+## 2. The seed ISO of an instance on a runner is never removed
 
-**What happens.** The `hosts` table holds four rows for one machine:
-`linux`, `localhost.localdomain`, `Mac-mini`, and `konata`. The 13
-instances are spread across three of them.
+**What happens.** The seed CD-ROM stays attached to the domain and the file stays
+on the runner's disk. The seed holds the owner's public keys.
 
-**Cause.** Version 1 read `/proc/sys/kernel/hostname`, the transient
-hostname, and keyed the row on that string. NetworkManager renamed the
-machine whenever no static hostname was set, and each rename made a row.
-A static hostname was set on 2026-09-05, so no new row will appear.
+**Cause.** The first-boot cleanup checks the seed path on the controller's disk
+and redefines the domain through the controller's own libvirt. A runner has no
+operation for it.
 
-**Fix.** Written, not yet deployed. `/etc/machine-id` is the key and the
-hostname is a label; migration 2 collapses the rows and moves the
-instances onto the one that remains. It is verified against copies of the
-live database. It ships with the multi-node work, not before it.
+**Fix.** Add a runner operation that detaches and deletes the seed, and call it
+from the poll for an instance on a runner (SPEC 21.10).
+
+## 3. A `private` instance under a parent instance domain cannot sign in
+
+**What happens.** With `instance_domain = "example.org"` and
+`base_domain = "bento.example.org"`, a visitor to `web.example.org` has no
+session cookie. A `private` instance there redirects to the login page again.
+
+**Cause.** The session cookie has `Domain=bento.example.org`. A browser does not
+send it to `web.example.org`.
+
+**Fix.** Hand the session to the instance host after login, or set the cookie
+for the shared parent domain. Verify in a browser first. This is from the code.
+
+**Meanwhile.** Keep `instance_domain` equal to `base_domain`, or use `public`.
+
+## 4. Nothing mints an API token
+
+**What happens.** The `tokens` table and the Bearer check exist. No command, API
+route, or dashboard page creates a token, so the JSON API is reachable only with
+a session cookie.
+
+**Cause.** `mint_token` is called only from tests.
+
+**Fix.** A command (`ssh bento token`) or a dashboard button (SPEC 21.11).
 
 ## 5. A copy of an instance on another machine is refused
 
-**What happens.** `bento cp` refuses when the source runs on a machine
-other than the controller's:
+**What happens.** `cp` answers 409 when the source runs on a runner, and when the
+copy would be placed on a machine other than the source's.
 
-```
-lifecycle: cp web: it runs on another machine, and copying between
-machines is not implemented
-```
+**Cause.** A copy is a file copy of the overlay on the machine that holds it. The
+runner has no copy operation. Copying between machines is a transfer.
 
-**Cause.** A copy is a local file copy of the source's overlay, and a
-copy stays on its source's machine (MULTI-NODE 13.3). Copying an overlay
-between machines is a transfer with its own verification and fencing,
-which is the slot-move workflow of section 17 and not this. The refusal
-is deliberate: building the copy locally from a source that is elsewhere
-would silently produce an empty disk.
+**Fix.** A runner operation that copies, grows, and seeds an overlay (SPEC 21.10),
+and later a verified transfer (SPEC 21.4).
 
-**Fix.** Either send the copy to the machine that holds the source, so
-the file copy stays local there, or add a verified transfer. The first is
-the smaller change and matches section 13.3.
+**Meanwhile.** Create a new instance.
 
-**Meanwhile.** Create a new instance rather than copying one that runs on
-another machine.
+## 6. No command sets machine enablement, placement, or slot state
 
-## 6. Bento cannot tell a good host firewall from a bad one
+**What happens.** `hosts.enabled`, `hosts.placement` (`draining`, `removed`), and
+the slot states `draining` and `moving` are read by placement and the network
+description. Nothing writes them outside tests. An operator cannot drain or
+remove a machine except by editing the database.
 
-**What happens.** `bentod runner` logs this on a machine that routes to
-another machine, whether or not anything is wrong:
+**Fix.** The machine lifecycle of SPEC 21.5 and the slot workflow of SPEC 21.4.
 
-```
-another nftables table filters the forward hook; Bento cannot accept
-what it rejects  tables="inet firewalld filter_FORWARD"
-```
+## 7. `console` is a stub
 
-**Cause.** nftables runs every base chain at a hook, and a `drop` or
-`reject` in any of them is final, so Bento's table cannot override a host
-firewall (MULTI-NODE 8.6). Bento names the tables it finds but does not
-read their rules, so it cannot say whether they would reject guest
-traffic. Deciding that needs the whole rule set evaluated against a
-packet, and the answer changes with the packet.
+**What happens.** `ssh bento console NAME` prints that the serial console is not
+wired. The help text still lists it.
 
-**Fix.** Send a probe. Once a second machine holds a slot, the controller
-could ask one machine to send a packet from a guest address to a guest
-address on the other and report whether it arrived. That answers the real
-question instead of guessing from rules. It needs a protocol operation
-and somewhere on each machine to send from.
+**Fix.** Wire the libvirt console stream (SPEC 21.9), or remove the command.
 
-**Meanwhile.** Follow "the host firewall" in `DEPLOYING.md` on every
-machine, and read the message as a reminder rather than a fault.
+## 8. Bento cannot tell a good host firewall from a bad one
 
-## 7. A restore only starts instances on the controller's own machine
+**What happens.** `bentod runner` logs that another nftables table filters the
+forward hook, on any machine that routes to another machine, whether or not
+anything is wrong.
 
-**What happens.** After a machine reboots, `bentod serve` starts the
-instances that are desired-running on the controller's machine. An
-instance on another machine stays stopped until something else starts it.
+**Cause.** A `drop` or `reject` in any base chain is final, and Bento does not
+read other tables' rules (SPEC 9.6).
 
-**Cause.** Restore reads local libvirt and acts on this machine's rows
-only (SPEC 11.2, MULTI-NODE 21). That was right when a deployment had one
-machine. With more, each machine's runner sees its own domains, but
-nothing tells it to start them: a runner starts a domain when the
-controller asks, and the controller only asks for its own.
+**Fix.** A probe: the controller asks one machine to send a packet from a guest
+address to a guest address on another and report whether it arrived. It needs a
+protocol operation.
 
-The observed state is correct in the meantime. The runner poll reads each
-machine's inventory and records what it finds, so the dashboard shows a
-stopped instance as stopped rather than as running (MULTI-NODE 20).
+**Meanwhile.** Follow "the host firewall" in `DEPLOYING.md` on every machine.
 
-**Fix.** Give restore the same treatment placement got: read the desired
-state of every machine's rows, and send each machine the starts it owes
-through its runner. The runner already has `StartInstance`.
+## 9. A create reaches the machine ceiling only at the end
 
-**Meanwhile.** Start such an instance from the dashboard or the CLI after
-a reboot; that path already reaches the right machine.
+**What happens.** A create returns 409 with the limit only after the user filled in
+the form.
+
+**Cause.** The ceiling of SPEC 8.1 works as designed. The form does not show what
+is left.
+
+**Fix.** Show the headroom of each machine in the create form and bound the
+inputs by it.
+
+## 10. The startup check does not look for `nft` or `ip`
+
+**What happens.** A machine without `nft` starts and fails when it first applies a
+ruleset. A machine without `ip` fails when it first installs a route.
+
+**Fix.** Add both to the host checks (SPEC 4.2).
+
+## 11. `bentod sync-images` cannot run while `serve` holds the lease
+
+**What happens.** `sync-images` fails with "controller lease is held" while `serve`
+runs. It also raises the epoch, so a `serve` that starts afterwards must wait
+for its lease to expire.
+
+**Cause.** The command takes the controller lease to speak to the runners
+(SPEC 15.4).
+
+**Fix.** Ask `serve` to refetch, or read the lease as `sshd` does.
+
+**Meanwhile.** The poll of `serve` already syncs every runner every 30 seconds.
+Use `sync-images` only to force a refetch of an unpinned source, with `serve`
+stopped.
