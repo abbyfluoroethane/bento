@@ -3,12 +3,11 @@
 //! would see, and a connection the monitor cannot make is a connection
 //! `bentod` could not make either.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::Duration;
 
 use bento_hypervisor::{Client, Hypervisor};
 use bento_types::State;
-use url::Url;
 
 /// A libvirt connection is answered on a local socket, so it is normally
 /// immediate. This bound keeps a hung `virtqemud` from stopping the
@@ -30,22 +29,6 @@ impl Census {
     pub fn total(&self) -> usize {
         self.running + self.stopped + self.starting
     }
-}
-
-/// The socket of a libvirt URI, as `bentod` resolves it: only an explicit
-/// `?socket=` overrides the built-in default (`bentod/src/setup.rs`).
-pub fn socket_path(uri: &str) -> PathBuf {
-    if uri.is_empty() {
-        return PathBuf::new();
-    }
-    Url::parse(uri)
-        .ok()
-        .and_then(|url| {
-            url.query_pairs()
-                .find(|(key, value)| key == "socket" && !value.is_empty())
-                .map(|(_, value)| PathBuf::from(value.into_owned()))
-        })
-        .unwrap_or_default()
 }
 
 /// Connects, counts, and closes. The connection is not held between
@@ -80,16 +63,6 @@ pub async fn census(socket: &Path) -> Result<Census, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn only_an_explicit_socket_query_overrides_the_default() {
-        assert_eq!(socket_path("qemu:///system"), PathBuf::new());
-        assert_eq!(
-            socket_path("qemu:///system?socket=/run/libvirt/virtqemud-sock"),
-            PathBuf::from("/run/libvirt/virtqemud-sock")
-        );
-        assert_eq!(socket_path(""), PathBuf::new());
-    }
 
     #[tokio::test]
     async fn a_missing_socket_reports_the_reason_rather_than_hanging() {

@@ -3,6 +3,7 @@
 //! and the SSH frontend (`sshd`), plus the operator commands from SPEC 15.
 
 mod adapters;
+mod check;
 mod firewall;
 mod keys;
 mod metrics;
@@ -26,7 +27,7 @@ use std::path::PathBuf;
 
 const DEFAULT_CONFIG_PATH: &str = "/etc/bento/bento.toml";
 
-const COMMANDS: [(&str, &str); 11] = [
+const COMMANDS: [(&str, &str); 12] = [
     (
         "serve",
         "run the control plane: database, policy, dashboard",
@@ -65,6 +66,10 @@ const COMMANDS: [(&str, &str); 11] = [
         "images",
         "list images, current checksums, and stale instance counts",
     ),
+    (
+        "check",
+        "list what this host needs before Bento runs, with a fix for each",
+    ),
 ];
 
 #[tokio::main(flavor = "multi_thread")]
@@ -97,6 +102,7 @@ async fn run(args: Vec<OsString>) -> i32 {
         return 2;
     };
     let result = match name {
+        "check" => return check::run_check(&config_path, command_args).await,
         "serve" => serve::run_serve(&config_path, command_args).await,
         "runner" => runnerd::run_runner(&config_path, command_args).await,
         "proxy" => proxyd::run_proxy(&config_path, command_args).await,
@@ -188,6 +194,8 @@ mod tests {
             (vec!["dump-db"], 1),
             (vec!["restore-db"], 1),
             (vec!["images"], 1),
+            (vec!["-config", "/nonexistent/x.toml", "check"], 1),
+            (vec!["-config", "/nonexistent/x.toml", "check", "-x"], 2),
             (vec!["-config", "/nonexistent/x.toml", "serve"], 1),
             (vec!["-nope"], 2),
         ] {

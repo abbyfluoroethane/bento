@@ -8,6 +8,8 @@ use ratatui::style::{Color, Modifier, Style, Stylize};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Clear, Gauge, Padding, Paragraph, Tabs, Wrap};
 
+use bento_preflight::Status;
+
 use crate::app::{App, Modal, TABS, Tab};
 use crate::fleet::{self, Fence, Fleet, View};
 use crate::host::{Disk, human_bytes, human_duration};
@@ -882,15 +884,16 @@ fn checks_widget(app: &App) -> Paragraph<'static> {
         .checks
         .iter()
         .map(|check| {
-            let (mark, color) = match (check.ok, check.fatal) {
-                (true, _) => ("ok  ", GOOD),
-                (false, true) => ("fail", BAD),
-                (false, false) => ("warn", WARN),
+            let (mark, color) = match check.status {
+                Status::Met => ("ok  ", GOOD),
+                Status::Unmet => ("fail", BAD),
+                Status::Warn => ("warn", WARN),
+                Status::Skipped => ("skip", MUTED),
             };
             Line::from(vec![
                 Span::raw(" "),
                 Span::styled(mark, Style::new().fg(color)),
-                Span::raw(format!(" {:<30} ", check.name)),
+                Span::raw(format!(" {:<30} ", check.title)),
                 Span::styled(check.detail.clone(), Style::new().fg(MUTED)),
             ])
         })

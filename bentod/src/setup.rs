@@ -7,13 +7,12 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
 use bento_config::Config;
-use bento_hypervisor::{CheckConfig, Client};
+use bento_hypervisor::Client;
 use bento_images::Store as ImageStore;
 use bento_lifecycle::Manager;
 use bento_network::Plan;
 use bento_store::Store;
 use bento_types::Capacity;
-use url::Url;
 
 use crate::adapters::{ImageDb, LifecycleStore};
 
@@ -147,8 +146,8 @@ impl App {
     }
 }
 
-/// Runs the host checks that must finish before a service starts a listener.
-/// Fatal requirements stop startup. Other requirements only warn. The runner
+/// Runs the SPEC 4.2 host requirements before a service starts a listener.
+/// An unmet fatal requirement stops startup; the rest only warn. The runner
 /// uses this order to keep its management listener off an invalid host
 /// (MULTI-NODE 11.1).
 pub(crate) async fn host_checks(app: &App) -> Result<()> {
@@ -159,25 +158,25 @@ pub(crate) async fn host_checks(app: &App) -> Result<()> {
         .unwrap_or_default()
         .iter()
         .any(|instance| instance.nested);
-    let report = bento_hypervisor::check(
-        CheckConfig {
-            socket_path: socket_path(&app.cfg.libvirt_uri),
-            image_dir: PathBuf::from(&app.cfg.image_dir),
-            storage_dir: PathBuf::from(&app.cfg.storage_dir),
-            nested_wanted,
-            ..Default::default()
-        },
-        &bento_hypervisor::default_check_deps(),
+    let report = bento_preflight::host_requirements(
+        &app.cfg,
+        nested_wanted,
+        bento_preflight::Privilege::Actual,
+        &bento_preflight::HostProbe,
     );
-    for warning in report.warnings() {
-        tracing::warn!(check = %warning.name, detail = %warning.detail, "host check");
+    for warning in report
+        .requirements
+        .iter()
+        .filter(|requirement| requirement.status == bento_preflight::Status::Warn)
+    {
+        tracing::warn!(check = %warning.title, detail = %warning.detail, "host check");
     }
     if !report.ok() {
         let failures = report
-            .results
+            .unmet()
             .iter()
-            .filter(|result| result.fatal && !result.ok)
-            .map(|result| format!("{}: {}", result.name, result.detail))
+            .filter(|requirement| requirement.fatal)
+            .map(|requirement| format!("{}: {}", requirement.title, requirement.detail))
             .collect::<Vec<_>>()
             .join("\n  ");
         bail!("host requirements not met (SPEC 4.2):\n  {failures}");
@@ -217,20 +216,9 @@ fn capacity_from(memory_bytes: u64, storage_bytes: u64, overcommit_ratio: f64) -
     Capacity::from_host(memory_bytes / MIB, storage_bytes / GIB, overcommit_ratio)
 }
 
-/// Extracts the Unix socket from a `qemu:///system` style URI. The default
-/// URI and an empty string select the default socket; `?socket=` overrides it.
+/// The Unix socket of the configured libvirt URI (SPEC 4.1).
 pub(crate) fn socket_path(uri: &str) -> PathBuf {
-    if uri.is_empty() {
-        return PathBuf::new();
-    }
-    Url::parse(uri)
-        .ok()
-        .and_then(|url| {
-            url.query_pairs()
-                .find(|(key, value)| key == "socket" && !value.is_empty())
-                .map(|(_, value)| PathBuf::from(value.into_owned()))
-        })
-        .unwrap_or_default()
+    bento_preflight::libvirt_socket_path(uri)
 }
 
 pub(crate) fn default_image(cfg: &Config) -> Option<String> {
@@ -299,7 +287,10 @@ mod tests {
 
     #[test]
     fn helper_parsing() {
-        assert_eq!(socket_path("qemu:///system"), PathBuf::new());
+        assert_eq!(
+            socket_path("qemu:///system"),
+            PathBuf::from(bento_hypervisor::DEFAULT_SOCKET_PATH)
+        );
         assert_eq!(
             socket_path("qemu:///system?socket=/run/libvirt/virtqemud-sock"),
             PathBuf::from("/run/libvirt/virtqemud-sock")
