@@ -4,38 +4,13 @@ Problems that are true at the current commit. Each entry says what happens, why,
 and what the fix is. Remove an entry when its fix lands. The numbers are cited
 from SPEC.md.
 
-## 1. The controller machine reaches remote slots only through a hostname-named runner entry
+## 1. Fixed: the controller machine needed a hostname-named runner entry
 
-**What happens.** A guest on another machine is reachable from the proxy and the
-SSH frontend only if the controller machine has a route to that machine's slot.
-`serve` installs no routes and no proxy ARP. Only `bentod runner` does.
+`serve` now converges the routes and proxy ARP of its own machine; no `[[runners]]` entry is needed (SPEC 3.4).
 
-**Cause.** `serve` drives local libvirt in process and writes the local nftables
-table. It sends `ApplyNetwork` only to hosts that have an endpoint. The row of
-the controller machine has none. The one way to give it one is a `[[runners]]`
-entry whose `name` equals the kernel hostname, with `bentod runner` running on
-the controller machine. A different name makes a second row for the same machine
-and the controller marks it `mismatched`. The hostname is the transient name,
-which this project says never to key on.
+## 2. Fixed: the seed ISO of an instance on a runner was never removed
 
-**Fix.** Apply routes and proxy ARP in `serve` for its own machine, or key the
-`[[runners]]` entry for the controller machine on the machine ID. Verify on two
-real machines.
-
-**Meanwhile.** Follow SPEC 3.4. The cause is read from the code. It is not tested
-on two machines.
-
-## 2. The seed ISO of an instance on a runner is never removed
-
-**What happens.** The seed CD-ROM stays attached to the domain and the file stays
-on the runner's disk. The seed holds the owner's public keys.
-
-**Cause.** The first-boot cleanup checks the seed path on the controller's disk
-and redefines the domain through the controller's own libvirt. A runner has no
-operation for it.
-
-**Fix.** Add a runner operation that detaches and deletes the seed, and call it
-from the poll for an instance on a runner (SPEC 21.10).
+The controller poll settles the first boot from the runner inventory and sends `RemoveSeed` (SPEC 14.7).
 
 ## 3. Fixed: a `private` instance under a parent instance domain could not sign in
 
@@ -114,17 +89,7 @@ ruleset. A machine without `ip` fails when it first installs a route.
 
 **Fix.** Add both to the host checks (SPEC 4.2).
 
-## 11. `bentod sync-images` cannot run while `serve` holds the lease
+## 11. Fixed: `bentod sync-images` could not run while `serve` held the lease
 
-**What happens.** `sync-images` fails with "controller lease is held" while `serve`
-runs. It also raises the epoch, so a `serve` that starts afterwards must wait
-for its lease to expire.
+It now speaks under the lease that `serve` holds, as `sshd` does (SPEC 15.4).
 
-**Cause.** The command takes the controller lease to speak to the runners
-(SPEC 15.4).
-
-**Fix.** Ask `serve` to refetch, or read the lease as `sshd` does.
-
-**Meanwhile.** The poll of `serve` already syncs every runner every 30 seconds.
-Use `sync-images` only to force a refetch of an unpinned source, with `serve`
-stopped.

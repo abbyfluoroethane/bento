@@ -147,20 +147,17 @@ The proxy asks `serve` to authorize each request for a `private` instance
 ### 3.4 The controller machine
 
 The controller machine holds guests like any other machine. `serve` drives its
-local libvirt in process. It writes the local nftables table directly. It does
-not install routes or proxy ARP.
+local libvirt in process and writes the local nftables table directly. Its
+machine ID is its key, like any machine's (section 16.1); it needs no
+`[[runners]]` entry and no `bentod runner`.
 
 A machine needs routes and proxy ARP only when another machine owns a slot
-(section 9.4). Only `bentod runner` installs them. On the controller machine
-the runner is therefore required once a second machine owns a slot. To make
-the controller poll its own runner, list the controller machine in
-`[[runners]]` under a `name` that equals its kernel hostname, and run
-`bentod runner` there. `register_runner` matches by name, so the endpoint lands
-on the controller's own `hosts` row. The poll then treats that row as local.
-It sends `ApplyNetwork` and skips the instance inventory, which `serve`
-already reads in process. Any other name creates a second row for one machine,
-and the controller marks that row `mismatched` (section 15.7). This coupling
-to the hostname is a known defect (KNOWN-ISSUES 1).
+(section 9.4). Every 30 seconds `serve` converges the routes and the proxy ARP
+flags of its own machine from the same network description that it sends each
+runner (section 9.8). A machine that has never had a remote slot runs no `ip`
+command. A route failure is recorded as the machine's network result, which
+placement reads (section 15.7). A bridge that does not exist yet is only
+logged, because the convergence loop creates it.
 
 ### 3.5 Failure domains
 
@@ -341,7 +338,6 @@ build ends. A file at the final path is always complete.
 
 **Seed removal.** The seed holds the public keys of the owner, so Bento
 detaches and deletes it after first boot. The settle rule is in section 14.7.
-On a runner this step does not run (KNOWN-ISSUES 2).
 
 ### 6.4 Memory
 
@@ -515,7 +511,9 @@ source`. It is not a candidate for that image.
 **Never delete an image version while an overlay depends on it.** A machine
 deletes a version only when it is not current there and no instance on that
 machine has its checksum as base. `fetch-images` runs the collection at its
-end. Collection holds the store lock, so a concurrent overlay create cannot
+end. For a runner, the controller's poll finds the unused versions of the
+machine in the database and sends `ReleaseImage` for each. The runner deletes
+the file under its store lock, and the controller then forgets the version. Collection holds the store lock, so a concurrent overlay create cannot
 lose its backing file.
 
 ### 7.6 Virtual size
@@ -1324,24 +1322,24 @@ is not written as `stopped`.
 ### 14.7 First-boot seed settle
 
 The seed ISO is detached and deleted only after first boot. The controller
-machine tracks this in memory, per instance:
+tracks this in memory, per instance and per machine:
 
 | State | Meaning | Next |
 | --- | --- | --- |
 | untracked | No seed file exists, or the row is `provisioning`. | `waiting` when a seed file exists and the poll sees `running`. |
 | `waiting(since)` | The poll saw `running` on every poll since `since`. | `settled` when two minutes passed. `untracked` on a poll that does not list the domain as running, or that fails. |
-| `settled` | Two minutes of continuous `running`. | `cleaned` when the cleanup succeeds. It retries on the next poll if it fails or an action holds the instance lock. |
-| `cleaned` | The definition no longer has the CD-ROM and the file is gone. | untracked |
+| `settled` | Two minutes of continuous `running`. | `untracked` when the cleanup succeeds and the seed is gone. It retries on the next poll if it fails or an action holds the instance. |
 
 A `bentod serve` restart empties the table. The clock then starts again, which
 only delays the cleanup. The cleanup redefines the domain without the CD-ROM
 and then deletes the ISO. The running guest keeps the device until it stops.
 
-The cleanup works on the controller machine only. For an instance on a runner,
-the file check and the redefine run against the controller's own disk and
-libvirt, so the seed ISO stays attached and on disk (KNOWN-ISSUES 2).
-
-## 15. Runner protocol and fencing
+For an instance on the controller machine the lifecycle poller does this
+against local libvirt. For an instance on a runner the controller's poll reads
+the `seed_present` flag of each `Inventory` domain, runs the same table, and
+sends `RemoveSeed` with the instance facts when the state is `settled`. The
+runner redefines the domain without the CD-ROM and then deletes the file. A
+repeat of the request after the file is gone still succeeds.
 
 ### 15.1 Trust model
 
@@ -1426,10 +1424,13 @@ holds a random holder ID, the epoch, and an expiry.
 
 `serve` takes the lease at start with a TTL of 30 seconds. It renews every 10
 seconds. If renewal fails for any reason, `serve` stops: it must not dispatch.
-If `serve` finds the lease held, it does not start. `bentod sync-images` also
-takes the lease, with a TTL of 31 minutes, so it cannot run while an unexpired
-lease of `serve` exists. Taking a lease raises the epoch and fences the previous
-holder out of every runner.
+If `serve` finds the lease held, it does not start. Taking a lease raises
+the epoch and fences the previous holder out of every runner.
+
+`bentod sync-images` reads the lease when an unexpired one exists, and speaks
+under it like `sshd`, so it runs beside `serve` and does not raise the epoch.
+When no unexpired lease exists, it takes one with a TTL of 31 minutes and
+releases it at the end.
 
 A process that is not the holder, such as `sshd`, reads the lease and sends
 changes with the holder's epoch. It never acquires.
@@ -1473,7 +1474,7 @@ infer success from a timeout.
 | --- | --- | --- |
 | `Health` | read | Machine ID, hostname, accepted epoch, boot ID, protocol version. |
 | `Capabilities` | read | Architecture, CPU count, memory, storage total and free, hypervisor version. |
-| `Inventory` | read | Domains with UUID, name, and state. |
+| `Inventory` | read | Domains with UUID, name, state, and whether the seed file is still on the machine. |
 | `Sample` | read | Counters for the host and each running domain, for the metrics (section 17.7). |
 | `EnsureImage` | change | Make one image version present (section 7.4). Carries name, architecture, URL, pin, and `have`. Replies `ImageReady` with checksum, size, virtual size, and whether it was present. |
 | `ApplyNetwork` | change | Converge bridges, routes, proxy ARP, and the table (section 9.8). |
@@ -1481,6 +1482,8 @@ infer success from a timeout.
 | `StartInstance`, `StopInstance`, `RebootInstance` | change | Power actions. |
 | `RemoveInstance` | change | Destroy, undefine with NVRAM, delete overlay and seed. |
 | `RedefineInstance` | change | Replace the definition, keep the files. Carries the architecture. |
+| `RemoveSeed` | change | Redefine without the seed CD-ROM and delete the seed file (section 14.7). |
+| `ReleaseImage` | change | Delete one image version file that the controller found unused (section 7.5). |
 | `ResizeDisk` | change | Grow the overlay. |
 
 A runner refuses `EnsureImage`, `ProvisionInstance`, and `RedefineInstance` for
@@ -1489,8 +1492,7 @@ an architecture other than its own. The refusal is an error, not a panic.
 A runner whose report lacks a memory or storage figure has an unknown capacity.
 The controller refuses to place or resize an instance there.
 
-The runner has no operation to remove an image version, compare a CPU, copy an
-overlay, or finish first boot (section 21).
+The runner has no operation to compare a CPU or copy an overlay (section 21).
 
 ### 15.7 Machine health
 
@@ -1528,7 +1530,7 @@ of the runners (section 21.6).
 
 ### 15.9 Versioning
 
-The protocol version is 2. A runner accepts only its own version. Upgrading the
+The protocol version is 3. A runner accepts only its own version. Upgrading the
 protocol means installing every machine and then restarting them together.
 `scripts/install.sh` compares the version in the `BUILD` file and prints this
 instruction.
@@ -1859,7 +1861,7 @@ configuration file.
 | `serve`, `proxy`, `sshd` | controller | The processes of section 3.1. |
 | `runner` | any machine that runs guests | The runner service. |
 | `fetch-images` | any machine | Fetch the images for this machine's architecture (section 7.3). |
-| `sync-images` | controller | Make every enabled runner fetch its source again (section 7.4). Takes the lease. |
+| `sync-images` | controller | Make every enabled runner fetch its source again (section 7.4). Runs beside `serve` under its lease (section 15.4). |
 | `images` | controller | Section 7.7. |
 | `reconcile` | any machine | Section 8.3. |
 | `dump-db`, `restore-db` | controller | Sections 16.3 and 16.4. |
@@ -2058,9 +2060,8 @@ asks.
 
 ### 21.10 Runner-side operations
 
-A remove for an image version, a copy of an overlay (which enables `cp` on a
-runner), and first-boot cleanup on a runner. Keep this: the controller never
-touches the files of another machine.
+A copy of an overlay, which enables `cp` on a runner. Keep this: the controller
+never touches the files of another machine.
 
 ### 21.11 Smaller items
 
