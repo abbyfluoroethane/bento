@@ -44,7 +44,7 @@ impl Fleet for FakeImages {
     async fn provision(
         &self,
         spec: &ProvisionSpec,
-    ) -> Result<bento_types::State, bento_lifecycle::DynError> {
+    ) -> Result<bento_types::State, bento_lifecycle::SeamError> {
         let uuid = &spec.instance.uuid;
         tokio::fs::write(self.storage_dir.join(format!("{uuid}.qcow2")), b"overlay").await?;
         self.iso
@@ -78,7 +78,7 @@ impl Fleet for FakeImages {
         &self,
         _host_id: HostId,
         _instance: &bento_types::Instance,
-    ) -> Result<(), bento_lifecycle::DynError> {
+    ) -> Result<(), bento_lifecycle::SeamError> {
         Ok(())
     }
 
@@ -91,7 +91,7 @@ impl Fleet for FakeImages {
         host_id: HostId,
         instance: &bento_types::Instance,
         _disk_gib: u64,
-    ) -> Result<(), bento_lifecycle::DynError> {
+    ) -> Result<(), bento_lifecycle::SeamError> {
         Err(format!(
             "unexpected disk resize of {} on machine {host_id}",
             instance.name
@@ -102,7 +102,7 @@ impl Fleet for FakeImages {
     async fn redefine(
         &self,
         spec: &bento_lifecycle::RedefineSpec,
-    ) -> Result<bento_types::State, bento_lifecycle::DynError> {
+    ) -> Result<bento_types::State, bento_lifecycle::SeamError> {
         // Every instance in these tests runs on the controller's own
         // machine, which redefines locally.
         Err(format!(
@@ -118,7 +118,7 @@ struct FakeIso(Mutex<HashMap<PathBuf, Seed>>);
 
 #[async_trait]
 impl IsoBuilder for FakeIso {
-    async fn build(&self, seed: &Seed, path: &Path) -> Result<(), bento_lifecycle::DynError> {
+    async fn build(&self, seed: &Seed, path: &Path) -> Result<(), bento_lifecycle::SeamError> {
         self.0.lock().unwrap().insert(path.to_owned(), seed.clone());
         Ok(())
     }
@@ -179,9 +179,9 @@ impl Env {
                 // (MULTI-NODE 13.3), and a mismatch would refuse a copy
                 // of an instance that is in fact local.
                 host_id: host.id,
-                nested_enabled: Some(Arc::new(|| (true, String::new()))),
-                delete_iso: Some(Arc::new(|_| Box::pin(async { Ok(()) }))),
-                iso_exists: Some(Arc::new(|_| false)),
+                nested: Arc::new(bento_lifecycle::FixedNested(
+                    bento_hypervisor::NestedState::On("nested".into()),
+                )),
                 ..bento_lifecycle::Config::new(
                     hypervisor.clone(),
                     Arc::new(LifecycleStore(
@@ -280,15 +280,25 @@ fn client_refusals_from_lifecycle_are_not_server_errors() {
     use bento_lifecycle::Error as E;
     let cases = [
         (
-            E::RenameNeedsStop("web is running".into()),
+            E::RenameNeedsStop {
+                name: "web".into(),
+                state: bento_types::State::Running,
+            },
             http::StatusCode::CONFLICT,
         ),
         (
-            E::CopySourceRunning("web".into()),
+            E::CopySourceRunning {
+                name: "web".into(),
+                state: bento_types::State::Running,
+            },
             http::StatusCode::CONFLICT,
         ),
         (
-            E::CopyAcrossMachines("web runs on machine 2".into()),
+            E::CopyAcrossMachines {
+                name: "web".into(),
+                source_host: bento_types::HostId(2),
+                target_host: bento_types::HostId(1),
+            },
             http::StatusCode::CONFLICT,
         ),
         (
@@ -311,7 +321,11 @@ fn client_refusals_from_lifecycle_are_not_server_errors() {
         ),
         (E::ImageRetired("old-os".into()), http::StatusCode::CONFLICT),
         (
-            E::DiskShrink("40 to 20".into()),
+            E::DiskShrink {
+                name: "web".into(),
+                current_gib: 40,
+                requested_gib: 20,
+            },
             http::StatusCode::BAD_REQUEST,
         ),
     ];
@@ -354,10 +368,7 @@ fn a_wrapped_placement_refusal_keeps_each_runner_reason() {
     let source = StoreError::NoPlacement {
         reasons: reasons.into(),
     };
-    let error = api_lifecycle_error(bento_lifecycle::Error::Caused {
-        message: source.to_string(),
-        source: Box::new(source),
-    });
+    let error = api_lifecycle_error(bento_lifecycle::Error::Store(Box::new(source)));
     let translated = error
         .downcast_ref::<bento_api::StoreError>()
         .expect("typed API error");
@@ -421,7 +432,7 @@ async fn placement_adapter_passes_the_configured_overcommit_ratio() {
 async fn capacity_of_runner_reporting(
     memory_total_mib: Option<u64>,
     storage_total_gib: Option<u64>,
-) -> Result<bento_types::Capacity, bento_lifecycle::DynError> {
+) -> Result<bento_types::Capacity, bento_lifecycle::SeamError> {
     use bento_lifecycle::Store as _;
     let env = Env::new().await;
     let machine_id = "00000000000000000000000000000002";
@@ -1233,13 +1244,9 @@ fn channel_reader_reports_eof_when_the_sender_is_gone() {
     assert_eq!(reader.read(&mut [0u8; 4]).unwrap(), 0);
 }
 
-/// Wraps a fleet failure the way the manager does (`Error::caused`), then
-/// translates it for the API.
-fn through_manager(error: bento_lifecycle::DynError) -> bento_api::BoxError {
-    api_lifecycle_error(bento_lifecycle::Error::Caused {
-        message: "lifecycle: dependency failed".into(),
-        source: error,
-    })
+/// Wraps a fleet failure the way the manager does, then translates it for the API.
+fn through_manager(error: bento_lifecycle::SeamError) -> bento_api::BoxError {
+    api_lifecycle_error(bento_lifecycle::Error::Fleet(error))
 }
 
 #[test]
@@ -1258,7 +1265,7 @@ fn an_anyhow_context_chain_from_a_runner_keeps_the_store_error() {
     // The runner paths return `anyhow::Error`. Converting it must keep
     // the typed cause.
     let failure = anyhow::Error::new(StoreError::NameTaken).context("overlay for web");
-    let error = through_manager(bento_lifecycle::DynError::from(failure));
+    let error = through_manager(bento_lifecycle::SeamError::from(failure));
     assert!(matches!(
         error.downcast_ref::<bento_api::StoreError>(),
         Some(bento_api::StoreError::NameTaken)
@@ -1268,7 +1275,7 @@ fn an_anyhow_context_chain_from_a_runner_keeps_the_store_error() {
 #[test]
 fn an_anyhow_chain_without_a_store_error_keeps_its_context_text() {
     let failure = anyhow::anyhow!("connection refused").context("machine b has no endpoint");
-    let error = through_manager(bento_lifecycle::DynError::from(failure));
+    let error = through_manager(bento_lifecycle::SeamError::from(failure));
     let text = bento_types::error_chain(error.as_ref());
     assert!(text.contains("machine b has no endpoint"), "{text}");
     assert!(text.contains("connection refused"), "{text}");

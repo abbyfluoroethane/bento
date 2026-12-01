@@ -115,7 +115,7 @@ fn log_join(name: &str, result: Result<(), tokio::task::JoinError>) {
 
 pub(crate) async fn run_serve(config: &Path, _args: &[OsString]) -> Result<()> {
     let app = App::new(config).await?;
-    let holder_id = bento_lifecycle::random_uuid();
+    let holder_id = bento_types::InstanceId::random().to_string();
     let lease = acquire_controller_lease(&app.store, holder_id.clone()).await?;
     tracing::info!(
         controller_epoch = lease.epoch,
@@ -277,9 +277,7 @@ async fn serve_inner(
         let manager = manager.clone();
         let cancellation = cancellation.clone();
         async move {
-            if let Err(error) = manager.run_poller(cancellation.cancelled()).await {
-                tracing::error!(%error, "poller stopped");
-            }
+            manager.run_poller(cancellation.cancelled()).await;
         }
     });
     tasks.spawn({

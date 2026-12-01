@@ -5,7 +5,7 @@ use bento_types::Instance;
 
 use crate::{Error, Manager, Result};
 
-/// The disagreement between libvirt and the database (SPEC 6.1). Operators
+/// The disagreement between libvirt and the database (SPEC 8.3). Operators
 /// inspect and correct it by hand.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ReconcileReport {
@@ -20,28 +20,24 @@ impl ReconcileReport {
 }
 
 impl Manager {
-    /// Compares domains and rows by UUID and reports differences (SPEC 6.1).
-    /// It compares only this host's rows because other hosts are not visible
-    /// in local libvirt (MULTI-NODE 21).
-    /// It never writes or deletes: a reconciliation bug that deletes a domain
-    /// is worse than a wrong row.
+    /// Compares this machine's domains and rows by UUID (SPEC 8.3). Other
+    /// machines' domains are not visible in local libvirt. It never writes
+    /// or deletes: a reconciliation bug that deleted a domain would be worse
+    /// than a wrong row.
     pub async fn reconcile(&self) -> Result<ReconcileReport> {
-        let domains = self.hyp.list().await.map_err(|error| {
-            Error::operation(format!(
-                "lifecycle: reconcile: list domains: {error}",
-                error = bento_types::error_chain(&error)
-            ))
-        })?;
+        let domains = self
+            .hyp
+            .list()
+            .await
+            .map_err(|source| Error::HypervisorHost {
+                action: "list domains",
+                source,
+            })?;
         let rows = self
             .store
             .instances_on_host(self.host_id)
             .await
-            .map_err(|error| {
-                Error::operation(format!(
-                    "lifecycle: reconcile: list instances: {error}",
-                    error = bento_types::error_chain(&*error)
-                ))
-            })?;
+            .map_err(Error::Store)?;
         let row_ids: HashSet<_> = rows.iter().map(|row| row.uuid).collect();
         let domain_ids: HashSet<_> = domains.iter().map(|domain| domain.uuid).collect();
         Ok(ReconcileReport {

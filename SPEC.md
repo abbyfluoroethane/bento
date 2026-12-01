@@ -1171,8 +1171,8 @@ down.
 | `provisioning` | restore, domain exists | the state libvirt shows |
 | `provisioning` | restore, no domain | `stopped` |
 | `provisioning` | create fails on another machine, domain not confirmed absent | `stopped` |
-| `stopped` | `start` ends | `running` |
-| `running`, `starting` | `stop` ends | `stopped` |
+| not `provisioning` | `start` ends | `running` |
+| not `provisioning` | `stop` ends | `stopped` |
 | `stopped` | restore starts the instance | `starting` |
 | `starting` | the domain reaches `running` | `running` |
 | `starting` | the start fails or times out | the state libvirt shows |

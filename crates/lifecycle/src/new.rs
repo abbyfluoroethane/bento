@@ -1,15 +1,16 @@
 use bento_cloudinit::Seed;
 use bento_network::GuestNetwork;
 use bento_types::{
-    Arch, DesiredState, HostId, Instance, InstanceId, Placing, State, User, Visibility,
+    Arch, Checksum, DesiredState, HostId, Instance, InstanceId, Placing, SlotNumber, State, User,
+    Visibility, error_chain,
 };
 
-use crate::fs::remove_file;
-use crate::manager::Placed;
-use crate::{Error, Manager, Result};
+use crate::manager::allocate_in_owned_slot;
+use crate::state::{DesiredCause, ObservedCause};
+use crate::{Error, Manager, Placed, ProvisionSpec, Result};
 
-/// The one account cloud-init creates in every instance (SPEC 5.2). A fixed
-/// name lets the SSH frontend authenticate to every guest (SPEC 10 step 9).
+/// The one account cloud-init creates in every instance. A fixed name lets
+/// the SSH frontend authenticate to every guest (SPEC 6.3, 12).
 pub const GUEST_USER: &str = "bento";
 
 const GIB: u64 = 1 << 30;
@@ -19,32 +20,86 @@ const GIB: u64 = 1 << 30;
 pub struct NewRequest {
     pub name: String,
     pub owner: User,
-    /// The machine that received the request.
-    ///
-    /// It is used only when the deployment has one machine that can take
-    /// an instance. With more than one, placement chooses, and this is
-    /// ignored (MULTI-NODE 12).
+    /// The machine that received the request. Used only when exactly one
+    /// machine can take an instance; otherwise placement chooses
+    /// (SPEC 8.2).
     pub host_id: HostId,
-    /// Owner public keys installed by cloud-init (SPEC 5.2).
+    /// Owner public keys installed by cloud-init (SPEC 6.3).
     pub ssh_keys: Vec<String>,
     pub image_name: String,
     /// The architecture the user asked for. `None` takes whatever the
-    /// chosen machine runs (MULTI-NODE 12).
+    /// chosen machine runs (SPEC 8.2).
     pub arch: Option<Arch>,
     pub vcpu: u32,
     pub memory_mib: u64,
     pub disk_gib: u64,
     pub nested: bool,
-    /// The zero value keeps same-page merging enabled (SPEC 5.4).
+    /// Same-page merging is on unless this is set (SPEC 6.5).
     pub disable_ksm: bool,
     pub http_port: u16,
 }
 
+/// The image an instance is backed by.
+pub(crate) struct Backing {
+    pub(crate) image_name: String,
+    pub(crate) base_checksum: Checksum,
+    pub(crate) arch: Arch,
+}
+
+impl NewRequest {
+    pub(crate) fn check_sizes(&self, message: &'static str) -> Result<()> {
+        if self.vcpu == 0 || self.memory_mib == 0 || self.disk_gib == 0 {
+            return Err(Error::Invalid(message));
+        }
+        Ok(())
+    }
+
+    /// The row of a new instance, `provisioning` until its create ends. The
+    /// poll and restore leave it alone (SPEC 14.4). The address came from a
+    /// slot this machine owns, so it alone says where the instance runs
+    /// (SPEC 9.1).
+    pub(crate) fn provisioning_row(
+        &self,
+        uuid: InstanceId,
+        host_id: HostId,
+        backing: Backing,
+        address: std::net::Ipv4Addr,
+        slot: SlotNumber,
+    ) -> Instance {
+        Instance {
+            uuid,
+            name: self.name.clone(),
+            owner_id: self.owner.id,
+            host_id,
+            image_name: backing.image_name,
+            base_checksum: backing.base_checksum,
+            arch: backing.arch,
+            state: ObservedCause::Insert
+                .next(None)
+                .unwrap_or(State::Provisioning),
+            desired_state: DesiredCause::Create
+                .target()
+                .unwrap_or(DesiredState::Running),
+            address,
+            mac: bento_network::mac(uuid),
+            vcpu: self.vcpu,
+            memory_mib: self.memory_mib,
+            disk_gib: self.disk_gib,
+            nested: self.nested,
+            ksm: !self.disable_ksm,
+            http_port: self.http_port,
+            visibility: Visibility::Off,
+            created_at: time::OffsetDateTime::now_utc(),
+            last_seen_at: None,
+            slot: Some(slot),
+        }
+    }
+}
+
 impl Manager {
-    /// Creates a capacity-checked row, assigns network identity, creates
-    /// the overlay and seed, then defines and starts the domain, in order
-    /// (SPEC sections 5.2, 6.1, and 11.1). Failure after insertion unwinds
-    /// all partial work so retry starts clean.
+    /// Creates a capacity-checked row, assigns network identity, creates the
+    /// overlay and seed, then defines and starts the domain (SPEC 14.4).
+    /// A failure after the insert unwinds the partial work.
     pub async fn create(&self, request: NewRequest) -> Result<Instance> {
         if request.name.is_empty() {
             return Err(Error::Invalid("a new instance needs a name"));
@@ -52,11 +107,7 @@ impl Manager {
         if request.image_name.is_empty() {
             return Err(Error::Invalid("a new instance needs an image"));
         }
-        if request.vcpu == 0 || request.memory_mib == 0 || request.disk_gib == 0 {
-            return Err(Error::Invalid(
-                "a new instance needs positive vcpu, memory, and disk",
-            ));
-        }
+        request.check_sizes("a new instance needs positive vcpu, memory, and disk")?;
         if request.nested {
             self.check_nested()?;
         }
@@ -64,14 +115,14 @@ impl Manager {
             .store
             .image(&request.image_name)
             .await
-            .map_err(Error::caused)?;
+            .map_err(Error::Store)?;
         if image.is_retired() {
             return Err(Error::ImageRetired(request.image_name.clone()));
         }
         let subnet = request.owner.subnet;
         let placed = self.place(&request).await?;
         let host_id = placed.host_id;
-        // The overlay cannot be smaller than the image it is backed by.
+        // The overlay cannot be smaller than the image behind it (SPEC 7.6).
         if let Some(virtual_size) = placed.version.virtual_size
             && request.disk_gib.saturating_mul(GIB) < virtual_size
         {
@@ -80,99 +131,69 @@ impl Manager {
                 min_gib: virtual_size.div_ceil(GIB),
             });
         }
-        let (address, slot) =
-            crate::manager::allocate_in_owned_slot(&self.store, host_id, subnet).await?;
-        let uuid = (self.new_uuid)();
-        let mut instance = Instance {
+        let (address, slot) = allocate_in_owned_slot(&self.store, host_id, subnet).await?;
+        let uuid = InstanceId::random();
+        let mut instance = request.provisioning_row(
             uuid,
-            name: request.name.clone(),
-            owner_id: request.owner.id,
             host_id,
-            image_name: request.image_name.clone(),
-            base_checksum: placed.version.checksum.clone(),
-            arch: placed.version.arch,
-            // The row exists before the domain does. `provisioning` keeps
-            // the poll and restore away from it until this create ends
-            // (SPEC 11.2).
-            state: State::Provisioning,
-            desired_state: DesiredState::Running,
+            Backing {
+                image_name: request.image_name.clone(),
+                base_checksum: placed.version.checksum.clone(),
+                arch: placed.version.arch,
+            },
             address,
-            mac: bento_network::mac(uuid),
-            vcpu: request.vcpu,
-            memory_mib: request.memory_mib,
-            disk_gib: request.disk_gib,
-            nested: request.nested,
-            ksm: !request.disable_ksm,
-            http_port: request.http_port,
-            visibility: Visibility::Off,
-            created_at: (self.now)().to_offset(time::UtcOffset::UTC),
-            last_seen_at: None,
-            // The address came from a slot this machine owns, so the
-            // address alone says where the instance runs (MULTI-NODE 7.2).
-            slot: Some(slot),
-        };
-        // The ceiling of the machine the instance will run on, not this
-        // one. They are the same on a deployment with one machine
-        // (MULTI-NODE 12).
+            slot,
+        );
+        // The ceiling of the machine that will run the instance (SPEC 8.1).
         let capacity = self
             .store
             .host_capacity(host_id)
             .await
-            .map_err(Error::caused)?;
-        // Held until the create ends, so a remove, a start, or the poller's
-        // first-boot cleanup cannot act on a half-built instance
-        // (SPEC 11.1).
+            .map_err(Error::Store)?;
+        // Held until the create ends, so a remove, a start, or the first-boot
+        // cleanup cannot act on a half-built instance (SPEC 14.3).
         let _guard = self.lock_instance(uuid).await;
         self.store
             .create_instance(instance.clone(), self.cooldown, capacity)
             .await
-            .map_err(Error::caused)?;
+            .map_err(Error::Store)?;
         let guest = match GuestNetwork::new(subnet, address, Some(&self.dns)) {
             Ok(guest) => guest,
-            Err(error) => {
-                return Err(self.unwind_new(&instance, Box::new(error), false).await);
-            }
+            Err(error) => return Err(self.unwind_new(&instance, error.into(), false).await),
         };
         let network = match self.user_network_name(&request.owner) {
             Ok(name) => name,
-            Err(error) => return Err(self.unwind_new(&instance, Box::new(error), false).await),
+            Err(error) => return Err(self.unwind_new(&instance, error, false).await),
         };
-        let spec = crate::manager::ProvisionSpec {
+        let spec = ProvisionSpec {
             host_id,
             instance: instance.clone(),
             network,
             seed: seed(&instance, &request, &guest),
             start: true,
         };
-        // The machine that will run the instance builds it. It cleans up
-        // its own partial work; only the row is left for this side to
-        // remove, because a controller cannot delete a file on another
-        // machine (MULTI-NODE 13.1).
+        // The machine that runs the instance builds it and removes its own
+        // partial work; only the row is left for this side (SPEC 15.6).
         let observed = match self.fleet.provision(&spec).await {
             Ok(state) => state,
-            Err(error) => return Err(self.unwind_new(&instance, error, true).await),
+            Err(error) => return Err(self.unwind_new(&instance, Error::Fleet(error), true).await),
         };
-        instance.state = observed;
-        self.finish_provisioning(&instance.name, uuid, observed)
-            .await;
-        self.log
-            .info(&format!("new: instance {} created", request.name));
+        instance.state = self.end_provisioning(&instance, observed).await;
+        tracing::info!(instance = %request.name, "created");
         Ok(instance)
     }
 
     /// Chooses the machine for a new instance and the version of the image
-    /// that machine backs it with (MULTI-NODE 12).
-    ///
-    /// A deployment with one machine that can take an instance keeps using
-    /// it, so a single-machine deployment needs no health poll to create.
+    /// it backs the instance with (SPEC 8.2). A deployment with one machine
+    /// that can take an instance keeps using it, so it needs no health poll.
     async fn place(&self, request: &NewRequest) -> Result<Placed> {
-        let placeable = self.store.placeable_hosts().await.map_err(Error::caused)?;
+        let placeable = self.store.placeable_hosts().await.map_err(Error::Store)?;
         if placeable <= 1 {
             let version = self
                 .store
                 .host_current_version(request.host_id, &request.image_name)
                 .await
-                .map_err(Error::caused)?
+                .map_err(Error::Store)?
                 .filter(|version| request.arch.is_none_or(|arch| arch == version.arch))
                 .ok_or_else(|| Error::NoImageOnHost {
                     image_name: request.image_name.clone(),
@@ -192,188 +213,140 @@ impl Manager {
                 arch: request.arch,
             })
             .await
-            .map_err(Error::caused)
+            .map_err(Error::Store)
     }
 
-    /// The libvirt network of an owner, by the deterministic name every
-    /// machine derives from the subnet index (SPEC 6.2).
-    pub(crate) fn user_network_name(&self, owner: &User) -> Result<String> {
-        let subnet = owner.subnet;
-        let index = self.plan.index(subnet).map_err(|error| {
-            Error::operation(format!(
-                "lifecycle: subnet {}/{} outside the private range: {error}",
-                subnet.addr,
-                subnet.bits,
-                error = bento_types::error_chain(&error)
-            ))
-        })?;
-        Ok(bento_network::UserNetwork::new(self.plan, index)
-            .map_err(Error::caused)?
-            .name)
-    }
-
-    /// Ends the `provisioning` state with what libvirt showed. When this
-    /// write fails the row stays `provisioning`, and the poll does not
-    /// touch it: the next start of bentod settles it from libvirt, and a
-    /// remove always works (SPEC 11.2).
-    pub(crate) async fn finish_provisioning(&self, name: &str, uuid: InstanceId, observed: State) {
-        match self.store.finish_provisioning(uuid, observed).await {
+    /// Ends `provisioning` with the state the machine reported and returns
+    /// the state the row now has. When the write fails the row stays
+    /// `provisioning`: the poll leaves it, the next start of bentod settles
+    /// it from libvirt, and a remove always works (SPEC 14.4).
+    pub(crate) async fn end_provisioning(&self, instance: &Instance, reported: State) -> State {
+        let observed = ObservedCause::CreateEnded(reported)
+            .next(Some(instance.state))
+            .unwrap_or(reported);
+        match self
+            .store
+            .finish_provisioning(instance.uuid, observed)
+            .await
+        {
             Ok(true) => {}
-            Ok(false) => self.log.warn(&format!(
-                "new: {name} is no longer provisioning; its state was not recorded"
-            )),
-            Err(error) => self.log.warn(&format!(
-                "new: observed state of {name} not recorded; it stays provisioning \
-                 until bentod restarts: {error}",
-                error = bento_types::error_chain(&*error)
-            )),
+            Ok(false) => tracing::warn!(
+                instance = %instance.name,
+                "no longer provisioning; its state was not recorded"
+            ),
+            Err(error) => tracing::warn!(
+                instance = %instance.name,
+                error = %error_chain(&*error),
+                "observed state not recorded; the row stays provisioning until bentod restarts"
+            ),
         }
+        observed
     }
 
-    /// Turns a kept `provisioning` row into a stopped instance whose
-    /// desired state is stopped (SPEC 11.2).
+    /// Turns a kept `provisioning` row into a stopped instance whose desired
+    /// state is stopped (SPEC 14.4).
     async fn keep_row_stopped(&self, instance: &Instance) {
+        let observed = ObservedCause::KeepFailedCreate
+            .next(Some(instance.state))
+            .unwrap_or(State::Stopped);
         if let Err(error) = self
             .store
-            .finish_provisioning(instance.uuid, State::Stopped)
+            .finish_provisioning(instance.uuid, observed)
             .await
         {
-            self.log.warn(&format!(
-                "new: row of {} not set to stopped: {error}",
-                instance.name,
-                error = bento_types::error_chain(&*error)
-            ));
+            tracing::warn!(
+                instance = %instance.name,
+                error = %error_chain(&*error),
+                "row not set to stopped"
+            );
         }
         if let Err(error) = self
-            .store
-            .set_desired_state(instance.uuid, DesiredState::Stopped)
+            .record_desired(instance.uuid, DesiredCause::KeepFailedCreate)
             .await
         {
-            self.log.warn(&format!(
-                "new: desired state of {} not set to stopped: {error}",
-                instance.name,
-                error = bento_types::error_chain(&*error)
-            ));
+            tracing::warn!(
+                instance = %instance.name,
+                error = %error_chain(&error),
+                "desired state not set to stopped"
+            );
         }
     }
 
-    /// Removes the row and the local files of a copy that failed.
-    ///
-    /// A copy is built on this machine, so this side made the files and
-    /// this side removes them. That is the difference from
-    /// [`Manager::unwind_new`], where the files are on the machine that
-    /// tried to build the instance.
-    pub(crate) async fn unwind_copy(&self, instance: &Instance, cause: crate::DynError) -> Error {
-        let mut errors = vec![bento_types::error_chain(&*cause)];
-        if let Err(error) = (self.delete_iso)(self.seed_iso_path(instance.uuid)).await {
-            errors.push(format!(
-                "unwind seed iso: {error}",
-                error = bento_types::error_chain(&*error)
-            ));
-        }
-        if let Err(error) = remove_file(&self.overlay_path(instance.uuid)).await {
-            errors.push(format!(
-                "unwind overlay: {error}",
-                error = bento_types::error_chain(&error)
-            ));
-        }
+    /// Deletes the row of an instance that could not be built, and keeps the
+    /// lock table tidy. A failed delete is logged: the cause is the error
+    /// the caller needs.
+    async fn delete_failed_row(&self, instance: &Instance) {
         match self.store.delete_instance(instance.uuid).await {
-            Ok(_) => self.forget_lock(instance.uuid),
-            Err(error) => errors.push(format!(
-                "unwind instance row: {error}",
-                error = bento_types::error_chain(&*error)
-            )),
+            Ok(_) => self.forget(instance.uuid),
+            Err(error) => tracing::warn!(
+                instance = %instance.name,
+                error = %error_chain(&*error),
+                "row of a failed build not deleted"
+            ),
         }
-        self.log.warn(&format!(
-            "cp: failed, partial work unwound: {}",
-            bento_types::error_chain(&*cause)
-        ));
-        Error::operation(format!(
-            "lifecycle: cp {}: {}",
-            instance.name,
-            errors.join(": ")
-        ))
     }
 
-    /// Removes the row of an instance that could not be built.
-    ///
-    /// The files are not removed here. The machine that tried to build
-    /// the instance removed its own partial work before it reported the
-    /// failure, and it is the only side that can: a controller cannot
-    /// delete a file on another machine (MULTI-NODE 13.1).
-    ///
-    /// `sent` says whether the machine was asked to build the instance.
-    /// Before that, it cannot hold a domain, so it is not asked about one.
-    pub(crate) async fn unwind_new(
-        &self,
-        instance: &Instance,
-        cause: crate::DynError,
-        sent: bool,
-    ) -> Error {
-        let mut errors = vec![bento_types::error_chain(&*cause)];
-        // An error from another machine does not prove that it did
-        // nothing: a timeout or a lost reply can follow a finished create.
-        // The row is the only record of that domain and of its address, so
-        // it goes only after the machine confirms the domain is gone. An
-        // unreachable machine leaves the row, and the user can remove it
-        // later (MULTI-NODE 14.1).
+    /// Removes the row and the local files of a copy that failed. A copy is
+    /// built here, so this side made the files and removes them.
+    pub(crate) async fn unwind_copy(&self, instance: &Instance, cause: Error) -> Error {
+        if let Err(error) = bento_cloudinit::delete(self.seed_iso_path(instance.uuid)) {
+            tracing::warn!(instance = %instance.name, error = %error_chain(&error), "seed ISO not removed");
+        }
+        if let Err(error) = crate::fs::remove_file(&self.overlay_path(instance.uuid)).await {
+            tracing::warn!(instance = %instance.name, error = %error_chain(&error), "overlay not removed");
+        }
+        self.delete_failed_row(instance).await;
+        tracing::warn!(instance = %instance.name, error = %error_chain(&cause), "copy failed, partial work unwound");
+        cause
+    }
+
+    /// Removes the row of an instance that could not be built. The machine
+    /// that tried to build it removed its own files before it reported the
+    /// failure. `sent` says whether the machine was asked to build it: before
+    /// that, it holds no domain.
+    pub(crate) async fn unwind_new(&self, instance: &Instance, cause: Error, sent: bool) -> Error {
+        // An error from another machine does not prove that it did nothing:
+        // a timeout or a lost reply can follow a finished create. The row
+        // is the only record of that domain and its address, so it goes only
+        // after the machine confirms the domain is gone (SPEC 14.4).
         if sent
             && instance.host_id != self.host_id
-            && let Err(error) = self.remove_remote_domain(instance).await
+            && let Err(unconfirmed) = self.remove_remote_domain(instance).await
         {
-            errors.push(format!("row kept, domain not confirmed gone: {error}"));
-            self.log.warn(&format!(
-                "new: failed, row of {} kept: {}",
-                instance.name,
-                errors.join(": ")
-            ));
-            // The kept row is a plain stopped instance that the user can
-            // remove. Desired stopped keeps restore from starting a
-            // domain that may be half built (SPEC 11.2, MULTI-NODE 14.1).
+            tracing::warn!(
+                instance = %instance.name,
+                error = %error_chain(&cause),
+                "create failed, row kept"
+            );
+            // Desired stopped keeps restore from starting a domain that may
+            // be half built (SPEC 14.5).
             self.keep_row_stopped(instance).await;
-            return Error::operation(format!(
-                "lifecycle: new {}: {}",
-                instance.name,
-                errors.join(": ")
-            ));
+            return Error::RowKept {
+                name: instance.name.clone(),
+                unconfirmed: Box::new(unconfirmed),
+                cause: Box::new(cause),
+            };
         }
-        match self.store.delete_instance(instance.uuid).await {
-            Ok(_) => self.forget_lock(instance.uuid),
-            Err(error) => errors.push(format!(
-                "unwind instance row: {error}",
-                error = bento_types::error_chain(&*error)
-            )),
-        }
-        self.log.warn(&format!(
-            "new: failed, partial work unwound: {}",
-            bento_types::error_chain(&*cause)
-        ));
-        Error::operation(format!(
-            "lifecycle: new {}: {}",
-            instance.name,
-            errors.join(": ")
-        ))
+        self.delete_failed_row(instance).await;
+        tracing::warn!(instance = %instance.name, error = %error_chain(&cause), "create failed, partial work unwound");
+        cause
     }
 
     /// Removes the domain of an instance that failed to build on another
-    /// machine, when that machine has one. A domain is matched by UUID,
-    /// never by name alone, so a domain that belongs to something else is
-    /// not touched.
-    async fn remove_remote_domain(&self, instance: &Instance) -> std::result::Result<(), String> {
-        let hyp = self
-            .hyp_for(instance)
-            .await
-            .map_err(|error| bento_types::error_chain(&error))?;
+    /// machine, when that machine has one. A domain is matched by UUID, never
+    /// by name alone, so a domain that belongs to something else stays.
+    async fn remove_remote_domain(&self, instance: &Instance) -> Result<()> {
+        let hyp = self.hyp_for(instance).await?;
         let domains = hyp
             .list()
             .await
-            .map_err(|error| bento_types::error_chain(&error))?;
+            .map_err(|source| Error::hypervisor("list domains", &instance.name, source))?;
         if !domains.iter().any(|domain| domain.uuid == instance.uuid) {
             return Ok(());
         }
         match hyp.remove(&instance.name).await {
             Ok(()) | Err(bento_hypervisor::Error::DomainNotFound(_)) => Ok(()),
-            Err(error) => Err(bento_types::error_chain(&error)),
+            Err(source) => Err(Error::hypervisor("remove", &instance.name, source)),
         }
     }
 }
