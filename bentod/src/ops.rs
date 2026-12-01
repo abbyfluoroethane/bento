@@ -90,7 +90,7 @@ async fn sync_images(app: &App) -> Result<()> {
             .with_context(|| format!("register runner {:?}", runner.name))?;
     }
 
-    let holder_id = bento_lifecycle::random_uuid();
+    let holder_id = bento_types::InstanceId::random().to_string();
     let lease = app
         .store
         .acquire_lease(holder_id.clone(), IMAGE_SYNC_LEASE_TTL)

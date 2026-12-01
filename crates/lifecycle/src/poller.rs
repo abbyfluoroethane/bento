@@ -1,38 +1,30 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
-use std::sync::atomic::Ordering;
-use std::time::Duration;
 
-use bento_types::{Instance, InstanceId, State};
+use bento_types::{Instance, InstanceId, State, error_chain};
+use tokio::time::Instant;
 
+use crate::manager::lock;
+use crate::state::{SeedSettle, poll_observation};
 use crate::{Error, Manager, Result};
 
-/// How long an instance with a seed ISO must run without a break before
-/// the seed is detached and deleted. QEMU starts in a moment, but
-/// cloud-init reads the seed only when the guest has booted, and a guest
-/// that stops or crashes before that would boot again with no keys and no
-/// network. SPEC 5.2 asks for a successful first boot, so the cleanup
-/// waits for continuous `Running`. The time lives in memory: a restart of
-/// bentod starts it again, which only delays the cleanup.
-pub(crate) const FIRST_BOOT_SETTLE: Duration = Duration::from_secs(2 * 60);
-
 impl Manager {
-    /// Runs one observed-state poll (SPEC 12), updates all rows together,
-    /// then finishes first boot for running instances whose seed remains.
-    /// The sweep uses only this host's rows (MULTI-NODE 21).
+    /// Runs one observed-state poll of this machine (SPEC 14.6): updates all
+    /// rows together, then finishes first boot for running instances whose
+    /// seed has settled (SPEC 14.7).
     pub async fn poll_once(&self) -> Result<()> {
         let domains = match self.hyp.list().await {
             Ok(domains) => domains,
-            Err(error) => {
-                // No answer means no proof of an unbroken run (SPEC 5.2).
-                self.first_running_lock().clear();
-                return Err(Error::operation(format!(
-                    "lifecycle: poll: list domains: {error}",
-                    error = bento_types::error_chain(&error)
-                )));
+            Err(source) => {
+                // No answer is no proof of an unbroken run (SPEC 14.7).
+                lock(&self.settle).clear();
+                return Err(Error::HypervisorHost {
+                    action: "list domains",
+                    source,
+                });
             }
         };
-        let mut states: HashMap<_, _> = domains
+        let listed: HashMap<InstanceId, State> = domains
             .into_iter()
             .map(|domain| (domain.uuid, domain.state))
             .collect();
@@ -40,96 +32,87 @@ impl Manager {
             .store
             .instances_on_host(self.host_id)
             .await
-            .map_err(|error| {
-                Error::operation(format!(
-                    "lifecycle: poll: list instances: {error}",
-                    error = bento_types::error_chain(&*error)
-                ))
-            })?;
-        let restoring = self.restoring.load(Ordering::SeqCst);
-        // Restore writes `starting` before the domain leaves shut off, and
-        // the user sees `starting` (SPEC 11.2). Writing the shut-off state
-        // over it for the length of the restore would hide that.
-        let observed = states.clone();
-        if restoring {
-            states.retain(|uuid, state| {
-                !(*state == State::Stopped
-                    && instances
-                        .iter()
-                        .any(|row| row.uuid == *uuid && row.state == State::Starting))
-            });
+            .map_err(Error::Store)?;
+        let restoring = self.is_restoring(self.host_id);
+
+        // A domain without a row passes through; the store ignores it.
+        let mut writes = listed.clone();
+        for row in &instances {
+            if let Some(&state) = listed.get(&row.uuid) {
+                match poll_observation(row.state, Some(state), restoring) {
+                    Some(next) => writes.insert(row.uuid, next),
+                    None => writes.remove(&row.uuid),
+                };
+            }
         }
         self.store
-            .update_observed_states(states)
+            .update_observed_states(writes)
             .await
-            .map_err(|error| {
-                Error::operation(format!(
-                    "lifecycle: poll: record observed states: {error}",
-                    error = bento_types::error_chain(&*error)
-                ))
-            })?;
-        // libvirt is authoritative (SPEC 12). A row on this host with no
-        // domain is not running, whatever the row says. The remote path
-        // does the same for a runner. The domain list is a moment old, so
-        // libvirt is asked once more before a row is changed: a domain that
-        // a start or a create made since then is not a missing domain.
-        for row in instances.iter().filter(|row| {
-            // A `provisioning` row belongs to a create (SPEC 11.2).
-            !matches!(row.state, State::Stopped | State::Provisioning)
-                && !observed.contains_key(&row.uuid)
-        }) {
-            let state = match self.hyp.state(&row.name).await {
-                Ok(state) => state,
-                Err(bento_hypervisor::Error::DomainNotFound(_)) => State::Stopped,
+            .map_err(Error::Store)?;
+
+        // libvirt is authoritative (SPEC 14.1). A row with no listed domain
+        // is not running, whatever it says. The list is a moment old, so
+        // libvirt is asked about that one domain before the row changes: a
+        // domain that a start or a create made since is not a missing one.
+        for row in instances
+            .iter()
+            .filter(|row| !listed.contains_key(&row.uuid))
+        {
+            let domain = match self.hyp.state(&row.name).await {
+                Ok(state) => Some(state),
+                Err(bento_hypervisor::Error::DomainNotFound(_)) => None,
                 Err(error) => {
-                    self.log.warn(&format!(
-                        "poll: state of {} not read: {error}",
-                        row.name,
-                        error = bento_types::error_chain(&error)
-                    ));
+                    tracing::warn!(instance = %row.name, error = %error_chain(&error), "state not read");
                     continue;
                 }
             };
-            if let Err(error) = self.store.set_observed_state(row.uuid, state).await {
-                self.log.warn(&format!(
-                    "poll: state of {} not recorded: {error}",
-                    row.name,
-                    error = bento_types::error_chain(&*error)
-                ));
+            let Some(next) = poll_observation(row.state, domain, restoring) else {
+                continue;
+            };
+            if let Err(error) = self.store.set_observed_state(row.uuid, next).await {
+                tracing::warn!(instance = %row.name, error = %error_chain(&*error), "state not recorded");
             }
         }
-        let states = observed;
-        // An instance that is not `running` in this poll, or not listed,
-        // loses its time. The rest keep the time of their first poll
-        // (SPEC 5.2).
-        self.first_running_lock().retain(|uuid, _| {
-            states.get(uuid) == Some(&State::Running)
-                && instances
-                    .iter()
-                    .any(|row| row.uuid == *uuid && row.state != State::Provisioning)
-        });
-        for instance in instances {
-            if instance.state == State::Provisioning
-                || states.get(&instance.uuid) != Some(&State::Running)
-            {
-                continue;
-            }
-            if !self.first_boot_settled(instance.uuid) {
-                continue;
-            }
-            if let Err(error) = self.finish_first_boot(&instance).await {
-                self.log.warn(&format!(
-                    "poll: first boot cleanup failed; retry next poll: {error}",
-                    error = bento_types::error_chain(&error)
-                ));
-            }
-        }
+        self.finish_settled_first_boots(&instances, &listed).await;
         Ok(())
     }
 
-    /// Polls at the configured interval until `shutdown` resolves. Lifecycle
-    /// events cover short transitions that fall between polls (SPEC 12).
-    pub async fn run_poller<F>(&self, shutdown: F) -> Result<()>
+    /// Advances the seed settle table with this poll and cleans up the
+    /// instances that settled (SPEC 14.7).
+    async fn finish_settled_first_boots(
+        &self,
+        instances: &[Instance],
+        listed: &HashMap<InstanceId, State>,
+    ) {
+        let now = Instant::now();
+        let mut due = Vec::new();
+        {
+            let mut table = lock(&self.settle);
+            table.retain_rows(&instances.iter().map(|row| row.uuid).collect::<HashSet<_>>());
+            for row in instances {
+                let running = row.state != State::Provisioning
+                    && listed.get(&row.uuid) == Some(&State::Running);
+                let seed_present = self.seed_iso_path(row.uuid).exists();
+                if table.observe(row.uuid, seed_present, running, now) == SeedSettle::Settled {
+                    due.push(row);
+                }
+            }
+        }
+        for instance in due {
+            match self.finish_first_boot(instance).await {
+                Ok(true) => lock(&self.settle).set(instance.uuid, SeedSettle::Untracked),
+                Ok(false) => {}
+                Err(error) => tracing::warn!(
+                    instance = %instance.name,
+                    error = %error_chain(&error),
+                    "first boot cleanup failed; retrying at the next poll"
+                ),
+            }
+        }
+    }
+
+    /// Polls at the configured interval until `shutdown` resolves.
+    pub async fn run_poller<F>(&self, shutdown: F)
     where
         F: Future<Output = ()> + Send,
     {
@@ -138,126 +121,58 @@ impl Manager {
         interval.tick().await;
         loop {
             tokio::select! {
-                () = &mut shutdown => return Ok(()),
+                () = &mut shutdown => return,
                 _ = interval.tick() => {
                     if let Err(error) = self.poll_once().await {
-                        self.log.warn(&format!("poll failed: {error}", error = bento_types::error_chain(&error)));
+                        tracing::warn!(error = %error_chain(&error), "poll failed");
                     }
                 }
             }
         }
     }
 
-    /// Applies one mapped libvirt lifecycle event. Unknown domains are
-    /// ignored; reconciliation reports them (SPEC 12).
-    pub async fn handle_event(&self, uuid: InstanceId, state: State) -> Result<()> {
-        let instance = match self.store.instance(uuid).await {
-            Ok(instance) => instance,
-            Err(error) => {
-                self.log.warn(&format!(
-                    "event: no row for {uuid}, ignoring {state}: {error}",
-                    error = bento_types::error_chain(&*error)
-                ));
-                return Ok(());
-            }
-        };
-        // A create owns a `provisioning` row until it ends (SPEC 11.2).
-        if instance.state == State::Provisioning {
-            return Ok(());
-        }
-        self.store
-            .set_observed_state(uuid, state)
-            .await
-            .map_err(crate::actions::external)?;
-        if state != State::Running {
-            self.first_running_lock().remove(&uuid);
-            return Ok(());
-        }
-        if self.first_boot_settled(uuid)
-            && let Err(error) = self.finish_first_boot(&instance).await
-        {
-            self.log.warn(&format!(
-                "event: first boot cleanup failed; retry next poll: {error}",
-                error = bento_types::error_chain(&error)
-            ));
-        }
-        Ok(())
-    }
-
-    fn first_running_lock(
-        &self,
-    ) -> std::sync::MutexGuard<'_, HashMap<InstanceId, time::OffsetDateTime>> {
-        self.first_running
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-
-    /// Notes that the instance is `running` now, and says whether it has
-    /// been so without a break for [`FIRST_BOOT_SETTLE`]. An instance
-    /// with no seed ISO has no cleanup to wait for and is not tracked.
-    fn first_boot_settled(&self, uuid: InstanceId) -> bool {
-        if !(self.iso_exists)(&self.seed_iso_path(uuid)) {
-            self.first_running_lock().remove(&uuid);
-            return false;
-        }
-        let now = (self.now)();
-        let mut map = self.first_running_lock();
-        let since = *map.entry(uuid.to_owned()).or_insert(now);
-        now - since >= FIRST_BOOT_SETTLE
-    }
-
-    /// Detaches and deletes the owner's public-key seed after first successful
-    /// boot (SPEC 5.2). Redefinition affects the persistent domain; the live
-    /// device remains until stop. Without the optional capability, the file is
-    /// still deleted and a warning identifies the stale definition.
-    pub async fn finish_first_boot(&self, snapshot: &Instance) -> Result<()> {
+    /// Detaches and deletes the owner's public-key seed after a settled
+    /// first boot (SPEC 6.3, 14.7). Redefinition changes the persistent
+    /// domain; the live device stays until the guest stops. Returns whether
+    /// the cleanup is complete: `false` means an action holds the instance or
+    /// the row is `provisioning`, and the next poll tries again.
+    pub(crate) async fn finish_first_boot(&self, snapshot: &Instance) -> Result<bool> {
         let path = self.seed_iso_path(snapshot.uuid);
-        if !(self.iso_exists)(&path) {
-            self.first_running_lock().remove(&snapshot.uuid);
-            return Ok(());
+        if !path.exists() {
+            return Ok(true);
         }
-        // An action on this instance is running, such as a resize or a
-        // create. The seed stays, and the next poll tries again, so the
+        // An action on this instance is running. The seed stays, so the
         // sweep does not wait behind one slow action.
         let Some(_guard) = self.try_lock_instance(snapshot.uuid) else {
-            return Ok(());
+            return Ok(false);
         };
-        // The caller's row can be older than a resize that just ended.
-        // Building the XML from it would put the old size back.
-        let instance = &self
+        // The caller's row can predate a resize that just ended, and its XML
+        // would put the old size back.
+        let instance = self
             .store
             .instance(snapshot.uuid)
             .await
-            .map_err(crate::actions::external)?;
-        // A row that a crash left `provisioning` has no settled boot to
-        // finish (SPEC 11.2).
+            .map_err(Error::Store)?;
+        // A row a crash left `provisioning` has no settled boot (SPEC 14.4).
         if instance.state == State::Provisioning {
-            return Ok(());
+            return Ok(false);
         }
         if let Some(definer) = &self.definer {
-            let xml = self.domain_xml_by_uuid(instance, false).await?;
-            definer.define(&xml).await.map_err(|error| {
-                Error::operation(format!(
-                    "lifecycle: detach seed iso of {}: {error}",
-                    instance.name,
-                    error = bento_types::error_chain(&error)
-                ))
+            let xml = self.domain_xml_for(&instance, false).await?;
+            definer.define(&xml).await.map_err(|source| {
+                Error::hypervisor("detach the seed ISO", &instance.name, source)
             })?;
         } else {
-            self.log.warn("first boot: hypervisor cannot redefine; CD-ROM stays in definition until next redefine");
+            tracing::warn!(
+                instance = %instance.name,
+                "hypervisor cannot redefine; the CD-ROM stays in the definition until the next redefine"
+            );
         }
-        (self.delete_iso)(path).await.map_err(|error| {
-            Error::operation(format!(
-                "lifecycle: delete seed iso of {}: {error}",
-                instance.name,
-                error = bento_types::error_chain(&*error)
-            ))
+        bento_cloudinit::delete(&path).map_err(|source| Error::SeedDelete {
+            name: instance.name.clone(),
+            source,
         })?;
-        self.first_running_lock().remove(&snapshot.uuid);
-        self.log.info(&format!(
-            "first boot complete: seed ISO removed for {}",
-            instance.name
-        ));
-        Ok(())
+        tracing::info!(instance = %instance.name, "first boot complete; seed ISO removed");
+        Ok(true)
     }
 }

@@ -1360,7 +1360,7 @@ async fn send(
         holder_id: lease.holder_id.clone(),
         lease_expires_at: lease.expires_at,
         sent_at: time::OffsetDateTime::now_utc(),
-        request_id: bento_lifecycle::random_uuid(),
+        request_id: bento_types::InstanceId::random().to_string(),
         object,
         op,
     };

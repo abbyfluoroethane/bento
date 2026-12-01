@@ -15,7 +15,7 @@ use bento_auth::{BackendError, TokenLookup};
 use bento_cli::{BoxError as CliError, ReadWrite};
 use bento_hypervisor::{Hypervisor, NetworkManager, StopResult};
 use bento_images::{DB, DynError as ImagesError};
-use bento_lifecycle::{DynError as LifecycleError, Manager, NewRequest};
+use bento_lifecycle::{Manager, NewRequest, SeamError as LifecycleError};
 use bento_network::{Plan, UserNetwork};
 use bento_proxy::{Access, ProxyBody, StoreError as ProxyStoreError};
 use bento_sshfront::{PairingRequest, PendingLink, StartError};
@@ -715,14 +715,16 @@ pub(crate) fn api_lifecycle_error(error: bento_lifecycle::Error) -> ApiError {
     // conflicts with the instance or the host is 409; a disk shrink is a
     // bad value (SPEC 5.1, 5.5, 7.3, 11.1, 15; MULTI-NODE 13.2).
     let status = match &error {
-        E::RenameNeedsStop(_)
-        | E::CopySourceRunning(_)
-        | E::CopyAcrossMachines(_)
+        E::RenameNeedsStop { .. }
+        | E::CopySourceRunning { .. }
+        | E::CopyAcrossMachines { .. }
         | E::NestedUnavailable(_)
         | E::StillProvisioning(_)
         | E::ImageRetired(_)
         | E::NoImageOnHost { .. } => Some(StatusCode::CONFLICT),
-        E::DiskShrink(_) | E::DiskTooSmall { .. } | E::Invalid(_) => Some(StatusCode::BAD_REQUEST),
+        E::DiskShrink { .. } | E::DiskTooSmall { .. } | E::Invalid(_) => {
+            Some(StatusCode::BAD_REQUEST)
+        }
         _ => None,
     };
     if let Some(status) = status {
