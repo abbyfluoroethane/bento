@@ -1486,8 +1486,12 @@ infer success from a timeout.
 | `ReleaseImage` | change | Delete one image version file that the controller found unused (section 7.5). |
 | `ResizeDisk` | change | Grow the overlay. |
 
-A runner refuses `EnsureImage`, `ProvisionInstance`, and `RedefineInstance` for
-an architecture other than its own. The refusal is an error, not a panic.
+A runner's own architecture is the one libvirt reports for the host CPU
+(`<capabilities><host><cpu><arch>`). The binary's architecture serves only when
+libvirt names none. A runner whose libvirt reports an unsupported architecture
+does not start. A runner refuses `EnsureImage`, `ProvisionInstance`, and
+`RedefineInstance` for an architecture other than its own. The refusal is an
+error, not a panic.
 
 A runner whose report lacks a memory or storage figure has an unknown capacity.
 The controller refuses to place or resize an instance there.
@@ -1977,7 +1981,8 @@ TESTING.md has the tiers. The rules:
 - The end-to-end suite runs the real `bentod` against a fake libvirtd.
 - Placement, slot arithmetic, fence admission, restore triggers, network
   sync, and image sync have unit tests over fakes. A mixed-architecture fleet is
-  tested with fake runners of two architectures.
+  tested with fake runners of two architectures. The end-to-end suite also runs a
+  controller and a runner of the other architecture as real processes.
 
 No test boots a guest, applies the nftables table to a real kernel, converges
 routes and proxy ARP on two real machines, checks a host firewall's effect, runs

@@ -62,8 +62,6 @@ pub enum HostError {
         host: bento_types::Arch,
         requested: bento_types::Arch,
     },
-    #[error("this machine's architecture is not supported")]
-    UnsupportedArch,
     /// A host operation failed. `what` says which; the source says why.
     #[error("{what}")]
     Failed {

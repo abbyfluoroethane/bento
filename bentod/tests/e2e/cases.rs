@@ -362,7 +362,7 @@ async fn reconcile_finds_nothing_to_report() {
     // disagreement (SPEC 18.1). It runs after shutdown so that it, not the
     // control plane, holds the database.
     bento.shutdown();
-    let report = bento.run_subcommand("reconcile");
+    let report = bento.run_subcommand(&["reconcile"]);
     assert!(
         !report.to_lowercase().contains("missing"),
         "reconcile reported a disagreement:\n{report}"

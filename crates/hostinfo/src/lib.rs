@@ -15,7 +15,19 @@ const DBUS_MACHINE_ID_FILE: &str = "/var/lib/dbus/machine-id";
 
 /// The durable identity of this machine: 32 lowercase hexadecimal digits. The
 /// `hosts` row is keyed on it (SPEC 16.1).
+///
+/// `BENTO_MACHINE_ID_FILE` names a file to read instead. Only the end-to-end
+/// suite sets it, so two `bentod` processes on one host can be two machines.
 pub fn read_machine_id() -> io::Result<String> {
+    if let Some(path) = std::env::var_os("BENTO_MACHINE_ID_FILE") {
+        let text = std::fs::read_to_string(&path)?;
+        return parse_machine_id(&text).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("no machine ID in {}", Path::new(&path).display()),
+            )
+        });
+    }
     for path in [MACHINE_ID_FILE, DBUS_MACHINE_ID_FILE] {
         // Only a missing file falls through; other errors reach the operator.
         let text = match std::fs::read_to_string(path) {

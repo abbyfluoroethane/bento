@@ -1,6 +1,7 @@
 //! Libvirt domain management, fixed domain XML generation, and the nested
 //! virtualization probe (SPEC sections 4.2, 5, and 11).
 
+mod arch;
 mod client;
 mod error;
 mod fake;
@@ -9,6 +10,7 @@ mod rpc;
 mod xdr;
 mod xml;
 
+pub use arch::{UnsupportedHostArch, host_arch};
 pub use client::{
     AutostartClearer, Client, Definer, DomainInfo, DomainSample, DomainSampler, Hypervisor,
     NetworkManager, StopResult,
