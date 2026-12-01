@@ -36,7 +36,7 @@ impl Cli {
                 vec![
                     instance.name.clone(),
                     instance.state.to_string(),
-                    instance.address.clone(),
+                    instance.address.to_string(),
                     instance.image_name.clone(),
                     instance.arch.to_string(),
                     instance.visibility.to_string(),
@@ -63,7 +63,7 @@ impl Cli {
                 rows.push(vec![
                     instance.name,
                     instance.state.to_string(),
-                    instance.address,
+                    instance.address.to_string(),
                     owner,
                     ago(now, instance.last_seen_at),
                 ]);
@@ -176,7 +176,7 @@ impl Cli {
             Err(error) => return env.fail(error),
         };
         if revoke {
-            if let Err(error) = self.store.remove_share(&instance.uuid, target.id).await {
+            if let Err(error) = self.store.remove_share(instance.uuid, target.id).await {
                 if is_not_found(error.as_ref()) {
                     return env.fail_message(format!(
                         "share: {} has no share on {}",
@@ -195,7 +195,7 @@ impl Cli {
         if target.id == env.user.id {
             return env.fail_message(format!("share: you own {} already", instance.name));
         }
-        if let Err(error) = self.store.add_share(&instance.uuid, target.id).await {
+        if let Err(error) = self.store.add_share(instance.uuid, target.id).await {
             return env.fail(error);
         }
         let _ = writeln!(
@@ -207,7 +207,7 @@ impl Cli {
     }
 
     async fn list_shares(&self, env: &mut Env<'_>, instance: Instance) -> i32 {
-        let shares = match self.store.shares_for(&instance.uuid).await {
+        let shares = match self.store.shares_for(instance.uuid).await {
             Ok(shares) => shares,
             Err(error) => return env.fail(error),
         };
@@ -379,7 +379,7 @@ impl Cli {
             &[
                 vec!["name".into(), env.user.name.clone()],
                 vec!["email".into(), env.user.email.clone()],
-                vec!["subnet".into(), env.user.subnet.clone()],
+                vec!["subnet".into(), env.user.subnet.to_string()],
             ],
         );
         0

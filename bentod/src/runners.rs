@@ -9,8 +9,9 @@ use std::time::Duration;
 use anyhow::Result;
 use async_trait::async_trait;
 use bento_runner::{Envelope, ImageRequest, ObjectFence, Operation, PROTOCOL_VERSION, Reply};
-use bento_store::{HostHealth, HostSeen, Store};
+use bento_store::{HostSeen, Store};
 use bento_types::{Checksum, Host, Image, ImageVersion, Lease};
+use bento_types::{HostHealth, HostId, InstanceId};
 use sha2::{Digest, Sha256};
 use tokio::sync::{Mutex, watch};
 use tokio::task::JoinSet;
@@ -91,7 +92,7 @@ impl ImageSync {
                 .map(|version| version.checksum);
             if let Err(error) = self.ensure(host, &image, have).await {
                 tracing::warn!(
-                    runner_id = host.id,
+                    runner_id = host.id.0,
                     runner = %host.name,
                     image = %image.name,
                     %error,
@@ -187,7 +188,7 @@ impl ImageSync {
             .await?;
         if gained {
             tracing::info!(
-                runner_id = host.id,
+                runner_id = host.id.0,
                 runner = %host.name,
                 image = %name,
                 %checksum,
@@ -242,7 +243,7 @@ pub(crate) enum Applied {
 /// Tests use a recording fake.
 #[async_trait]
 pub(crate) trait HostRestore: Send + Sync {
-    async fn restore_host(&self, host_id: i64) -> Result<()>;
+    async fn restore_host(&self, host_id: HostId) -> Result<()>;
 }
 
 /// Sends each machine the network it should have (MULTI-NODE 8).
@@ -260,15 +261,15 @@ pub(crate) struct NetworkSync {
     high_ports: bento_network::PortRange,
     /// The machine running the frontends. Every other machine permits it
     /// to reach a guest's published ports (MULTI-NODE 8.4).
-    controller_host_id: i64,
+    controller_host_id: HostId,
     /// The last state each machine acknowledged, by digest, and when. It
     /// saves a call and a log line when nothing changed; it is not
     /// correctness, because applying the same state again is harmless.
     /// An entry older than [`NETWORK_RESEND_AFTER`] is not trusted.
-    applied: Arc<Mutex<HashMap<i64, (String, std::time::Instant)>>>,
+    applied: Arc<Mutex<HashMap<HostId, (String, std::time::Instant)>>>,
     clock: Arc<dyn Fn() -> std::time::Instant + Send + Sync>,
     /// The last kernel boot ID each machine reported (MULTI-NODE 8.2).
-    boots: Arc<Mutex<HashMap<i64, String>>>,
+    boots: Arc<Mutex<HashMap<HostId, String>>>,
     request_timeout: Duration,
 }
 
@@ -278,7 +279,7 @@ impl NetworkSync {
         lease: watch::Receiver<Lease>,
         plan: bento_network::Plan,
         high_ports: bento_network::PortRange,
-        controller_host_id: i64,
+        controller_host_id: HostId,
     ) -> Self {
         Self {
             store,
@@ -306,7 +307,7 @@ impl NetworkSync {
     ///
     /// Returns true when the ID differs from the last known one. The
     /// caller then restores the runner's instances (MULTI-NODE 14.3).
-    pub(crate) async fn note_boot(&self, host_id: i64, boot_id: &str) -> bool {
+    pub(crate) async fn note_boot(&self, host_id: HostId, boot_id: &str) -> bool {
         if boot_id.is_empty() {
             return false;
         }
@@ -315,7 +316,7 @@ impl NetworkSync {
         if changed {
             self.applied.lock().await.remove(&host_id);
             tracing::info!(
-                runner_id = host_id,
+                runner_id = host_id.0,
                 "runner rebooted, so its network is resent"
             );
         }
@@ -354,7 +355,7 @@ impl NetworkSync {
             }
             Err(error) => {
                 tracing::warn!(
-                    runner_id = host.id,
+                    runner_id = host.id.0,
                     runner = %host.name,
                     %error,
                     "runner network sync failed"
@@ -370,7 +371,7 @@ impl NetworkSync {
     async fn record(&self, host: &Host, result: std::result::Result<(), String>) {
         if let Err(error) = self.store.record_network_result(host.id, result).await {
             tracing::warn!(
-                runner_id = host.id,
+                runner_id = host.id.0,
                 runner = %host.name,
                 %error,
                 "could not record the network result"
@@ -448,7 +449,7 @@ impl NetworkSync {
             .insert(host.id, (digest, (self.clock)()));
         if routes_added + routes_removed > 0 {
             tracing::info!(
-                runner_id = host.id,
+                runner_id = host.id.0,
                 runner = %host.name,
                 bridges,
                 added = routes_added,
@@ -460,7 +461,7 @@ impl NetworkSync {
         Ok(Applied::Sent)
     }
 
-    async fn object_fence(&self, host_id: i64, digest: &str, epoch: i64) -> Result<ObjectFence> {
+    async fn object_fence(&self, host_id: HostId, digest: &str, epoch: i64) -> Result<ObjectFence> {
         let object_id = format!("network:{host_id}");
         let generation = self
             .store
@@ -571,7 +572,7 @@ impl InstanceSync {
         }
         let request = bento_runner::ProvisionRequest {
             instance: bento_runner::InstanceRef {
-                uuid: spec.instance.uuid.clone(),
+                uuid: spec.instance.uuid,
                 name: spec.instance.name.clone(),
             },
             base_checksum: spec.instance.base_checksum.clone(),
@@ -582,14 +583,14 @@ impl InstanceSync {
             nested: spec.instance.nested,
             ksm: spec.instance.ksm,
             network: spec.network.clone(),
-            mac: spec.instance.mac.clone(),
+            mac: spec.instance.mac,
             seed: spec.seed.clone(),
             start: spec.start,
         };
         let current = self.lease.lease().await?;
         let body = serde_json::to_string(&request)?;
         let object = self
-            .object_fence(&spec.instance.uuid, &digest_of(&body), current.epoch)
+            .object_fence(spec.instance.uuid, &digest_of(&body), current.epoch)
             .await?;
         let reply = send(
             self.client.as_ref(),
@@ -625,7 +626,7 @@ impl InstanceSync {
         let current = self.lease.lease().await?;
         let body = serde_json::to_string(&request)?;
         let object = self
-            .object_fence(&request.instance.uuid, &digest_of(&body), current.epoch)
+            .object_fence(request.instance.uuid, &digest_of(&body), current.epoch)
             .await?;
         let reply = send(
             self.client.as_ref(),
@@ -689,12 +690,12 @@ impl InstanceSync {
             | Operation::StopInstance { instance }
             | Operation::RebootInstance { instance }
             | Operation::RemoveInstance { instance }
-            | Operation::ResizeDisk { instance, .. } => instance.uuid.clone(),
+            | Operation::ResizeDisk { instance, .. } => instance.uuid,
             other => anyhow::bail!("{other:?} is not an instance change"),
         };
         let current = self.lease.lease().await?;
         let digest = digest_of(&serde_json::to_string(&op)?);
-        let object = self.object_fence(&uuid, &digest, current.epoch).await?;
+        let object = self.object_fence(uuid, &digest, current.epoch).await?;
         let reply = send(
             self.client.as_ref(),
             endpoint,
@@ -712,12 +713,20 @@ impl InstanceSync {
         }
     }
 
-    async fn object_fence(&self, uuid: &str, digest: &str, epoch: i64) -> Result<ObjectFence> {
+    async fn object_fence(
+        &self,
+        uuid: InstanceId,
+        digest: &str,
+        epoch: i64,
+    ) -> Result<ObjectFence> {
         // The UUID is the identifier of an instance; the name is a label
         // (SPEC 7.2).
-        let generation = self.store.next_dispatch_generation(uuid, epoch).await?;
+        let generation = self
+            .store
+            .next_dispatch_generation(uuid.to_string(), epoch)
+            .await?;
         Ok(ObjectFence {
-            object_id: uuid.to_owned(),
+            object_id: uuid.to_string(),
             generation,
             digest: digest.to_owned(),
         })
@@ -912,29 +921,29 @@ pub(crate) struct PollTask {
     network: Option<NetworkSync>,
     /// This machine. Its instances are observed by the lifecycle poller
     /// against local libvirt, so the runner poll leaves them alone.
-    local_host_id: Option<i64>,
+    local_host_id: Option<HostId>,
     /// Starts the instances of a runner that restarted (MULTI-NODE 14.3).
     restore: Option<Arc<dyn HostRestore>>,
     /// Hosts with a restore task now. `observe_instances` keeps a
     /// `starting` row for a shut-off domain of these hosts.
-    restoring: Arc<std::sync::Mutex<HashSet<i64>>>,
+    restoring: Arc<std::sync::Mutex<HashSet<HostId>>>,
 }
 
 /// What `PollTask::run` keeps between sweeps.
 #[derive(Default)]
 struct Sweep {
-    image_tasks: JoinSet<(i64, Result<()>)>,
-    syncing: HashSet<i64>,
+    image_tasks: JoinSet<(HostId, Result<()>)>,
+    syncing: HashSet<HostId>,
     /// Which host each image task works for, so a task that panics
     /// still frees its host (MULTI-NODE 20).
-    running: HashMap<tokio::task::Id, i64>,
-    restore_tasks: JoinSet<(i64, Result<()>)>,
-    restore_running: HashMap<tokio::task::Id, i64>,
+    running: HashMap<tokio::task::Id, HostId>,
+    restore_tasks: JoinSet<(HostId, Result<()>)>,
+    restore_running: HashMap<tokio::task::Id, HostId>,
     /// Hosts that still need a restore: a new boot ID or a first healthy
     /// sight, and no restore has finished since.
-    pending_restore: HashSet<i64>,
+    pending_restore: HashSet<HostId>,
     /// Hosts seen healthy since the controller started.
-    known: HashSet<i64>,
+    known: HashSet<HostId>,
 }
 
 impl PollTask {
@@ -942,7 +951,7 @@ impl PollTask {
         store: Store,
         lease: watch::Receiver<Lease>,
         network: NetworkSync,
-        local_host_id: i64,
+        local_host_id: HostId,
         restore: Arc<dyn HostRestore>,
     ) -> Self {
         Self {
@@ -1068,7 +1077,10 @@ impl PollTask {
     /// A failed restore stays pending, so a later tick tries again.
     fn finish_restore(
         &self,
-        result: std::result::Result<(tokio::task::Id, (i64, Result<()>)), tokio::task::JoinError>,
+        result: std::result::Result<
+            (tokio::task::Id, (HostId, Result<()>)),
+            tokio::task::JoinError,
+        >,
         sweep: &mut Sweep,
     ) {
         let (host_id, failed) = match result {
@@ -1077,7 +1089,7 @@ impl PollTask {
                 match outcome {
                     Ok(()) => (host_id, false),
                     Err(error) => {
-                        tracing::warn!(runner_id = host_id, %error, "runner restore failed");
+                        tracing::warn!(runner_id = host_id.0, %error, "runner restore failed");
                         (host_id, true)
                     }
                 }
@@ -1124,7 +1136,7 @@ impl PollTask {
                     // A stable poll stays quiet. Operators need only state
                     // changes in the normal log stream (MULTI-NODE 20).
                     tracing::info!(
-                        runner_id = host.id,
+                        runner_id = host.id.0,
                         runner = %host.name,
                         old_health = before.as_str(),
                         health = after.as_str(),
@@ -1156,7 +1168,7 @@ impl PollTask {
                             "observed instance states on another machine"
                         ),
                         Err(error) => tracing::warn!(
-                            runner_id = host.id,
+                            runner_id = host.id.0,
                             runner = %host.name,
                             %error,
                             "could not observe instance states"
@@ -1220,7 +1232,7 @@ async fn observe_instances(
     let Reply::Inventory(inventory) = reply else {
         anyhow::bail!("runner answered {reply:?} to an inventory request");
     };
-    let seen: HashMap<String, bento_types::State> = inventory
+    let seen: HashMap<InstanceId, bento_types::State> = inventory
         .domains
         .into_iter()
         .map(|domain| (domain.uuid, domain.state))
@@ -1374,16 +1386,16 @@ fn failed(error: String) -> HostSeen {
 /// or was cancelled. A host left in `syncing` would never get an image
 /// sync again before a restart (MULTI-NODE 20).
 fn finish_image_task(
-    result: std::result::Result<(tokio::task::Id, (i64, Result<()>)), tokio::task::JoinError>,
-    running: &mut HashMap<tokio::task::Id, i64>,
-    syncing: &mut HashSet<i64>,
+    result: std::result::Result<(tokio::task::Id, (HostId, Result<()>)), tokio::task::JoinError>,
+    running: &mut HashMap<tokio::task::Id, HostId>,
+    syncing: &mut HashSet<HostId>,
 ) {
     match result {
         Ok((id, (host_id, outcome))) => {
             running.remove(&id);
             syncing.remove(&host_id);
             if let Err(error) = outcome {
-                tracing::warn!(runner_id = host_id, %error, "runner image sync stopped");
+                tracing::warn!(runner_id = host_id.0, %error, "runner image sync stopped");
             }
         }
         Err(error) => {
@@ -1399,6 +1411,7 @@ fn finish_image_task(
 mod tests {
     use super::*;
     use bento_runner::{Capabilities, Health};
+    use bento_types::UserId;
     use std::collections::VecDeque;
     use std::sync::Mutex;
     use time::OffsetDateTime;
@@ -1523,7 +1536,7 @@ mod tests {
     }
 
     /// A row for `web` on `host_id`, with the rows it needs.
-    async fn seed_instance(store: &Store, host_id: i64) {
+    async fn seed_instance(store: &Store, host_id: HostId) {
         use bento_types::{DesiredState, Instance, State, Visibility};
         let plan = bento_network::Plan::new("10.100.0.0/16").unwrap();
         let user = store
@@ -1534,7 +1547,7 @@ mod tests {
         store
             .create_instance(
                 Instance {
-                    uuid: "uuid-web".into(),
+                    uuid: crate::test_fixtures::test_uuid("web"),
                     name: "web".into(),
                     owner_id: user.id,
                     host_id,
@@ -1543,8 +1556,8 @@ mod tests {
                     arch: crate::test_fixtures::host_arch(),
                     state: State::Stopped,
                     desired_state: DesiredState::Stopped,
-                    address: "10.100.0.2".into(),
-                    mac: "52:54:00:00:00:01".into(),
+                    address: "10.100.0.2".parse().unwrap(),
+                    mac: "52:54:00:00:00:01".parse().unwrap(),
                     vcpu: 2,
                     memory_mib: 2048,
                     disk_gib: 20,
@@ -1598,7 +1611,7 @@ mod tests {
         assert_eq!(calls.len(), 2, "the remove went out after the inventory");
         assert!(matches!(
             &calls[1].1.op,
-            Operation::RemoveInstance { instance } if instance.uuid == "uuid-web"
+            Operation::RemoveInstance { instance } if instance.uuid == crate::test_fixtures::test_uuid("web")
         ));
     }
 
@@ -1613,7 +1626,10 @@ mod tests {
             .unwrap();
         seed_instance(&store, host.id).await;
         store
-            .set_observed_state("uuid-web", bento_types::State::Starting)
+            .set_observed_state(
+                crate::test_fixtures::test_uuid("web"),
+                bento_types::State::Starting,
+            )
             .await
             .unwrap();
         let client = FakeClient::new(vec![Ok(Reply::Inventory(bento_runner::Inventory {
@@ -1630,12 +1646,16 @@ mod tests {
         )
         .await
         .unwrap();
-        store.instance("uuid-web").await.unwrap().state
+        store
+            .instance(crate::test_fixtures::test_uuid("web"))
+            .await
+            .unwrap()
+            .state
     }
 
     fn web_domain(state: bento_types::State) -> bento_runner::protocol::Domain {
         bento_runner::protocol::Domain {
-            uuid: "uuid-web".into(),
+            uuid: crate::test_fixtures::test_uuid("web"),
             name: "web".into(),
             state,
         }
@@ -1714,21 +1734,21 @@ mod tests {
         assert_eq!(calls[1].1.op, Operation::Capabilities);
     }
 
-    fn provision_spec(host_id: i64) -> bento_lifecycle::ProvisionSpec {
+    fn provision_spec(host_id: HostId) -> bento_lifecycle::ProvisionSpec {
         bento_lifecycle::ProvisionSpec {
             host_id,
             instance: bento_types::Instance {
-                uuid: "11111111-2222-4333-8444-555555555555".into(),
+                uuid: "11111111-2222-4333-8444-555555555555".parse().unwrap(),
                 name: "web".into(),
-                owner_id: 1,
+                owner_id: UserId(1),
                 host_id,
                 image_name: "debian-13".into(),
                 base_checksum: crate::test_fixtures::seeded_checksum(),
                 arch: crate::test_fixtures::host_arch(),
                 state: bento_types::State::Stopped,
                 desired_state: bento_types::DesiredState::Running,
-                address: "10.100.0.129".into(),
-                mac: "52:54:00:00:00:01".into(),
+                address: "10.100.0.129".parse().unwrap(),
+                mac: "52:54:00:00:00:01".parse().unwrap(),
                 vcpu: 2,
                 memory_mib: 2048,
                 disk_gib: 20,
@@ -1742,14 +1762,14 @@ mod tests {
             },
             network: "bento-user-0".into(),
             seed: bento_cloudinit::Seed {
-                instance_id: "11111111-2222-4333-8444-555555555555".into(),
+                instance_id: "11111111-2222-4333-8444-555555555555".parse().unwrap(),
                 hostname: "web".into(),
                 user_name: "bento".into(),
                 authorized_keys: vec!["ssh-ed25519 AAAA owner@example.org".into()],
-                mac: "52:54:00:00:00:01".into(),
-                address_cidr: "10.100.0.129/24".into(),
-                gateway: "10.100.0.1".into(),
-                dns: "1.1.1.1".into(),
+                mac: "52:54:00:00:00:01".parse().unwrap(),
+                address_cidr: "10.100.0.129/24".parse().unwrap(),
+                gateway: "10.100.0.1".parse().unwrap(),
+                dns: "1.1.1.1".parse().unwrap(),
             },
             start: true,
         }
@@ -1814,7 +1834,7 @@ mod tests {
         );
         assert_eq!(provision.disk_gib, 20);
         assert_eq!(provision.network, "bento-user-0");
-        assert_eq!(provision.seed.address_cidr, "10.100.0.129/24");
+        assert_eq!(provision.seed.address_cidr.to_string(), "10.100.0.129/24");
         assert!(provision.start);
 
         // Nothing in the request names a path on the far machine.
@@ -1878,7 +1898,7 @@ mod tests {
         };
 
         let instance = bento_runner::InstanceRef {
-            uuid: "11111111-2222-4333-8444-555555555555".into(),
+            uuid: "11111111-2222-4333-8444-555555555555".parse().unwrap(),
             name: "web".into(),
         };
         // A stop from the dashboard, then a start from the SSH frontend.
@@ -2123,12 +2143,12 @@ mod tests {
 
     #[tokio::test]
     async fn a_panicked_image_task_frees_its_host() {
-        let mut tasks: JoinSet<(i64, Result<()>)> = JoinSet::new();
+        let mut tasks: JoinSet<(HostId, Result<()>)> = JoinSet::new();
         let mut running = HashMap::new();
         let mut syncing = HashSet::new();
-        syncing.insert(7);
+        syncing.insert(HostId(7));
         let task = tasks.spawn(async { panic!("image sync broke") });
-        running.insert(task.id(), 7);
+        running.insert(task.id(), HostId(7));
 
         let result = tasks.join_next_with_id().await.unwrap();
         assert!(result.is_err());

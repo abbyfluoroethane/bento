@@ -25,7 +25,7 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
 use axum::{Extension, Router};
-use bento_types::{Instance, User};
+use bento_types::{Instance, InstanceId, User, UserId};
 use minijinja::{Environment, Value};
 use serde::Serialize;
 use time::OffsetDateTime;
@@ -280,7 +280,7 @@ pub(crate) struct Toast {
 
 #[derive(Debug, Clone, Serialize)]
 pub(crate) struct SidebarVm {
-    pub(crate) uuid: String,
+    pub(crate) uuid: InstanceId,
     pub(crate) name: String,
     pub(crate) state: String,
     pub(crate) shared: bool,
@@ -288,7 +288,7 @@ pub(crate) struct SidebarVm {
 
 #[derive(Debug, Clone, Serialize)]
 pub(crate) struct UserCtx {
-    pub(crate) id: i64,
+    pub(crate) id: UserId,
     pub(crate) name: String,
     pub(crate) email: String,
     pub(crate) operator: bool,
@@ -433,12 +433,12 @@ pub(crate) fn urlencode(text: &str) -> String {
 /// An instance as the templates see it.
 #[derive(Debug, Clone, Serialize)]
 pub(crate) struct VmView {
-    pub(crate) uuid: String,
+    pub(crate) uuid: InstanceId,
     pub(crate) name: String,
     pub(crate) owner: String,
     pub(crate) mine: bool,
     pub(crate) state: String,
-    pub(crate) address: String,
+    pub(crate) address: std::net::Ipv4Addr,
     pub(crate) image: String,
     pub(crate) arch: String,
     pub(crate) vcpu: u32,
@@ -501,6 +501,17 @@ pub(crate) async fn vm_view(state: &AppState, instance: Instance, viewer: &User)
 pub(crate) async fn readable_instance(
     state: &AppState,
     uuid: &str,
+    user: &User,
+) -> Result<Option<Instance>, BoxError> {
+    match uuid.parse() {
+        Ok(uuid) => readable_instance_by_id(state, uuid, user).await,
+        Err(_) => Ok(None),
+    }
+}
+
+pub(crate) async fn readable_instance_by_id(
+    state: &AppState,
+    uuid: InstanceId,
     user: &User,
 ) -> Result<Option<Instance>, BoxError> {
     let instance = match state.0.store.instance(uuid).await {

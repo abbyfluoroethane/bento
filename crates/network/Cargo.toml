@@ -7,6 +7,7 @@ repository.workspace = true
 
 [dependencies]
 bento-config = { workspace = true }
+bento-types = { workspace = true }
 async-trait = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

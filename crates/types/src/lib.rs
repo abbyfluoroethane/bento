@@ -1,14 +1,30 @@
 //! Core domain types shared across the Bento crates.
 //!
 //! The definitions follow SPEC.md sections 11 and 12. This crate holds
-//! types only, no behavior beyond parsing and rendering the string enums
-//! that reach SQLite, the JSON API, and the command line interface.
+//! types only, no behavior beyond parsing and rendering the identifiers and
+//! string enums that reach SQLite, the JSON API, and the command line
+//! interface.
 
 use std::fmt;
+use std::net::Ipv4Addr;
 use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
+
+mod ids;
+mod net;
+mod wire;
+
+pub use ids::{HostId, InstanceId, UserId};
+pub use net::{Ipv4Prefix, MacAddr, PrefixError};
+pub use wire::ParseError;
+
+#[cfg(feature = "sqlite")]
+#[doc(hidden)]
+pub use rusqlite;
+#[doc(hidden)]
+pub use serde;
 
 /// Renders an error and its whole `source()` chain as one line, joined
 /// with ": ". An error's own text names only its layer, so a message
@@ -29,155 +45,49 @@ pub fn error_chain(error: &(dyn std::error::Error + 'static)) -> String {
     text
 }
 
-/// A value that did not name any variant of a string enum.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[error("types: {value:?} is not a valid {kind}")]
-pub struct ParseError {
-    /// The name of the enum that rejected the value.
-    pub kind: &'static str,
-    /// The value that was rejected.
-    pub value: String,
-}
-
-/// Parses a string enum through its serde form, so the `rename_all`
-/// attribute is the one source of the wire names. Each `as_str` must agree
-/// with it; a test checks that.
-fn parse_wire<T: serde::de::DeserializeOwned>(
-    kind: &'static str,
-    value: &str,
-) -> Result<T, ParseError> {
-    use serde::de::IntoDeserializer;
-    T::deserialize(IntoDeserializer::<serde::de::value::Error>::into_deserializer(value))
-        .map_err(|_| ParseError::new(kind, value))
-}
-
-impl ParseError {
-    fn new(kind: &'static str, value: &str) -> Self {
-        Self {
-            kind,
-            value: value.to_string(),
-        }
+wire_enum! {
+    /// The observed state of an instance. libvirt is authoritative for this
+    /// value (SPEC 11.1).
+    pub enum State("state") {
+        Running = "running",
+        Stopped = "stopped",
+        Starting = "starting",
+        /// The row exists but the domain does not yet. A `create` or `copy`
+        /// owns the row until it finishes; the poll must not overwrite this
+        /// value and restore must not start the row (SPEC 11.2).
+        Provisioning = "provisioning",
     }
 }
 
-/// The observed state of an instance. libvirt is authoritative for this
-/// value (SPEC 11.1).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum State {
-    Running,
-    Stopped,
-    Starting,
-    /// The row exists but the domain does not yet. A `create` or `copy`
-    /// owns the row until it finishes; the poll must not overwrite this
-    /// value and restore must not start the row (SPEC 11.2).
-    Provisioning,
-}
-
-impl State {
-    /// The wire form, as stored in `instances.state`.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            State::Running => "running",
-            State::Stopped => "stopped",
-            State::Starting => "starting",
-            State::Provisioning => "provisioning",
-        }
+wire_enum! {
+    /// The state the last user action asked for. Bento is authoritative for
+    /// this value (SPEC 11.1). It never holds `starting`.
+    pub enum DesiredState("desired state") {
+        Running = "running",
+        Stopped = "stopped",
     }
 }
 
-impl fmt::Display for State {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
+wire_enum! {
+    /// How the HTTP proxy treats requests for an instance name (SPEC 9.2).
+    #[derive(Default)]
+    pub enum Visibility("visibility") {
+        #[default]
+        Off = "off",
+        Private = "private",
+        Public = "public",
     }
 }
 
-impl FromStr for State {
-    type Err = ParseError;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        parse_wire("state", s)
+wire_enum! {
+    /// A CPU architecture, spelled as libvirt and `std::env::consts::ARCH`
+    /// spell it. Bento runs KVM guests only, so a guest has the architecture
+    /// of the runner that hosts it (MULTI-NODE 12).
+    #[derive(PartialOrd, Ord)]
+    pub enum Arch("architecture") {
+        X86_64 = "x86_64",
+        Aarch64 = "aarch64",
     }
-}
-
-/// The state the last user action asked for. Bento is authoritative for
-/// this value (SPEC 11.1). It never holds `starting`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum DesiredState {
-    Running,
-    Stopped,
-}
-
-impl DesiredState {
-    /// The wire form, as stored in `instances.desired_state`.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            DesiredState::Running => "running",
-            DesiredState::Stopped => "stopped",
-        }
-    }
-}
-
-impl fmt::Display for DesiredState {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-impl FromStr for DesiredState {
-    type Err = ParseError;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        parse_wire("desired state", s)
-    }
-}
-
-/// How the HTTP proxy treats requests for an instance name (SPEC 9.2).
-/// The default is [`Visibility::Off`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Visibility {
-    #[default]
-    Off,
-    Private,
-    Public,
-}
-
-impl Visibility {
-    /// The wire form, as stored in `instances.visibility`.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Visibility::Off => "off",
-            Visibility::Private => "private",
-            Visibility::Public => "public",
-        }
-    }
-}
-
-impl fmt::Display for Visibility {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-impl FromStr for Visibility {
-    type Err = ParseError;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        parse_wire("visibility", s)
-    }
-}
-
-/// A CPU architecture, spelled as libvirt and `std::env::consts::ARCH`
-/// spell it. Bento runs KVM guests only, so a guest has the architecture
-/// of the runner that hosts it (MULTI-NODE 12).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-pub enum Arch {
-    #[serde(rename = "x86_64")]
-    X86_64,
-    #[serde(rename = "aarch64")]
-    Aarch64,
 }
 
 impl Arch {
@@ -185,27 +95,6 @@ impl Arch {
     /// not support.
     pub fn host() -> Option<Self> {
         std::env::consts::ARCH.parse().ok()
-    }
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Arch::X86_64 => "x86_64",
-            Arch::Aarch64 => "aarch64",
-        }
-    }
-}
-
-impl fmt::Display for Arch {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-impl FromStr for Arch {
-    type Err = ParseError;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        parse_wire("architecture", s)
     }
 }
 
@@ -249,18 +138,18 @@ mod arch_tests {
 /// the identifier; the name is a label that can change (SPEC 7.2).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Instance {
-    pub uuid: String,
+    pub uuid: InstanceId,
     pub name: String,
-    pub owner_id: i64,
-    pub host_id: i64,
+    pub owner_id: UserId,
+    pub host_id: HostId,
     pub image_name: String,
     pub base_checksum: Checksum,
     /// The architecture the guest runs, fixed at creation (MULTI-NODE 12).
     pub arch: Arch,
     pub state: State,
     pub desired_state: DesiredState,
-    pub address: String,
-    pub mac: String,
+    pub address: Ipv4Addr,
+    pub mac: MacAddr,
     pub vcpu: u32,
     pub memory_mib: u64,
     pub disk_gib: u64,
@@ -297,14 +186,14 @@ impl Instance {
 /// A person with a Bento account (SPEC 12).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct User {
-    pub id: i64,
+    pub id: UserId,
     pub name: String,
     pub email: String,
     /// Set by the operator by hand; until then the user has no dashboard
     /// login (SPEC 13).
     pub oidc_subject: Option<String>,
     /// The `/24` of the user (SPEC 6.2).
-    pub subnet: String,
+    pub subnet: Ipv4Prefix,
     #[serde(with = "time::serde::rfc3339")]
     pub created_at: OffsetDateTime,
 }
@@ -414,7 +303,7 @@ pub fn mib_from_gib(gib: f64) -> u64 {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SshKey {
     pub id: i64,
-    pub user_id: i64,
+    pub user_id: UserId,
     pub public_key: String,
     pub fingerprint: String,
     pub comment: String,
@@ -426,7 +315,7 @@ pub struct SshKey {
 /// one host (SPEC 12).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Host {
-    pub id: i64,
+    pub id: HostId,
     /// The durable identity of the machine, from `/etc/machine-id`. This
     /// is the key; `name` is a label (MULTI-NODE 16). It is `None` only
     /// for a row a version-1 database carried and no machine has claimed.
@@ -453,33 +342,39 @@ pub struct Host {
     pub created_at: OffsetDateTime,
 }
 
-/// Whether a host takes new instances (MULTI-NODE 18).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Placement {
-    #[default]
-    Active,
-    /// Keeps its guests, takes nothing new, and waits to be emptied.
-    Draining,
-    /// Emptied and retired. The row stays for the audit trail.
-    Removed,
-}
-
-impl Placement {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Placement::Active => "active",
-            Placement::Draining => "draining",
-            Placement::Removed => "removed",
-        }
+wire_enum! {
+    /// Whether a host takes new instances (MULTI-NODE 18).
+    #[derive(Default)]
+    pub enum Placement("placement") {
+        #[default]
+        Active = "active",
+        /// Keeps its guests, takes nothing new, and waits to be emptied.
+        Draining = "draining",
+        /// Emptied and retired. The row stays for the audit trail.
+        Removed = "removed",
     }
 }
 
-impl FromStr for Placement {
-    type Err = ParseError;
+wire_enum! {
+    /// How a host looked when the controller last called it.
+    #[derive(Default)]
+    pub enum HostHealth("host health") {
+        /// Never called.
+        #[default]
+        Unknown = "unknown",
+        Ok = "ok",
+        Unreachable = "unreachable",
+        /// The endpoint answered as a different machine than the one this row
+        /// records. Bento places nothing there until an operator fixes it.
+        Mismatched = "mismatched",
+    }
+}
 
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        parse_wire("placement", s)
+impl HostHealth {
+    /// Whether the controller may place a new instance here. Only a host
+    /// that answered as itself qualifies.
+    pub fn placeable(self) -> bool {
+        matches!(self, HostHealth::Ok)
     }
 }
 
@@ -500,39 +395,23 @@ pub struct Placing {
 pub struct Slot {
     pub slot: u64,
     pub state: SlotState,
-    pub owner_host_id: i64,
+    pub owner_host_id: HostId,
     /// Increases every time the slot changes hands. A runner refuses an
     /// ownership claim older than the one it holds (MULTI-NODE 11.3).
     pub ownership_epoch: i64,
-    pub source_host_id: Option<i64>,
-    pub destination_host_id: Option<i64>,
+    pub source_host_id: Option<HostId>,
+    pub destination_host_id: Option<HostId>,
     pub operation_id: Option<String>,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum SlotState {
-    #[default]
-    Active,
-    Draining,
-    Moving,
-}
-
-impl SlotState {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            SlotState::Active => "active",
-            SlotState::Draining => "draining",
-            SlotState::Moving => "moving",
-        }
-    }
-}
-
-impl FromStr for SlotState {
-    type Err = ParseError;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        parse_wire("slot state", s)
+wire_enum! {
+    /// Where a runner slot stands in a handover (MULTI-NODE 11).
+    #[derive(Default)]
+    pub enum SlotState("slot state") {
+        #[default]
+        Active = "active",
+        Draining = "draining",
+        Moving = "moving",
     }
 }
 
@@ -739,8 +618,8 @@ mod checksum_tests {
 /// UUID, never on the name (SPEC 7.2, 12).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Share {
-    pub instance_uuid: String,
-    pub user_id: i64,
+    pub instance_uuid: InstanceId,
+    pub user_id: UserId,
     #[serde(with = "time::serde::rfc3339")]
     pub created_at: OffsetDateTime,
 }
@@ -750,7 +629,7 @@ pub struct Share {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReleasedName {
     pub name: String,
-    pub previous_owner_id: i64,
+    pub previous_owner_id: UserId,
     #[serde(with = "time::serde::rfc3339")]
     pub released_at: OffsetDateTime,
 }
@@ -774,14 +653,14 @@ pub struct Pairing {
     #[serde(with = "time::serde::rfc3339")]
     pub expires_at: OffsetDateTime,
     /// Set once the key has been linked. A pairing is single-use.
-    pub linked_user_id: Option<i64>,
+    pub linked_user_id: Option<UserId>,
 }
 
 /// Programmatic access. Only the hash of the token is stored (SPEC 13).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Token {
     pub id: i64,
-    pub user_id: i64,
+    pub user_id: UserId,
     pub hash: String,
     /// `None` for a token that never expires.
     #[serde(with = "time::serde::rfc3339::option")]
@@ -848,6 +727,9 @@ mod tests {
         ] {
             assert_eq!(s.as_str().parse::<State>().unwrap(), s);
         }
+        for h in HostHealth::ALL {
+            assert_eq!(h.as_str().parse::<HostHealth>().unwrap(), *h);
+        }
         for s in [DesiredState::Running, DesiredState::Stopped] {
             assert_eq!(s.as_str().parse::<DesiredState>().unwrap(), s);
         }
@@ -859,17 +741,17 @@ mod tests {
     #[test]
     fn zero_http_port_means_the_default() {
         let mut instance = Instance {
-            uuid: "u".into(),
+            uuid: InstanceId::from_u128(1),
             name: "n".into(),
-            owner_id: 1,
-            host_id: 1,
+            owner_id: UserId(1),
+            host_id: HostId(1),
             image_name: "i".into(),
             base_checksum: Checksum::filled(1),
             arch: Arch::X86_64,
             state: State::Stopped,
             desired_state: DesiredState::Stopped,
-            address: "10.0.0.2".into(),
-            mac: String::new(),
+            address: Ipv4Addr::new(10, 0, 0, 2),
+            mac: MacAddr::from_octets([0; 6]),
             vcpu: 1,
             memory_mib: 512,
             disk_gib: 1,

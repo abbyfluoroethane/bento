@@ -13,9 +13,9 @@ mod subnet;
 use std::net::Ipv4Addr;
 
 pub use apply::{Applier, ApplyError, NftApplier, reload};
-pub use bento_config::Ipv4Prefix;
+pub use bento_types::{Ipv4Prefix, MacAddr};
 pub use libvirt::UserNetwork;
-pub use mac::{MacAddr, mac};
+pub use mac::mac;
 pub use machine::{MachineNetwork, MachineUser, RemoteSlot};
 pub use nftables::{FirewallUser, PortRange, PublishedInstance, Ruleset};
 pub use routes::{Converged, InterfaceFlag, IpRouteApplier, Route, RouteApplier, converge};
@@ -27,8 +27,8 @@ pub use subnet::{
 /// An error from network planning, rendering, or policy application.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
-    #[error("private range: {0}")]
-    ParseRange(String),
+    #[error("invalid private range")]
+    ParseRange(#[source] bento_types::PrefixError),
     #[error("private range {0} is narrower than /24")]
     RangeTooNarrow(Ipv4Prefix),
     #[error("{0} is not an IPv4 /24")]

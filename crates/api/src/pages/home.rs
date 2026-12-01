@@ -7,7 +7,7 @@ use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::{Extension, Form};
-use bento_types::{User, Visibility};
+use bento_types::{HostId, User, Visibility};
 use serde::{Deserialize, Serialize};
 
 use super::{
@@ -89,7 +89,7 @@ fn mib(value: f64) -> String {
 /// deployment.
 #[derive(Debug, Serialize)]
 pub(crate) struct HostFigures {
-    host_id: i64,
+    host_id: HostId,
     host_name: String,
     memory_total_mib: u64,
     memory_provisioned_mib: u64,
@@ -353,7 +353,7 @@ pub(crate) async fn host_metrics(
         let hosts = state.0.metrics.hosts(window).await?;
         let host = match params.get("host") {
             Some(host_id) => host_id
-                .parse::<i64>()
+                .parse::<HostId>()
                 .ok()
                 .and_then(|host_id| hosts.into_iter().find(|host| host.host_id == host_id)),
             None => hosts.into_iter().next(),
@@ -553,7 +553,7 @@ pub(crate) async fn create(
         && let Err(error) = state
             .0
             .lifecycle
-            .set_visibility(&instance.uuid, Visibility::Public)
+            .set_visibility(instance.uuid, Visibility::Public)
             .await
     {
         let (_, message) = error_parts(&error);

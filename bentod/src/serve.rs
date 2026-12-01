@@ -17,7 +17,7 @@ use axum::http::{HeaderMap, Response, Uri};
 use axum::routing::{get, post};
 use bento_hypervisor::NetworkManager;
 use bento_network::{NftApplier, PortRange};
-use bento_types::Lease;
+use bento_types::{HostId, Lease};
 use time::OffsetDateTime;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
@@ -378,7 +378,7 @@ async fn serve_inner(
 /// The convergence loop repeats this so registrations heal automatically.
 pub(crate) async fn ensure_user_networks(app: &App, networks: &dyn NetworkEnsurer) -> Result<()> {
     for user in app.store.users().await? {
-        let network = match user_network(app.plan, &user.subnet) {
+        let network = match user_network(app.plan, user.subnet) {
             Ok(network) => network,
             Err(error) => {
                 tracing::warn!(user = %user.name, %error, "user network skipped");
@@ -405,7 +405,7 @@ async fn converge(
     every(Duration::from_secs(30), &cancellation, || async {
         for user in store.users().await.unwrap_or_default() {
             let result = async {
-                let network = user_network(plan, &user.subnet)?;
+                let network = user_network(plan, user.subnet)?;
                 NetworkManager::ensure_network(networks.as_ref(), &network.name, &network.xml()?)
                     .await?;
                 Ok::<_, anyhow::Error>(())
@@ -488,7 +488,7 @@ async fn control_plane_router(
     hypervisor: Arc<bento_hypervisor::Client>,
     firewall: Arc<Firewall>,
     frontend_key: Arc<russh::keys::PrivateKey>,
-    host_id: i64,
+    host_id: HostId,
     sampler: Arc<crate::metrics::Sampler>,
     // The caller sweeps the session store: lookup removes an expired
     // session only when its cookie comes back (SPEC 13).
@@ -685,6 +685,7 @@ fn auth_response(response: http::Response<String>) -> Response<Body> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bento_types::UserId;
 
     #[tokio::test(start_paused = true)]
     async fn every_runs_each_period_and_stops_on_shutdown() {
@@ -733,7 +734,7 @@ mod tests {
             sessions
                 .put(Session {
                     id: id.into(),
-                    user_id: 1,
+                    user_id: UserId(1),
                     created_at: epoch,
                     expires_at,
                 })

@@ -1,17 +1,16 @@
 use bento_hypervisor::Error as HypervisorError;
 use bento_network::GuestNetwork;
-use bento_types::{DesiredState, Instance, State, Visibility};
+use bento_types::{DesiredState, Instance, InstanceId, State, Visibility};
 
 use crate::fs::copy_file;
 use crate::new::seed;
 use crate::{Error, Manager, NewRequest, Result};
-use bento_network::Ipv4Prefix;
 
 impl Manager {
     /// Clones a stopped instance (SPEC 15). The clone retains the exact
     /// backing image version and receives its own UUID, name, network identity,
     /// and seed. Its disk may grow but never shrink.
-    pub async fn copy(&self, source_uuid: &str, request: NewRequest) -> Result<Instance> {
+    pub async fn copy(&self, source_uuid: InstanceId, request: NewRequest) -> Result<Instance> {
         // The lock covers the stopped check and the whole file copy, so a
         // start of the source cannot tear the copy (SPEC 15).
         let (_source_guard, source) = self.locked_instance(source_uuid).await?;
@@ -63,16 +62,7 @@ impl Manager {
                 )));
             }
         }
-        let subnet = request
-            .owner
-            .subnet
-            .parse::<Ipv4Prefix>()
-            .map_err(|error| {
-                Error::operation(format!(
-                    "lifecycle: user {} has a bad subnet {:?}: {error}",
-                    request.owner.name, request.owner.subnet
-                ))
-            })?;
+        let subnet = request.owner.subnet;
         let (address, slot) =
             crate::manager::allocate_in_owned_slot(&self.store, request.host_id, subnet).await?;
         // A copy stays on its source's machine, so it is weighed against
@@ -84,7 +74,7 @@ impl Manager {
             .map_err(Error::caused)?;
         let uuid = (self.new_uuid)();
         let mut instance = Instance {
-            uuid: uuid.clone(),
+            uuid,
             name: request.name.clone(),
             owner_id: request.owner.id,
             host_id: request.host_id,
@@ -94,8 +84,8 @@ impl Manager {
             // Owned by this copy until it ends (SPEC 11.2).
             state: State::Provisioning,
             desired_state: DesiredState::Running,
-            address: address.to_string(),
-            mac: bento_network::mac(&uuid).to_string(),
+            address,
+            mac: bento_network::mac(uuid),
             vcpu: request.vcpu,
             memory_mib: request.memory_mib,
             disk_gib: request.disk_gib,
@@ -114,20 +104,20 @@ impl Manager {
         // Nothing else knows this UUID yet, so the lock is free. Holding
         // it from before the row exists keeps a remove from racing the
         // rest of the copy.
-        let _guard = self.lock_instance(&uuid).await;
+        let _guard = self.lock_instance(uuid).await;
         self.store
             .create_instance(instance.clone(), self.cooldown, capacity)
             .await
             .map_err(crate::actions::external)?;
         if let Err(error) =
-            copy_file(&self.overlay_path(source_uuid), &self.overlay_path(&uuid)).await
+            copy_file(&self.overlay_path(source_uuid), &self.overlay_path(uuid)).await
         {
             return Err(self.unwind_copy(&instance, Box::new(error)).await);
         }
         if request.disk_gib > source.disk_gib
             && let Err(error) = self
                 .resizer
-                .resize_overlay(&self.overlay_path(&uuid), request.disk_gib)
+                .resize_overlay(&self.overlay_path(uuid), request.disk_gib)
                 .await
         {
             return Err(self.unwind_copy(&instance, error).await);
@@ -139,11 +129,7 @@ impl Manager {
             }
         };
         let cloud_seed = seed(&instance, &request, &guest);
-        if let Err(error) = self
-            .iso
-            .build(&cloud_seed, &self.seed_iso_path(&uuid))
-            .await
-        {
+        if let Err(error) = self.iso.build(&cloud_seed, &self.seed_iso_path(uuid)).await {
             return Err(self.unwind_copy(&instance, error).await);
         }
         let xml = match self.domain_xml(&instance, &request.owner, true) {
@@ -156,7 +142,7 @@ impl Manager {
             return Err(self.unwind_copy(&instance, Box::new(error)).await);
         }
         instance.state = State::Running;
-        self.finish_provisioning(&instance.name, &uuid, State::Running)
+        self.finish_provisioning(&instance.name, uuid, State::Running)
             .await;
         Ok(instance)
     }

@@ -1,4 +1,4 @@
-use bento_types::Arch;
+use bento_types::{Arch, InstanceId, MacAddr};
 
 use crate::Error;
 
@@ -7,7 +7,7 @@ use crate::Error;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DomainSpec {
     pub name: String,
-    pub uuid: String,
+    pub uuid: InstanceId,
     pub vcpu: u32,
     pub memory_mib: u64,
     /// Absolute path of the qcow2 overlay used as the virtio-blk root.
@@ -17,7 +17,7 @@ pub struct DomainSpec {
     /// The owner's libvirt network name (SPEC 6.2).
     pub network: String,
     /// Bento assigns the MAC; libvirt never generates it (SPEC 5).
-    pub mac: String,
+    pub mac: MacAddr,
     /// Selects host-passthrough for nested virtualization (SPEC 5.5).
     pub nested: bool,
     /// False emits `<nosharepages/>` (SPEC 5.4).
@@ -32,8 +32,6 @@ pub struct DomainSpec {
 pub enum SpecError {
     #[error("name is empty")]
     EmptyName,
-    #[error("uuid is empty")]
-    EmptyUuid,
     #[error("vcpu {0} < 1")]
     Vcpu(u32),
     #[error("memory {0} MiB < 1")]
@@ -42,8 +40,6 @@ pub enum SpecError {
     EmptyDiskPath,
     #[error("network is empty")]
     EmptyNetwork,
-    #[error("mac {0:?}: invalid MAC address")]
-    Mac(String),
 }
 
 impl DomainSpec {
@@ -51,9 +47,6 @@ impl DomainSpec {
     pub fn validate(&self) -> Result<(), SpecError> {
         if self.name.is_empty() {
             return Err(SpecError::EmptyName);
-        }
-        if self.uuid.is_empty() {
-            return Err(SpecError::EmptyUuid);
         }
         if self.vcpu < 1 {
             return Err(SpecError::Vcpu(self.vcpu));
@@ -67,26 +60,8 @@ impl DomainSpec {
         if self.network.is_empty() {
             return Err(SpecError::EmptyNetwork);
         }
-        if !valid_mac(&self.mac) {
-            return Err(SpecError::Mac(self.mac.clone()));
-        }
         Ok(())
     }
-}
-
-fn valid_mac(mac: &str) -> bool {
-    let separator = if mac.contains(':') {
-        ':'
-    } else if mac.contains('-') {
-        '-'
-    } else {
-        return false;
-    };
-    let parts: Vec<_> = mac.split(separator).collect();
-    matches!(parts.len(), 6 | 8)
-        && parts
-            .iter()
-            .all(|part| part.len() == 2 && part.as_bytes().iter().all(u8::is_ascii_hexdigit))
 }
 
 // Every string reaching the XML is hostile (SPEC 4.2). Escaping covers
@@ -115,8 +90,12 @@ fn is_xml_character(character: char) -> bool {
     matches!(character as u32, 0x20..=0xd7ff | 0xe000..=0xfffd | 0x10000..=0x10ffff)
 }
 
-pub(crate) fn domain_identity(xml: &str) -> Result<(String, String), Error> {
-    parse_identity(xml).map_err(Error::InvalidDomainXml)
+pub(crate) fn domain_identity(xml: &str) -> Result<(String, InstanceId), Error> {
+    let (name, uuid) = parse_identity(xml).map_err(Error::InvalidDomainXml)?;
+    let uuid = uuid
+        .parse()
+        .map_err(|error| Error::InvalidDomainXml(format!("domain uuid: {error}")))?;
+    Ok((name, uuid))
 }
 
 fn parse_identity(xml: &str) -> Result<(String, String), String> {
@@ -384,12 +363,12 @@ pub fn domain_xml(spec: &DomainSpec) -> Result<String, Error> {
     Ok(format!(
         "<domain type='kvm'>\n  <name>{}</name>\n  <uuid>{}</uuid>\n  <memory unit='MiB'>{}</memory>\n  <vcpu placement='static'>{}</vcpu>\n  <os firmware='efi'>\n    <type arch='{}' machine='{machine}'>hvm</type>\n  </os>\n{memory_backing}  <cpu mode='{cpu_mode}'/>\n  <features>\n    <acpi/>\n{interrupt_controller}\n  </features>\n  <on_poweroff>destroy</on_poweroff>\n  <on_reboot>restart</on_reboot>\n  <on_crash>destroy</on_crash>\n  <devices>\n    <disk type='file' device='disk'>\n      <driver name='qemu' type='qcow2'/>\n      <source file='{}'/>\n      <target dev='vda' bus='virtio'/>\n    </disk>\n{iso}    <interface type='network'>\n      <mac address='{}'/>\n      <source network='{}'/>\n      <model type='virtio'/>\n    </interface>\n    <console type='pty'>\n      <target type='virtio' port='0'/>\n    </console>\n    <channel type='unix'>\n      <source mode='bind'/>\n      <target type='virtio' name='org.qemu.guest_agent.0'/>\n    </channel>\n    <rng model='virtio'>\n      <backend model='random'>/dev/urandom</backend>\n    </rng>\n    <memballoon model='virtio' freePageReporting='on'/>\n  </devices>\n</domain>\n",
         escape_xml(&spec.name),
-        escape_xml(&spec.uuid),
+        spec.uuid,
         spec.memory_mib,
         spec.vcpu,
         arch,
         escape_xml(&spec.disk_path),
-        escape_xml(&spec.mac),
+        spec.mac,
         escape_xml(&spec.network),
     ))
 }
@@ -404,13 +383,13 @@ mod tests {
     fn base_spec() -> DomainSpec {
         DomainSpec {
             name: "bento-web".to_string(),
-            uuid: "6d1e0f1c-9a3b-4f6e-8a2d-3c5b7e9f1a2b".to_string(),
+            uuid: "6d1e0f1c-9a3b-4f6e-8a2d-3c5b7e9f1a2b".parse().unwrap(),
             vcpu: 2,
             memory_mib: 2048,
             disk_path: "/var/lib/bento/instances/6d1e0f1c.qcow2".to_string(),
             iso_path: None,
             network: "bento-user-1".to_string(),
-            mac: "52:54:00:ab:cd:ef".to_string(),
+            mac: "52:54:00:ab:cd:ef".parse().unwrap(),
             nested: false,
             ksm: true,
             arch: Arch::X86_64,
@@ -511,7 +490,7 @@ mod tests {
 
     #[test]
     fn domain_xml_escapes_every_hostile_value() {
-        let cases: [HostileCase<'_>; 4] = [
+        let cases: [HostileCase<'_>; 3] = [
             (
                 "element injection in name",
                 |spec| spec.name = "x</name><devices><disk type=\"block\"/></devices>".to_string(),
@@ -526,11 +505,6 @@ mod tests {
                 "double quote and ampersand in network",
                 |spec| spec.network = "net\"&<evil>".to_string(),
                 "\"&<evil>",
-            ),
-            (
-                "injection in uuid",
-                |spec| spec.uuid = "1</uuid><vcpu>999</vcpu>".to_string(),
-                "</uuid><vcpu>",
             ),
         ];
         for (name, apply, raw) in cases {
@@ -555,15 +529,12 @@ mod tests {
 
     #[test]
     fn domain_spec_validation() {
-        let cases: [(&str, MutateSpec); 8] = [
+        let cases: [(&str, MutateSpec); 5] = [
             ("empty name", |spec| spec.name.clear()),
-            ("empty uuid", |spec| spec.uuid.clear()),
             ("zero vcpu", |spec| spec.vcpu = 0),
             ("zero memory", |spec| spec.memory_mib = 0),
             ("empty disk", |spec| spec.disk_path.clear()),
             ("empty network", |spec| spec.network.clear()),
-            ("bad mac", |spec| spec.mac = "not-a-mac".to_string()),
-            ("empty mac", |spec| spec.mac.clear()),
         ];
         assert!(domain_xml(&base_spec()).is_ok());
         for (name, mutate) in cases {

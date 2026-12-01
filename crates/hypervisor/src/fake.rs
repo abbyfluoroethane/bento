@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use async_trait::async_trait;
-use bento_types::State;
+use bento_types::{InstanceId, State};
 
 use crate::{DomainInfo, Error, Hypervisor, StopResult};
 
@@ -10,7 +10,7 @@ use crate::{DomainInfo, Error, Hypervisor, StopResult};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FakeDomain {
     pub name: String,
-    pub uuid: String,
+    pub uuid: InstanceId,
     pub xml: String,
     pub state: State,
     /// Create always clears this flag (SPEC 11.2), so it remains false
@@ -103,8 +103,8 @@ impl Hypervisor for Fake {
     /// well formed.
     async fn create(&self, xml: &str) -> Result<(), Error> {
         let (name, uuid) = crate::xml::domain_identity(xml)?;
-        if name.is_empty() || uuid.is_empty() {
-            return Err(Error::InvalidDomainXml("missing name or uuid".to_string()));
+        if name.is_empty() {
+            return Err(Error::InvalidDomainXml("missing name".to_string()));
         }
 
         let mut inner = self.lock();
@@ -185,7 +185,7 @@ impl Hypervisor for Fake {
             .values()
             .map(|domain| DomainInfo {
                 name: domain.name.clone(),
-                uuid: domain.uuid.clone(),
+                uuid: domain.uuid,
                 state: domain.state,
             })
             .collect();
@@ -214,13 +214,13 @@ mod tests {
     fn base_spec() -> DomainSpec {
         DomainSpec {
             name: "bento-web".to_string(),
-            uuid: "6d1e0f1c-9a3b-4f6e-8a2d-3c5b7e9f1a2b".to_string(),
+            uuid: "6d1e0f1c-9a3b-4f6e-8a2d-3c5b7e9f1a2b".parse().unwrap(),
             vcpu: 2,
             memory_mib: 2048,
             disk_path: "/var/lib/bento/instances/6d1e0f1c.qcow2".to_string(),
             iso_path: None,
             network: "bento-user-1".to_string(),
-            mac: "52:54:00:ab:cd:ef".to_string(),
+            mac: "52:54:00:ab:cd:ef".parse().unwrap(),
             nested: false,
             ksm: true,
             arch: Arch::X86_64,
@@ -300,14 +300,14 @@ mod tests {
         let fake = Fake::default();
         fake.set_domain(FakeDomain {
             name: "b-vm".to_string(),
-            uuid: "u2".to_string(),
+            uuid: InstanceId::from_u128(2),
             xml: String::new(),
             state: State::Stopped,
             autostart: false,
         });
         fake.set_domain(FakeDomain {
             name: "a-vm".to_string(),
-            uuid: "u1".to_string(),
+            uuid: InstanceId::from_u128(1),
             xml: String::new(),
             state: State::Running,
             autostart: false,

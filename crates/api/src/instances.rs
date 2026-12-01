@@ -3,8 +3,11 @@ use axum::extract::{Extension, Path as AxumPath, State};
 use axum::http::{Request, StatusCode};
 use axum::response::{IntoResponse, Response};
 use bento_store::Usage;
-use bento_types::{Instance, User, Visibility};
+use bento_types::{
+    Arch, Checksum, DesiredState, Instance, InstanceId, MacAddr, User, UserId, Visibility,
+};
 use serde::{Deserialize, Serialize};
+use std::net::Ipv4Addr;
 
 use crate::{
     AppState, BAD_NAME, BoxError, CreateSpec, HandlerError, Lifecycle, ResizeSpec, StatusError,
@@ -13,23 +16,23 @@ use crate::{
 
 #[derive(Debug, Serialize, Deserialize)]
 pub(crate) struct InstanceJson {
-    pub(crate) uuid: String,
+    pub(crate) uuid: InstanceId,
     pub(crate) name: String,
     pub(crate) owner: String,
-    pub(crate) state: String,
-    pub(crate) desired_state: String,
-    pub(crate) address: String,
-    pub(crate) mac: String,
+    pub(crate) state: bento_types::State,
+    pub(crate) desired_state: DesiredState,
+    pub(crate) address: Ipv4Addr,
+    pub(crate) mac: MacAddr,
     pub(crate) image: String,
-    pub(crate) arch: String,
-    pub(crate) base_checksum: String,
+    pub(crate) arch: Arch,
+    pub(crate) base_checksum: Checksum,
     pub(crate) vcpu: u32,
     pub(crate) memory_mib: u64,
     pub(crate) disk_gib: u64,
     pub(crate) nested: bool,
     pub(crate) ksm: bool,
     pub(crate) http_port: u16,
-    pub(crate) visibility: String,
+    pub(crate) visibility: Visibility,
     pub(crate) created_at: String,
     pub(crate) last_seen_at: String,
     pub(crate) shared_with_me: bool,
@@ -39,7 +42,7 @@ pub(crate) async fn instance_json(
     state: &AppState,
     instance: Instance,
     viewer: &User,
-    owners: &mut std::collections::HashMap<i64, String>,
+    owners: &mut std::collections::HashMap<UserId, String>,
 ) -> InstanceJson {
     let owner = if let Some(owner) = owners.get(&instance.owner_id) {
         owner.clone()
@@ -58,20 +61,20 @@ pub(crate) async fn instance_json(
         uuid: instance.uuid,
         name: instance.name,
         owner,
-        state: instance.state.to_string(),
-        desired_state: instance.desired_state.to_string(),
+        state: instance.state,
+        desired_state: instance.desired_state,
         address: instance.address,
         mac: instance.mac,
         image: instance.image_name,
-        arch: instance.arch.to_string(),
-        base_checksum: instance.base_checksum.to_string(),
+        arch: instance.arch,
+        base_checksum: instance.base_checksum,
         vcpu: instance.vcpu,
         memory_mib: instance.memory_mib,
         disk_gib: instance.disk_gib,
         nested: instance.nested,
         ksm: instance.ksm,
         http_port: instance.http_port,
-        visibility: instance.visibility.to_string(),
+        visibility: instance.visibility,
         created_at: rfc3339(instance.created_at),
         last_seen_at: optional_rfc3339(instance.last_seen_at),
         shared_with_me: instance.owner_id != viewer.id,
@@ -135,7 +138,7 @@ pub(crate) async fn can_read_instance(state: &AppState, instance: &Instance, use
     state
         .0
         .store
-        .shares_for(&instance.uuid)
+        .shares_for(instance.uuid)
         .await
         .is_ok_and(|shares| shares.iter().any(|share| share.user_id == user.id))
 }
@@ -145,7 +148,7 @@ pub(crate) async fn get_instance(
     Extension(user): Extension<User>,
     AxumPath(uuid): AxumPath<String>,
 ) -> Result<Response, HandlerError> {
-    let instance = state.0.store.instance(&uuid).await?;
+    let instance = state.0.store.instance(crate::instance_id(&uuid)?).await?;
     if !can_read_instance(&state, &instance, &user).await {
         return Err(not_found().into());
     }
@@ -161,11 +164,11 @@ pub(crate) async fn owned_instance(
     uuid: &str,
     user: &User,
 ) -> Result<Instance, HandlerError> {
-    let instance = state.0.store.instance(uuid).await?;
+    let instance = state.0.store.instance(crate::instance_id(uuid)?).await?;
     if instance.owner_id == user.id {
         return Ok(instance);
     }
-    match state.0.store.shares_for(&instance.uuid).await {
+    match state.0.store.shares_for(instance.uuid).await {
         Ok(shares) if shares.iter().any(|share| share.user_id == user.id) => {
             Err(StatusError::new(StatusCode::FORBIDDEN, "only the owner may do this").into())
         }
@@ -247,7 +250,7 @@ pub(crate) async fn delete_instance(
     AxumPath(uuid): AxumPath<String>,
 ) -> Result<Response, HandlerError> {
     let instance = owned_instance(&state, &uuid, &user).await?;
-    state.0.lifecycle.delete(&instance.uuid).await?;
+    state.0.lifecycle.delete(instance.uuid).await?;
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
@@ -262,7 +265,11 @@ pub(crate) enum Action {
 }
 
 impl Action {
-    pub(crate) async fn run(self, lifecycle: &dyn Lifecycle, uuid: &str) -> Result<(), BoxError> {
+    pub(crate) async fn run(
+        self,
+        lifecycle: &dyn Lifecycle,
+        uuid: InstanceId,
+    ) -> Result<(), BoxError> {
         match self {
             Self::Start => lifecycle.start(uuid).await,
             Self::Stop => lifecycle.stop(uuid).await,
@@ -272,9 +279,9 @@ impl Action {
 }
 
 #[derive(Serialize)]
-pub(crate) struct ActionResponse<'a> {
+pub(crate) struct ActionResponse {
     action: Action,
-    uuid: &'a str,
+    uuid: InstanceId,
 }
 
 pub(crate) async fn lifecycle_action(
@@ -284,12 +291,12 @@ pub(crate) async fn lifecycle_action(
     action: Action,
 ) -> Result<Response, HandlerError> {
     let instance = owned_instance(&state, &uuid, &user).await?;
-    action.run(&*state.0.lifecycle, &instance.uuid).await?;
+    action.run(&*state.0.lifecycle, instance.uuid).await?;
     Ok(json_response(
         StatusCode::ACCEPTED,
         &ActionResponse {
             action,
-            uuid: &instance.uuid,
+            uuid: instance.uuid,
         },
     ))
 }
@@ -320,7 +327,7 @@ pub(crate) async fn restart_instance(
 
 pub(crate) async fn refreshed(
     state: &AppState,
-    uuid: &str,
+    uuid: InstanceId,
     user: &User,
 ) -> Result<Response, HandlerError> {
     let instance = state.0.store.instance(uuid).await?;
@@ -356,9 +363,9 @@ pub(crate) async fn rename_instance(
     state
         .0
         .lifecycle
-        .rename(&instance.uuid, &request.new_name)
+        .rename(instance.uuid, &request.new_name)
         .await?;
-    refreshed(&state, &instance.uuid, &user).await
+    refreshed(&state, instance.uuid, &user).await
 }
 
 #[derive(Deserialize)]
@@ -413,8 +420,8 @@ pub(crate) async fn resize_instance(
             "the disk can grow but never shrink",
         ));
     }
-    state.0.lifecycle.resize(&instance.uuid, spec).await?;
-    refreshed(&state, &instance.uuid, &user).await
+    state.0.lifecycle.resize(instance.uuid, spec).await?;
+    refreshed(&state, instance.uuid, &user).await
 }
 
 #[derive(Deserialize)]
@@ -438,12 +445,8 @@ pub(crate) async fn set_port(
             "port must be between 1 and 65535",
         ));
     }
-    state
-        .0
-        .lifecycle
-        .set_http_port(&instance.uuid, port)
-        .await?;
-    refreshed(&state, &instance.uuid, &user).await
+    state.0.lifecycle.set_http_port(instance.uuid, port).await?;
+    refreshed(&state, instance.uuid, &user).await
 }
 
 #[derive(Deserialize)]
@@ -476,7 +479,7 @@ pub(crate) async fn set_visibility(
     state
         .0
         .lifecycle
-        .set_visibility(&instance.uuid, visibility)
+        .set_visibility(instance.uuid, visibility)
         .await?;
-    refreshed(&state, &instance.uuid, &user).await
+    refreshed(&state, instance.uuid, &user).await
 }

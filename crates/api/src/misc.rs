@@ -2,7 +2,7 @@ use axum::body::Body;
 use axum::extract::{Extension, Path as AxumPath, State};
 use axum::http::{HeaderValue, Request, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use bento_types::{SshKey, User};
+use bento_types::{SshKey, User, UserId};
 use russh::keys::{HashAlg, PublicKey};
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
@@ -24,7 +24,7 @@ pub(crate) async fn list_shares(
     AxumPath(uuid): AxumPath<String>,
 ) -> Result<Response, HandlerError> {
     let instance = owned_instance(&state, &uuid, &user).await?;
-    let shares = state.0.store.shares_for(&instance.uuid).await?;
+    let shares = state.0.store.shares_for(instance.uuid).await?;
     let mut response = Vec::with_capacity(shares.len());
     for share in shares {
         let name = state
@@ -73,7 +73,7 @@ pub(crate) async fn add_share(
             "you already own this instance",
         ));
     }
-    state.0.store.add_share(&instance.uuid, target.id).await?;
+    state.0.store.add_share(instance.uuid, target.id).await?;
     Ok(json_response(
         StatusCode::CREATED,
         &ShareJson {
@@ -100,17 +100,13 @@ pub(crate) async fn remove_share(
         }
         Err(error) => return Err(error.into()),
     };
-    state
-        .0
-        .store
-        .remove_share(&instance.uuid, target.id)
-        .await?;
+    state.0.store.remove_share(instance.uuid, target.id).await?;
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
 #[derive(Debug, Serialize, Deserialize)]
 pub(crate) struct UserJson {
-    pub(crate) id: i64,
+    pub(crate) id: UserId,
     pub(crate) name: String,
     pub(crate) email: String,
     pub(crate) created_at: String,

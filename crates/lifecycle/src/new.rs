@@ -1,11 +1,12 @@
 use bento_cloudinit::Seed;
 use bento_network::GuestNetwork;
-use bento_types::{Arch, DesiredState, Instance, Placing, State, User, Visibility};
+use bento_types::{
+    Arch, DesiredState, HostId, Instance, InstanceId, Placing, State, User, Visibility,
+};
 
 use crate::fs::remove_file;
 use crate::manager::Placed;
 use crate::{Error, Manager, Result};
-use bento_network::Ipv4Prefix;
 
 /// The one account cloud-init creates in every instance (SPEC 5.2). A fixed
 /// name lets the SSH frontend authenticate to every guest (SPEC 10 step 9).
@@ -23,7 +24,7 @@ pub struct NewRequest {
     /// It is used only when the deployment has one machine that can take
     /// an instance. With more than one, placement chooses, and this is
     /// ignored (MULTI-NODE 12).
-    pub host_id: i64,
+    pub host_id: HostId,
     /// Owner public keys installed by cloud-init (SPEC 5.2).
     pub ssh_keys: Vec<String>,
     pub image_name: String,
@@ -67,16 +68,7 @@ impl Manager {
         if image.is_retired() {
             return Err(Error::ImageRetired(request.image_name.clone()));
         }
-        let subnet = request
-            .owner
-            .subnet
-            .parse::<Ipv4Prefix>()
-            .map_err(|error| {
-                Error::operation(format!(
-                    "lifecycle: user {} has a bad subnet {:?}: {error}",
-                    request.owner.name, request.owner.subnet
-                ))
-            })?;
+        let subnet = request.owner.subnet;
         let placed = self.place(&request).await?;
         let host_id = placed.host_id;
         // The overlay cannot be smaller than the image it is backed by.
@@ -92,7 +84,7 @@ impl Manager {
             crate::manager::allocate_in_owned_slot(&self.store, host_id, subnet).await?;
         let uuid = (self.new_uuid)();
         let mut instance = Instance {
-            uuid: uuid.clone(),
+            uuid,
             name: request.name.clone(),
             owner_id: request.owner.id,
             host_id,
@@ -104,8 +96,8 @@ impl Manager {
             // (SPEC 11.2).
             state: State::Provisioning,
             desired_state: DesiredState::Running,
-            address: address.to_string(),
-            mac: bento_network::mac(&uuid).to_string(),
+            address,
+            mac: bento_network::mac(uuid),
             vcpu: request.vcpu,
             memory_mib: request.memory_mib,
             disk_gib: request.disk_gib,
@@ -130,7 +122,7 @@ impl Manager {
         // Held until the create ends, so a remove, a start, or the poller's
         // first-boot cleanup cannot act on a half-built instance
         // (SPEC 11.1).
-        let _guard = self.lock_instance(&uuid).await;
+        let _guard = self.lock_instance(uuid).await;
         self.store
             .create_instance(instance.clone(), self.cooldown, capacity)
             .await
@@ -161,7 +153,7 @@ impl Manager {
             Err(error) => return Err(self.unwind_new(&instance, error, true).await),
         };
         instance.state = observed;
-        self.finish_provisioning(&instance.name, &uuid, observed)
+        self.finish_provisioning(&instance.name, uuid, observed)
             .await;
         self.log
             .info(&format!("new: instance {} created", request.name));
@@ -206,12 +198,7 @@ impl Manager {
     /// The libvirt network of an owner, by the deterministic name every
     /// machine derives from the subnet index (SPEC 6.2).
     pub(crate) fn user_network_name(&self, owner: &User) -> Result<String> {
-        let subnet = owner.subnet.parse::<Ipv4Prefix>().map_err(|error| {
-            Error::operation(format!(
-                "lifecycle: user {} has a bad subnet {:?}: {error}",
-                owner.name, owner.subnet
-            ))
-        })?;
+        let subnet = owner.subnet;
         let index = self.plan.index(subnet).map_err(|error| {
             Error::operation(format!(
                 "lifecycle: subnet {}/{} outside the private range: {error}",
@@ -229,7 +216,7 @@ impl Manager {
     /// write fails the row stays `provisioning`, and the poll does not
     /// touch it: the next start of bentod settles it from libvirt, and a
     /// remove always works (SPEC 11.2).
-    pub(crate) async fn finish_provisioning(&self, name: &str, uuid: &str, observed: State) {
+    pub(crate) async fn finish_provisioning(&self, name: &str, uuid: InstanceId, observed: State) {
         match self.store.finish_provisioning(uuid, observed).await {
             Ok(true) => {}
             Ok(false) => self.log.warn(&format!(
@@ -248,7 +235,7 @@ impl Manager {
     async fn keep_row_stopped(&self, instance: &Instance) {
         if let Err(error) = self
             .store
-            .finish_provisioning(&instance.uuid, State::Stopped)
+            .finish_provisioning(instance.uuid, State::Stopped)
             .await
         {
             self.log.warn(&format!(
@@ -259,7 +246,7 @@ impl Manager {
         }
         if let Err(error) = self
             .store
-            .set_desired_state(&instance.uuid, DesiredState::Stopped)
+            .set_desired_state(instance.uuid, DesiredState::Stopped)
             .await
         {
             self.log.warn(&format!(
@@ -278,20 +265,20 @@ impl Manager {
     /// tried to build the instance.
     pub(crate) async fn unwind_copy(&self, instance: &Instance, cause: crate::DynError) -> Error {
         let mut errors = vec![bento_types::error_chain(&*cause)];
-        if let Err(error) = (self.delete_iso)(self.seed_iso_path(&instance.uuid)).await {
+        if let Err(error) = (self.delete_iso)(self.seed_iso_path(instance.uuid)).await {
             errors.push(format!(
                 "unwind seed iso: {error}",
                 error = bento_types::error_chain(&*error)
             ));
         }
-        if let Err(error) = remove_file(&self.overlay_path(&instance.uuid)).await {
+        if let Err(error) = remove_file(&self.overlay_path(instance.uuid)).await {
             errors.push(format!(
                 "unwind overlay: {error}",
                 error = bento_types::error_chain(&error)
             ));
         }
-        match self.store.delete_instance(&instance.uuid).await {
-            Ok(_) => self.forget_lock(&instance.uuid),
+        match self.store.delete_instance(instance.uuid).await {
+            Ok(_) => self.forget_lock(instance.uuid),
             Err(error) => errors.push(format!(
                 "unwind instance row: {error}",
                 error = bento_types::error_chain(&*error)
@@ -350,8 +337,8 @@ impl Manager {
                 errors.join(": ")
             ));
         }
-        match self.store.delete_instance(&instance.uuid).await {
-            Ok(_) => self.forget_lock(&instance.uuid),
+        match self.store.delete_instance(instance.uuid).await {
+            Ok(_) => self.forget_lock(instance.uuid),
             Err(error) => errors.push(format!(
                 "unwind instance row: {error}",
                 error = bento_types::error_chain(&*error)
@@ -393,13 +380,13 @@ impl Manager {
 
 pub(crate) fn seed(instance: &Instance, request: &NewRequest, guest: &GuestNetwork) -> Seed {
     Seed {
-        instance_id: instance.uuid.clone(),
+        instance_id: instance.uuid,
         hostname: request.name.clone(),
         user_name: GUEST_USER.to_string(),
         authorized_keys: request.ssh_keys.clone(),
-        mac: instance.mac.clone(),
-        address_cidr: format!("{}/{}", guest.address.addr, guest.address.bits),
-        gateway: guest.gateway.to_string(),
-        dns: guest.dns[0].to_string(),
+        mac: instance.mac,
+        address_cidr: guest.address,
+        gateway: guest.gateway,
+        dns: guest.dns[0],
     }
 }

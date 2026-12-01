@@ -426,7 +426,7 @@ async fn seed_account(db_path: &Path) -> (String, String) {
         .await
         .expect("open database");
     let range = "10.100.0.0/16"
-        .parse::<bento_config::Ipv4Prefix>()
+        .parse::<bento_types::Ipv4Prefix>()
         .expect("parse private range");
     let user = store
         .register_user(USER_NAME, "tester@e2e.test", None, range)
@@ -440,7 +440,7 @@ async fn seed_account(db_path: &Path) -> (String, String) {
         .await
         .expect("create token");
     store.close().await.expect("close database");
-    (plaintext, user.subnet)
+    (plaintext, user.subnet.to_string())
 }
 
 /// Builds the qcow2 that the image server hands out. It is real: the
@@ -552,7 +552,7 @@ fn free_port() -> u16 {
 fn network_name(subnet: &str) -> String {
     let plan = bento_network::Plan::new("10.100.0.0/16").expect("build the address plan");
     let prefix = subnet
-        .parse::<bento_config::Ipv4Prefix>()
+        .parse::<bento_types::Ipv4Prefix>()
         .expect("parse the user subnet");
     let index = plan.index(prefix).expect("locate the subnet in the plan");
     bento_network::UserNetwork::new(plan, index)

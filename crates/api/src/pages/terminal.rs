@@ -8,7 +8,7 @@ use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use bento_types::{Instance, User};
+use bento_types::{Instance, InstanceId, User};
 use futures::{SinkExt, StreamExt};
 use serde::Deserialize;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -114,7 +114,7 @@ pub(crate) async fn socket(
 /// shell can outlive them by hours: a removed share or a logout must close
 /// it (SPEC 14.6). A store error does not end the shell, because the answer
 /// is unknown; an authentication error does, since the session is gone.
-async fn access_ended(state: &AppState, headers: &HeaderMap, uuid: &str) {
+async fn access_ended(state: &AppState, headers: &HeaderMap, uuid: InstanceId) {
     let mut ticks =
         tokio::time::interval_at(tokio::time::Instant::now() + RECHECK_EVERY, RECHECK_EVERY);
     loop {
@@ -123,7 +123,7 @@ async fn access_ended(state: &AppState, headers: &HeaderMap, uuid: &str) {
             Ok(user) => user,
             Err(_) => return,
         };
-        match readable_instance(state, uuid, &user).await {
+        match crate::pages::readable_instance_by_id(state, uuid, &user).await {
             Ok(Some(_)) => {}
             Ok(None) => return,
             Err(error) => {
@@ -143,7 +143,7 @@ async fn run(
     start: bool,
 ) {
     let console = state.0.console.clone();
-    let uuid = instance.uuid.clone();
+    let uuid = instance.uuid;
     tracing::info!(user = %user.name, %uuid, "web terminal opened");
 
     let (mut sink, mut stream) = socket.split();
@@ -210,7 +210,7 @@ async fn run(
         () = from_browser => {
             tracing::info!(user = %user.name, %uuid, "web terminal closed by the page");
         }
-        () = access_ended(&state, &headers, &uuid) => {
+        () = access_ended(&state, &headers, uuid) => {
             tracing::info!(user = %user.name, %uuid, "web terminal closed: access ended");
             ended = true;
         }

@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 
 use async_trait::async_trait;
-use bento_types::{Instance, State};
+use bento_types::{Instance, State, UserId};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{mpsc, oneshot, watch};
 
@@ -211,7 +211,7 @@ impl KeyStore for NoKeys {
         Err(bento_store::Error::NotFound)
     }
 
-    async fn user_by_id(&self, _id: i64) -> bento_store::Result<bento_types::User> {
+    async fn user_by_id(&self, _id: UserId) -> bento_store::Result<bento_types::User> {
         Err(bento_store::Error::NotFound)
     }
 }

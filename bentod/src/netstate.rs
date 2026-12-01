@@ -11,7 +11,7 @@ use std::net::Ipv4Addr;
 use anyhow::Result;
 use bento_network::{MachineNetwork, MachineUser, Plan, PortRange, PublishedInstance, RemoteSlot};
 use bento_store::Store;
-use bento_types::{Host, SlotState, Visibility};
+use bento_types::{Host, HostId, SlotState, UserId, Visibility};
 
 /// Why a slot gets no route on a machine. A guessed route black-holes the
 /// traffic while the machine looks healthy (MULTI-NODE 8.3), so each case
@@ -50,12 +50,12 @@ pub(crate) async fn machine_network(
     store: &Store,
     plan: Plan,
     high_ports: PortRange,
-    host_id: i64,
-    controller_host_id: i64,
+    host_id: HostId,
+    controller_host_id: HostId,
 ) -> Result<MachineNetwork> {
     let deployment = store.deployment().await?;
     let hosts = store.hosts().await?;
-    let by_id: HashMap<i64, &Host> = hosts.iter().map(|host| (host.id, host)).collect();
+    let by_id: HashMap<HostId, &Host> = hosts.iter().map(|host| (host.id, host)).collect();
 
     // A route for every slot another machine owns (MULTI-NODE 8.2).
     let mut remote_slots = Vec::new();
@@ -76,14 +76,11 @@ pub(crate) async fn machine_network(
 
     // Only the instances this machine runs; another machine's are reached by
     // a route and its policy is enforced where they run.
-    let mut by_owner: HashMap<i64, Vec<PublishedInstance>> = HashMap::new();
+    let mut by_owner: HashMap<UserId, Vec<PublishedInstance>> = HashMap::new();
     for instance in store.instances().await? {
         if instance.host_id != host_id {
             continue;
         }
-        let Ok(address) = instance.address.parse::<Ipv4Addr>() else {
-            continue;
-        };
         let published = matches!(
             instance.visibility,
             Visibility::Private | Visibility::Public
@@ -92,7 +89,7 @@ pub(crate) async fn machine_network(
             .entry(instance.owner_id)
             .or_default()
             .push(PublishedInstance {
-                address,
+                address: instance.address,
                 http_ports: if published {
                     vec![instance.effective_http_port()]
                 } else {
@@ -110,10 +107,7 @@ pub(crate) async fn machine_network(
     // instance here (MULTI-NODE 7.2).
     let mut users = Vec::new();
     for user in store.users().await? {
-        let Ok(subnet) = user.subnet.parse::<bento_config::Ipv4Prefix>() else {
-            tracing::warn!(user = %user.name, subnet = %user.subnet, "user subnet skipped");
-            continue;
-        };
+        let subnet = user.subnet;
         let Ok(index) = plan.index(subnet) else {
             tracing::warn!(user = %user.name, subnet = %user.subnet, "user subnet outside range");
             continue;
@@ -176,6 +170,7 @@ pub(crate) async fn machine_network(
 mod tests {
     use bento_network::Plan;
     use bento_store::HostSeen;
+    use bento_types::HostId;
 
     use super::*;
 
@@ -192,7 +187,7 @@ mod tests {
 
     /// Two machines, two users, and one `/25` slot each. This is the
     /// shape of a two-machine deployment.
-    async fn fleet() -> (tempfile::TempDir, Store, i64, i64) {
+    async fn fleet() -> (tempfile::TempDir, Store, HostId, HostId) {
         let directory = tempfile::tempdir().unwrap();
         let store = Store::open(directory.path().join("bento.db"))
             .await
@@ -360,7 +355,7 @@ mod tests {
         let slot = |number: u64, state| bento_types::Slot {
             slot: number,
             state,
-            owner_host_id: 2,
+            owner_host_id: HostId(2),
             ownership_epoch: 1,
             source_host_id: None,
             destination_host_id: None,

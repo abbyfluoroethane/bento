@@ -18,7 +18,7 @@ use bento_network::Plan;
 use bento_proxy::InstanceSource as _;
 use bento_sshfront::KeyLinker as _;
 use bento_store::{Error as StoreError, Store};
-use bento_types::{DesiredState, State, Visibility};
+use bento_types::{DesiredState, HostId, InstanceId, State, UserId, Visibility};
 use time::OffsetDateTime;
 
 use crate::adapters::{
@@ -55,7 +55,7 @@ impl Fleet for FakeImages {
             .await?;
         let xml = bento_hypervisor::domain_xml(&bento_hypervisor::DomainSpec {
             name: spec.instance.name.clone(),
-            uuid: uuid.clone(),
+            uuid: *uuid,
             vcpu: spec.instance.vcpu,
             memory_mib: spec.instance.memory_mib,
             disk_path: self
@@ -65,7 +65,7 @@ impl Fleet for FakeImages {
                 .to_string(),
             iso_path: None,
             network: spec.network.clone(),
-            mac: spec.instance.mac.clone(),
+            mac: spec.instance.mac,
             nested: spec.instance.nested,
             ksm: spec.instance.ksm,
             arch: bento_types::Arch::host().expect("supported test host"),
@@ -76,19 +76,19 @@ impl Fleet for FakeImages {
 
     async fn deprovision(
         &self,
-        _host_id: i64,
+        _host_id: HostId,
         _instance: &bento_types::Instance,
     ) -> Result<(), bento_lifecycle::DynError> {
         Ok(())
     }
 
-    async fn hypervisor(&self, _host_id: i64) -> Option<Arc<dyn bento_hypervisor::Hypervisor>> {
+    async fn hypervisor(&self, _host_id: HostId) -> Option<Arc<dyn bento_hypervisor::Hypervisor>> {
         Some(self.hypervisor.clone())
     }
 
     async fn resize_disk(
         &self,
-        host_id: i64,
+        host_id: HostId,
         instance: &bento_types::Instance,
         _disk_gib: u64,
     ) -> Result<(), bento_lifecycle::DynError> {
@@ -153,7 +153,7 @@ struct Env {
     hypervisor: Arc<Fake>,
     manager: Arc<bento_lifecycle::Manager>,
     iso: Arc<FakeIso>,
-    host_id: i64,
+    host_id: HostId,
 }
 
 impl Env {
@@ -338,7 +338,7 @@ async fn cli_backend_create_seeds_frontend_key() {
         .0
         .lock()
         .unwrap()
-        .get(&env.manager.seed_iso_path(&instance.uuid))
+        .get(&env.manager.seed_iso_path(instance.uuid))
         .cloned()
         .unwrap();
     assert!(seed.authorized_keys.iter().any(|key| key == OWNER_KEY));
@@ -488,13 +488,13 @@ async fn cli_backend_stop_start_restart() {
         backend.stop(instance.clone()).await.unwrap(),
         bento_hypervisor::StopResult::Graceful
     );
-    let row = env.store.instance(&instance.uuid).await.unwrap();
+    let row = env.store.instance(instance.uuid).await.unwrap();
     assert_eq!(row.desired_state, DesiredState::Stopped);
     assert_eq!(row.state, State::Stopped);
     backend.start(instance.clone()).await.unwrap();
     assert_eq!(
         env.store
-            .instance(&instance.uuid)
+            .instance(instance.uuid)
             .await
             .unwrap()
             .desired_state,
@@ -519,7 +519,7 @@ async fn ssh_starter_starts_through_the_manager_and_keeps_desired_state() {
         .unwrap();
 
     assert_eq!(env.hypervisor.state("web").await.unwrap(), State::Running);
-    let row = env.store.instance(&instance.uuid).await.unwrap();
+    let row = env.store.instance(instance.uuid).await.unwrap();
     assert_eq!(row.desired_state, DesiredState::Stopped);
 }
 
@@ -555,7 +555,7 @@ async fn cli_backend_resize_fills_unchanged_fields() {
         )
         .await
         .unwrap();
-    let row = env.store.instance(&instance.uuid).await.unwrap();
+    let row = env.store.instance(instance.uuid).await.unwrap();
     assert_eq!(
         (row.vcpu, row.memory_mib, row.disk_gib, row.nested),
         (2, 4096, 20, false)
@@ -590,7 +590,7 @@ async fn cli_backend_copy_and_remove() {
     assert_eq!(clone.base_checksum, crate::test_fixtures::seeded_checksum());
     backend.remove(clone.clone()).await.unwrap();
     assert!(matches!(
-        env.store.instance(&clone.uuid).await,
+        env.store.instance(clone.uuid).await,
         Err(StoreError::NotFound)
     ));
     assert!(env.store.released_name("web2").await.is_ok());
@@ -605,16 +605,16 @@ async fn cli_backend_console_unavailable() {
         .console(
             bento_types::Instance {
                 name: "web".into(),
-                uuid: String::new(),
-                owner_id: 0,
-                host_id: 0,
+                uuid: InstanceId::from_u128(0),
+                owner_id: UserId(0),
+                host_id: HostId(0),
                 image_name: String::new(),
                 base_checksum: bento_types::Checksum::filled(0),
                 arch: crate::test_fixtures::host_arch(),
                 state: State::Stopped,
                 desired_state: DesiredState::Stopped,
-                address: String::new(),
-                mac: String::new(),
+                address: std::net::Ipv4Addr::UNSPECIFIED,
+                mac: bento_types::MacAddr::from_octets([0; 6]),
                 vcpu: 0,
                 memory_mib: 0,
                 disk_gib: 0,
@@ -663,7 +663,7 @@ async fn provisioning_allocates_a_subnet_and_network_but_no_key() {
         .await
         .unwrap();
     assert_eq!(user.name, "amber");
-    assert_eq!(user.subnet, "10.100.0.0/24");
+    assert_eq!(user.subnet.to_string(), "10.100.0.0/24");
     assert_eq!(user.oidc_subject.as_deref(), Some("subject-amber"));
     // An OIDC account starts with no SSH key; keys arrive through linking.
     assert!(
@@ -754,7 +754,7 @@ async fn a_first_time_user_gets_an_account_from_oidc_and_a_key_from_the_link() {
     assert_eq!(callback.status(), 302, "{}", callback.body());
     assert_eq!(callback.headers()[http::header::LOCATION], next.as_str());
     let user = env.store.user_by_name("amber").await.unwrap();
-    assert_eq!(user.subnet, "10.100.0.0/24");
+    assert_eq!(user.subnet.to_string(), "10.100.0.0/24");
     assert_eq!(networks.0.lock().unwrap()[0].0, "bento-user-0");
 
     // 4. Back on the link, now signed in, the page names the account and
@@ -910,15 +910,30 @@ async fn auth_adapters_round_trip_and_access() {
         headers
     };
     assert_eq!(
-        access_status(&service, &headers(&owner_plaintext), &instance.uuid).await,
+        access_status(
+            &service,
+            &headers(&owner_plaintext),
+            &instance.uuid.to_string()
+        )
+        .await,
         http::StatusCode::NO_CONTENT
     );
     assert_eq!(
-        access_status(&service, &headers(&other_plaintext), &instance.uuid).await,
+        access_status(
+            &service,
+            &headers(&other_plaintext),
+            &instance.uuid.to_string()
+        )
+        .await,
         http::StatusCode::FORBIDDEN
     );
     assert_eq!(
-        access_status(&service, &http::HeaderMap::new(), &instance.uuid).await,
+        access_status(
+            &service,
+            &http::HeaderMap::new(),
+            &instance.uuid.to_string()
+        )
+        .await,
         http::StatusCode::UNAUTHORIZED
     );
     let token = AuthTokens(env.store.clone())
@@ -980,7 +995,7 @@ async fn api_and_cli_changes_reload_firewall() {
         frontend_key: String::new(),
         firewall: Some(firewall),
     });
-    api.set_http_port(&instance.uuid, 3000).await.unwrap();
+    api.set_http_port(instance.uuid, 3000).await.unwrap();
     assert!(applier.0.lock().unwrap().last().unwrap().contains("3000"));
     cli.remove(instance.clone()).await.unwrap();
     assert!(
@@ -990,7 +1005,7 @@ async fn api_and_cli_changes_reload_firewall() {
             .unwrap()
             .last()
             .unwrap()
-            .contains(&instance.address)
+            .contains(&instance.address.to_string())
     );
 }
 
@@ -1078,7 +1093,7 @@ async fn the_sampler_charts_a_machine_and_a_guest_it_cannot_see_locally() {
                     cpu_count: 4,
                 },
                 domains: vec![DomainUsage {
-                    uuid: "uuid-remote".into(),
+                    uuid: crate::test_fixtures::test_uuid("remote"),
                     cpu_time_ns: 0,
                     vcpus: 2,
                     rss_kib: Some(700 * 1024),
@@ -1113,7 +1128,7 @@ async fn the_sampler_charts_a_machine_and_a_guest_it_cannot_see_locally() {
     env.store
         .create_instance(
             bento_types::Instance {
-                uuid: "uuid-remote".into(),
+                uuid: crate::test_fixtures::test_uuid("remote"),
                 name: "remote".into(),
                 owner_id: owner.id,
                 host_id: other.id,
@@ -1122,8 +1137,8 @@ async fn the_sampler_charts_a_machine_and_a_guest_it_cannot_see_locally() {
                 arch: crate::test_fixtures::host_arch(),
                 state: State::Running,
                 desired_state: DesiredState::Running,
-                address: "10.100.0.2".into(),
-                mac: "ba:c9:e6:00:00:09".into(),
+                address: "10.100.0.2".parse().unwrap(),
+                mac: "ba:c9:e6:00:00:09".parse().unwrap(),
                 vcpu: 2,
                 memory_mib: 2048,
                 disk_gib: 20,
@@ -1171,9 +1186,13 @@ async fn the_sampler_charts_a_machine_and_a_guest_it_cannot_see_locally() {
     // Two of the eight gibibytes are free, so six are in use.
     assert_eq!(remote.memory_used_mib.last().unwrap().value, 2.0 * 1024.0);
 
-    let metrics = bento_api::Metrics::instance(sampler.as_ref(), "uuid-remote", window)
-        .await
-        .unwrap();
+    let metrics = bento_api::Metrics::instance(
+        sampler.as_ref(),
+        crate::test_fixtures::test_uuid("remote"),
+        window,
+    )
+    .await
+    .unwrap();
     assert_eq!(
         metrics.memory_used_mib.last().unwrap().value,
         700.0,
@@ -1349,7 +1368,7 @@ async fn a_bearer_token_wins_over_a_session_cookie_everywhere() {
     );
     // The token's user has no access to the owner's instance.
     assert_eq!(
-        access_status(&service, &headers, &instance.uuid).await,
+        access_status(&service, &headers, &instance.uuid.to_string()).await,
         http::StatusCode::FORBIDDEN
     );
 }

@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use bento_types::ReleasedName;
+use bento_types::{ReleasedName, UserId};
 use rusqlite::{OptionalExtension, Transaction, params};
 use time::OffsetDateTime;
 
@@ -20,7 +20,7 @@ impl Store {
     pub async fn claim_name(
         &self,
         name: impl Into<String>,
-        user_id: i64,
+        user_id: UserId,
         cooldown: Duration,
     ) -> Result<()> {
         let name = name.into();
@@ -49,7 +49,7 @@ impl Store {
 pub(crate) fn claim_name_tx(
     tx: &Transaction<'_>,
     name: &str,
-    user_id: i64,
+    user_id: UserId,
     cooldown: Duration,
     now: OffsetDateTime,
 ) -> Result<()> {
@@ -65,7 +65,7 @@ pub(crate) fn claim_name_tx(
         .query_row(
             "SELECT previous_owner_id, released_at FROM released_names WHERE name = ?",
             [name],
-            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
+            |row| Ok((row.get::<_, UserId>(0)?, row.get::<_, String>(1)?)),
         )
         .optional()?;
     let Some((previous_owner_id, released_text)) = release else {
@@ -89,7 +89,7 @@ pub(crate) fn claim_name_tx(
 pub(crate) fn release_name_tx(
     tx: &Transaction<'_>,
     name: &str,
-    previous_owner_id: i64,
+    previous_owner_id: UserId,
     now: OffsetDateTime,
 ) -> Result<()> {
     tx.execute(
@@ -127,7 +127,7 @@ fn scan_released_name(row: &rusqlite::Row<'_>) -> rusqlite::Result<ReleasedName>
 
 #[cfg(test)]
 mod tests {
-    use bento_types::Capacity;
+    use bento_types::{Capacity, InstanceId};
     use std::time::Duration;
 
     use time::Duration as TimeDuration;
@@ -172,7 +172,10 @@ mod tests {
                 )
                 .await
                 .unwrap();
-            store.delete_instance("uuid-001").await.unwrap();
+            store
+                .delete_instance(InstanceId::from_u128(1))
+                .await
+                .unwrap();
             clock.advance(TimeDuration::hours(advance_hours));
             let claimant = if use_other { other.id } else { owner.id };
             let result = store.claim_name("web", claimant, COOLDOWN).await;
@@ -224,7 +227,10 @@ mod tests {
             )
             .await
             .unwrap();
-        store.delete_instance("uuid-001").await.unwrap();
+        store
+            .delete_instance(InstanceId::from_u128(1))
+            .await
+            .unwrap();
         let released_at = clock.now();
         clock.advance(TimeDuration::hours(25));
         store.claim_name("web", other.id, COOLDOWN).await.unwrap();
@@ -251,10 +257,13 @@ mod tests {
             .await
             .unwrap();
         store
-            .rename_instance("uuid-001", "new-name", COOLDOWN)
+            .rename_instance(InstanceId::from_u128(1), "new-name", COOLDOWN)
             .await
             .unwrap();
-        assert_eq!(store.instance("uuid-001").await.unwrap().name, "new-name");
+        assert_eq!(
+            store.instance(InstanceId::from_u128(1)).await.unwrap().name,
+            "new-name"
+        );
         assert!(matches!(
             store.instance_by_name("old-name").await,
             Err(Error::NotFound)
@@ -275,7 +284,9 @@ mod tests {
             .unwrap();
         store.delete_instance(other_instance.uuid).await.unwrap();
         assert!(matches!(
-            store.rename_instance("uuid-001", "bob-web", COOLDOWN).await,
+            store
+                .rename_instance(InstanceId::from_u128(1), "bob-web", COOLDOWN)
+                .await,
             Err(Error::NameCooldown { .. })
         ));
     }
@@ -297,7 +308,10 @@ mod tests {
             )
             .await
             .unwrap();
-        store.delete_instance("uuid-001").await.unwrap();
+        store
+            .delete_instance(InstanceId::from_u128(1))
+            .await
+            .unwrap();
         clock.advance(TimeDuration::minutes(30));
 
         let instance = test_instance(2, "web", &other, &host);

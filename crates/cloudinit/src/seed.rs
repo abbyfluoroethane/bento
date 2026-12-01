@@ -1,6 +1,8 @@
 use std::fmt::Write as _;
 use std::net::IpAddr;
 
+use bento_types::{InstanceId, Ipv4Prefix, MacAddr};
+
 /// The guest path of the DAMON_RECLAIM unit (SPEC 5.2).
 pub const DAMON_UNIT_PATH: &str = "/etc/systemd/system/bento-damon-reclaim.service";
 
@@ -15,7 +17,7 @@ pub const DAMON_UNIT: &str = include_str!("../guest/bento-damon-reclaim.service"
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Seed {
     /// Becomes the NoCloud instance-id. Use the instance UUID.
-    pub instance_id: String,
+    pub instance_id: InstanceId,
     /// The instance name (SPEC 5.2: host name = instance name).
     pub hostname: String,
     /// The one user account to create.
@@ -23,14 +25,14 @@ pub struct Seed {
     /// The public keys of the owner, one per entry.
     pub authorized_keys: Vec<String>,
     /// The interface MAC address Bento assigned.
-    pub mac: String,
+    pub mac: MacAddr,
     /// The static instance address with prefix length, for example
     /// `10.20.3.5/24`.
-    pub address_cidr: String,
+    pub address_cidr: Ipv4Prefix,
     /// The gateway address.
-    pub gateway: String,
+    pub gateway: std::net::Ipv4Addr,
     /// The DNS server address.
-    pub dns: String,
+    pub dns: IpAddr,
 }
 
 /// The three NoCloud files rendered from one [`Seed`].
@@ -52,36 +54,17 @@ pub enum SeedError {
     Whitespace(&'static str),
     #[error("no authorized keys; the instance would be unreachable")]
     NoKeys,
-    #[error("invalid MAC address {value:?}: {reason}")]
-    Mac { value: String, reason: &'static str },
-    #[error("invalid address {value:?} (want address/prefix): {reason}")]
-    Address { value: String, reason: &'static str },
-    #[error("invalid gateway {value:?}: {reason}")]
-    Gateway { value: String, reason: &'static str },
-    #[error("invalid DNS server {value:?}: {reason}")]
-    Dns { value: String, reason: &'static str },
 }
 
 impl Seed {
-    /// Checks every field. Rendering validates first, so a malformed seed
-    /// cannot reach an ISO.
+    /// Checks the text fields. The typed ones cannot be malformed.
+    /// Rendering validates first, so a malformed seed cannot reach an ISO.
     pub fn validate(&self) -> Result<(), SeedError> {
-        self.canonical_mac().map(drop)
-    }
-
-    /// Validates, returning the MAC in canonical form.
-    fn canonical_mac(&self) -> Result<String, SeedError> {
-        for (field, value) in [
-            ("instance id", &self.instance_id),
-            ("hostname", &self.hostname),
-            ("user name", &self.user_name),
-        ] {
+        for (field, value) in [("hostname", &self.hostname), ("user name", &self.user_name)] {
             if value.is_empty() {
                 return Err(SeedError::Empty(field));
             }
             single_line(field, value)?;
-        }
-        for (field, value) in [("hostname", &self.hostname), ("user name", &self.user_name)] {
             if value.contains([' ', '\t']) {
                 return Err(SeedError::Whitespace(field));
             }
@@ -95,40 +78,23 @@ impl Seed {
             }
             single_line("authorized key", key)?;
         }
-
-        let mac = parse_mac(&self.mac).map_err(|reason| SeedError::Mac {
-            value: self.mac.clone(),
-            reason,
-        })?;
-        parse_prefix(&self.address_cidr).map_err(|reason| SeedError::Address {
-            value: self.address_cidr.clone(),
-            reason,
-        })?;
-        parse_addr(&self.gateway).map_err(|reason| SeedError::Gateway {
-            value: self.gateway.clone(),
-            reason,
-        })?;
-        parse_addr(&self.dns).map_err(|reason| SeedError::Dns {
-            value: self.dns.clone(),
-            reason,
-        })?;
-        Ok(mac)
+        Ok(())
     }
 
     /// Renders `meta-data`, `user-data` and `network-config` (SPEC 5.2).
     pub fn render(&self) -> Result<SeedFiles, SeedError> {
-        let mac = self.canonical_mac()?;
+        self.validate()?;
         Ok(SeedFiles {
             meta_data: self.meta_data(),
             user_data: self.user_data(),
-            network_config: self.network_config(&mac),
+            network_config: self.network_config(),
         })
     }
 
     fn meta_data(&self) -> String {
         format!(
             "instance-id: {}\nlocal-hostname: {}\n",
-            quote(&self.instance_id),
+            quote(&self.instance_id.to_string()),
             quote(&self.hostname)
         )
     }
@@ -163,20 +129,20 @@ impl Seed {
 
     /// Netplan v2: the assigned static address, gateway and DNS, matched by
     /// MAC so the guest interface name does not matter (SPEC 5.2, 6.2).
-    fn network_config(&self, mac: &str) -> String {
+    fn network_config(&self) -> String {
         let mut out = String::from("version: 2\n");
         out.push_str("ethernets:\n");
         out.push_str("  primary:\n");
         out.push_str("    match:\n");
-        writeln!(out, "      macaddress: {}", quote(mac)).unwrap();
+        writeln!(out, "      macaddress: {}", quote(&self.mac.to_string())).unwrap();
         out.push_str("    addresses:\n");
-        writeln!(out, "      - {}", quote(&self.address_cidr)).unwrap();
+        writeln!(out, "      - {}", quote(&self.address_cidr.to_string())).unwrap();
         out.push_str("    routes:\n");
         out.push_str("      - to: \"0.0.0.0/0\"\n");
-        writeln!(out, "        via: {}", quote(&self.gateway)).unwrap();
+        writeln!(out, "        via: {}", quote(&self.gateway.to_string())).unwrap();
         out.push_str("    nameservers:\n");
         out.push_str("      addresses:\n");
-        writeln!(out, "        - {}", quote(&self.dns)).unwrap();
+        writeln!(out, "        - {}", quote(&self.dns.to_string())).unwrap();
         out
     }
 }
@@ -220,97 +186,23 @@ fn quote(value: &str) -> String {
     quoted
 }
 
-fn parse_prefix(value: &str) -> Result<(), &'static str> {
-    let (address, bits) = value.rsplit_once('/').ok_or("missing prefix length")?;
-    let address: IpAddr = address.parse().map_err(|_| "invalid IP address")?;
-    if bits.is_empty()
-        || (bits.len() > 1 && !matches!(bits.as_bytes()[0], b'1'..=b'9'))
-        || !bits.bytes().all(|byte| byte.is_ascii_digit())
-    {
-        return Err("invalid prefix length");
-    }
-    let bits: u16 = bits.parse().map_err(|_| "invalid prefix length")?;
-    let max_bits = if address.is_ipv4() { 32 } else { 128 };
-    if bits > max_bits {
-        return Err("prefix length out of range");
-    }
-    Ok(())
-}
-
-fn parse_addr(value: &str) -> Result<(), &'static str> {
-    if value.parse::<IpAddr>().is_ok() {
-        return Ok(());
-    }
-    let (address, zone) = value.split_once('%').ok_or("invalid IP address")?;
-    if zone.is_empty() || address.parse::<std::net::Ipv6Addr>().is_err() {
-        return Err("invalid IP address");
-    }
-    Ok(())
-}
-
-/// Accepts the IEEE 802 and InfiniBand forms and returns the lower-case,
-/// colon-separated form.
-fn parse_mac(value: &str) -> Result<String, &'static str> {
-    let bytes = if value.as_bytes().get(4) == Some(&b'.') {
-        let groups: Vec<_> = value.split('.').collect();
-        if !matches!(groups.len(), 3 | 4 | 10) || groups.iter().any(|group| group.len() != 4) {
-            return Err("invalid format");
-        }
-        let joined = groups.concat();
-        parse_hex_pairs(&joined)?
-    } else if matches!(value.as_bytes().get(2), Some(b':' | b'-')) {
-        let separator = char::from(value.as_bytes()[2]);
-        let groups: Vec<_> = value.split(separator).collect();
-        if !matches!(groups.len(), 6 | 8 | 20) || groups.iter().any(|group| group.len() != 2) {
-            return Err("invalid format");
-        }
-        let joined = groups.concat();
-        parse_hex_pairs(&joined)?
-    } else {
-        if !matches!(value.len(), 12 | 16 | 40) {
-            return Err("invalid format");
-        }
-        parse_hex_pairs(value)?
-    };
-
-    Ok(bytes
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect::<Vec<_>>()
-        .join(":"))
-}
-
-fn parse_hex_pairs(value: &str) -> Result<Vec<u8>, &'static str> {
-    let (pairs, remainder) = value.as_bytes().as_chunks::<2>();
-    if !remainder.is_empty() {
-        return Err("invalid length");
-    }
-    pairs
-        .iter()
-        .map(|pair| {
-            let pair = std::str::from_utf8(pair).map_err(|_| "invalid hexadecimal digit")?;
-            u8::from_str_radix(pair, 16).map_err(|_| "invalid hexadecimal digit")
-        })
-        .collect()
-}
-
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
 
     pub(crate) fn test_seed() -> Seed {
         Seed {
-            instance_id: "6f1d2c3a-9b8e-4f5a-a1b2-c3d4e5f60789".to_string(),
+            instance_id: "6f1d2c3a-9b8e-4f5a-a1b2-c3d4e5f60789".parse().unwrap(),
             hostname: "web-1".to_string(),
             user_name: "alice".to_string(),
             authorized_keys: vec![
                 "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIB6C5rzYtZQoYXsQ2N4YFJmXW4L0Yw1v9uW3o2n8m4Qq alice@laptop".to_string(),
                 "ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABgQCk7example alice@desktop".to_string(),
             ],
-            mac: "52:54:00:aa:bb:cc".to_string(),
-            address_cidr: "10.20.3.5/24".to_string(),
-            gateway: "10.20.3.1".to_string(),
-            dns: "10.20.3.1".to_string(),
+            mac: "52:54:00:aa:bb:cc".parse().unwrap(),
+            address_cidr: "10.20.3.5/24".parse().unwrap(),
+            gateway: "10.20.3.1".parse().unwrap(),
+            dns: "10.20.3.1".parse().unwrap(),
         }
     }
 
@@ -424,11 +316,6 @@ pub(crate) mod tests {
         type Mutate = fn(&mut Seed);
         let cases: &[(&str, Mutate, SeedError)] = &[
             (
-                "empty instance id",
-                |s| s.instance_id.clear(),
-                SeedError::Empty("instance id"),
-            ),
-            (
                 "empty hostname",
                 |s| s.hostname.clear(),
                 SeedError::Empty("hostname"),
@@ -470,31 +357,6 @@ pub(crate) mod tests {
             mutate(&mut seed);
             assert_eq!(seed.validate().expect_err(name), *expected, "{name}");
         }
-    }
-
-    #[test]
-    fn validate_rejects_bad_network_values() {
-        type Mutate = fn(&mut Seed);
-        let cases: &[(&str, Mutate)] = &[
-            ("mac", |s| s.mac = "not-a-mac".into()),
-            ("address", |s| s.address_cidr = "10.20.3.5".into()),
-            ("gateway", |s| s.gateway = "10.20.3.999".into()),
-            ("dns", |s| s.dns.clear()),
-        ];
-        for (name, mutate) in cases {
-            let mut seed = test_seed();
-            mutate(&mut seed);
-            let error = seed.validate().expect_err(name);
-            let matched = matches!(
-                (*name, &error),
-                ("mac", SeedError::Mac { .. })
-                    | ("address", SeedError::Address { .. })
-                    | ("gateway", SeedError::Gateway { .. })
-                    | ("dns", SeedError::Dns { .. })
-            );
-            assert!(matched, "{name}: {error:?}");
-        }
-        test_seed().validate().unwrap();
     }
 
     #[test]

@@ -3,7 +3,9 @@ use std::io::{Read, Write};
 
 use async_trait::async_trait;
 use bento_hypervisor::StopResult;
-use bento_types::{Arch, ImageStatus, Instance, Share, SshKey, User, Visibility};
+use bento_types::{
+    Arch, ImageStatus, Instance, InstanceId, Share, SshKey, User, UserId, Visibility,
+};
 
 /// An error that can cross a CLI integration seam.
 pub type BoxError = Box<dyn StdError + Send + Sync + 'static>;
@@ -17,31 +19,39 @@ impl<T: Read + Write + Send> ReadWrite for T {}
 /// tests use a fake.
 #[async_trait]
 pub trait Store: Send + Sync {
-    async fn user_by_id(&self, id: i64) -> Result<User, BoxError>;
+    async fn user_by_id(&self, id: UserId) -> Result<User, BoxError>;
     async fn user_by_name(&self, name: &str) -> Result<User, BoxError>;
     async fn instance_by_name(&self, name: &str) -> Result<Instance, BoxError>;
-    async fn instances_by_owner(&self, owner_id: i64) -> Result<Vec<Instance>, BoxError>;
-    async fn instances_shared_with(&self, user_id: i64) -> Result<Vec<Instance>, BoxError>;
+    async fn instances_by_owner(&self, owner_id: UserId) -> Result<Vec<Instance>, BoxError>;
+    async fn instances_shared_with(&self, user_id: UserId) -> Result<Vec<Instance>, BoxError>;
     async fn instances(&self) -> Result<Vec<Instance>, BoxError>;
-    async fn has_access(&self, instance_uuid: &str, user_id: i64) -> Result<bool, BoxError>;
-    async fn add_share(&self, instance_uuid: &str, user_id: i64) -> Result<(), BoxError>;
-    async fn remove_share(&self, instance_uuid: &str, user_id: i64) -> Result<(), BoxError>;
-    async fn shares_for(&self, instance_uuid: &str) -> Result<Vec<Share>, BoxError>;
+    async fn has_access(
+        &self,
+        instance_uuid: InstanceId,
+        user_id: UserId,
+    ) -> Result<bool, BoxError>;
+    async fn add_share(&self, instance_uuid: InstanceId, user_id: UserId) -> Result<(), BoxError>;
+    async fn remove_share(
+        &self,
+        instance_uuid: InstanceId,
+        user_id: UserId,
+    ) -> Result<(), BoxError>;
+    async fn shares_for(&self, instance_uuid: InstanceId) -> Result<Vec<Share>, BoxError>;
     async fn add_ssh_key(
         &self,
-        user_id: i64,
+        user_id: UserId,
         public_key: &str,
         fingerprint: &str,
         comment: &str,
     ) -> Result<i64, BoxError>;
-    async fn ssh_keys_for_user(&self, user_id: i64) -> Result<Vec<SshKey>, BoxError>;
-    async fn delete_ssh_key(&self, user_id: i64, key_id: i64) -> Result<(), BoxError>;
+    async fn ssh_keys_for_user(&self, user_id: UserId) -> Result<Vec<SshKey>, BoxError>;
+    async fn delete_ssh_key(&self, user_id: UserId, key_id: i64) -> Result<(), BoxError>;
     async fn image_status(&self) -> Result<Vec<ImageStatus>, BoxError>;
 }
 
 #[async_trait]
 impl Store for bento_store::Store {
-    async fn user_by_id(&self, id: i64) -> Result<User, BoxError> {
+    async fn user_by_id(&self, id: UserId) -> Result<User, BoxError> {
         Ok(self.user_by_id(id).await?)
     }
     async fn user_by_name(&self, name: &str) -> Result<User, BoxError> {
@@ -50,30 +60,38 @@ impl Store for bento_store::Store {
     async fn instance_by_name(&self, name: &str) -> Result<Instance, BoxError> {
         Ok(self.instance_by_name(name).await?)
     }
-    async fn instances_by_owner(&self, owner_id: i64) -> Result<Vec<Instance>, BoxError> {
+    async fn instances_by_owner(&self, owner_id: UserId) -> Result<Vec<Instance>, BoxError> {
         Ok(self.instances_by_owner(owner_id).await?)
     }
-    async fn instances_shared_with(&self, user_id: i64) -> Result<Vec<Instance>, BoxError> {
+    async fn instances_shared_with(&self, user_id: UserId) -> Result<Vec<Instance>, BoxError> {
         Ok(self.instances_shared_with(user_id).await?)
     }
     async fn instances(&self) -> Result<Vec<Instance>, BoxError> {
         Ok(self.instances().await?)
     }
-    async fn has_access(&self, instance_uuid: &str, user_id: i64) -> Result<bool, BoxError> {
+    async fn has_access(
+        &self,
+        instance_uuid: InstanceId,
+        user_id: UserId,
+    ) -> Result<bool, BoxError> {
         Ok(self.has_access(instance_uuid, user_id).await?)
     }
-    async fn add_share(&self, instance_uuid: &str, user_id: i64) -> Result<(), BoxError> {
+    async fn add_share(&self, instance_uuid: InstanceId, user_id: UserId) -> Result<(), BoxError> {
         Ok(self.add_share(instance_uuid, user_id).await?)
     }
-    async fn remove_share(&self, instance_uuid: &str, user_id: i64) -> Result<(), BoxError> {
+    async fn remove_share(
+        &self,
+        instance_uuid: InstanceId,
+        user_id: UserId,
+    ) -> Result<(), BoxError> {
         Ok(self.remove_share(instance_uuid, user_id).await?)
     }
-    async fn shares_for(&self, instance_uuid: &str) -> Result<Vec<Share>, BoxError> {
+    async fn shares_for(&self, instance_uuid: InstanceId) -> Result<Vec<Share>, BoxError> {
         Ok(self.shares_for(instance_uuid).await?)
     }
     async fn add_ssh_key(
         &self,
-        user_id: i64,
+        user_id: UserId,
         public_key: &str,
         fingerprint: &str,
         comment: &str,
@@ -82,10 +100,10 @@ impl Store for bento_store::Store {
             .add_ssh_key(user_id, public_key, fingerprint, comment)
             .await?)
     }
-    async fn ssh_keys_for_user(&self, user_id: i64) -> Result<Vec<SshKey>, BoxError> {
+    async fn ssh_keys_for_user(&self, user_id: UserId) -> Result<Vec<SshKey>, BoxError> {
         Ok(self.ssh_keys_for_user(user_id).await?)
     }
-    async fn delete_ssh_key(&self, user_id: i64, key_id: i64) -> Result<(), BoxError> {
+    async fn delete_ssh_key(&self, user_id: UserId, key_id: i64) -> Result<(), BoxError> {
         Ok(self.delete_ssh_key(user_id, key_id).await?)
     }
     async fn image_status(&self) -> Result<Vec<ImageStatus>, BoxError> {
@@ -96,7 +114,7 @@ impl Store for bento_store::Store {
 /// Describes a `new` or the target of a `cp`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CreateRequest {
-    pub owner_id: i64,
+    pub owner_id: UserId,
     pub name: String,
     pub image: String,
     pub arch: Option<Arch>,

@@ -1,11 +1,12 @@
 use std::collections::HashMap;
+use std::net::Ipv4Addr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::http::{HeaderMap, Method};
 use bento_types::{
-    Arch, ArchStatus, Checksum, DesiredState, Image, ImageHolder, ImageStatus,
-    State as InstanceState,
+    Arch, ArchStatus, Checksum, DesiredState, HostId, Image, ImageHolder, ImageStatus, MacAddr,
+    State as InstanceState, UserId,
 };
 use tower::ServiceExt;
 
@@ -13,10 +14,10 @@ use super::*;
 
 #[derive(Default)]
 pub(crate) struct FakeData {
-    pub(crate) users: HashMap<i64, User>,
-    pub(crate) instances: HashMap<String, Instance>,
-    pub(crate) shares: HashMap<String, Vec<Share>>,
-    pub(crate) keys: HashMap<i64, Vec<SshKey>>,
+    pub(crate) users: HashMap<UserId, User>,
+    pub(crate) instances: HashMap<InstanceId, Instance>,
+    pub(crate) shares: HashMap<InstanceId, Vec<Share>>,
+    pub(crate) keys: HashMap<UserId, Vec<SshKey>>,
     pub(crate) images: Vec<Image>,
     pub(crate) statuses: Vec<ImageStatus>,
     pub(crate) fleet_arches: Vec<Arch>,
@@ -40,13 +41,22 @@ impl Default for FakeStore {
     }
 }
 
+/// A stable instance id derived from a short name, so a test can write the
+/// name where a UUID is due.
+pub(crate) fn test_uuid(name: &str) -> InstanceId {
+    InstanceId::from_u128(
+        name.bytes()
+            .fold(1u128, |id, byte| id * 257 + u128::from(byte)),
+    )
+}
+
 fn not_found_error() -> BoxError {
     Box::new(StoreError::NotFound)
 }
 
 #[async_trait]
 impl Store for FakeStore {
-    async fn user_by_id(&self, id: i64) -> Result<User, BoxError> {
+    async fn user_by_id(&self, id: UserId) -> Result<User, BoxError> {
         self.data
             .lock()
             .unwrap()
@@ -73,7 +83,7 @@ impl Store for FakeStore {
         Ok(users)
     }
 
-    async fn usage_for(&self, user_id: i64) -> Result<Usage, BoxError> {
+    async fn usage_for(&self, user_id: UserId) -> Result<Usage, BoxError> {
         let data = self.data.lock().unwrap();
         let mut usage = Usage::default();
         for instance in data
@@ -89,17 +99,17 @@ impl Store for FakeStore {
         Ok(usage)
     }
 
-    async fn instance(&self, uuid: &str) -> Result<Instance, BoxError> {
+    async fn instance(&self, uuid: InstanceId) -> Result<Instance, BoxError> {
         self.data
             .lock()
             .unwrap()
             .instances
-            .get(uuid)
+            .get(&uuid)
             .cloned()
             .ok_or_else(not_found_error)
     }
 
-    async fn instances_by_owner(&self, owner_id: i64) -> Result<Vec<Instance>, BoxError> {
+    async fn instances_by_owner(&self, owner_id: UserId) -> Result<Vec<Instance>, BoxError> {
         Ok(self
             .data
             .lock()
@@ -111,7 +121,7 @@ impl Store for FakeStore {
             .collect())
     }
 
-    async fn instances_shared_with(&self, user_id: i64) -> Result<Vec<Instance>, BoxError> {
+    async fn instances_shared_with(&self, user_id: UserId) -> Result<Vec<Instance>, BoxError> {
         let data = self.data.lock().unwrap();
         Ok(data
             .shares
@@ -132,12 +142,12 @@ impl Store for FakeStore {
             .collect())
     }
 
-    async fn add_share(&self, instance_uuid: &str, user_id: i64) -> Result<(), BoxError> {
+    async fn add_share(&self, instance_uuid: InstanceId, user_id: UserId) -> Result<(), BoxError> {
         let mut data = self.data.lock().unwrap();
-        let shares = data.shares.entry(instance_uuid.to_string()).or_default();
+        let shares = data.shares.entry(instance_uuid).or_default();
         if !shares.iter().any(|share| share.user_id == user_id) {
             shares.push(Share {
-                instance_uuid: instance_uuid.to_string(),
+                instance_uuid,
                 user_id,
                 created_at: OffsetDateTime::UNIX_EPOCH,
             });
@@ -145,9 +155,13 @@ impl Store for FakeStore {
         Ok(())
     }
 
-    async fn remove_share(&self, instance_uuid: &str, user_id: i64) -> Result<(), BoxError> {
+    async fn remove_share(
+        &self,
+        instance_uuid: InstanceId,
+        user_id: UserId,
+    ) -> Result<(), BoxError> {
         let mut data = self.data.lock().unwrap();
-        let Some(shares) = data.shares.get_mut(instance_uuid) else {
+        let Some(shares) = data.shares.get_mut(&instance_uuid) else {
             return Err(not_found_error());
         };
         let old_len = shares.len();
@@ -158,13 +172,13 @@ impl Store for FakeStore {
         Ok(())
     }
 
-    async fn shares_for(&self, instance_uuid: &str) -> Result<Vec<Share>, BoxError> {
+    async fn shares_for(&self, instance_uuid: InstanceId) -> Result<Vec<Share>, BoxError> {
         Ok(self
             .data
             .lock()
             .unwrap()
             .shares
-            .get(instance_uuid)
+            .get(&instance_uuid)
             .cloned()
             .unwrap_or_default())
     }
@@ -183,7 +197,7 @@ impl Store for FakeStore {
 
     async fn add_ssh_key(
         &self,
-        user_id: i64,
+        user_id: UserId,
         public_key: &str,
         fingerprint: &str,
         comment: &str,
@@ -211,7 +225,7 @@ impl Store for FakeStore {
         Ok(id)
     }
 
-    async fn ssh_keys_for_user(&self, user_id: i64) -> Result<Vec<SshKey>, BoxError> {
+    async fn ssh_keys_for_user(&self, user_id: UserId) -> Result<Vec<SshKey>, BoxError> {
         Ok(self
             .data
             .lock()
@@ -222,7 +236,7 @@ impl Store for FakeStore {
             .unwrap_or_default())
     }
 
-    async fn delete_ssh_key(&self, user_id: i64, key_id: i64) -> Result<(), BoxError> {
+    async fn delete_ssh_key(&self, user_id: UserId, key_id: i64) -> Result<(), BoxError> {
         let mut data = self.data.lock().unwrap();
         let keys = data.keys.entry(user_id).or_default();
         let old_len = keys.len();
@@ -302,17 +316,17 @@ impl Lifecycle for FakeLifecycle {
             return Err(error);
         }
         let instance = Instance {
-            uuid: format!("uuid-{}", spec.name),
+            uuid: test_uuid(&spec.name),
             name: spec.name,
             owner_id: owner.id,
-            host_id: 1,
+            host_id: HostId(1),
             image_name: spec.image,
             arch: spec.arch.unwrap_or(Arch::X86_64),
             base_checksum: Checksum::filled(0xaa),
             state: InstanceState::Starting,
             desired_state: DesiredState::Running,
-            address: String::new(),
-            mac: String::new(),
+            address: Ipv4Addr::UNSPECIFIED,
+            mac: MacAddr::from_octets([0; 6]),
             vcpu: spec.vcpu,
             memory_mib: spec.memory_mib,
             disk_gib: spec.disk_gib,
@@ -329,37 +343,37 @@ impl Lifecycle for FakeLifecycle {
             .lock()
             .unwrap()
             .instances
-            .insert(instance.uuid.clone(), instance.clone());
+            .insert(instance.uuid, instance.clone());
         Ok(instance)
     }
 
-    async fn delete(&self, uuid: &str) -> Result<(), BoxError> {
+    async fn delete(&self, uuid: InstanceId) -> Result<(), BoxError> {
         self.record(format!("delete {uuid}"));
         if let Some(error) = self.error() {
             return Err(error);
         }
         let mut data = self.store.data.lock().unwrap();
-        data.instances.remove(uuid);
-        data.shares.remove(uuid);
+        data.instances.remove(&uuid);
+        data.shares.remove(&uuid);
         Ok(())
     }
 
-    async fn start(&self, uuid: &str) -> Result<(), BoxError> {
+    async fn start(&self, uuid: InstanceId) -> Result<(), BoxError> {
         self.record(format!("start {uuid}"));
         self.error().map_or(Ok(()), Err)
     }
 
-    async fn stop(&self, uuid: &str) -> Result<(), BoxError> {
+    async fn stop(&self, uuid: InstanceId) -> Result<(), BoxError> {
         self.record(format!("stop {uuid}"));
         self.error().map_or(Ok(()), Err)
     }
 
-    async fn restart(&self, uuid: &str) -> Result<(), BoxError> {
+    async fn restart(&self, uuid: InstanceId) -> Result<(), BoxError> {
         self.record(format!("restart {uuid}"));
         self.error().map_or(Ok(()), Err)
     }
 
-    async fn rename(&self, uuid: &str, new_name: &str) -> Result<(), BoxError> {
+    async fn rename(&self, uuid: InstanceId, new_name: &str) -> Result<(), BoxError> {
         self.record(format!("rename {uuid} {new_name}"));
         if let Some(error) = self.error() {
             return Err(error);
@@ -369,13 +383,13 @@ impl Lifecycle for FakeLifecycle {
             .lock()
             .unwrap()
             .instances
-            .get_mut(uuid)
+            .get_mut(&uuid)
             .unwrap()
             .name = new_name.to_string();
         Ok(())
     }
 
-    async fn resize(&self, uuid: &str, spec: ResizeSpec) -> Result<(), BoxError> {
+    async fn resize(&self, uuid: InstanceId, spec: ResizeSpec) -> Result<(), BoxError> {
         self.record(format!(
             "resize {uuid} vcpu={} mem={} disk={} nested={}",
             spec.vcpu, spec.memory_mib, spec.disk_gib, spec.nested
@@ -384,7 +398,7 @@ impl Lifecycle for FakeLifecycle {
             return Err(error);
         }
         let mut data = self.store.data.lock().unwrap();
-        let instance = data.instances.get_mut(uuid).unwrap();
+        let instance = data.instances.get_mut(&uuid).unwrap();
         instance.vcpu = spec.vcpu;
         instance.memory_mib = spec.memory_mib;
         instance.disk_gib = spec.disk_gib;
@@ -392,7 +406,7 @@ impl Lifecycle for FakeLifecycle {
         Ok(())
     }
 
-    async fn set_http_port(&self, uuid: &str, port: u16) -> Result<(), BoxError> {
+    async fn set_http_port(&self, uuid: InstanceId, port: u16) -> Result<(), BoxError> {
         self.record(format!("port {uuid} {port}"));
         if let Some(error) = self.error() {
             return Err(error);
@@ -402,13 +416,17 @@ impl Lifecycle for FakeLifecycle {
             .lock()
             .unwrap()
             .instances
-            .get_mut(uuid)
+            .get_mut(&uuid)
             .unwrap()
             .http_port = port;
         Ok(())
     }
 
-    async fn set_visibility(&self, uuid: &str, visibility: Visibility) -> Result<(), BoxError> {
+    async fn set_visibility(
+        &self,
+        uuid: InstanceId,
+        visibility: Visibility,
+    ) -> Result<(), BoxError> {
         self.record(format!("visibility {uuid} {visibility}"));
         if let Some(error) = self.error() {
             return Err(error);
@@ -418,7 +436,7 @@ impl Lifecycle for FakeLifecycle {
             .lock()
             .unwrap()
             .instances
-            .get_mut(uuid)
+            .get_mut(&uuid)
             .unwrap()
             .visibility = visibility;
         Ok(())
@@ -440,42 +458,42 @@ impl Authenticator for FakeAuth {
 
 pub(crate) fn user(id: i64, name: &str, email: &str, created_at: i64) -> User {
     User {
-        id,
+        id: UserId(id),
         name: name.to_string(),
         email: email.to_string(),
         oidc_subject: None,
-        subnet: format!("10.42.{id}.0/24"),
+        subnet: format!("10.42.{id}.0/24").parse().unwrap(),
         created_at: OffsetDateTime::from_unix_timestamp(created_at).unwrap(),
     }
 }
 
 pub(crate) fn instance(
-    uuid: &str,
+    uuid: InstanceId,
     name: &str,
-    owner_id: i64,
+    owner_id: UserId,
     state: InstanceState,
     desired_state: DesiredState,
     resources: (u32, u64, u64),
 ) -> Instance {
     Instance {
-        uuid: uuid.to_string(),
+        uuid,
         name: name.to_string(),
         owner_id,
-        host_id: 1,
+        host_id: HostId(1),
         image_name: "debian-13".to_string(),
         arch: Arch::X86_64,
         base_checksum: Checksum::filled(0xaa),
         state,
         desired_state,
         address: if name == "web" {
-            "10.42.0.2".to_string()
+            "10.42.0.2".parse().unwrap()
         } else {
-            "10.42.1.2".to_string()
+            "10.42.1.2".parse().unwrap()
         },
         mac: if name == "web" {
-            "ba:c9:e6:00:00:01".to_string()
+            "ba:c9:e6:00:00:01".parse().unwrap()
         } else {
-            String::new()
+            MacAddr::from_octets([0; 6])
         },
         vcpu: resources.0,
         memory_mib: resources.1,
@@ -495,7 +513,7 @@ pub(crate) fn instance(
 #[derive(Default)]
 pub(crate) struct FakeConsole {
     /// One entry per attach: the UUID, the first size, and the start flag.
-    pub(crate) attached: Mutex<Vec<(String, TerminalSize, bool)>>,
+    pub(crate) attached: Mutex<Vec<(InstanceId, TerminalSize, bool)>>,
 }
 
 #[async_trait]
@@ -506,7 +524,7 @@ impl Console for FakeConsole {
         self.attached
             .lock()
             .unwrap()
-            .push((instance.uuid.clone(), terminal.size, terminal.start));
+            .push((instance.uuid, terminal.size, terminal.start));
         if instance.state == InstanceState::Stopped && !terminal.start {
             return ConsoleEnd::NotRunning;
         }
@@ -564,9 +582,9 @@ pub(crate) fn fixture_with_metrics(metrics: Arc<dyn Metrics>) -> Fixture {
         data.users.insert(alice.id, alice.clone());
         data.users.insert(bob.id, bob.clone());
         data.instances.insert(
-            "uuid-web".to_string(),
+            "00000000-0000-0000-0000-0000017b573f".parse().unwrap(),
             instance(
-                "uuid-web",
+                test_uuid("web"),
                 "web",
                 alice.id,
                 InstanceState::Running,
@@ -575,9 +593,9 @@ pub(crate) fn fixture_with_metrics(metrics: Arc<dyn Metrics>) -> Fixture {
             ),
         );
         data.instances.insert(
-            "uuid-db".to_string(),
+            "00000000-0000-0000-0000-0000000166c7".parse().unwrap(),
             instance(
-                "uuid-db",
+                test_uuid("db"),
                 "db",
                 bob.id,
                 InstanceState::Stopped,
@@ -586,9 +604,9 @@ pub(crate) fn fixture_with_metrics(metrics: Arc<dyn Metrics>) -> Fixture {
             ),
         );
         data.shares.insert(
-            "uuid-db".to_string(),
+            "00000000-0000-0000-0000-0000000166c7".parse().unwrap(),
             vec![Share {
-                instance_uuid: "uuid-db".to_string(),
+                instance_uuid: "00000000-0000-0000-0000-0000000166c7".parse().unwrap(),
                 user_id: alice.id,
                 created_at: OffsetDateTime::UNIX_EPOCH,
             }],
@@ -601,7 +619,7 @@ pub(crate) fn fixture_with_metrics(metrics: Arc<dyn Metrics>) -> Fixture {
         store: store.clone(),
         lifecycle: lifecycle.clone(),
         auth: auth.clone(),
-        is_operator: Some(Arc::new(|user| user.id == 1)),
+        is_operator: Some(Arc::new(|user| user.id == UserId(1))),
         db_path: "/var/lib/bento/bento.db".to_string(),
         metrics,
         console: console.clone(),
@@ -677,18 +695,54 @@ async fn authentication_is_required_on_every_route() {
         (Method::GET, "/api/whoami"),
         (Method::GET, "/api/instances"),
         (Method::POST, "/api/instances"),
-        (Method::GET, "/api/instances/uuid-web"),
-        (Method::DELETE, "/api/instances/uuid-web"),
-        (Method::POST, "/api/instances/uuid-web/start"),
-        (Method::POST, "/api/instances/uuid-web/stop"),
-        (Method::POST, "/api/instances/uuid-web/restart"),
-        (Method::POST, "/api/instances/uuid-web/rename"),
-        (Method::POST, "/api/instances/uuid-web/resize"),
-        (Method::POST, "/api/instances/uuid-web/port"),
-        (Method::POST, "/api/instances/uuid-web/visibility"),
-        (Method::GET, "/api/instances/uuid-web/shares"),
-        (Method::POST, "/api/instances/uuid-web/shares"),
-        (Method::DELETE, "/api/instances/uuid-web/shares/bob"),
+        (
+            Method::GET,
+            "/api/instances/00000000-0000-0000-0000-0000017b573f",
+        ),
+        (
+            Method::DELETE,
+            "/api/instances/00000000-0000-0000-0000-0000017b573f",
+        ),
+        (
+            Method::POST,
+            "/api/instances/00000000-0000-0000-0000-0000017b573f/start",
+        ),
+        (
+            Method::POST,
+            "/api/instances/00000000-0000-0000-0000-0000017b573f/stop",
+        ),
+        (
+            Method::POST,
+            "/api/instances/00000000-0000-0000-0000-0000017b573f/restart",
+        ),
+        (
+            Method::POST,
+            "/api/instances/00000000-0000-0000-0000-0000017b573f/rename",
+        ),
+        (
+            Method::POST,
+            "/api/instances/00000000-0000-0000-0000-0000017b573f/resize",
+        ),
+        (
+            Method::POST,
+            "/api/instances/00000000-0000-0000-0000-0000017b573f/port",
+        ),
+        (
+            Method::POST,
+            "/api/instances/00000000-0000-0000-0000-0000017b573f/visibility",
+        ),
+        (
+            Method::GET,
+            "/api/instances/00000000-0000-0000-0000-0000017b573f/shares",
+        ),
+        (
+            Method::POST,
+            "/api/instances/00000000-0000-0000-0000-0000017b573f/shares",
+        ),
+        (
+            Method::DELETE,
+            "/api/instances/00000000-0000-0000-0000-0000017b573f/shares/bob",
+        ),
         (Method::GET, "/api/images"),
         (Method::POST, "/api/images"),
         (Method::GET, "/api/ssh-keys"),
@@ -885,9 +939,15 @@ async fn create_validates_input_defaults_ksm_and_maps_typed_errors() {
 #[tokio::test]
 async fn mutation_authorization_uses_uuid_and_hides_strangers() {
     for (uuid, expected) in [
-        ("uuid-web", StatusCode::ACCEPTED),
-        ("uuid-db", StatusCode::FORBIDDEN),
-        ("uuid-nope", StatusCode::NOT_FOUND),
+        ("00000000-0000-0000-0000-0000017b573f", StatusCode::ACCEPTED),
+        (
+            "00000000-0000-0000-0000-0000000166c7",
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            "00000000-0000-0000-0000-000173c19db3",
+            StatusCode::NOT_FOUND,
+        ),
     ] {
         let fixture = fixture();
         let response = request(
@@ -901,9 +961,9 @@ async fn mutation_authorization_uses_uuid_and_hides_strangers() {
     }
     let fixture = fixture();
     fixture.store.data.lock().unwrap().instances.insert(
-        "uuid-secret".to_string(),
+        "00000000-0000-0000-0001-7bb9918c4d87".parse().unwrap(),
         instance(
-            "uuid-secret",
+            test_uuid("secret"),
             "secret",
             fixture.bob.id,
             InstanceState::Stopped,
@@ -914,13 +974,19 @@ async fn mutation_authorization_uses_uuid_and_hides_strangers() {
     let response = request(
         &fixture.app,
         Method::POST,
-        "/api/instances/uuid-secret/stop",
+        "/api/instances/00000000-0000-0000-0001-7bb9918c4d87/stop",
         "",
     )
     .await;
     assert_eq!(response.status, StatusCode::NOT_FOUND);
 
-    let response = request(&fixture.app, Method::GET, "/api/instances/uuid-db", "").await;
+    let response = request(
+        &fixture.app,
+        Method::GET,
+        "/api/instances/00000000-0000-0000-0000-0000000166c7",
+        "",
+    )
+    .await;
     assert_eq!(response.status, StatusCode::OK);
     let body: InstanceJson = decode(&response);
     assert!(body.shared_with_me);
@@ -934,32 +1000,41 @@ async fn lifecycle_actions_return_accepted_and_call_the_requested_action() {
         let response = request(
             &fixture.app,
             Method::POST,
-            &format!("/api/instances/uuid-web/{action}"),
+            &format!("/api/instances/00000000-0000-0000-0000-0000017b573f/{action}"),
             "",
         )
         .await;
         assert_eq!(response.status, StatusCode::ACCEPTED);
         assert_eq!(
             fixture.lifecycle.calls.lock().unwrap().as_slice(),
-            &[format!("{action} uuid-web")]
+            &[format!("{action} 00000000-0000-0000-0000-0000017b573f")]
         );
         let body: serde_json::Value = decode(&response);
-        assert_eq!(body, serde_json::json!({"uuid":"uuid-web","action":action}));
+        assert_eq!(
+            body,
+            serde_json::json!({"uuid":"00000000-0000-0000-0000-0000017b573f","action":action})
+        );
     }
 }
 
 #[tokio::test]
 async fn delete_is_explicit_and_removes_only_the_named_uuid() {
     let fixture = fixture();
-    let response = request(&fixture.app, Method::DELETE, "/api/instances/uuid-web", "").await;
+    let response = request(
+        &fixture.app,
+        Method::DELETE,
+        "/api/instances/00000000-0000-0000-0000-0000017b573f",
+        "",
+    )
+    .await;
     assert_eq!(response.status, StatusCode::NO_CONTENT);
     assert_eq!(
         fixture.lifecycle.calls.lock().unwrap().as_slice(),
-        &["delete uuid-web"]
+        &["delete 00000000-0000-0000-0000-0000017b573f"]
     );
     let data = fixture.store.data.lock().unwrap();
-    assert!(!data.instances.contains_key("uuid-web"));
-    assert!(data.instances.contains_key("uuid-db"));
+    assert!(!data.instances.contains_key(&test_uuid("web")));
+    assert!(data.instances.contains_key(&test_uuid("db")));
 }
 
 #[tokio::test]
@@ -968,7 +1043,7 @@ async fn rename_returns_the_refreshed_row_and_rejects_bad_names() {
     let response = request(
         &fixture.app,
         Method::POST,
-        "/api/instances/uuid-web/rename",
+        "/api/instances/00000000-0000-0000-0000-0000017b573f/rename",
         r#"{"new_name":"web2"}"#,
     )
     .await;
@@ -977,7 +1052,7 @@ async fn rename_returns_the_refreshed_row_and_rejects_bad_names() {
     let response = request(
         &fixture.app,
         Method::POST,
-        "/api/instances/uuid-web/rename",
+        "/api/instances/00000000-0000-0000-0000-0000017b573f/rename",
         r#"{"new_name":"Bad_Name"}"#,
     )
     .await;
@@ -990,21 +1065,21 @@ async fn resize_fills_partial_specs_rejects_shrink_and_accepts_nested_toggle() {
     let response = request(
         &fixture.app,
         Method::POST,
-        "/api/instances/uuid-web/resize",
+        "/api/instances/00000000-0000-0000-0000-0000017b573f/resize",
         r#"{"memory_mib":4096}"#,
     )
     .await;
     assert_eq!(response.status, StatusCode::OK);
     assert_eq!(
         fixture.lifecycle.calls.lock().unwrap().as_slice(),
-        &["resize uuid-web vcpu=2 mem=4096 disk=20 nested=false"]
+        &["resize 00000000-0000-0000-0000-0000017b573f vcpu=2 mem=4096 disk=20 nested=false"]
     );
 
     let fixture = self::fixture();
     let response = request(
         &fixture.app,
         Method::POST,
-        "/api/instances/uuid-web/resize",
+        "/api/instances/00000000-0000-0000-0000-0000017b573f/resize",
         r#"{"disk_gib":10}"#,
     )
     .await;
@@ -1015,7 +1090,7 @@ async fn resize_fills_partial_specs_rejects_shrink_and_accepts_nested_toggle() {
     let response = request(
         &fixture.app,
         Method::POST,
-        "/api/instances/uuid-web/resize",
+        "/api/instances/00000000-0000-0000-0000-0000017b573f/resize",
         r#"{"nested":true}"#,
     )
     .await;
@@ -1034,7 +1109,7 @@ async fn port_range_is_checked_and_the_lifecycle_updates_the_row() {
         let response = request(
             &fixture.app,
             Method::POST,
-            "/api/instances/uuid-web/port",
+            "/api/instances/00000000-0000-0000-0000-0000017b573f/port",
             body,
         )
         .await;
@@ -1043,7 +1118,7 @@ async fn port_range_is_checked_and_the_lifecycle_updates_the_row() {
             assert_eq!(decode::<InstanceJson>(&response).http_port, 8080);
             assert_eq!(
                 fixture.lifecycle.calls.lock().unwrap().as_slice(),
-                &["port uuid-web 8080"]
+                &["port 00000000-0000-0000-0000-0000017b573f 8080"]
             );
         }
     }
@@ -1055,7 +1130,7 @@ async fn visibility_is_validated_and_changed_through_the_lifecycle() {
     let response = request(
         &fixture.app,
         Method::POST,
-        "/api/instances/uuid-web/visibility",
+        "/api/instances/00000000-0000-0000-0000-0000017b573f/visibility",
         r#"{"visibility":"public"}"#,
     )
     .await;
@@ -1067,19 +1142,19 @@ async fn visibility_is_validated_and_changed_through_the_lifecycle() {
             .lock()
             .unwrap()
             .instances
-            .get("uuid-web")
+            .get(&test_uuid("web"))
             .unwrap()
             .visibility,
         Visibility::Public
     );
     assert_eq!(
         fixture.lifecycle.calls.lock().unwrap().as_slice(),
-        &["visibility uuid-web public"]
+        &["visibility 00000000-0000-0000-0000-0000017b573f public"]
     );
     let response = request(
         &fixture.app,
         Method::POST,
-        "/api/instances/uuid-web/visibility",
+        "/api/instances/00000000-0000-0000-0000-0000017b573f/visibility",
         r#"{"visibility":"hidden"}"#,
     )
     .await;
@@ -1092,7 +1167,7 @@ async fn shares_can_be_added_listed_and_removed_only_by_the_owner() {
     let response = request(
         &fixture.app,
         Method::POST,
-        "/api/instances/uuid-web/shares",
+        "/api/instances/00000000-0000-0000-0000-0000017b573f/shares",
         r#"{"user":"bob"}"#,
     )
     .await;
@@ -1100,7 +1175,7 @@ async fn shares_can_be_added_listed_and_removed_only_by_the_owner() {
     let response = request(
         &fixture.app,
         Method::GET,
-        "/api/instances/uuid-web/shares",
+        "/api/instances/00000000-0000-0000-0000-0000017b573f/shares",
         "",
     )
     .await;
@@ -1110,7 +1185,7 @@ async fn shares_can_be_added_listed_and_removed_only_by_the_owner() {
     let response = request(
         &fixture.app,
         Method::DELETE,
-        "/api/instances/uuid-web/shares/bob",
+        "/api/instances/00000000-0000-0000-0000-0000017b573f/shares/bob",
         "",
     )
     .await;
@@ -1118,7 +1193,7 @@ async fn shares_can_be_added_listed_and_removed_only_by_the_owner() {
     let response = request(
         &fixture.app,
         Method::GET,
-        "/api/instances/uuid-web/shares",
+        "/api/instances/00000000-0000-0000-0000-0000017b573f/shares",
         "",
     )
     .await;
@@ -1128,7 +1203,7 @@ async fn shares_can_be_added_listed_and_removed_only_by_the_owner() {
     let response = request(
         &fixture.app,
         Method::POST,
-        "/api/instances/uuid-web/shares",
+        "/api/instances/00000000-0000-0000-0000-0000017b573f/shares",
         r#"{"user":"mallory"}"#,
     )
     .await;
@@ -1136,7 +1211,7 @@ async fn shares_can_be_added_listed_and_removed_only_by_the_owner() {
     let response = request(
         &fixture.app,
         Method::POST,
-        "/api/instances/uuid-web/shares",
+        "/api/instances/00000000-0000-0000-0000-0000017b573f/shares",
         r#"{"user":"alice"}"#,
     )
     .await;
@@ -1144,7 +1219,7 @@ async fn shares_can_be_added_listed_and_removed_only_by_the_owner() {
     let response = request(
         &fixture.app,
         Method::POST,
-        "/api/instances/uuid-db/shares",
+        "/api/instances/00000000-0000-0000-0000-0000000166c7/shares",
         r#"{"user":"alice"}"#,
     )
     .await;
@@ -1223,11 +1298,8 @@ async fn create_parses_arch() {
         let response = request(&fixture.app, Method::POST, "/api/instances", body).await;
         assert_eq!(response.status, StatusCode::CREATED, "{body}");
         let instance: InstanceJson = decode(&response);
-        assert_eq!(instance.arch, arch.unwrap_or(Arch::X86_64).to_string());
-        assert_eq!(
-            instance.base_checksum,
-            format!("sha256-{}", "aa".repeat(32))
-        );
+        assert_eq!(instance.arch, arch.unwrap_or(Arch::X86_64));
+        assert_eq!(instance.base_checksum, Checksum::filled(0xaa));
     }
     assert_eq!(
         *fixture.lifecycle.created_arches.lock().unwrap(),
@@ -1412,7 +1484,7 @@ async fn a_json_handler_refuses_a_body_that_is_not_json() {
     ] {
         let mut builder = Request::builder()
             .method(Method::POST)
-            .uri("/api/instances/uuid-web/rename");
+            .uri("/api/instances/00000000-0000-0000-0000-0000017b573f/rename");
         if let Some(content_type) = content_type {
             builder = builder.header(header::CONTENT_TYPE, content_type);
         }
@@ -1436,7 +1508,7 @@ async fn a_json_handler_refuses_a_body_that_is_not_json() {
     let ok = request(
         &fixture.app,
         Method::POST,
-        "/api/instances/uuid-web/rename",
+        "/api/instances/00000000-0000-0000-0000-0000017b573f/rename",
         r#"{"new_name":"renamed"}"#,
     )
     .await;

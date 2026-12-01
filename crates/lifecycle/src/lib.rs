@@ -26,6 +26,7 @@ pub use new::{GUEST_USER, NewRequest};
 pub use reconcile::ReconcileReport;
 pub use runner::{CommandRunner, QemuImgResizer, RunError};
 
+use bento_types::HostId;
 use thiserror::Error as ThisError;
 
 /// Errors returned by lifecycle actions.
@@ -64,7 +65,7 @@ pub enum Error {
     /// to allocate from (MULTI-NODE 7.2). A machine that has joined the
     /// fleet but has not been given a slot is in this state.
     #[error("host {host_id} owns no active runner slot; give it one before placing an instance")]
-    NoSlotForHost { host_id: i64 },
+    NoSlotForHost { host_id: HostId },
     /// Copying a live overlay could produce a torn disk image (SPEC 15).
     #[error("lifecycle: the cp source must be stopped: {0}")]
     CopySourceRunning(String),

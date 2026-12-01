@@ -177,7 +177,7 @@ async fn note_boot_says_whether_the_boot_id_changed() {
 
 // ---- recording the result of an apply (MULTI-NODE 15) ----
 
-async fn network_error(store: &Store, host_id: i64) -> Option<Option<String>> {
+async fn network_error(store: &Store, host_id: HostId) -> Option<Option<String>> {
     store
         .host_network(host_id)
         .await
@@ -288,7 +288,7 @@ impl Client for ScriptedRunner {
 
 #[derive(Default)]
 struct RecordingRestore {
-    calls: StdMutex<Vec<i64>>,
+    calls: StdMutex<Vec<bento_types::HostId>>,
     results: StdMutex<VecDeque<anyhow::Result<()>>>,
     /// When set, a restore waits here until the test releases it.
     gate: StdMutex<Option<Arc<Notify>>>,
@@ -296,7 +296,7 @@ struct RecordingRestore {
 
 #[async_trait]
 impl HostRestore for RecordingRestore {
-    async fn restore_host(&self, host_id: i64) -> anyhow::Result<()> {
+    async fn restore_host(&self, host_id: HostId) -> anyhow::Result<()> {
         self.calls.lock().unwrap().push(host_id);
         let gate = self.gate.lock().unwrap().clone();
         if let Some(gate) = gate {
@@ -467,7 +467,7 @@ async fn a_panicking_restore_frees_the_host() {
     struct Panics;
     #[async_trait]
     impl HostRestore for Panics {
-        async fn restore_host(&self, _host_id: i64) -> anyhow::Result<()> {
+        async fn restore_host(&self, _host_id: HostId) -> anyhow::Result<()> {
             panic!("restore panicked");
         }
     }

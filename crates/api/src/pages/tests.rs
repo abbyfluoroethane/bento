@@ -1,5 +1,6 @@
 //! The pages over the same fakes as the API tests.
 
+use bento_types::{HostId, InstanceId, UserId};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -8,19 +9,22 @@ use axum::body::Body;
 use axum::http::{Method, Request, StatusCode, header};
 use tower::ServiceExt;
 
-use crate::tests::{TestResponse, fixture, fixture_with_metrics};
+use crate::tests::{TestResponse, fixture, fixture_with_metrics, test_uuid};
 
 #[derive(Debug)]
 struct TwoHostMetrics;
 
 fn host_metrics(host_id: i64, host_name: &str, memory_total_mib: u64) -> crate::HostMetrics {
     crate::HostMetrics {
-        host_id,
+        host_id: HostId(host_id),
         host_name: host_name.to_string(),
         memory_total_mib,
         storage_total_gib: u64::try_from(host_id).unwrap(),
         cpu_count: u64::try_from(host_id).unwrap(),
-        ..crate::HostMetrics::default()
+        cpu_pct: Vec::new(),
+        memory_used_mib: Vec::new(),
+        storage_used_gib: 0.0,
+        placeholder: false,
     }
 }
 
@@ -38,13 +42,13 @@ impl crate::Metrics for TwoHostMetrics {
 
     async fn instance(
         &self,
-        _uuid: &str,
+        _uuid: InstanceId,
         _window: Duration,
     ) -> Result<crate::InstanceMetrics, crate::BoxError> {
         Ok(crate::InstanceMetrics::default())
     }
 
-    async fn user(&self, _user_id: i64) -> Result<crate::UserMetrics, crate::BoxError> {
+    async fn user(&self, _user_id: UserId) -> Result<crate::UserMetrics, crate::BoxError> {
         Ok(crate::UserMetrics::default())
     }
 }
@@ -103,8 +107,12 @@ async fn home_lists_machines_and_host_figures() {
     let body = text(&response);
     assert!(body.contains("<title>Virtual Machines · Bento</title>"));
     // Alice's own machine and the one shared with her, sorted by name.
-    let db = body.find("/vm/uuid-db").unwrap();
-    let web = body.find("/vm/uuid-web").unwrap();
+    let db = body
+        .find("/vm/00000000-0000-0000-0000-0000000166c7")
+        .unwrap();
+    let web = body
+        .find("/vm/00000000-0000-0000-0000-0000017b573f")
+        .unwrap();
     assert!(db < web, "sorted by name");
     assert!(body.contains("shared by bob"));
     // Host figures say they are generated.
@@ -160,7 +168,11 @@ async fn fragments_render_without_the_shell() {
     assert!(!body.contains("<html"));
     let response = get(&fx.pages, "/fragments/sidebar").await;
     assert!(text(&response).contains("id=\"vm-list\""));
-    let response = get(&fx.pages, "/vm/uuid-web/fragments/state").await;
+    let response = get(
+        &fx.pages,
+        "/vm/00000000-0000-0000-0000-0000017b573f/fragments/state",
+    )
+    .await;
     assert!(text(&response).contains("data-state=\"running\""));
 }
 
@@ -176,13 +188,22 @@ async fn metrics_json_is_column_oriented_and_flagged() {
         json["cpu_pct"]["value"].as_array().unwrap().len()
     );
     assert!(json["cpu_pct"]["at"].as_array().unwrap().len() >= 20);
-    let response = get(&fx.pages, "/vm/uuid-web/metrics.json").await;
+    let response = get(
+        &fx.pages,
+        "/vm/00000000-0000-0000-0000-0000017b573f/metrics.json",
+    )
+    .await;
     let json: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
     assert_eq!(json["memory_total_mib"], 2048);
     // A stranger's machine is not found, not forbidden.
     fx.auth.0.lock().unwrap().replace(fx.bob.clone());
     assert_eq!(
-        get(&fx.pages, "/vm/uuid-web/metrics.json").await.status,
+        get(
+            &fx.pages,
+            "/vm/00000000-0000-0000-0000-0000017b573f/metrics.json"
+        )
+        .await
+        .status,
         StatusCode::NOT_FOUND
     );
 }
@@ -245,10 +266,13 @@ async fn new_form_and_creation() {
     let calls = fx.lifecycle.calls.lock().unwrap().clone();
     assert_eq!(
         calls,
-        vec!["create fresh", "visibility uuid-fresh public"],
+        vec![
+            "create fresh",
+            "visibility 00000000-0000-0000-0000-016d182d3219 public"
+        ],
         "the public switch is a second step"
     );
-    let row = fx.store.data.lock().unwrap().instances["uuid-fresh"].clone();
+    let row = fx.store.data.lock().unwrap().instances[&test_uuid("fresh")].clone();
     assert_eq!(row.memory_mib, 1536);
     assert!(row.ksm);
 }
@@ -257,11 +281,11 @@ async fn new_form_and_creation() {
 async fn vm_pages_and_a_toast_from_the_query() {
     let fx = fixture();
     for path in [
-        "/vm/uuid-web",
-        "/vm/uuid-web/terminal",
-        "/vm/uuid-web/settings",
-        "/vm/uuid-web/sharing",
-        "/vm/uuid-web/danger",
+        "/vm/00000000-0000-0000-0000-0000017b573f",
+        "/vm/00000000-0000-0000-0000-0000017b573f/terminal",
+        "/vm/00000000-0000-0000-0000-0000017b573f/settings",
+        "/vm/00000000-0000-0000-0000-0000017b573f/sharing",
+        "/vm/00000000-0000-0000-0000-0000017b573f/danger",
     ] {
         let response = get(&fx.pages, path).await;
         assert_eq!(response.status, StatusCode::OK, "{path}");
@@ -270,7 +294,11 @@ async fn vm_pages_and_a_toast_from_the_query() {
                 || text(&response).contains("<span>web</span>")
         );
     }
-    let response = get(&fx.pages, "/vm/uuid-web?toast=Created+web").await;
+    let response = get(
+        &fx.pages,
+        "/vm/00000000-0000-0000-0000-0000017b573f?toast=Created+web",
+    )
+    .await;
     assert!(text(&response).contains("class=\"toast\""));
     assert!(text(&response).contains("Created web"));
     // Unknown UUID: a 404 inside the shell.
@@ -278,7 +306,11 @@ async fn vm_pages_and_a_toast_from_the_query() {
     assert_eq!(response.status, StatusCode::NOT_FOUND);
     assert!(text(&response).contains("No such VM"));
     // A shared machine renders its pages read-only.
-    let response = get(&fx.pages, "/vm/uuid-db/settings").await;
+    let response = get(
+        &fx.pages,
+        "/vm/00000000-0000-0000-0000-0000000166c7/settings",
+    )
+    .await;
     assert_eq!(response.status, StatusCode::OK);
     let body = text(&response);
     assert!(body.contains("You cannot change this VM."));
@@ -319,7 +351,7 @@ async fn a_placement_refusal_returns_the_form_with_values_and_runner_reasons() {
             .lock()
             .unwrap()
             .instances
-            .contains_key("uuid-fresh")
+            .contains_key(&test_uuid("fresh"))
     );
 }
 
@@ -328,7 +360,13 @@ async fn settings_lock_the_name_until_the_vm_stops() {
     // Rename needs a stopped domain (SPEC 7.3). A read-only field still
     // posts the current name, so the other settings save as before.
     let fx = fixture();
-    let body = text(&get(&fx.pages, "/vm/uuid-web/settings").await);
+    let body = text(
+        &get(
+            &fx.pages,
+            "/vm/00000000-0000-0000-0000-0000017b573f/settings",
+        )
+        .await,
+    );
     assert!(
         body.contains("readonly aria-describedby=\"name-locked\""),
         "{body}"
@@ -340,10 +378,16 @@ async fn settings_lock_the_name_until_the_vm_stops() {
         .lock()
         .unwrap()
         .instances
-        .get_mut("uuid-web")
+        .get_mut(&test_uuid("web"))
         .unwrap()
         .state = bento_types::State::Stopped;
-    let body = text(&get(&fx.pages, "/vm/uuid-web/settings").await);
+    let body = text(
+        &get(
+            &fx.pages,
+            "/vm/00000000-0000-0000-0000-0000017b573f/settings",
+        )
+        .await,
+    );
     assert!(!body.contains("name-locked"), "{body}");
 }
 
@@ -353,7 +397,7 @@ async fn settings_apply_only_what_changed_and_rename_last() {
     // Nothing changed.
     let response = post(
         &fx.pages,
-        "/vm/uuid-web/settings",
+        "/vm/00000000-0000-0000-0000-0000017b573f/settings",
         "name=web&vcpu=2&memory_gib=2&disk_gib=20&http_port=80",
     )
     .await;
@@ -369,7 +413,7 @@ async fn settings_apply_only_what_changed_and_rename_last() {
     // Resize, port, visibility, and a rename.
     let response = post(
         &fx.pages,
-        "/vm/uuid-web/settings",
+        "/vm/00000000-0000-0000-0000-0000017b573f/settings",
         "name=web2&vcpu=4&memory_gib=4&disk_gib=40&nested=on&public=on&http_port=8080",
     )
     .await;
@@ -382,11 +426,17 @@ async fn settings_apply_only_what_changed_and_rename_last() {
     assert!(location(&response).contains("Saved+resources%2C+port%2C+visibility%2C+name"));
     let calls = fx.lifecycle.calls.lock().unwrap().clone();
     assert_eq!(calls.len(), 4, "{calls:?}");
-    assert!(calls[0].starts_with("resize uuid-web"), "{calls:?}");
-    assert_eq!(calls[1], "port uuid-web 8080");
-    assert_eq!(calls[2], "visibility uuid-web public");
-    assert_eq!(calls[3], "rename uuid-web web2");
-    let row = fx.store.data.lock().unwrap().instances["uuid-web"].clone();
+    assert!(
+        calls[0].starts_with("resize 00000000-0000-0000-0000-0000017b573f"),
+        "{calls:?}"
+    );
+    assert_eq!(calls[1], "port 00000000-0000-0000-0000-0000017b573f 8080");
+    assert_eq!(
+        calls[2],
+        "visibility 00000000-0000-0000-0000-0000017b573f public"
+    );
+    assert_eq!(calls[3], "rename 00000000-0000-0000-0000-0000017b573f web2");
+    let row = fx.store.data.lock().unwrap().instances[&test_uuid("web")].clone();
     assert_eq!(
         (row.vcpu, row.memory_mib, row.disk_gib, row.nested),
         (4, 4096, 40, true)
@@ -396,7 +446,7 @@ async fn settings_apply_only_what_changed_and_rename_last() {
     // unchecked does not touch its visibility.
     let response = post(
         &fx.pages,
-        "/vm/uuid-web/settings",
+        "/vm/00000000-0000-0000-0000-0000017b573f/settings",
         "name=web2&vcpu=4&memory_gib=4&disk_gib=40&nested=on&http_port=8080",
     )
     .await;
@@ -408,11 +458,11 @@ async fn settings_apply_only_what_changed_and_rename_last() {
     );
     assert_eq!(
         fx.lifecycle.calls.lock().unwrap().last().unwrap(),
-        "visibility uuid-web private"
+        "visibility 00000000-0000-0000-0000-0000017b573f private"
     );
     let response = post(
         &fx.pages,
-        "/vm/uuid-web/settings",
+        "/vm/00000000-0000-0000-0000-0000017b573f/settings",
         "name=web2&vcpu=4&memory_gib=4&disk_gib=40&nested=on&http_port=8080",
     )
     .await;
@@ -421,7 +471,7 @@ async fn settings_apply_only_what_changed_and_rename_last() {
     // A shrink is refused before anything is applied.
     let response = post(
         &fx.pages,
-        "/vm/uuid-web/settings",
+        "/vm/00000000-0000-0000-0000-0000017b573f/settings",
         "name=web2&vcpu=4&memory_gib=4&disk_gib=10&public=on&http_port=8080",
     )
     .await;
@@ -432,7 +482,7 @@ async fn settings_apply_only_what_changed_and_rename_last() {
     fx.auth.0.lock().unwrap().replace(fx.bob.clone());
     let response = post(
         &fx.pages,
-        "/vm/uuid-web/settings",
+        "/vm/00000000-0000-0000-0000-0000017b573f/settings",
         "name=web2&vcpu=4&memory_gib=4&disk_gib=40&http_port=80",
     )
     .await;
@@ -441,7 +491,7 @@ async fn settings_apply_only_what_changed_and_rename_last() {
     fx.auth.0.lock().unwrap().replace(fx.alice.clone());
     let response = post(
         &fx.pages,
-        "/vm/uuid-db/settings",
+        "/vm/00000000-0000-0000-0000-0000000166c7/settings",
         "name=db&vcpu=1&memory_gib=1&disk_gib=10&http_port=80",
     )
     .await;
@@ -451,15 +501,25 @@ async fn settings_apply_only_what_changed_and_rename_last() {
 #[tokio::test]
 async fn danger_zone_actions_and_typed_delete() {
     let fx = fixture();
-    let response = post(&fx.pages, "/vm/uuid-web/stop", "").await;
+    let response = post(
+        &fx.pages,
+        "/vm/00000000-0000-0000-0000-0000017b573f/stop",
+        "",
+    )
+    .await;
     assert_eq!(response.status, StatusCode::SEE_OTHER);
     assert!(location(&response).contains("Stopping+web"));
     assert_eq!(
         fx.lifecycle.calls.lock().unwrap().last().unwrap(),
-        "stop uuid-web"
+        "stop 00000000-0000-0000-0000-0000017b573f"
     );
 
-    let response = post(&fx.pages, "/vm/uuid-web/delete", "confirm=wrong").await;
+    let response = post(
+        &fx.pages,
+        "/vm/00000000-0000-0000-0000-0000017b573f/delete",
+        "confirm=wrong",
+    )
+    .await;
     assert_eq!(response.status, StatusCode::SEE_OTHER);
     assert!(location(&response).contains("warn="));
     assert!(
@@ -468,10 +528,15 @@ async fn danger_zone_actions_and_typed_delete() {
             .lock()
             .unwrap()
             .instances
-            .contains_key("uuid-web")
+            .contains_key(&test_uuid("web"))
     );
 
-    let response = post(&fx.pages, "/vm/uuid-web/delete", "confirm=web").await;
+    let response = post(
+        &fx.pages,
+        "/vm/00000000-0000-0000-0000-0000017b573f/delete",
+        "confirm=web",
+    )
+    .await;
     assert_eq!(response.status, StatusCode::SEE_OTHER);
     assert_eq!(location(&response), "/?toast=Deleted+web");
     assert!(
@@ -480,34 +545,71 @@ async fn danger_zone_actions_and_typed_delete() {
             .lock()
             .unwrap()
             .instances
-            .contains_key("uuid-web")
+            .contains_key(&test_uuid("web"))
     );
 }
 
 #[tokio::test]
 async fn sharing_from_the_settings_page() {
     let fx = fixture();
-    let body = text(&get(&fx.pages, "/vm/uuid-web/sharing").await);
+    let body = text(
+        &get(
+            &fx.pages,
+            "/vm/00000000-0000-0000-0000-0000017b573f/sharing",
+        )
+        .await,
+    );
     assert!(body.contains("This VM has not been shared yet."));
     assert!(body.contains("data-value=\"bob\""), "bob is suggested");
     assert!(!body.contains("data-value=\"alice\""), "the owner is not");
     // Typed text works without a pick (and without JavaScript).
-    let response = post(&fx.pages, "/vm/uuid-web/shares", "user=&user_text=bob").await;
+    let response = post(
+        &fx.pages,
+        "/vm/00000000-0000-0000-0000-0000017b573f/shares",
+        "user=&user_text=bob",
+    )
+    .await;
     assert!(location(&response).contains("Shared+with+bob"));
-    let response = post(&fx.pages, "/vm/uuid-web/shares/bob/remove", "").await;
+    let response = post(
+        &fx.pages,
+        "/vm/00000000-0000-0000-0000-0000017b573f/shares/bob/remove",
+        "",
+    )
+    .await;
     assert!(location(&response).contains("Revoked+bob"));
-    let response = post(&fx.pages, "/vm/uuid-web/shares", "user=bob").await;
+    let response = post(
+        &fx.pages,
+        "/vm/00000000-0000-0000-0000-0000017b573f/shares",
+        "user=bob",
+    )
+    .await;
     assert_eq!(response.status, StatusCode::SEE_OTHER);
     assert!(location(&response).contains("Shared+with+bob"));
-    let body = text(&get(&fx.pages, "/vm/uuid-web/sharing").await);
-    assert!(body.contains("/vm/uuid-web/shares/bob/remove"));
+    let body = text(
+        &get(
+            &fx.pages,
+            "/vm/00000000-0000-0000-0000-0000017b573f/sharing",
+        )
+        .await,
+    );
+    assert!(body.contains("/vm/00000000-0000-0000-0000-0000017b573f/shares/bob/remove"));
     assert!(
         !body.contains("data-value=\"bob\""),
         "shared users drop out of the suggestions"
     );
-    let response = post(&fx.pages, "/vm/uuid-web/shares", "user=nobody").await;
+    let response = post(
+        &fx.pages,
+        "/vm/00000000-0000-0000-0000-0000017b573f/shares",
+        "user=nobody",
+    )
+    .await;
     assert!(location(&response).contains("warn=no+user+named+nobody"));
-    let response = post(&fx.pages, "/vm/uuid-web/shares/bob/remove", "").await;
+    let response = post(
+        &fx.pages,
+        "/vm/00000000-0000-0000-0000-0000017b573f/shares/bob/remove",
+        "",
+    )
+    .await;
     assert!(location(&response).contains("Revoked+bob"));
 }
 
@@ -641,16 +743,31 @@ async fn dump_pages_for_preview() {
     let pages = [
         ("home.html", "/?toast=Created+web"),
         ("new.html", "/new"),
-        ("vm.html", "/vm/uuid-web"),
-        ("vm_settings.html", "/vm/uuid-web/settings"),
-        ("vm_sharing.html", "/vm/uuid-web/sharing"),
-        ("vm_danger.html", "/vm/uuid-web/danger"),
-        ("vm_terminal.html", "/vm/uuid-web/terminal"),
+        ("vm.html", "/vm/00000000-0000-0000-0000-0000017b573f"),
+        (
+            "vm_settings.html",
+            "/vm/00000000-0000-0000-0000-0000017b573f/settings",
+        ),
+        (
+            "vm_sharing.html",
+            "/vm/00000000-0000-0000-0000-0000017b573f/sharing",
+        ),
+        (
+            "vm_danger.html",
+            "/vm/00000000-0000-0000-0000-0000017b573f/danger",
+        ),
+        (
+            "vm_terminal.html",
+            "/vm/00000000-0000-0000-0000-0000017b573f/terminal",
+        ),
         ("settings.html", "/settings"),
         ("configuration.html", "/settings/configuration"),
         ("account.html", "/settings/account"),
         ("host.json", "/metrics/host.json?window=3600"),
-        ("vm.json", "/vm/uuid-web/metrics.json?window=3600"),
+        (
+            "vm.json",
+            "/vm/00000000-0000-0000-0000-0000017b573f/metrics.json?window=3600",
+        ),
     ];
     std::fs::create_dir_all(&dir).unwrap();
     for (file, path) in pages {
@@ -800,7 +917,7 @@ fn seed_demo(fx: &crate::tests::Fixture) {
         rows
     {
         let mut row = crate::tests::instance(
-            &format!("uuid-{name}"),
+            test_uuid(name),
             name,
             owner,
             state,
@@ -811,7 +928,7 @@ fn seed_demo(fx: &crate::tests::Fixture) {
             },
             resources,
         );
-        row.address = address.to_string();
+        row.address = address.parse().unwrap();
         row.image_name = image.to_string();
         row.visibility = visibility;
         row.http_port = port;
@@ -821,12 +938,12 @@ fn seed_demo(fx: &crate::tests::Fixture) {
         } else {
             Some(now - Duration::days(days_seen) - Duration::minutes(7))
         };
-        data.instances.insert(row.uuid.clone(), row);
+        data.instances.insert(row.uuid, row);
     }
     data.shares.insert(
-        "uuid-staging".to_string(),
+        "00000000-0000-0000-017d-4494a146f8ee".parse().unwrap(),
         vec![bento_types::Share {
-            instance_uuid: "uuid-staging".to_string(),
+            instance_uuid: "00000000-0000-0000-017d-4494a146f8ee".parse().unwrap(),
             user_id: fx.alice.id,
             created_at: now - Duration::days(4),
         }],
@@ -856,7 +973,7 @@ async fn terminal_handshake(app: &Router, path: &str, origin: Option<&str>) -> S
 #[tokio::test]
 async fn the_terminal_socket_refuses_another_origin_and_a_stranger() {
     let fx = fixture();
-    let path = "/vm/uuid-web/terminal/ws";
+    let path = "/vm/00000000-0000-0000-0000-0000017b573f/terminal/ws";
     // A page on an instance subdomain is same-site and carries the cookie,
     // so only the Origin header keeps it out (SPEC 14.6 step 2).
     for origin in [
@@ -878,7 +995,7 @@ async fn the_terminal_socket_refuses_another_origin_and_a_stranger() {
     assert_eq!(
         terminal_handshake(
             &fx.pages,
-            "/vm/uuid-none/terminal/ws",
+            "/vm/00000000-0000-0000-0000-000173c19bb1/terminal/ws",
             Some("https://bento.example")
         )
         .await,
@@ -944,7 +1061,11 @@ mod terminal_socket {
     async fn keyboard_resize_and_exit_cross_the_socket() {
         let fx = fixture();
         let address = serve(fx.pages.clone()).await;
-        let mut socket = open(&address, "/vm/uuid-web/terminal/ws?cols=5000&rows=30").await;
+        let mut socket = open(
+            &address,
+            "/vm/00000000-0000-0000-0000-0000017b573f/terminal/ws?cols=5000&rows=30",
+        )
+        .await;
 
         read_until(&mut socket, "hello from web").await;
         socket.send(Message::binary(&b"ls\r"[..])).await.unwrap();
@@ -964,7 +1085,7 @@ mod terminal_socket {
         assert_eq!(
             attached,
             [(
-                "uuid-web".to_owned(),
+                test_uuid("web"),
                 crate::TerminalSize {
                     cols: 1000,
                     rows: 30
@@ -979,10 +1100,19 @@ mod terminal_socket {
         // Alice reads the VM `db` through a share (SPEC 14.6).
         let fx = fixture();
         let address = serve(fx.pages.clone()).await;
-        let mut socket = open(&address, "/vm/uuid-db/terminal/ws?start=1").await;
+        let mut socket = open(
+            &address,
+            "/vm/00000000-0000-0000-0000-0000000166c7/terminal/ws?start=1",
+        )
+        .await;
         read_until(&mut socket, "hello from db").await;
 
-        fx.store.data.lock().unwrap().shares.remove("uuid-db");
+        fx.store
+            .data
+            .lock()
+            .unwrap()
+            .shares
+            .remove(&test_uuid("db"));
         assert_eq!(
             close_of(&mut socket).await,
             (CloseCode::Policy, "access ended".to_owned())
@@ -993,7 +1123,11 @@ mod terminal_socket {
     async fn an_open_terminal_closes_when_the_session_ends() {
         let fx = fixture();
         let address = serve(fx.pages.clone()).await;
-        let mut socket = open(&address, "/vm/uuid-web/terminal/ws").await;
+        let mut socket = open(
+            &address,
+            "/vm/00000000-0000-0000-0000-0000017b573f/terminal/ws",
+        )
+        .await;
         read_until(&mut socket, "hello from web").await;
 
         *fx.auth.0.lock().unwrap() = None;
@@ -1009,7 +1143,11 @@ mod terminal_socket {
         let fx = fixture();
         let address = serve(fx.pages.clone()).await;
 
-        let mut socket = open(&address, "/vm/uuid-db/terminal/ws").await;
+        let mut socket = open(
+            &address,
+            "/vm/00000000-0000-0000-0000-0000000166c7/terminal/ws",
+        )
+        .await;
         assert_eq!(
             close_of(&mut socket).await,
             (
@@ -1018,7 +1156,11 @@ mod terminal_socket {
             )
         );
 
-        let mut socket = open(&address, "/vm/uuid-db/terminal/ws?start=1").await;
+        let mut socket = open(
+            &address,
+            "/vm/00000000-0000-0000-0000-0000000166c7/terminal/ws?start=1",
+        )
+        .await;
         read_until(&mut socket, "hello from db").await;
         let starts: Vec<bool> = fx
             .console

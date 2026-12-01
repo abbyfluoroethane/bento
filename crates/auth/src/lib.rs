@@ -11,7 +11,7 @@ use std::sync::{Arc, PoisonError, RwLock};
 
 use async_trait::async_trait;
 use base64::Engine;
-use bento_types::{Token, User};
+use bento_types::{InstanceId, Token, User, UserId};
 use http::header::{CONTENT_TYPE, COOKIE, HeaderValue, LOCATION, SET_COOKIE};
 use http::{HeaderMap, Response, StatusCode};
 use percent_encoding::{AsciiSet, CONTROLS, percent_decode_str, utf8_percent_encode};
@@ -28,7 +28,7 @@ mod session;
 mod token;
 
 pub use landing::is_dashboard_asset;
-pub use middleware::{UserId, user_id_from_parts};
+pub use middleware::user_id_from_parts;
 pub use oidc::{
     Claims, Exchanger, NewAccount, ProviderClient, ProviderError, Provisioner, TokenFault, Verifier,
 };
@@ -73,7 +73,7 @@ pub enum Error {
     StoreSession(#[source] BackendError),
     #[error("access check for instance {instance_uuid} failed")]
     CheckAccess {
-        instance_uuid: String,
+        instance_uuid: InstanceId,
         #[source]
         source: BackendError,
     },
@@ -93,7 +93,7 @@ pub trait UserStore: Send + Sync {
     ) -> std::result::Result<Option<User>, BackendError>;
 
     /// Returns the user with the given primary key.
-    async fn user_by_id(&self, id: i64) -> std::result::Result<Option<User>, BackendError>;
+    async fn user_by_id(&self, id: UserId) -> std::result::Result<Option<User>, BackendError>;
 }
 
 /// Answers the per-request authorization question of SPEC 13.
@@ -104,8 +104,8 @@ pub trait AccessStore: Send + Sync {
     /// never on the name (SPEC 12).
     async fn has_access(
         &self,
-        instance_uuid: &str,
-        user_id: i64,
+        instance_uuid: InstanceId,
+        user_id: UserId,
     ) -> std::result::Result<bool, BackendError>;
 }
 
@@ -115,7 +115,7 @@ pub trait TokenStore: Send + Sync {
     /// Inserts a token row. `None` means the token does not expire.
     async fn create_token(
         &self,
-        user_id: i64,
+        user_id: UserId,
         hash: &str,
         expires_at: Option<OffsetDateTime>,
     ) -> std::result::Result<Token, BackendError>;

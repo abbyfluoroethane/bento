@@ -125,7 +125,7 @@ mod tests {
         let status = send(
             &app,
             Method::POST,
-            "/api/instances/uuid-web/stop",
+            "/api/instances/00000000-0000-0000-0000-0000017b573f/stop",
             &[("origin", SIBLING), ("cookie", "bento_session=sid")],
         )
         .await;
@@ -139,7 +139,7 @@ mod tests {
         let status = send(
             &app,
             Method::POST,
-            "/api/instances/uuid-web/stop",
+            "/api/instances/00000000-0000-0000-0000-0000017b573f/stop",
             &[("origin", DASHBOARD), ("cookie", "bento_session=sid")],
         )
         .await;
@@ -152,7 +152,7 @@ mod tests {
         let status = send(
             &app,
             Method::POST,
-            "/api/instances/uuid-web/stop",
+            "/api/instances/00000000-0000-0000-0000-0000017b573f/stop",
             &[("authorization", "Bearer bento_x")],
         )
         .await;
@@ -162,7 +162,7 @@ mod tests {
     #[tokio::test]
     async fn no_origin_with_a_cookie_needs_a_same_origin_fetch_site() {
         let (_fx, app) = guarded_api();
-        let path = "/api/instances/uuid-web/stop";
+        let path = "/api/instances/00000000-0000-0000-0000-0000017b573f/stop";
         let cookie = ("cookie", "bento_session=sid");
         for (site, allowed) in [
             (Some("same-origin"), true),
@@ -187,7 +187,7 @@ mod tests {
             let status = send(
                 &app,
                 Method::POST,
-                "/api/instances/uuid-web/stop",
+                "/api/instances/00000000-0000-0000-0000-0000017b573f/stop",
                 &[("origin", origin)],
             )
             .await;

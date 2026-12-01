@@ -1,5 +1,5 @@
 use bento_hypervisor::Error as HypervisorError;
-use bento_types::State;
+use bento_types::{InstanceId, State};
 
 use crate::{Error, Manager, Result};
 
@@ -7,7 +7,7 @@ impl Manager {
     /// Changes an instance label without moving its UUID-derived disk or seed.
     /// The stopped domain is undefined under the old name and redefined under
     /// the new one; the old name enters cooldown with no alias (SPEC 7.2, 7.3).
-    pub async fn rename(&self, uuid: &str, new_name: &str) -> Result<()> {
+    pub async fn rename(&self, uuid: InstanceId, new_name: &str) -> Result<()> {
         // The lock covers the stopped check and the undefine, so a start
         // cannot land between them and lose a running guest (SPEC 7.3).
         let (_guard, mut instance) = self.locked_instance(uuid).await?;
@@ -111,7 +111,7 @@ impl Manager {
         domain_gone: bool,
     ) -> Result<()> {
         self.store
-            .rename_instance(&instance.uuid, new_name, self.cooldown)
+            .rename_instance(instance.uuid, new_name, self.cooldown)
             .await
             .map_err(crate::actions::external)?;
         if domain_gone {
@@ -132,7 +132,7 @@ impl Manager {
     ) -> Error {
         if let Err(error) = self
             .store
-            .rename_instance(&instance.uuid, old_name, self.cooldown)
+            .rename_instance(instance.uuid, old_name, self.cooldown)
             .await
         {
             self.log.error(&format!(

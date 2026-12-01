@@ -1,3 +1,4 @@
+use bento_types::{InstanceId, UserId};
 use http::HeaderMap;
 
 use crate::{Error, Result, SESSION_COOKIE_NAME, Service, cookie_value};
@@ -8,7 +9,7 @@ impl Service {
     /// Returns the user ID, [`Error::Unauthenticated`] for a missing or
     /// expired session, or [`Error::Forbidden`] when the user neither owns
     /// nor shares the instance.
-    pub async fn authorize(&self, session_id: &str, instance_uuid: &str) -> Result<i64> {
+    pub async fn authorize(&self, session_id: &str, instance_uuid: InstanceId) -> Result<UserId> {
         let session = self
             .session(session_id)
             .await
@@ -18,7 +19,11 @@ impl Service {
 
     /// [`Service::authorize`] with the session ID read from the request's
     /// session cookie.
-    pub async fn authorize_request(&self, headers: &HeaderMap, instance_uuid: &str) -> Result<i64> {
+    pub async fn authorize_request(
+        &self,
+        headers: &HeaderMap,
+        instance_uuid: InstanceId,
+    ) -> Result<UserId> {
         let session_id =
             cookie_value(headers, SESSION_COOKIE_NAME).ok_or(Error::Unauthenticated)?;
         self.authorize(&session_id, instance_uuid).await
@@ -26,13 +31,17 @@ impl Service {
 
     /// Checks whether an already-authenticated user, such as the holder of
     /// an API token, may act on the instance.
-    pub async fn authorize_user(&self, user_id: i64, instance_uuid: &str) -> Result<()> {
+    pub async fn authorize_user(&self, user_id: UserId, instance_uuid: InstanceId) -> Result<()> {
         self.authorize_user_id(user_id, instance_uuid)
             .await
             .map(|_| ())
     }
 
-    async fn authorize_user_id(&self, user_id: i64, instance_uuid: &str) -> Result<i64> {
+    async fn authorize_user_id(
+        &self,
+        user_id: UserId,
+        instance_uuid: InstanceId,
+    ) -> Result<UserId> {
         let allowed = self
             .access
             .has_access(instance_uuid, user_id)
@@ -62,11 +71,11 @@ mod tests {
         // with that name (SPEC 13).
         let clock = FakeClock::new(TEST_EPOCH);
         let (service, _, access, _) = new_test_service(&clock);
-        const ALICE: i64 = 1;
-        const BOB: i64 = 2;
-        const CAROL: i64 = 3;
-        const OLD_UUID: &str = "uuid-old";
-        const NEW_UUID: &str = "uuid-new";
+        const ALICE: UserId = UserId(1);
+        const BOB: UserId = UserId(2);
+        const CAROL: UserId = UserId(3);
+        const OLD_UUID: InstanceId = InstanceId::from_u128(1);
+        const NEW_UUID: InstanceId = InstanceId::from_u128(2);
 
         access.grant(OLD_UUID, ALICE);
         access.grant(OLD_UUID, BOB);
@@ -105,13 +114,21 @@ mod tests {
     async fn authorize() {
         let clock = FakeClock::new(TEST_EPOCH);
         let (service, _, access, _) = new_test_service(&clock);
-        access.grant("uuid-1", 7);
-        let session = service.new_session(7).await.unwrap();
+        access.grant(InstanceId::from_u128(1), UserId(7));
+        let session = service.new_session(UserId(7)).await.unwrap();
         for (session_id, uuid, expected) in [
-            (session.id.as_str(), "uuid-1", Ok(7)),
-            (session.id.as_str(), "uuid-2", Err(Error::Forbidden)),
-            ("no-such-session", "uuid-1", Err(Error::Unauthenticated)),
-            ("", "uuid-1", Err(Error::Unauthenticated)),
+            (session.id.as_str(), InstanceId::from_u128(1), Ok(UserId(7))),
+            (
+                session.id.as_str(),
+                InstanceId::from_u128(2),
+                Err(Error::Forbidden),
+            ),
+            (
+                "no-such-session",
+                InstanceId::from_u128(1),
+                Err(Error::Unauthenticated),
+            ),
+            ("", InstanceId::from_u128(1), Err(Error::Unauthenticated)),
         ] {
             let actual = service.authorize(session_id, uuid).await;
             match (actual, expected) {
@@ -129,8 +146,11 @@ mod tests {
         let clock = FakeClock::new(TEST_EPOCH);
         let (service, _, access, _) = new_test_service(&clock);
         access.fail();
-        let session = service.new_session(7).await.unwrap();
-        let error = service.authorize(&session.id, "uuid-1").await.unwrap_err();
+        let session = service.new_session(UserId(7)).await.unwrap();
+        let error = service
+            .authorize(&session.id, InstanceId::from_u128(1))
+            .await
+            .unwrap_err();
         assert!(matches!(error, Error::CheckAccess { .. }));
     }
 
@@ -138,19 +158,24 @@ mod tests {
     async fn authorize_request() {
         let clock = FakeClock::new(TEST_EPOCH);
         let (service, _, access, _) = new_test_service(&clock);
-        access.grant("uuid-1", 7);
-        let session = service.new_session(7).await.unwrap();
+        access.grant(InstanceId::from_u128(1), UserId(7));
+        let session = service.new_session(UserId(7)).await.unwrap();
         let mut headers = HeaderMap::new();
         headers.insert(
             COOKIE,
             HeaderValue::from_str(&format!("{SESSION_COOKIE_NAME}={}", session.id)).unwrap(),
         );
         assert_eq!(
-            service.authorize_request(&headers, "uuid-1").await.unwrap(),
-            7
+            service
+                .authorize_request(&headers, InstanceId::from_u128(1))
+                .await
+                .unwrap(),
+            UserId(7)
         );
         assert!(matches!(
-            service.authorize_request(&HeaderMap::new(), "uuid-1").await,
+            service
+                .authorize_request(&HeaderMap::new(), InstanceId::from_u128(1))
+                .await,
             Err(Error::Unauthenticated)
         ));
     }
@@ -159,10 +184,15 @@ mod tests {
     async fn authorize_user() {
         let clock = FakeClock::new(TEST_EPOCH);
         let (service, _, access, _) = new_test_service(&clock);
-        access.grant("uuid-1", 7);
-        service.authorize_user(7, "uuid-1").await.unwrap();
+        access.grant(InstanceId::from_u128(1), UserId(7));
+        service
+            .authorize_user(UserId(7), InstanceId::from_u128(1))
+            .await
+            .unwrap();
         assert!(matches!(
-            service.authorize_user(8, "uuid-1").await,
+            service
+                .authorize_user(UserId(8), InstanceId::from_u128(1))
+                .await,
             Err(Error::Forbidden)
         ));
     }

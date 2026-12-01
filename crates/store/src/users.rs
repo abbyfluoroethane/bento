@@ -1,8 +1,7 @@
 use std::collections::HashSet;
 use std::net::Ipv4Addr;
 
-use bento_config::Ipv4Prefix;
-use bento_types::User;
+use bento_types::{Ipv4Prefix, User, UserId};
 use rusqlite::{OptionalExtension, params};
 
 use crate::{Error, Result, Store, format_time, get_u64, parse_time};
@@ -81,14 +80,11 @@ impl Store {
                 name
             };
             let mut statement = tx.prepare("SELECT subnet FROM users")?;
-            let subnet_rows = statement.query_map([], |row| row.get::<_, String>(0))?;
+            let subnet_rows = statement.query_map([], |row| row.get::<_, Ipv4Prefix>(0))?;
             let mut used = HashSet::new();
             for subnet in subnet_rows {
                 let subnet = subnet?;
-                let parsed = subnet.parse::<Ipv4Prefix>().map_err(|message| {
-                    Error::InvalidPrivateRange(format!("user subnet {subnet:?}: {message}"))
-                })?;
-                used.insert(masked_address(parsed.addr, parsed.bits));
+                used.insert(masked_address(subnet.addr, subnet.bits));
             }
             drop(statement);
 
@@ -100,7 +96,7 @@ impl Store {
                 params![name, email, oidc_subject, subnet, format_time(created_at)?],
             )?;
             Ok(User {
-                id: tx.last_insert_rowid(),
+                id: UserId(tx.last_insert_rowid()),
                 name,
                 email,
                 oidc_subject,
@@ -112,7 +108,7 @@ impl Store {
     }
 
     /// Returns one user by primary key.
-    pub async fn user_by_id(&self, id: i64) -> Result<User> {
+    pub async fn user_by_id(&self, id: UserId) -> Result<User> {
         self.user_by("id", id).await
     }
 
@@ -158,7 +154,7 @@ impl Store {
     }
 
     /// Sums what one user has provisioned (SPEC 6.1).
-    pub async fn usage_for(&self, user_id: i64) -> Result<Usage> {
+    pub async fn usage_for(&self, user_id: UserId) -> Result<Usage> {
         self.with_conn(move |conn| {
             Ok(conn.query_row(
                 "SELECT COUNT(*), COALESCE(SUM(vcpu), 0), \
@@ -215,7 +211,7 @@ fn available_name(tx: &rusqlite::Transaction<'_>, preferred: &str) -> Result<Str
     Err(Error::NameTaken)
 }
 
-fn next_free_subnet(range: Ipv4Prefix, used: &HashSet<Ipv4Addr>) -> Result<String> {
+fn next_free_subnet(range: Ipv4Prefix, used: &HashSet<Ipv4Addr>) -> Result<Ipv4Prefix> {
     if range.bits > 24 {
         return Err(Error::InvalidPrivateRange(format!(
             "{}/{} is narrower than /24",
@@ -227,7 +223,10 @@ fn next_free_subnet(range: Ipv4Prefix, used: &HashSet<Ipv4Addr>) -> Result<Strin
     for index in 0..count {
         let address = Ipv4Addr::from(base + (index << 8));
         if !used.contains(&address) {
-            return Ok(format!("{address}/24"));
+            return Ok(Ipv4Prefix {
+                addr: address,
+                bits: 24,
+            });
         }
     }
     Err(Error::SubnetsExhausted)
@@ -244,7 +243,7 @@ fn masked_address(address: Ipv4Addr, bits: u8) -> Ipv4Addr {
 
 #[cfg(test)]
 mod tests {
-    use bento_config::Ipv4Prefix;
+    use bento_types::Ipv4Prefix;
 
     use super::Usage;
     use crate::Error;
@@ -259,7 +258,7 @@ mod tests {
                 .register_user(name, format!("{name}@example.org"), None, test_range())
                 .await
                 .unwrap();
-            assert_eq!(user.subnet, expected[index]);
+            assert_eq!(user.subnet, expected[index].parse().unwrap());
         }
     }
 
@@ -283,7 +282,7 @@ mod tests {
             .register_user("dave", "dave@example.org", None, test_range())
             .await
             .unwrap();
-        assert_eq!(user.subnet, "10.100.1.0/24");
+        assert_eq!(user.subnet.to_string(), "10.100.1.0/24");
     }
 
     #[tokio::test]
@@ -411,7 +410,7 @@ mod tests {
             ["alice", "bob", "carol"]
         );
         for user in users {
-            assert!(!user.subnet.is_empty());
+            assert_eq!(user.subnet.bits, 24);
             assert_eq!(
                 user.oidc_subject.as_deref(),
                 Some(format!("sub-{}", user.name).as_str())

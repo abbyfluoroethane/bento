@@ -15,7 +15,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use bento_types::{Instance, State, Visibility};
+use bento_types::{Instance, InstanceId, State, Visibility};
 use bytes::Bytes;
 use http::header::{self, HeaderName, HeaderValue};
 use http::{HeaderMap, Request, Response, StatusCode, Uri};
@@ -91,14 +91,14 @@ pub enum Access {
 /// never interprets credentials itself.
 #[async_trait]
 pub trait SessionChecker: Send + Sync + 'static {
-    async fn access(&self, request: &Request<ProxyBody>, instance_uuid: &str) -> Access;
+    async fn access(&self, request: &Request<ProxyBody>, instance_uuid: InstanceId) -> Access;
 }
 
 /// Records a forwarded HTTP request against `instances.last_seen_at`
 /// (SPEC 12: the column records the last SSH connection or HTTP request).
 #[async_trait]
 pub trait LastSeenRecorder: Send + Sync + 'static {
-    async fn touch_last_seen(&self, uuid: &str) -> Result<(), StoreError>;
+    async fn touch_last_seen(&self, uuid: InstanceId) -> Result<(), StoreError>;
 }
 
 /// An outbound streaming HTTP transport: a pooled Hyper client in production,
@@ -299,7 +299,7 @@ impl Proxy {
         // A recording failure must not take a healthy instance offline
         // (SPEC 12).
         if let Some(last_seen) = &self.last_seen {
-            let _ = last_seen.touch_last_seen(&instance.uuid).await;
+            let _ = last_seen.touch_last_seen(instance.uuid).await;
         }
 
         let guard = self.tunnel_guard(&request, &instance, name, listener_port);
@@ -336,17 +336,17 @@ impl Proxy {
         let sessions = self.sessions.clone();
         let main_port = self.main_port;
         let name = name.to_owned();
-        let uuid = instance.uuid.clone();
+        let uuid = instance.uuid;
         let method = request.method().clone();
         let uri = request.uri().clone();
         let headers = request.headers().clone();
         guard.revalidate = Some(Arc::new(move || {
             let instances = instances.clone();
             let sessions = sessions.clone();
-            let (name, uuid) = (name.clone(), uuid.clone());
+            let (name, uuid) = (name.clone(), uuid);
             let (method, uri, headers) = (method.clone(), uri.clone(), headers.clone());
             Box::pin(async move {
-                let instance = match Recheck::of(instances.instance_by_name(&name).await, &uuid) {
+                let instance = match Recheck::of(instances.instance_by_name(&name).await, uuid) {
                     Recheck::Authorize(instance) => *instance,
                     Recheck::Revoked => return TunnelStanding::Revoked,
                     Recheck::LookupFailed => return TunnelStanding::Open,
@@ -405,7 +405,7 @@ impl Proxy {
             .path_and_query()
             .cloned()
             .unwrap_or_else(|| http::uri::PathAndQuery::from_static("/"));
-        let target = format_authority(&instance.address, target_port);
+        let target = SocketAddr::new(instance.address.into(), target_port).to_string();
         let uri = Uri::builder()
             .scheme("http")
             .authority(target.as_str())
@@ -501,7 +501,7 @@ enum Recheck {
 }
 
 impl Recheck {
-    fn of(lookup: Result<Option<Instance>, StoreError>, uuid: &str) -> Self {
+    fn of(lookup: Result<Option<Instance>, StoreError>, uuid: InstanceId) -> Self {
         match lookup {
             Ok(Some(instance)) if instance.uuid == uuid => Self::Authorize(Box::new(instance)),
             Ok(_) => Self::Revoked,
@@ -662,7 +662,7 @@ async fn authorize(
     let private = instance.visibility == Visibility::Private || listener_port != main_port;
     if private {
         let access = match sessions {
-            Some(sessions) => sessions.access(request, &instance.uuid).await,
+            Some(sessions) => sessions.access(request, instance.uuid).await,
             None => Access::Unauthenticated,
         };
         match access {
@@ -849,14 +849,6 @@ fn strip_host_port(host: &str) -> &str {
     match host.rsplit_once(':') {
         Some((name, port)) if !name.contains(':') && port.parse::<u16>().is_ok() => name,
         _ => host,
-    }
-}
-
-fn format_authority(address: &str, port: u16) -> String {
-    if address.contains(':') && !address.starts_with('[') {
-        format!("[{address}]:{port}")
-    } else {
-        format!("{address}:{port}")
     }
 }
 

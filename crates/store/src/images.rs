@@ -1,5 +1,5 @@
 use bento_types::{
-    Arch, ArchStatus, Checksum, Image, ImageHolder, ImageSource, ImageStatus, ImageVersion,
+    Arch, ArchStatus, Checksum, HostId, Image, ImageHolder, ImageSource, ImageStatus, ImageVersion,
 };
 use rusqlite::{OptionalExtension, params};
 
@@ -94,7 +94,7 @@ impl Store {
     /// another version.
     pub async fn record_host_image(
         &self,
-        host_id: i64,
+        host_id: HostId,
         version: ImageVersion,
         current: bool,
     ) -> Result<()> {
@@ -145,7 +145,7 @@ impl Store {
     /// The version a machine uses for a new instance of an image.
     pub async fn host_current_version(
         &self,
-        host_id: i64,
+        host_id: HostId,
         image_name: impl Into<String>,
     ) -> Result<Option<ImageVersion>> {
         let image_name = image_name.into();
@@ -169,7 +169,7 @@ impl Store {
     }
 
     /// Every version one machine holds, newest first.
-    pub async fn host_versions(&self, host_id: i64) -> Result<Vec<HeldVersion>> {
+    pub async fn host_versions(&self, host_id: HostId) -> Result<Vec<HeldVersion>> {
         self.with_conn(move |conn| {
             let mut statement = conn.prepare(&format!(
                 "SELECT {VERSION_COLUMNS}, h.current FROM host_images h \
@@ -189,7 +189,7 @@ impl Store {
 
     /// Versions a machine holds that it may delete: not current there and
     /// not the base of an instance on it (SPEC 5.1).
-    pub async fn unused_image_versions(&self, host_id: i64) -> Result<Vec<ImageVersion>> {
+    pub async fn unused_image_versions(&self, host_id: HostId) -> Result<Vec<ImageVersion>> {
         self.with_conn(move |conn| {
             let mut statement = conn.prepare(&format!(
                 "SELECT {VERSION_COLUMNS} FROM host_images h \
@@ -207,7 +207,7 @@ impl Store {
 
     /// Records that a machine deleted a version's file. The version row
     /// goes too once no machine holds it and no instance is based on it.
-    pub async fn release_host_image(&self, host_id: i64, checksum: &Checksum) -> Result<()> {
+    pub async fn release_host_image(&self, host_id: HostId, checksum: &Checksum) -> Result<()> {
         let checksum = checksum.hex().to_owned();
         self.with_tx(move |tx| {
             tx.execute(
@@ -313,7 +313,7 @@ fn sources_of(conn: &rusqlite::Connection, name: &str) -> Result<Vec<ImageSource
 
 pub(crate) fn current_version_of(
     conn: &rusqlite::Connection,
-    host_id: i64,
+    host_id: HostId,
     image_name: &str,
 ) -> rusqlite::Result<Option<ImageVersion>> {
     conn.query_row(

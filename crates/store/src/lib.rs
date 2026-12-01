@@ -24,7 +24,7 @@ mod sshkeys;
 mod tokens;
 mod users;
 
-pub use runners::{HostHealth, HostSeen, NetworkResult, Observation};
+pub use runners::{HostSeen, NetworkResult, Observation};
 pub use users::Usage;
 
 /// The full database schema from SPEC section 12.

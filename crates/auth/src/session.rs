@@ -1,4 +1,5 @@
 use async_trait::async_trait;
+use bento_types::UserId;
 use http::HeaderMap;
 use http::header::HeaderValue;
 use std::collections::HashMap;
@@ -16,7 +17,7 @@ pub const SESSION_COOKIE_NAME: &str = "bento_session";
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Session {
     pub id: String,
-    pub user_id: i64,
+    pub user_id: UserId,
     pub created_at: OffsetDateTime,
     pub expires_at: OffsetDateTime,
 }
@@ -79,7 +80,7 @@ impl SessionStore for MemorySessionStore {
 
 impl Service {
     /// Creates and stores a new session for `user_id`.
-    pub(crate) async fn new_session(&self, user_id: i64) -> crate::Result<Session> {
+    pub(crate) async fn new_session(&self, user_id: UserId) -> crate::Result<Session> {
         let now = (self.now)();
         let session = Session {
             id: random_token(),
@@ -192,6 +193,7 @@ fn cookie_header(
 
 #[cfg(test)]
 mod tests {
+    use bento_types::InstanceId;
     use std::collections::HashSet;
     use std::sync::Arc;
 
@@ -206,7 +208,7 @@ mod tests {
         let store = MemorySessionStore::new();
         let session = Session {
             id: "abc".into(),
-            user_id: 7,
+            user_id: UserId(7),
             created_at: TEST_EPOCH,
             expires_at: TEST_EPOCH + Duration::HOUR,
         };
@@ -229,7 +231,7 @@ mod tests {
             store
                 .put(Session {
                     id: id.into(),
-                    user_id: 0,
+                    user_id: UserId(0),
                     created_at: TEST_EPOCH,
                     expires_at,
                 })
@@ -246,15 +248,23 @@ mod tests {
     async fn session_expiry() {
         let clock = FakeClock::new(TEST_EPOCH);
         let (service, _, access, _) = new_test_service(&clock);
-        access.grant("uuid-1", 7);
+        access.grant(InstanceId::from_u128(1), UserId(7));
         let service = service.with_session_ttl(Duration::HOUR);
 
-        let session = service.new_session(7).await.unwrap();
+        let session = service.new_session(UserId(7)).await.unwrap();
         assert_eq!(session.expires_at, TEST_EPOCH + Duration::HOUR);
-        assert_eq!(service.authorize(&session.id, "uuid-1").await.unwrap(), 7);
+        assert_eq!(
+            service
+                .authorize(&session.id, InstanceId::from_u128(1))
+                .await
+                .unwrap(),
+            UserId(7)
+        );
         clock.advance(Duration::HOUR + Duration::SECOND);
         assert!(matches!(
-            service.authorize(&session.id, "uuid-1").await,
+            service
+                .authorize(&session.id, InstanceId::from_u128(1))
+                .await,
             Err(Error::Unauthenticated)
         ));
         assert!(service.sessions.get(&session.id).await.is_none());
@@ -266,7 +276,7 @@ mod tests {
         let (service, _, _, _) = new_test_service(&clock);
         let mut seen = HashSet::new();
         for _ in 0..100 {
-            let session = service.new_session(1).await.unwrap();
+            let session = service.new_session(UserId(1)).await.unwrap();
             assert!(session.id.len() >= 40);
             assert!(seen.insert(session.id));
         }
@@ -278,7 +288,7 @@ mod tests {
         let (service, _, _, _) = new_test_service(&clock);
         let session = Session {
             id: "sid".into(),
-            user_id: 1,
+            user_id: UserId(1),
             created_at: TEST_EPOCH,
             expires_at: TEST_EPOCH + Duration::HOUR,
         };
