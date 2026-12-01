@@ -508,7 +508,7 @@ After=network-online.target virtqemud.socket virtnetworkd.socket
 Wants=network-online.target
 
 [Service]
-ExecStart=/usr/local/bin/bentod -config /etc/bento/runner.toml runner
+ExecStart=/usr/local/bin/bentod --config /etc/bento/runner.toml runner
 Restart=on-failure
 RestartSec=5s
 

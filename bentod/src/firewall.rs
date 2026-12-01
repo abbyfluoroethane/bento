@@ -1,6 +1,6 @@
-//! The one Bento nftables table (SPEC 6.3), built from database state and
-//! applied atomically at startup, after every mutation, and on every
-//! convergence tick. An apply is never skipped: two processes write the one
+//! The one Bento nftables table (SPEC 9.7), built from database state and
+//! applied atomically at startup, after each change, and on every convergence
+//! tick (SPEC 9.8). An apply is never skipped: two processes write the one
 //! kernel table, so a remembered text does not say what the kernel holds.
 
 use std::sync::Arc;
@@ -13,15 +13,17 @@ use bento_types::HostId;
 use bento_types::Visibility;
 use tokio::sync::Mutex;
 
+/// Builds and applies this machine's ruleset.
 pub(crate) struct Firewall {
     store: Store,
     plan: Plan,
     applier: Arc<dyn Applier>,
     high_ports: PortRange,
     /// This machine: the policy describes its guests and admits the ones
-    /// that reach it over the underlay (MULTI-NODE 8.4).
+    /// that reach it over the underlay (SPEC 9.4).
     host_id: HostId,
-    /// The last applied text. It only picks the log level.
+    /// The last applied text; only picks the log level. Its lock also keeps
+    /// applies one at a time.
     last: Mutex<Option<String>>,
 }
 
@@ -43,9 +45,9 @@ impl Firewall {
         }
     }
 
-    /// The one constructor for the processes that write the table (`serve`
-    /// and `sshd`). Hand-built values could differ in port range and each
-    /// would overwrite the other's table with the wrong text (SPEC 6.3).
+    /// The constructor for the processes that write the table (`serve` and
+    /// `sshd`); differing port ranges would make each overwrite the other's
+    /// table with the wrong text (SPEC 9.7).
     pub(crate) fn for_config(
         store: Store,
         plan: Plan,
@@ -60,12 +62,11 @@ impl Firewall {
         Self::new(store, plan, applier, high_ports, host_id)
     }
 
-    /// Rebuilds the ruleset and applies it. Always applies: another process
-    /// or `nft flush ruleset` can change the kernel table without a store
-    /// change (SPEC 6.2, 6.3).
+    /// Rebuilds the ruleset and applies it, even when unchanged: another
+    /// process or `nft flush ruleset` can change the kernel table without a
+    /// store change.
     pub(crate) async fn reload(&self) -> Result<()> {
-        // One apply at a time, so a slow older build cannot land after a
-        // newer one.
+        // A slow older build must not land after a newer one.
         let mut last = self.last.lock().await;
         let ruleset = build_ruleset(&self.store, self.plan, self.high_ports, self.host_id).await?;
         let text = ruleset.render()?;
@@ -80,9 +81,9 @@ impl Firewall {
     }
 }
 
-/// Derives this machine's SPEC 6.3 policy from its desired network state.
-/// The policy and the routes come from one description (MULTI-NODE 8), so
-/// the controller's firewall and the one it sends a runner cannot disagree.
+/// Derives this machine's policy (SPEC 9.7) from its desired network state.
+/// Policy and routes come from one description (SPEC 9.4), so the
+/// controller's firewall and the one it sends a runner cannot disagree.
 pub(crate) async fn build_ruleset(
     store: &Store,
     plan: Plan,

@@ -1,6 +1,6 @@
 //! The Bento binary. One binary holds every process as a subcommand
-//! (SPEC section 4): the control plane (`serve`), the HTTP proxy (`proxy`),
-//! and the SSH frontend (`sshd`), plus the operator commands from SPEC 15.
+//! (SPEC 3): the control plane (`serve`), the HTTP proxy (`proxy`),
+//! and the SSH frontend (`sshd`), plus the operator commands from SPEC 18.1.
 
 mod adapters;
 mod check;
@@ -16,8 +16,6 @@ mod serve;
 mod setup;
 mod sshd;
 
-#[cfg(test)]
-mod adapters_tests;
 #[cfg(test)]
 mod test_fixtures;
 
@@ -86,8 +84,8 @@ async fn run(args: Vec<OsString>) -> i32 {
     let (config_path, rest) = match parse_args(args) {
         Ok(parsed) => parsed,
         Err(error) => {
-            if !error.is_empty() {
-                eprintln!("{error}");
+            if error != UsageError::Help {
+                eprintln!("bentod: {error}");
             }
             usage(&mut io::stderr());
             return 2;
@@ -128,31 +126,45 @@ async fn run(args: Vec<OsString>) -> i32 {
     }
 }
 
-fn parse_args(args: Vec<OsString>) -> Result<(PathBuf, Vec<OsString>), String> {
+/// Why the command line did not parse.
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+enum UsageError {
+    /// `-h` or `--help`: print usage, no complaint.
+    #[error("help requested")]
+    Help,
+    #[error("{0} needs a value")]
+    MissingValue(String),
+    #[error("unknown flag {0}")]
+    UnknownFlag(String),
+}
+
+/// Reads the global flags that come before the command. `-config` is the
+/// spelling installed systemd units use, so it stays an alias of `--config`.
+fn parse_args(args: Vec<OsString>) -> Result<(PathBuf, Vec<OsString>), UsageError> {
     let mut config = PathBuf::from(DEFAULT_CONFIG_PATH);
     let mut rest = Vec::new();
     let mut iter = args.into_iter();
     while let Some(arg) = iter.next() {
         let text = arg.to_string_lossy();
         if text == "-h" || text == "--help" {
-            return Err(String::new());
+            return Err(UsageError::Help);
         }
         if text == "-config" || text == "--config" {
             config = iter
                 .next()
                 .map(PathBuf::from)
-                .ok_or_else(|| format!("flag needs an argument: {text}"))?;
+                .ok_or_else(|| UsageError::MissingValue(text.to_string()))?;
             continue;
         }
         if let Some(value) = text
-            .strip_prefix("-config=")
-            .or_else(|| text.strip_prefix("--config="))
+            .strip_prefix("--config=")
+            .or_else(|| text.strip_prefix("-config="))
         {
             config = PathBuf::from(value);
             continue;
         }
         if text.starts_with('-') {
-            return Err(format!("flag provided but not defined: {text}"));
+            return Err(UsageError::UnknownFlag(text.to_string()));
         }
         rest.push(arg);
         rest.extend(iter);
@@ -162,16 +174,17 @@ fn parse_args(args: Vec<OsString>) -> Result<(PathBuf, Vec<OsString>), String> {
 }
 
 fn usage(writer: &mut dyn Write) {
-    let _ = writeln!(writer, "Usage: bentod [flags] <command> [arguments]");
+    let _ = writeln!(
+        writer,
+        "Usage: bentod [--config PATH] <command> [arguments]"
+    );
     let _ = writeln!(writer, "\nCommands:");
     for (name, summary) in COMMANDS {
         let _ = writeln!(writer, "  {name:<14} {summary}");
     }
-    let _ = writeln!(writer, "\nFlags:");
-    let _ = writeln!(writer, "  -config string");
     let _ = writeln!(
         writer,
-        "    \tpath to the bento configuration file (default \"{DEFAULT_CONFIG_PATH}\")"
+        "\nFlags:\n  --config PATH  the configuration file (default {DEFAULT_CONFIG_PATH}); -config also works"
     );
 }
 
@@ -195,14 +208,28 @@ mod tests {
             (vec!["restore-db"], 1),
             (vec!["images"], 1),
             (vec!["-config", "/nonexistent/x.toml", "check"], 1),
-            (vec!["-config", "/nonexistent/x.toml", "check", "-x"], 2),
-            (vec!["-config", "/nonexistent/x.toml", "serve"], 1),
+            (vec!["--config", "/nonexistent/x.toml", "check"], 1),
+            (vec!["--config=/nonexistent/x.toml", "check", "-x"], 2),
+            (vec!["--config", "/nonexistent/x.toml", "serve"], 1),
+            (vec!["--config"], 2),
             (vec!["-nope"], 2),
         ] {
             assert_eq!(
                 run(args.into_iter().map(OsString::from).collect()).await,
                 expected
             );
+        }
+    }
+
+    #[test]
+    fn both_config_spellings_name_the_path() {
+        for flag in ["-config", "--config"] {
+            let args = [flag, "/srv/b.toml", "serve", "-x"]
+                .map(OsString::from)
+                .to_vec();
+            let (path, rest) = parse_args(args).unwrap();
+            assert_eq!(path, PathBuf::from("/srv/b.toml"));
+            assert_eq!(rest, [OsString::from("serve"), OsString::from("-x")]);
         }
     }
 

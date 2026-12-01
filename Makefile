@@ -1,9 +1,6 @@
 CARGO ?= cargo
 
-# The two binaries a release build produces. `bentod` is the deployment;
-# `bento-monitor` is the operator's terminal screen over it (DEPLOYING.md
-# section 6). The build lists both, because a second binary is easy to
-# miss in a tree that had one for a long time.
+# The binaries a release build produces (DEPLOYING.md section 6).
 BINARIES = bentod bento-monitor
 
 .PHONY: build install install-runners monitor test unit script-test e2e clippy fmt fmt-check check clean
@@ -18,10 +15,9 @@ build:
 	@echo "  bento-monitor   the terminal screen over the units; run it as root"
 	@scripts/build-info.sh
 
-# Installs the build on this machine: `sudo make install`. It keeps the
-# old binaries and, where serve runs, a database copy, then prints the
-# restart and the rollback (DEPLOYING.md section 6). It depends on no
-# build on purpose: under sudo, root has no toolchain.
+# `sudo make install`: keeps the old binaries and a database copy, then
+# prints the restart and rollback (DEPLOYING.md section 6). No build
+# dependency: root has no toolchain.
 install:
 	@scripts/install.sh $(CURDIR)/target/release
 
@@ -37,7 +33,7 @@ monitor:
 test:
 	$(CARGO) test --workspace
 
-# The two halves separately, matching how CI runs them.
+# Unit tests only, without the integration tests.
 unit:
 	$(CARGO) test --workspace --lib --bins
 
@@ -56,8 +52,7 @@ clippy:
 fmt:
 	$(CARGO) fmt --all
 
-# Fails on unformatted code instead of rewriting it, matching CI. Run
-# `make fmt` to fix what it reports.
+# Fails on unformatted code instead of rewriting it.
 fmt-check:
 	$(CARGO) fmt --all --check
 

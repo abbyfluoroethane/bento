@@ -1,22 +1,20 @@
-//! What the host has: its identity, processor time, memory, and free
-//! space on a filesystem. `bentod` uses them for the capacity ceiling
-//! (SPEC 6.1) and the metrics sampler (SPEC 14.4); `bento-monitor` draws
-//! them. The parsers take text so tests can supply any host; only the
-//! `read_*` functions and [`disk_usage`] touch the real one.
+//! What the host has: identity, processor time, memory, and filesystem space.
+//! Used for the capacity ceiling (SPEC 8.1), the metrics sampler (SPEC 17.7),
+//! and `bento-monitor`. Parsers take text so tests can supply any host; only
+//! the `read_*` functions and [`disk_usage`] touch the real one.
 
 use std::ffi::CString;
 use std::io;
 use std::path::Path;
 
-/// Where systemd writes the machine ID. It survives a rename, a new DHCP
-/// lease, and a reinstalled network.
+/// Where systemd writes the machine ID; it survives a rename and a new lease.
 const MACHINE_ID_FILE: &str = "/etc/machine-id";
 
 /// The D-Bus copy, for a host whose `/etc` copy is absent or empty.
 const DBUS_MACHINE_ID_FILE: &str = "/var/lib/dbus/machine-id";
 
-/// The durable identity of this machine: 32 lowercase hexadecimal digits.
-/// The `hosts` row is keyed on it, not on the transient kernel hostname.
+/// The durable identity of this machine: 32 lowercase hexadecimal digits. The
+/// `hosts` row is keyed on it (SPEC 16.1).
 pub fn read_machine_id() -> io::Result<String> {
     for path in [MACHINE_ID_FILE, DBUS_MACHINE_ID_FILE] {
         // Only a missing file falls through; other errors reach the operator.
@@ -35,17 +33,16 @@ pub fn read_machine_id() -> io::Result<String> {
     ))
 }
 
-/// The machine ID in the text of a machine-id file, if it holds one.
-/// An empty file or the word `uninitialized` is not an identity, so the
-/// caller stops instead of keying a row on a value every machine shares.
+/// The machine ID in the text of a machine-id file. An empty file or
+/// `uninitialized` is not an identity: a row must not be keyed on a value
+/// every machine shares.
 pub fn parse_machine_id(text: &str) -> Option<String> {
     let id = text.trim();
     let shaped = id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit());
     (shaped && id.chars().all(|c| !c.is_ascii_uppercase())).then(|| id.to_owned())
 }
 
-/// The hostname the kernel reports. It is a label, never an identity:
-/// see [`read_machine_id`].
+/// The kernel hostname: a label, never an identity (see [`read_machine_id`]).
 pub fn read_hostname() -> String {
     std::fs::read_to_string("/proc/sys/kernel/hostname")
         .map(|text| text.trim().to_owned())
@@ -54,9 +51,8 @@ pub fn read_hostname() -> String {
         .unwrap_or_else(|| "localhost".to_owned())
 }
 
-/// The kernel boot ID. It changes on every boot, so a new value means the
-/// machine restarted and lost its kernel network state. `None` when the
-/// kernel does not say.
+/// The kernel boot ID. A new value means the machine restarted and lost its
+/// kernel network state (SPEC 9.8).
 pub fn read_boot_id() -> Option<String> {
     std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
         .ok()
@@ -89,8 +85,8 @@ pub fn parse_cpu(stat: &str) -> Option<CpuTimes> {
     })
 }
 
-/// The busy share between two readings, from 0.0 to 1.0. Returns `None`
-/// while no time has passed, which is the state of the first frame.
+/// The busy share between two readings, from 0.0 to 1.0. `None` when no time
+/// has passed or a counter went backwards (after a suspend).
 pub fn busy_fraction(before: CpuTimes, after: CpuTimes) -> Option<f64> {
     let total = after.total.checked_sub(before.total)?;
     let idle = after.idle.checked_sub(before.idle)?;
@@ -105,8 +101,8 @@ pub fn read_cpu() -> io::Result<Option<CpuTimes>> {
     Ok(parse_cpu(&std::fs::read_to_string("/proc/stat")?))
 }
 
-/// Logical processors on the host. This is the number a provisioned vCPU
-/// count is shown against (SPEC 6.1).
+/// Logical processors, the number provisioned vCPUs are shown against
+/// (SPEC 8.1). Zero when the platform does not say.
 pub fn cpu_count() -> usize {
     std::thread::available_parallelism().map_or(0, |count| count.get())
 }
@@ -115,8 +111,7 @@ pub fn cpu_count() -> usize {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Memory {
     pub total: u64,
-    /// `MemAvailable`, the kernel's estimate of what a new workload can
-    /// take. Overcommit decisions need it, not `MemFree`.
+    /// `MemAvailable`: what a new workload can take, unlike `MemFree`.
     pub available: u64,
     pub swap_total: u64,
     pub swap_free: u64,
@@ -177,8 +172,8 @@ impl Disk {
     }
 }
 
-/// Reads the filesystem that holds `path`. The available count is the
-/// unprivileged one: reserved space is not room for an overlay disk.
+/// Reads the filesystem that holds `path`. Available is the unprivileged
+/// count; reserved space is no room for an overlay.
 pub fn disk_usage(path: &Path) -> io::Result<Disk> {
     let c_path = CString::new(path.as_os_str().as_encoded_bytes())
         .map_err(|_| io::Error::other("path contains a NUL byte"))?;

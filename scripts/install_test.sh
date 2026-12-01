@@ -82,7 +82,7 @@ refuse "INFO database open" "$out" "the copy's log stays off the screen"
 expect "rollback  sudo install -m 0755 $backup/bentod $backup/bento-monitor $work/bin/" "$out" "rollback line"
 refuse "WARNING" "$out" "same protocol"
 grep -q "copy by old" "$backup/bento.db" || fail "the installed binary must make the copy"
-grep -q -- "-config /srv/bento.toml dump-db" "$work/bentod.log" || fail "the copy must use serve's configuration"
+grep -q -- "--config /srv/bento.toml dump-db" "$work/bentod.log" || fail "the copy must use serve's configuration"
 grep -q "old monitor" "$backup/bento-monitor" || fail "the old monitor is kept"
 grep -q "new monitor" "$work/bin/bento-monitor" || fail "the new monitor is installed"
 grep -q "commit=bbb2222" "$work/state/rollback/installed" || fail "the record follows the install"
@@ -105,7 +105,7 @@ fresh ccc3333 2 8
 out=$(UNITS=$controller install)
 expect "the runner protocol changes from 1 to 2" "$out" "protocol change"
 expect "if serve migrated (schema 7 to 8)" "$out" "schema change"
-expect "-config /srv/bento.toml restore-db" "$out" "restore uses serve's configuration"
+expect "--config /srv/bento.toml restore-db" "$out" "restore uses serve's configuration"
 
 # A failed copy installs nothing and leaves no backup behind.
 fresh ddd4444 1 7

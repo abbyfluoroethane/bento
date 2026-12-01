@@ -21,10 +21,10 @@ use bento_store::{Error as StoreError, Store};
 use bento_types::{DesiredState, HostId, InstanceId, State, UserId, Visibility};
 use time::OffsetDateTime;
 
+use super::backend::api_lifecycle_error;
 use crate::adapters::{
     AccountProvisioner, ApiBackend, AuthAccess, AuthPairings, AuthTokens, AuthUsers, Authenticator,
     Backend, CliBackend, LifecycleStore, Linker, NetworkEnsurer, ProxySource, access_status,
-    api_lifecycle_error,
 };
 use crate::firewall::Firewall;
 use crate::firewall::tests::RecordingApplier;
@@ -176,7 +176,7 @@ impl Env {
                 definer: Some(Arc::new(FakeDefiner(hypervisor.clone()))),
                 // The manager and the backend must agree which machine
                 // this is. A copy checks that its source runs here
-                // (MULTI-NODE 13.3), and a mismatch would refuse a copy
+                // (SPEC 14.2), and a mismatch would refuse a copy
                 // of an instance that is in fact local.
                 host_id: host.id,
                 nested: Arc::new(bento_lifecycle::FixedNested(
@@ -428,7 +428,7 @@ async fn placement_adapter_passes_the_configured_overcommit_ratio() {
 }
 
 /// A runner whose report lacks a figure must not read as a host with no
-/// ceiling (SPEC 6.1).
+/// ceiling (SPEC 8.1).
 async fn capacity_of_runner_reporting(
     memory_total_mib: Option<u64>,
     storage_total_gib: Option<u64>,
@@ -996,7 +996,7 @@ async fn api_and_cli_changes_reload_firewall() {
         .unwrap();
     {
         let applied = applier.0.lock().unwrap();
-        // Every reload applies (SPEC 6.3): the create, the port, the
+        // Every reload applies (SPEC 9.7): the create, the port, the
         // visibility. The port shows only when the instance is public.
         assert_eq!(applied.len(), 3);
         assert!(applied[2].contains("8080"));
@@ -1083,7 +1083,7 @@ async fn cli_runner_writes_output_from_inside_the_runtime() {
 
 /// A guest on another machine is not in this machine's libvirt, so its
 /// charts stay empty unless the controller asks the machine that runs it
-/// (SPEC 14.4, MULTI-NODE 20).
+/// (SPEC 17.7).
 #[tokio::test]
 async fn the_sampler_charts_a_machine_and_a_guest_it_cannot_see_locally() {
     use bento_runner::{CpuTimeSample, DomainUsage, HostSample, Samples};
@@ -1093,7 +1093,7 @@ async fn the_sampler_charts_a_machine_and_a_guest_it_cannot_see_locally() {
 
     #[async_trait]
     impl crate::metrics::RemoteSampler for FakeRunner {
-        async fn sample(&self, _host: &bento_types::Host) -> Result<Samples, String> {
+        async fn sample(&self, _host: &bento_types::Host) -> anyhow::Result<Samples> {
             Ok(Samples {
                 host: HostSample {
                     cpu: Some(CpuTimeSample {
@@ -1164,7 +1164,7 @@ async fn the_sampler_charts_a_machine_and_a_guest_it_cannot_see_locally() {
                 last_seen_at: None,
                 // No slot: this test is about reading a machine, not
                 // about allocation, and a row from before subdivision
-                // looks exactly like this (MULTI-NODE 7.1).
+                // looks exactly like this (SPEC 9.1).
                 slot: None,
             },
             std::time::Duration::from_secs(0),
@@ -1230,7 +1230,7 @@ fn channel_reader_reports_eof_when_the_sender_is_gone() {
     use std::io::Read as _;
 
     let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
-    let mut reader = crate::adapters::ChannelReader {
+    let mut reader = super::ssh::ChannelReader {
         rx,
         chunk: Vec::new(),
         offset: 0,

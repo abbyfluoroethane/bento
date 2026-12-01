@@ -67,7 +67,7 @@ if [ "$same" = yes ]; then
 fi
 
 # Only the bentod units that are on this machine. serve owns the
-# database (SPEC 4), so the machine that runs it is the one to copy.
+# database (SPEC 3.2), so the machine that runs it is the one to copy.
 units=$("$systemctl" list-unit-files 'bentod-*' --no-legend | awk '{print $1}' | sed 's/\.service$//')
 has_unit() { grep -qx "$1" <<< "$units"; }
 
@@ -104,7 +104,7 @@ if has_unit bentod-serve; then
         # running serve before it copied it.
         config=$(serve_config)
         # Its log goes to the screen only when the copy fails.
-        if ! log=$("$bin_dir/bentod" -config "$config" dump-db "$dir/bento.db" 2>&1); then
+        if ! log=$("$bin_dir/bentod" --config "$config" dump-db "$dir/bento.db" 2>&1); then
             rm -rf "$dir"
             echo "$log" >&2
             die "the database copy failed; nothing was installed"
@@ -167,7 +167,7 @@ if [ "$had_old" = yes ]; then
             echo "            the schema stays at $new_schema, so keep the database"
         else
             echo "            if serve migrated (schema ${old_schema:-unknown} to $new_schema), stop the units"
-            echo "            and run: sudo $bin_dir/bentod -config $config restore-db $dir/bento.db"
+            echo "            and run: sudo $bin_dir/bentod --config $config restore-db $dir/bento.db"
         fi
     fi
 fi

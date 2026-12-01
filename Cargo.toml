@@ -28,8 +28,7 @@ edition = "2024"
 license = "MIT"
 repository = "https://github.com/abbyfluoroethane/bento"
 
-# One crate per package of the Go tree, in the same dependency order
-# (SPEC 16). Nothing here depends on anything below it.
+# Workspace crates, in dependency order. Nothing here depends on anything below it.
 [workspace.dependencies]
 bento-types = { path = "crates/types" }
 bento-config = { path = "crates/config" }
@@ -56,7 +55,7 @@ bento-cli = { path = "crates/cli" }
 # is a feature.
 anyhow = "1.0.104"
 async-trait = "0.1.92"
-# `ws` is the web terminal (SPEC 14.6). Its tungstenite has no TLS of its
+# `ws` is the web terminal (SPEC 17.6). Its tungstenite has no TLS of its
 # own, so it adds no second crypto provider.
 axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "query", "tokio", "form", "ws"] }
 base64 = "0.23.1"

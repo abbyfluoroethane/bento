@@ -13,7 +13,7 @@
 # binary, and that is the binary a rollback needs to start.
 #
 # Every machine must run the same build (DEPLOYING.md section 6;
-# MULTI-NODE 11.5 covers the protocol), so the check
+# SPEC 15.6 covers the protocol), so the check
 # after each install compares checksums. It never trusts the file size.
 #
 # Usage: install-runners.sh [release-dir]

@@ -659,8 +659,9 @@ mod tests {
         std::fs::create_dir_all(store.dir()).unwrap();
         std::fs::write(store.path(&existing), "base").unwrap();
 
+        // A deadlock hangs forever; the bound only needs to outlast a loaded CI machine.
         tokio::time::timeout(
-            std::time::Duration::from_secs(2),
+            std::time::Duration::from_secs(30),
             store.fetch_images(Arch::X86_64),
         )
         .await
