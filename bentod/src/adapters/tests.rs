@@ -14,17 +14,17 @@ use bento_cli::Lifecycle as _;
 use bento_cloudinit::Seed;
 use bento_hypervisor::{Definer, Fake, Hypervisor};
 use bento_lifecycle::{Fleet, IsoBuilder, ProvisionSpec};
-use bento_network::{Plan, PortRange};
+use bento_network::Plan;
 use bento_proxy::InstanceSource as _;
 use bento_sshfront::KeyLinker as _;
 use bento_store::{Error as StoreError, Store};
-use bento_types::{DesiredState, Image, ImageVersion, State, Visibility};
+use bento_types::{DesiredState, HostId, InstanceId, State, UserId, Visibility};
 use time::OffsetDateTime;
 
+use super::backend::api_lifecycle_error;
 use crate::adapters::{
     AccountProvisioner, ApiBackend, AuthAccess, AuthPairings, AuthTokens, AuthUsers, Authenticator,
     Backend, CliBackend, LifecycleStore, Linker, NetworkEnsurer, ProxySource, access_status,
-    api_lifecycle_error,
 };
 use crate::firewall::Firewall;
 use crate::firewall::tests::RecordingApplier;
@@ -44,20 +44,18 @@ impl Fleet for FakeImages {
     async fn provision(
         &self,
         spec: &ProvisionSpec,
-    ) -> Result<bento_types::State, bento_lifecycle::DynError> {
+    ) -> Result<bento_types::State, bento_lifecycle::SeamError> {
         let uuid = &spec.instance.uuid;
         tokio::fs::write(self.storage_dir.join(format!("{uuid}.qcow2")), b"overlay").await?;
-        if spec.with_seed_iso {
-            self.iso
-                .build(
-                    &spec.seed,
-                    &self.storage_dir.join(format!("{uuid}-seed.iso")),
-                )
-                .await?;
-        }
+        self.iso
+            .build(
+                &spec.seed,
+                &self.storage_dir.join(format!("{uuid}-seed.iso")),
+            )
+            .await?;
         let xml = bento_hypervisor::domain_xml(&bento_hypervisor::DomainSpec {
             name: spec.instance.name.clone(),
-            uuid: uuid.clone(),
+            uuid: *uuid,
             vcpu: spec.instance.vcpu,
             memory_mib: spec.instance.memory_mib,
             disk_path: self
@@ -65,12 +63,12 @@ impl Fleet for FakeImages {
                 .join(format!("{uuid}.qcow2"))
                 .display()
                 .to_string(),
-            iso_path: String::new(),
+            iso_path: None,
             network: spec.network.clone(),
-            mac: spec.instance.mac.clone(),
+            mac: spec.instance.mac,
             nested: spec.instance.nested,
             ksm: spec.instance.ksm,
-            arch: String::new(),
+            arch: bento_types::Arch::host().expect("supported test host"),
         })?;
         bento_hypervisor::Hypervisor::create(self.hypervisor.as_ref(), &xml).await?;
         Ok(bento_types::State::Running)
@@ -78,22 +76,22 @@ impl Fleet for FakeImages {
 
     async fn deprovision(
         &self,
-        _host_id: i64,
+        _host_id: HostId,
         _instance: &bento_types::Instance,
-    ) -> Result<(), bento_lifecycle::DynError> {
+    ) -> Result<(), bento_lifecycle::SeamError> {
         Ok(())
     }
 
-    async fn hypervisor(&self, _host_id: i64) -> Option<Arc<dyn bento_hypervisor::Hypervisor>> {
+    async fn hypervisor(&self, _host_id: HostId) -> Option<Arc<dyn bento_hypervisor::Hypervisor>> {
         Some(self.hypervisor.clone())
     }
 
     async fn resize_disk(
         &self,
-        host_id: i64,
+        host_id: HostId,
         instance: &bento_types::Instance,
         _disk_gib: u64,
-    ) -> Result<(), bento_lifecycle::DynError> {
+    ) -> Result<(), bento_lifecycle::SeamError> {
         Err(format!(
             "unexpected disk resize of {} on machine {host_id}",
             instance.name
@@ -104,7 +102,7 @@ impl Fleet for FakeImages {
     async fn redefine(
         &self,
         spec: &bento_lifecycle::RedefineSpec,
-    ) -> Result<bento_types::State, bento_lifecycle::DynError> {
+    ) -> Result<bento_types::State, bento_lifecycle::SeamError> {
         // Every instance in these tests runs on the controller's own
         // machine, which redefines locally.
         Err(format!(
@@ -120,7 +118,7 @@ struct FakeIso(Mutex<HashMap<PathBuf, Seed>>);
 
 #[async_trait]
 impl IsoBuilder for FakeIso {
-    async fn build(&self, seed: &Seed, path: &Path) -> Result<(), bento_lifecycle::DynError> {
+    async fn build(&self, seed: &Seed, path: &Path) -> Result<(), bento_lifecycle::SeamError> {
         self.0.lock().unwrap().insert(path.to_owned(), seed.clone());
         Ok(())
     }
@@ -135,7 +133,7 @@ impl Definer for FakeDefiner {
             .split_once("<name>")
             .and_then(|(_, rest)| rest.split_once("</name>"))
             .map(|(name, _)| name)
-            .ok_or_else(|| bento_hypervisor::Error::Operation("missing name".into()))?;
+            .ok_or_else(|| bento_hypervisor::Error::Remote("missing name".into()))?;
         let replacing = self.0.state(name).await.is_ok();
         if replacing {
             self.0.remove(name).await?;
@@ -155,7 +153,7 @@ struct Env {
     hypervisor: Arc<Fake>,
     manager: Arc<bento_lifecycle::Manager>,
     iso: Arc<FakeIso>,
-    host_id: i64,
+    host_id: HostId,
 }
 
 impl Env {
@@ -178,12 +176,12 @@ impl Env {
                 definer: Some(Arc::new(FakeDefiner(hypervisor.clone()))),
                 // The manager and the backend must agree which machine
                 // this is. A copy checks that its source runs here
-                // (MULTI-NODE 13.3), and a mismatch would refuse a copy
+                // (SPEC 14.2), and a mismatch would refuse a copy
                 // of an instance that is in fact local.
                 host_id: host.id,
-                nested_enabled: Some(Arc::new(|| (true, String::new()))),
-                delete_iso: Some(Arc::new(|_| Box::pin(async { Ok(()) }))),
-                iso_exists: Some(Arc::new(|_| false)),
+                nested: Arc::new(bento_lifecycle::FixedNested(
+                    bento_hypervisor::NestedState::On("nested".into()),
+                )),
                 ..bento_lifecycle::Config::new(
                     hypervisor.clone(),
                     Arc::new(LifecycleStore(
@@ -241,38 +239,7 @@ impl Env {
     }
 
     async fn add_image(&self) {
-        self.store
-            .upsert_image(Image {
-                name: "debian-13".into(),
-                url: "https://images.example.org/debian-13".into(),
-                kind: Default::default(),
-                pinned_checksum: None,
-                current_checksum: None,
-            })
-            .await
-            .unwrap();
-        self.store
-            .add_image_version(ImageVersion {
-                checksum: "aa11".into(),
-                image_name: "debian-13".into(),
-                path: "/var/lib/bento/images/sha256-aa11.qcow2".into(),
-                size: 1,
-                kind: Default::default(),
-                source_digest: None,
-                fetched_at: OffsetDateTime::now_utc(),
-            })
-            .await
-            .unwrap();
-        self.store
-            .set_current_checksum("debian-13", "aa11")
-            .await
-            .unwrap();
-        // This fixture has one active host. Its local image store holds the
-        // current version, so create can pass the fleet gate (MULTI-NODE 13.2).
-        self.store
-            .record_host_image(self.host_id, "debian-13", "aa11")
-            .await
-            .unwrap();
+        crate::test_fixtures::seed_image(&self.store, self.host_id).await;
     }
 
     fn backend(&self, frontend_key: &str) -> CliBackend {
@@ -280,7 +247,9 @@ impl Env {
             manager: self.manager.clone(),
             store: self.store.clone(),
             host_id: self.host_id,
-            frontend_key: frontend_key.into(),
+            frontend_key: Some(frontend_key)
+                .filter(|key| !key.is_empty())
+                .map(String::from),
             firewall: None,
         })
     }
@@ -301,6 +270,7 @@ impl Env {
                 disk_gib: 20,
                 nested: false,
                 ksm: true,
+                arch: None,
             })
             .await
             .unwrap()
@@ -308,33 +278,29 @@ impl Env {
 }
 
 #[test]
-fn the_fleet_image_gate_maps_to_conflict() {
-    let error = api_lifecycle_error(bento_lifecycle::Error::FleetImageNotReady {
-        image_name: "debian-13".into(),
-        missing: "runner-b.example.org is not ready".into(),
-    });
-    let status = error
-        .downcast_ref::<bento_api::StatusError>()
-        .expect("the API adapter assigns a status");
-
-    assert_eq!(status.http_status(), http::StatusCode::CONFLICT);
-    assert!(status.to_string().contains("runner-b.example.org"));
-}
-
-#[test]
 fn client_refusals_from_lifecycle_are_not_server_errors() {
     use bento_lifecycle::Error as E;
     let cases = [
         (
-            E::RenameNeedsStop("web is running".into()),
+            E::RenameNeedsStop {
+                name: "web".into(),
+                state: bento_types::State::Running,
+            },
             http::StatusCode::CONFLICT,
         ),
         (
-            E::CopySourceRunning("web".into()),
+            E::CopySourceRunning {
+                name: "web".into(),
+                state: bento_types::State::Running,
+            },
             http::StatusCode::CONFLICT,
         ),
         (
-            E::CopyAcrossMachines("web runs on machine 2".into()),
+            E::CopyAcrossMachines {
+                name: "web".into(),
+                source_host: bento_types::HostId(2),
+                target_host: bento_types::HostId(1),
+            },
             http::StatusCode::CONFLICT,
         ),
         (
@@ -342,20 +308,35 @@ fn client_refusals_from_lifecycle_are_not_server_errors() {
             http::StatusCode::CONFLICT,
         ),
         (
-            E::NoImageVersion("debian-13".into()),
+            E::NoImageOnHost {
+                image_name: "debian-13".into(),
+                arch: None,
+            },
             http::StatusCode::CONFLICT,
         ),
         (
-            E::DiskShrink("40 to 20".into()),
+            E::DiskTooSmall {
+                image_name: "debian-13".into(),
+                min_gib: 3,
+            },
+            http::StatusCode::BAD_REQUEST,
+        ),
+        (E::ImageRetired("old-os".into()), http::StatusCode::CONFLICT),
+        (
+            E::DiskShrink {
+                name: "web".into(),
+                current_gib: 40,
+                requested_gib: 20,
+            },
             http::StatusCode::BAD_REQUEST,
         ),
     ];
     for (error, expected) in cases {
         let text = error.to_string();
         let mapped = api_lifecycle_error(error);
-        let status = mapped
-            .downcast_ref::<bento_api::StatusError>()
-            .unwrap_or_else(|| panic!("no status for {text}"));
+        let bento_api::BackendError::Status(status) = &mapped else {
+            panic!("no status for {text}");
+        };
         assert_eq!(status.http_status(), expected, "{text}");
         assert_eq!(status.to_string(), text);
     }
@@ -373,7 +354,7 @@ async fn cli_backend_create_seeds_frontend_key() {
         .0
         .lock()
         .unwrap()
-        .get(&env.manager.seed_iso_path(&instance.uuid))
+        .get(&env.manager.seed_iso_path(instance.uuid))
         .cloned()
         .unwrap();
     assert!(seed.authorized_keys.iter().any(|key| key == OWNER_KEY));
@@ -389,15 +370,10 @@ fn a_wrapped_placement_refusal_keeps_each_runner_reason() {
     let source = StoreError::NoPlacement {
         reasons: reasons.into(),
     };
-    let error = api_lifecycle_error(bento_lifecycle::Error::Caused {
-        message: source.to_string(),
-        source: Box::new(source),
-    });
-    let translated = error
-        .downcast_ref::<bento_api::StoreError>()
-        .expect("typed API error");
+    let error = api_lifecycle_error(bento_lifecycle::Error::Store(Box::new(source)));
     assert!(
-        matches!(translated, bento_api::StoreError::NoPlacement { reasons: actual } if actual == reasons)
+        matches!(&error, bento_api::BackendError::Store(bento_api::StoreError::NoPlacement { reasons: actual }) if actual == reasons),
+        "{error:?}"
     );
 }
 
@@ -411,7 +387,11 @@ async fn placement_adapter_passes_the_configured_overcommit_ratio() {
         .ensure_host(machine_id, "runner-b.example.org", "qemu:///system")
         .await
         .unwrap();
-    env.store.claim_slot(0, host.id).await.unwrap();
+    env.store
+        .claim_slot(bento_types::SlotNumber(0), host.id)
+        .await
+        .unwrap();
+    crate::test_fixtures::seed_image(&env.store, host.id).await;
     env.store
         .observe_host(
             host.id,
@@ -437,9 +417,10 @@ async fn placement_adapter_passes_the_configured_overcommit_ratio() {
         vcpu: 2,
         memory_mib: 6144,
         disk_gib: 20,
+        image_name: "debian-13".into(),
         arch: None,
     };
-    assert_eq!(adapter.choose_host(want).await.unwrap(), host.id);
+    assert_eq!(adapter.choose_host(want).await.unwrap().host_id, host.id);
     assert_eq!(
         adapter.host_capacity(host.id).await.unwrap().memory_mib,
         bento_types::Ceiling::Limit(6144)
@@ -447,11 +428,11 @@ async fn placement_adapter_passes_the_configured_overcommit_ratio() {
 }
 
 /// A runner whose report lacks a figure must not read as a host with no
-/// ceiling (SPEC 6.1).
+/// ceiling (SPEC 8.1).
 async fn capacity_of_runner_reporting(
     memory_total_mib: Option<u64>,
     storage_total_gib: Option<u64>,
-) -> Result<bento_types::Capacity, bento_lifecycle::DynError> {
+) -> Result<bento_types::Capacity, bento_lifecycle::SeamError> {
     use bento_lifecycle::Store as _;
     let env = Env::new().await;
     let machine_id = "00000000000000000000000000000002";
@@ -521,13 +502,13 @@ async fn cli_backend_stop_start_restart() {
         backend.stop(instance.clone()).await.unwrap(),
         bento_hypervisor::StopResult::Graceful
     );
-    let row = env.store.instance(&instance.uuid).await.unwrap();
+    let row = env.store.instance(instance.uuid).await.unwrap();
     assert_eq!(row.desired_state, DesiredState::Stopped);
     assert_eq!(row.state, State::Stopped);
     backend.start(instance.clone()).await.unwrap();
     assert_eq!(
         env.store
-            .instance(&instance.uuid)
+            .instance(instance.uuid)
             .await
             .unwrap()
             .desired_state,
@@ -552,7 +533,7 @@ async fn ssh_starter_starts_through_the_manager_and_keeps_desired_state() {
         .unwrap();
 
     assert_eq!(env.hypervisor.state("web").await.unwrap(), State::Running);
-    let row = env.store.instance(&instance.uuid).await.unwrap();
+    let row = env.store.instance(instance.uuid).await.unwrap();
     assert_eq!(row.desired_state, DesiredState::Stopped);
 }
 
@@ -588,7 +569,7 @@ async fn cli_backend_resize_fills_unchanged_fields() {
         )
         .await
         .unwrap();
-    let row = env.store.instance(&instance.uuid).await.unwrap();
+    let row = env.store.instance(instance.uuid).await.unwrap();
     assert_eq!(
         (row.vcpu, row.memory_mib, row.disk_gib, row.nested),
         (2, 4096, 20, false)
@@ -615,14 +596,15 @@ async fn cli_backend_copy_and_remove() {
                 disk_gib: 20,
                 nested: false,
                 ksm: true,
+                arch: None,
             },
         )
         .await
         .unwrap();
-    assert_eq!(clone.base_checksum, "aa11");
+    assert_eq!(clone.base_checksum, crate::test_fixtures::seeded_checksum());
     backend.remove(clone.clone()).await.unwrap();
     assert!(matches!(
-        env.store.instance(&clone.uuid).await,
+        env.store.instance(clone.uuid).await,
         Err(StoreError::NotFound)
     ));
     assert!(env.store.released_name("web2").await.is_ok());
@@ -637,15 +619,16 @@ async fn cli_backend_console_unavailable() {
         .console(
             bento_types::Instance {
                 name: "web".into(),
-                uuid: String::new(),
-                owner_id: 0,
-                host_id: 0,
+                uuid: InstanceId::from_u128(0),
+                owner_id: UserId(0),
+                host_id: HostId(0),
                 image_name: String::new(),
-                base_checksum: String::new(),
+                base_checksum: bento_types::Checksum::filled(0),
+                arch: crate::test_fixtures::host_arch(),
                 state: State::Stopped,
                 desired_state: DesiredState::Stopped,
-                address: String::new(),
-                mac: String::new(),
+                address: std::net::Ipv4Addr::UNSPECIFIED,
+                mac: bento_types::MacAddr::from_octets([0; 6]),
                 vcpu: 0,
                 memory_mib: 0,
                 disk_gib: 0,
@@ -694,7 +677,7 @@ async fn provisioning_allocates_a_subnet_and_network_but_no_key() {
         .await
         .unwrap();
     assert_eq!(user.name, "amber");
-    assert_eq!(user.subnet, "10.100.0.0/24");
+    assert_eq!(user.subnet.to_string(), "10.100.0.0/24");
     assert_eq!(user.oidc_subject.as_deref(), Some("subject-amber"));
     // An OIDC account starts with no SSH key; keys arrive through linking.
     assert!(
@@ -723,20 +706,17 @@ async fn a_first_time_user_gets_an_account_from_oidc_and_a_key_from_the_link() {
     };
     let exchanger = Arc::new(FakeExchanger::default());
     let verifier = Arc::new(FakeVerifier::default());
-    let service = bento_auth::Service::new(
-        "bento.example.org",
-        Arc::new(AuthUsers(env.store.clone())),
-        Arc::new(AuthAccess(env.store.clone())),
-        Arc::new(AuthTokens(env.store.clone())),
-    )
-    .with_pairings(Arc::new(AuthPairings(env.store.clone())))
-    .with_provisioner(Arc::new(AccountProvisioner {
-        store: env.store.clone(),
-        plan: env.plan,
-        networks: Some(networks.clone()),
-        firewall: None,
-    }))
-    .with_oidc(exchanger.clone(), verifier.clone());
+    let service = bento_auth::Service::new(bento_auth::ServiceConfig {
+        pairings: Some(Arc::new(AuthPairings(env.store.clone()))),
+        provisioner: Some(Arc::new(AccountProvisioner {
+            store: env.store.clone(),
+            plan: env.plan,
+            networks: Some(networks.clone()),
+            firewall: None,
+        })),
+        oidc: Some((exchanger.clone(), verifier.clone())),
+        ..auth_config(&env.store)
+    });
 
     // 1. The frontend meets an unknown key and mints a link. No account
     //    exists yet, and none is created by this.
@@ -788,7 +768,7 @@ async fn a_first_time_user_gets_an_account_from_oidc_and_a_key_from_the_link() {
     assert_eq!(callback.status(), 302, "{}", callback.body());
     assert_eq!(callback.headers()[http::header::LOCATION], next.as_str());
     let user = env.store.user_by_name("amber").await.unwrap();
-    assert_eq!(user.subnet, "10.100.0.0/24");
+    assert_eq!(user.subnet.to_string(), "10.100.0.0/24");
     assert_eq!(networks.0.lock().unwrap()[0].0, "bento-user-0");
 
     // 4. Back on the link, now signed in, the page names the account and
@@ -851,11 +831,11 @@ impl bento_auth::Exchanger for FakeExchanger {
         format!("https://id.example.org/authorize?state={state}")
     }
 
-    async fn exchange(&self, code: &str) -> Result<String, bento_auth::BoxError> {
+    async fn exchange(&self, code: &str) -> Result<String, bento_auth::ProviderError> {
         if code == "good-code" {
             Ok("raw-token".into())
         } else {
-            Err("unknown code".into())
+            Err(bento_auth::ProviderError::NoIdToken)
         }
     }
 }
@@ -871,12 +851,12 @@ impl FakeVerifier {
 
 #[async_trait]
 impl bento_auth::Verifier for FakeVerifier {
-    async fn verify(&self, _raw: &str) -> Result<bento_auth::Claims, bento_auth::BoxError> {
+    async fn verify(&self, _raw: &str) -> Result<bento_auth::Claims, bento_auth::ProviderError> {
         self.0
             .lock()
             .unwrap()
             .clone()
-            .ok_or_else(|| "no claims allowed".into())
+            .ok_or_else(|| bento_auth::ProviderError::IdToken(bento_auth::TokenFault::Unverified))
     }
 }
 
@@ -900,6 +880,25 @@ fn cookie_header(cookies: &[String]) -> http::HeaderMap {
     headers
 }
 
+/// The auth service over `store` with nothing optional wired.
+fn auth_config(store: &Store) -> bento_auth::ServiceConfig {
+    bento_auth::ServiceConfig {
+        base_domain: "bento.example.org".to_owned(),
+        instance_domain: None,
+        users: Arc::new(AuthUsers(store.clone())),
+        access: Arc::new(AuthAccess(store.clone())),
+        tokens: Arc::new(AuthTokens(store.clone())),
+        sessions: Arc::new(bento_auth::MemorySessionStore::new()),
+        instance_names: None,
+        provisioner: None,
+        pairings: None,
+        oidc: None,
+        session_ttl: bento_auth::DEFAULT_SESSION_TTL,
+        login_path: "/login".to_owned(),
+        provider_name: None,
+    }
+}
+
 #[tokio::test]
 async fn auth_adapters_round_trip_and_access() {
     let env = Env::new().await;
@@ -907,12 +906,7 @@ async fn auth_adapters_round_trip_and_access() {
     let other = env.add_user("blair").await;
     env.add_image().await;
     let instance = env.create(&env.backend(""), &owner, "web").await;
-    let service = bento_auth::Service::new(
-        "bento.example.org",
-        Arc::new(AuthUsers(env.store.clone())),
-        Arc::new(AuthAccess(env.store.clone())),
-        Arc::new(AuthTokens(env.store.clone())),
-    );
+    let service = bento_auth::Service::new(auth_config(&env.store));
     let (owner_plaintext, _) = service
         .mint_token(owner.id, time::Duration::ZERO)
         .await
@@ -930,15 +924,30 @@ async fn auth_adapters_round_trip_and_access() {
         headers
     };
     assert_eq!(
-        access_status(&service, &headers(&owner_plaintext), &instance.uuid).await,
+        access_status(
+            &service,
+            &headers(&owner_plaintext),
+            &instance.uuid.to_string()
+        )
+        .await,
         http::StatusCode::NO_CONTENT
     );
     assert_eq!(
-        access_status(&service, &headers(&other_plaintext), &instance.uuid).await,
+        access_status(
+            &service,
+            &headers(&other_plaintext),
+            &instance.uuid.to_string()
+        )
+        .await,
         http::StatusCode::FORBIDDEN
     );
     assert_eq!(
-        access_status(&service, &http::HeaderMap::new(), &instance.uuid).await,
+        access_status(
+            &service,
+            &http::HeaderMap::new(),
+            &instance.uuid.to_string()
+        )
+        .await,
         http::StatusCode::UNAUTHORIZED
     );
     let token = AuthTokens(env.store.clone())
@@ -970,14 +979,14 @@ async fn api_and_cli_changes_reload_firewall() {
         env.store.clone(),
         env.plan,
         applier.clone(),
-        PortRange { from: 0, to: 0 },
+        crate::firewall::tests::HIGH_PORTS,
         env.host_id,
     ));
     let cli = CliBackend(Backend {
         manager: env.manager.clone(),
         store: env.store.clone(),
         host_id: env.host_id,
-        frontend_key: String::new(),
+        frontend_key: None,
         firewall: Some(firewall.clone()),
     });
     let instance = env.create(&cli, &owner, "web").await;
@@ -987,7 +996,7 @@ async fn api_and_cli_changes_reload_firewall() {
         .unwrap();
     {
         let applied = applier.0.lock().unwrap();
-        // Every reload applies (SPEC 6.3): the create, the port, the
+        // Every reload applies (SPEC 9.7): the create, the port, the
         // visibility. The port shows only when the instance is public.
         assert_eq!(applied.len(), 3);
         assert!(applied[2].contains("8080"));
@@ -997,10 +1006,10 @@ async fn api_and_cli_changes_reload_firewall() {
         manager: env.manager.clone(),
         store: env.store.clone(),
         host_id: env.host_id,
-        frontend_key: String::new(),
+        frontend_key: None,
         firewall: Some(firewall),
     });
-    api.set_http_port(&instance.uuid, 3000).await.unwrap();
+    api.set_http_port(instance.uuid, 3000).await.unwrap();
     assert!(applier.0.lock().unwrap().last().unwrap().contains("3000"));
     cli.remove(instance.clone()).await.unwrap();
     assert!(
@@ -1010,7 +1019,7 @@ async fn api_and_cli_changes_reload_firewall() {
             .unwrap()
             .last()
             .unwrap()
-            .contains(&instance.address)
+            .contains(&instance.address.to_string())
     );
 }
 
@@ -1034,14 +1043,14 @@ async fn cli_runner_writes_output_from_inside_the_runtime() {
         manager: env.manager.clone(),
         store: env.store.clone(),
         host_id: env.host_id,
-        frontend_key: String::new(),
+        frontend_key: None,
         firewall: None,
     }));
     let cli = crate::adapters::CliRunner(Arc::new(bento_cli::Cli::new(
         Arc::new(env.store.clone()),
         lifecycle,
         bento_cli::Options {
-            domain: "bento.example.org".into(),
+            domain: Some("bento.example.org".into()),
             ..Default::default()
         },
     )));
@@ -1074,7 +1083,7 @@ async fn cli_runner_writes_output_from_inside_the_runtime() {
 
 /// A guest on another machine is not in this machine's libvirt, so its
 /// charts stay empty unless the controller asks the machine that runs it
-/// (SPEC 14.4, MULTI-NODE 20).
+/// (SPEC 17.7).
 #[tokio::test]
 async fn the_sampler_charts_a_machine_and_a_guest_it_cannot_see_locally() {
     use bento_runner::{CpuTimeSample, DomainUsage, HostSample, Samples};
@@ -1084,7 +1093,7 @@ async fn the_sampler_charts_a_machine_and_a_guest_it_cannot_see_locally() {
 
     #[async_trait]
     impl crate::metrics::RemoteSampler for FakeRunner {
-        async fn sample(&self, _host: &bento_types::Host) -> Result<Samples, String> {
+        async fn sample(&self, _host: &bento_types::Host) -> anyhow::Result<Samples> {
             Ok(Samples {
                 host: HostSample {
                     cpu: Some(CpuTimeSample {
@@ -1098,7 +1107,7 @@ async fn the_sampler_charts_a_machine_and_a_guest_it_cannot_see_locally() {
                     cpu_count: 4,
                 },
                 domains: vec![DomainUsage {
-                    uuid: "uuid-remote".into(),
+                    uuid: crate::test_fixtures::test_uuid("remote"),
                     cpu_time_ns: 0,
                     vcpus: 2,
                     rss_kib: Some(700 * 1024),
@@ -1133,16 +1142,17 @@ async fn the_sampler_charts_a_machine_and_a_guest_it_cannot_see_locally() {
     env.store
         .create_instance(
             bento_types::Instance {
-                uuid: "uuid-remote".into(),
+                uuid: crate::test_fixtures::test_uuid("remote"),
                 name: "remote".into(),
                 owner_id: owner.id,
                 host_id: other.id,
                 image_name: "debian-13".into(),
-                base_checksum: "aa11".into(),
+                base_checksum: crate::test_fixtures::seeded_checksum(),
+                arch: crate::test_fixtures::host_arch(),
                 state: State::Running,
                 desired_state: DesiredState::Running,
-                address: "10.100.0.2".into(),
-                mac: "ba:c9:e6:00:00:09".into(),
+                address: "10.100.0.2".parse().unwrap(),
+                mac: "ba:c9:e6:00:00:09".parse().unwrap(),
                 vcpu: 2,
                 memory_mib: 2048,
                 disk_gib: 20,
@@ -1154,7 +1164,7 @@ async fn the_sampler_charts_a_machine_and_a_guest_it_cannot_see_locally() {
                 last_seen_at: None,
                 // No slot: this test is about reading a machine, not
                 // about allocation, and a row from before subdivision
-                // looks exactly like this (MULTI-NODE 7.1).
+                // looks exactly like this (SPEC 9.1).
                 slot: None,
             },
             std::time::Duration::from_secs(0),
@@ -1190,9 +1200,13 @@ async fn the_sampler_charts_a_machine_and_a_guest_it_cannot_see_locally() {
     // Two of the eight gibibytes are free, so six are in use.
     assert_eq!(remote.memory_used_mib.last().unwrap().value, 2.0 * 1024.0);
 
-    let metrics = bento_api::Metrics::instance(sampler.as_ref(), "uuid-remote", window)
-        .await
-        .unwrap();
+    let metrics = bento_api::Metrics::instance(
+        sampler.as_ref(),
+        crate::test_fixtures::test_uuid("remote"),
+        window,
+    )
+    .await
+    .unwrap();
     assert_eq!(
         metrics.memory_used_mib.last().unwrap().value,
         700.0,
@@ -1216,7 +1230,7 @@ fn channel_reader_reports_eof_when_the_sender_is_gone() {
     use std::io::Read as _;
 
     let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
-    let mut reader = crate::adapters::ChannelReader {
+    let mut reader = super::ssh::ChannelReader {
         rx,
         chunk: Vec::new(),
         offset: 0,
@@ -1230,23 +1244,18 @@ fn channel_reader_reports_eof_when_the_sender_is_gone() {
     assert_eq!(reader.read(&mut [0u8; 4]).unwrap(), 0);
 }
 
-/// Wraps a fleet failure the way the manager does (`Error::caused`), then
-/// translates it for the API.
-fn through_manager(error: bento_lifecycle::DynError) -> bento_api::BoxError {
-    api_lifecycle_error(bento_lifecycle::Error::Caused {
-        message: "lifecycle: dependency failed".into(),
-        source: error,
-    })
+/// Wraps a fleet failure the way the manager does, then translates it for the API.
+fn through_manager(error: bento_lifecycle::SeamError) -> bento_api::BackendError {
+    api_lifecycle_error(bento_lifecycle::Error::Fleet(error))
 }
 
 #[test]
 fn a_missing_host_in_the_fleet_is_not_found_not_a_server_fault() {
-    // `RunnerFleet` boxes the store error as it is. Before, it flattened
-    // the error to a string and the API answered 500.
+    // `RunnerFleet` boxes the store error as it is, so the API still sees it.
     let error = through_manager(Box::new(StoreError::NotFound));
     assert!(matches!(
-        error.downcast_ref::<bento_api::StoreError>(),
-        Some(bento_api::StoreError::NotFound)
+        error,
+        bento_api::BackendError::Store(bento_api::StoreError::NotFound)
     ));
 }
 
@@ -1255,18 +1264,18 @@ fn an_anyhow_context_chain_from_a_runner_keeps_the_store_error() {
     // The runner paths return `anyhow::Error`. Converting it must keep
     // the typed cause.
     let failure = anyhow::Error::new(StoreError::NameTaken).context("overlay for web");
-    let error = through_manager(bento_lifecycle::DynError::from(failure));
+    let error = through_manager(bento_lifecycle::SeamError::from(failure));
     assert!(matches!(
-        error.downcast_ref::<bento_api::StoreError>(),
-        Some(bento_api::StoreError::NameTaken)
+        error,
+        bento_api::BackendError::Store(bento_api::StoreError::NameTaken)
     ));
 }
 
 #[test]
 fn an_anyhow_chain_without_a_store_error_keeps_its_context_text() {
     let failure = anyhow::anyhow!("connection refused").context("machine b has no endpoint");
-    let error = through_manager(bento_lifecycle::DynError::from(failure));
-    let text = bento_types::error_chain(error.as_ref());
+    let error = through_manager(bento_lifecycle::SeamError::from(failure));
+    let text = bento_types::error_chain(&error);
     assert!(text.contains("machine b has no endpoint"), "{text}");
     assert!(text.contains("connection refused"), "{text}");
 }
@@ -1329,15 +1338,10 @@ async fn a_bearer_token_wins_over_a_session_cookie_everywhere() {
     env.add_image().await;
     let instance = env.create(&env.backend(""), &owner, "web").await;
     let sessions = Arc::new(bento_auth::MemorySessionStore::new());
-    let service = Arc::new(
-        bento_auth::Service::new(
-            "bento.example.org",
-            Arc::new(AuthUsers(env.store.clone())),
-            Arc::new(AuthAccess(env.store.clone())),
-            Arc::new(AuthTokens(env.store.clone())),
-        )
-        .with_session_store(sessions.clone()),
-    );
+    let service = Arc::new(bento_auth::Service::new(bento_auth::ServiceConfig {
+        sessions: sessions.clone(),
+        ..auth_config(&env.store)
+    }));
     // The owner has a live session; the token belongs to another user.
     let session = bento_auth::Session {
         id: "session-of-owner".into(),
@@ -1373,7 +1377,7 @@ async fn a_bearer_token_wins_over_a_session_cookie_everywhere() {
     );
     // The token's user has no access to the owner's instance.
     assert_eq!(
-        access_status(&service, &headers, &instance.uuid).await,
+        access_status(&service, &headers, &instance.uuid.to_string()).await,
         http::StatusCode::FORBIDDEN
     );
 }

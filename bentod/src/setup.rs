@@ -7,17 +7,16 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
 use bento_config::Config;
-use bento_hypervisor::{CheckConfig, Client};
+use bento_hypervisor::Client;
 use bento_images::Store as ImageStore;
 use bento_lifecycle::Manager;
 use bento_network::Plan;
 use bento_store::Store;
-use bento_types::Capacity;
-use url::Url;
+use bento_types::{Capacity, HostId};
 
 use crate::adapters::{ImageDb, LifecycleStore};
 
-/// Bundles what every subcommand needs.
+/// What every subcommand needs: configuration, the address plan, the database.
 pub(crate) struct App {
     pub(crate) cfg: Config,
     pub(crate) plan: Plan,
@@ -25,17 +24,12 @@ pub(crate) struct App {
 }
 
 impl App {
-    /// Loads configuration and opens the database. SPEC 12.1 wants its one
-    /// documented path printed at control-plane startup.
+    /// Loads the configuration and opens the database.
     pub(crate) async fn new(config_path: &Path) -> Result<Self> {
         let cfg = Config::load(config_path)?;
-        // Bento no longer terminates TLS (SPEC 8). These keys still load so
-        // that an upgrade does not stop a running deployment.
+        // Retired keys load with a warning (SPEC 4.3).
         for key in &cfg.retired_keys {
-            tracing::warn!(
-                key,
-                "retired configuration key has no effect: Bento does not terminate TLS (SPEC 8); remove it"
-            );
+            tracing::warn!(key, "retired configuration key has no effect; remove it");
         }
         let plan = Plan::from_prefix(cfg.private_range)?;
         let store = Store::open(&cfg.db_path)
@@ -43,7 +37,7 @@ impl App {
             .with_context(|| format!("open database {}", cfg.db_path))?;
         tracing::info!(
             path = %cfg.db_path,
-            note = "back it up with `bentod dump-db`, never with a file copy (SPEC 12.1)",
+            note = "back it up with `bentod dump-db`, never with a file copy (SPEC 16.3)",
             "database open"
         );
         Ok(Self { cfg, plan, store })
@@ -55,50 +49,76 @@ impl App {
         }
     }
 
-    /// Dials libvirtd over the local socket named by the configured URI
-    /// (SPEC 4.1).
+    /// Dials libvirtd on the socket named by the configured URI (SPEC 5).
     pub(crate) async fn connect_libvirt(&self) -> Result<Arc<Client>> {
         Ok(Arc::new(
-            Client::connect(socket_path(&self.cfg.libvirt_uri)).await?,
+            Client::connect(Some(&bento_preflight::libvirt_socket_path(
+                &self.cfg.libvirt_uri,
+            )))
+            .await?,
         ))
     }
 
-    /// Returns the content-addressed image store over the database (SPEC 5.1).
-    pub(crate) fn image_store(&self) -> Arc<ImageStore> {
-        Arc::new(
-            ImageStore::new(&self.cfg.image_dir, ImageDb(self.store.clone()))
-                .with_builder_image(self.cfg.bootc.builder_image.as_deref().unwrap_or_default())
-                .with_bootc_rootfs(&self.cfg.bootc.rootfs)
-                .with_container_storage(&self.cfg.bootc.container_storage)
-                .with_build_timeout(self.cfg.bootc.build_timeout.std()),
-        )
+    /// Records each configured runner's endpoint and underlay (SPEC 15.2, 9.5).
+    pub(crate) async fn register_runners(&self) -> Result<()> {
+        for runner in &self.cfg.runners {
+            // Validated at load; a failure here is a bug.
+            let underlay = runner
+                .underlay_address()
+                .with_context(|| format!("runner {:?}", runner.name))?;
+            self.store
+                .register_runner(&runner.name, &runner.endpoint, underlay.to_string())
+                .await
+                .with_context(|| format!("register runner {:?}", runner.name))?;
+        }
+        Ok(())
+    }
+
+    /// Returns the content-addressed image store over the database (SPEC 7.2).
+    pub(crate) fn image_store(&self, host_id: HostId) -> Arc<ImageStore> {
+        Arc::new(ImageStore::new(
+            &self.cfg.image_dir,
+            ImageDb {
+                store: self.store.clone(),
+                host_id,
+            },
+        ))
+    }
+
+    /// The host row of this machine, keyed by its machine ID (SPEC 16.1).
+    pub(crate) async fn local_host(&self) -> Result<bento_types::Host> {
+        let machine_id = bento_hostinfo::read_machine_id().context("read the machine ID")?;
+        self.store
+            .ensure_host(
+                machine_id,
+                bento_hostinfo::read_hostname(),
+                &self.cfg.libvirt_uri,
+            )
+            .await
+            .context("record this machine's host row")
     }
 
     /// Builds the lifecycle manager over the given hypervisor connection.
-    pub(crate) fn manager(&self, hypervisor: Arc<Client>, host_id: i64) -> Result<Arc<Manager>> {
+    pub(crate) fn manager(&self, hypervisor: Arc<Client>, host_id: HostId) -> Result<Arc<Manager>> {
         self.manager_with_runners(hypervisor, host_id, None)
     }
 
-    /// Builds the lifecycle manager, and gives it a way to send work to
-    /// another machine when the deployment has one (MULTI-NODE 13.1).
-    ///
-    /// Only `serve` holds the controller lease, so only `serve` may send
-    /// a change to another machine. Every other subcommand builds a
-    /// manager that can act on this machine alone, and a create that
-    /// placement sent elsewhere fails there with a sentence saying so.
+    /// Builds the lifecycle manager. `runners` lets it send work to another
+    /// machine (SPEC 14.2); only `serve` holds the controller lease, so only
+    /// `serve` passes it (SPEC 15.4).
     pub(crate) fn manager_with_runners(
         &self,
         hypervisor: Arc<Client>,
-        host_id: i64,
+        host_id: HostId,
         runners: Option<crate::runners::InstanceSync>,
     ) -> Result<Arc<Manager>> {
-        let images = self.image_store();
+        let images = self.image_store(host_id);
         let capacity = host_capacity(&self.cfg)?;
         tracing::info!(
             memory_mib = %capacity.memory_mib,
             disk_gib = %capacity.disk_gib,
             overcommit_ratio = self.cfg.overcommit_ratio,
-            "host capacity: the ceiling on create and resize (SPEC 6.1)"
+            "host capacity: the ceiling on create and resize (SPEC 8.1)"
         );
         let store = Arc::new(LifecycleStore(
             self.store.clone(),
@@ -136,10 +156,8 @@ impl App {
     }
 }
 
-/// Runs the host checks that must finish before a service starts a listener.
-/// Fatal requirements stop startup. Other requirements only warn. The runner
-/// uses this order to keep its management listener off an invalid host
-/// (MULTI-NODE 11.1).
+/// Runs the host requirements (SPEC 4.2) before a service opens a listener.
+/// An unmet fatal requirement stops startup; the rest warn.
 pub(crate) async fn host_checks(app: &App) -> Result<()> {
     let nested_wanted = app
         .store
@@ -148,27 +166,25 @@ pub(crate) async fn host_checks(app: &App) -> Result<()> {
         .unwrap_or_default()
         .iter()
         .any(|instance| instance.nested);
-    let report = bento_hypervisor::check(
-        CheckConfig {
-            socket_path: socket_path(&app.cfg.libvirt_uri),
-            image_dir: PathBuf::from(&app.cfg.image_dir),
-            storage_dir: PathBuf::from(&app.cfg.storage_dir),
-            container_storage: PathBuf::from(&app.cfg.bootc.container_storage),
-            podman_required: app.cfg.images.iter().any(|image| image.source.is_oci()),
-            nested_wanted,
-            ..Default::default()
-        },
-        &bento_hypervisor::default_check_deps(),
+    let report = bento_preflight::host_requirements(
+        &app.cfg,
+        nested_wanted,
+        bento_preflight::Privilege::Actual,
+        &bento_preflight::HostProbe,
     );
-    for warning in report.warnings() {
-        tracing::warn!(check = %warning.name, detail = %warning.detail, "host check");
+    for warning in report
+        .requirements
+        .iter()
+        .filter(|requirement| requirement.status == bento_preflight::Status::Warn)
+    {
+        tracing::warn!(check = %warning.title, detail = %warning.detail, "host check");
     }
     if !report.ok() {
         let failures = report
-            .results
+            .unmet()
             .iter()
-            .filter(|result| result.fatal && !result.ok)
-            .map(|result| format!("{}: {}", result.name, result.detail))
+            .filter(|requirement| requirement.fatal)
+            .map(|requirement| format!("{}: {}", requirement.title, requirement.detail))
             .collect::<Vec<_>>()
             .join("\n  ");
         bail!("host requirements not met (SPEC 4.2):\n  {failures}");
@@ -179,18 +195,12 @@ pub(crate) async fn host_checks(app: &App) -> Result<()> {
 const MIB: u64 = 1024 * 1024;
 const GIB: u64 = 1024 * 1024 * 1024;
 
-/// The ceiling that a create or a resize is checked against (SPEC 6.1).
-///
-/// Memory is the host's own total times the operator's overcommit ratio
-/// (SPEC 5.3). Disk is the size of the volume that holds the overlays,
-/// against virtual disk size, so it is a worst case bound rather than a
-/// measurement of real use.
-///
-/// Both numbers are read once. Neither changes while `bentod` runs, and
-/// a failure to read either stops startup rather than silently leaving
-/// the host unbounded.
+/// The ceiling a create or resize is checked against (SPEC 8.1): host memory
+/// times the overcommit ratio (SPEC 6.4), and the size of the volume that
+/// holds the overlays, against virtual disk size. Read once; a failure stops
+/// startup rather than leaving the host unbounded.
 fn host_capacity(cfg: &Config) -> Result<Capacity> {
-    let memory = bento_hostinfo::read_memory().context("read /proc/meminfo (SPEC 6.1)")?;
+    let memory = bento_hostinfo::read_memory().context("read /proc/meminfo (SPEC 8.1)")?;
     if memory.total == 0 {
         bail!("/proc/meminfo carries no MemTotal, so the host memory ceiling is unknown");
     }
@@ -208,63 +218,32 @@ fn capacity_from(memory_bytes: u64, storage_bytes: u64, overcommit_ratio: f64) -
     Capacity::from_host(memory_bytes / MIB, storage_bytes / GIB, overcommit_ratio)
 }
 
-/// Extracts the Unix socket from a `qemu:///system` style URI. The default
-/// URI and an empty string select the default socket; `?socket=` overrides it.
-pub(crate) fn socket_path(uri: &str) -> PathBuf {
-    if uri.is_empty() {
-        return PathBuf::new();
-    }
-    Url::parse(uri)
-        .ok()
-        .and_then(|url| {
-            url.query_pairs()
-                .find(|(key, value)| key == "socket" && !value.is_empty())
-                .map(|(_, value)| PathBuf::from(value.into_owned()))
-        })
-        .unwrap_or_default()
+/// The URL the proxy dials for the control plane; a wildcard host becomes
+/// loopback.
+pub(crate) fn control_url(listen: &str) -> Result<String> {
+    let address = bento_config::resolve_listen_addr(listen)?;
+    let host = if address.ip().is_unspecified() {
+        "127.0.0.1".to_owned()
+    } else {
+        address.ip().to_string()
+    };
+    Ok(format!(
+        "http://{}",
+        SocketAddr::new(host.parse()?, address.port())
+    ))
 }
 
-pub(crate) fn default_image(cfg: &Config) -> Option<String> {
-    cfg.default_image().map(str::to_owned)
+/// The host half of a listen address for the proxy's port fan-out; `None`
+/// means every interface.
+pub(crate) fn bind_host(listen: &str) -> Result<Option<std::net::IpAddr>> {
+    let address = bento_config::resolve_listen_addr(listen)?;
+    Ok((!address.ip().is_unspecified()).then(|| address.ip()))
 }
 
-/// Turns the control-plane listen address into a URL the proxy can dial: an
-/// unspecified host becomes loopback.
-pub(crate) fn control_url(listen: &str) -> String {
-    if let Some(port) = listen.strip_prefix(':') {
-        return format!("http://127.0.0.1:{port}");
-    }
-    match listen.parse::<SocketAddr>() {
-        Ok(address) if address.ip().is_unspecified() => {
-            format!("http://127.0.0.1:{}", address.port())
-        }
-        _ => format!("http://{listen}"),
-    }
-}
-
-/// Extracts the host half of a listen address for the proxy's port fan-out.
-pub(crate) fn bind_host(listen: &str) -> String {
-    if let Some(port) = listen.strip_prefix(':')
-        && port.parse::<u16>().is_ok()
-    {
-        return String::new();
-    }
-    listen
-        .parse::<SocketAddr>()
-        .map(|address| address.ip().to_string())
-        .unwrap_or_else(|_| listen.trim_start_matches(':').to_owned())
-}
-
-/// Extracts the proxy's main port. An unusable address leaves SPEC 9's
-/// default of 443 in place. The port is where the TLS terminator in front of
-/// Bento forwards (SPEC 8).
-pub(crate) fn main_port(listen: &str) -> u16 {
-    if let Some(port) = listen.strip_prefix(':') {
-        return port.parse().unwrap_or(0);
-    }
-    listen
-        .parse::<SocketAddr>()
-        .map_or(0, |address| address.port())
+/// The proxy's main port: where the TLS terminator in front of Bento
+/// forwards (SPEC 11.1).
+pub(crate) fn main_port(listen: &str) -> Result<u16> {
+    Ok(bento_config::resolve_listen_addr(listen)?.port())
 }
 
 pub(crate) async fn shutdown_signal() {
@@ -289,16 +268,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn helper_parsing() {
-        assert_eq!(socket_path("qemu:///system"), PathBuf::new());
+    fn listen_addresses_become_urls_hosts_and_ports() {
         assert_eq!(
-            socket_path("qemu:///system?socket=/run/libvirt/virtqemud-sock"),
-            PathBuf::from("/run/libvirt/virtqemud-sock")
+            control_url("127.0.0.1:8080").unwrap(),
+            "http://127.0.0.1:8080"
         );
-        assert_eq!(control_url("127.0.0.1:8080"), "http://127.0.0.1:8080");
-        assert_eq!(control_url(":8080"), "http://127.0.0.1:8080");
-        assert_eq!(bind_host(":443"), "");
-        assert_eq!(bind_host("192.0.2.1:443"), "192.0.2.1");
+        assert_eq!(control_url(":8080").unwrap(), "http://127.0.0.1:8080");
+        assert_eq!(bind_host(":443").unwrap(), None);
+        assert_eq!(
+            bind_host("192.0.2.1:443").unwrap(),
+            Some("192.0.2.1".parse().unwrap())
+        );
+        assert_eq!(main_port(":443").unwrap(), 443);
+        assert!(main_port("nonsense").is_err());
     }
 
     #[test]
@@ -306,15 +288,13 @@ mod tests {
         let memory = 64 * 1024 * MIB; // 64 GiB
         let storage = 900 * GIB;
 
-        // The default ratio of 1.0 is the host as it is (SPEC 5.3).
+        // Ratio 1.0 is the host as it is (SPEC 6.4).
         assert_eq!(
             capacity_from(memory, storage, 1.0),
             Capacity::limited(65_536, 900)
         );
 
-        // A higher ratio raises memory. Disk is never overcommitted: the
-        // ceiling is the volume, because a full volume stops every guest
-        // on the host at once.
+        // A higher ratio raises memory only; a full volume stops every guest.
         assert_eq!(
             capacity_from(memory, storage, 1.5),
             Capacity::limited(98_304, 900)
@@ -323,9 +303,8 @@ mod tests {
 
     #[test]
     fn capacity_rounds_down_rather_than_promising_room() {
-        // A volume smaller than one GiB offers no whole GiB. The ceiling
-        // is a limit of zero, which refuses every disk. It never reads as
-        // unbounded.
+        // Under one GiB the limit is zero, which refuses every disk; it never
+        // reads as unbounded.
         let capacity = capacity_from(MIB * 3 / 2, GIB / 2, 1.0);
         assert_eq!(capacity, Capacity::limited(1, 0));
     }

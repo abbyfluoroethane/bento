@@ -1,30 +1,19 @@
+use std::net::Ipv4Addr;
 use std::ops::Deref;
-use std::sync::{Arc, Mutex};
 
-use bento_config::Ipv4Prefix;
-use bento_types::{DesiredState, Host, Image, ImageVersion, Instance, State, User, Visibility};
+use bento_types::{
+    Arch, Checksum, DesiredState, Host, Image, ImageSource, ImageVersion, Instance, InstanceId,
+    Ipv4Prefix, MacAddr, State, User, Visibility,
+};
 use rusqlite::Connection;
+use time::OffsetDateTime;
 use time::macros::datetime;
-use time::{Duration, OffsetDateTime};
 
-use crate::{SCHEMA_SQL, Store};
+use crate::{Clock, SCHEMA_SQL, Store};
 
-#[derive(Clone)]
-pub(crate) struct FakeClock(Arc<Mutex<OffsetDateTime>>);
-
-impl FakeClock {
-    pub(crate) fn new() -> Self {
-        Self(Arc::new(Mutex::new(datetime!(2026-01-01 0:00 UTC))))
-    }
-
-    pub(crate) fn now(&self) -> OffsetDateTime {
-        *self.0.lock().unwrap()
-    }
-
-    pub(crate) fn advance(&self, duration: Duration) {
-        let mut value = self.0.lock().unwrap();
-        *value += duration;
-    }
+/// A clock that stands still until a test moves it.
+pub(crate) fn test_clock() -> Clock {
+    Clock::manual(datetime!(2026-01-01 0:00 UTC))
 }
 
 pub(crate) struct TestStore {
@@ -51,14 +40,11 @@ pub(crate) async fn new_test_store() -> TestStore {
     }
 }
 
-pub(crate) async fn new_test_store_with_clock(clock: FakeClock) -> TestStore {
+pub(crate) async fn new_test_store_with_clock(clock: Clock) -> TestStore {
     let directory = tempfile::tempdir().unwrap();
-    let clock_for_store = clock.clone();
-    let store = Store::open_with_clock(directory.path().join("bento.db"), move || {
-        clock_for_store.now()
-    })
-    .await
-    .unwrap();
+    let store = Store::open_with_clock(directory.path().join("bento.db"), clock)
+        .await
+        .unwrap();
     TestStore {
         store,
         _directory: directory,
@@ -86,42 +72,48 @@ pub(crate) async fn seed_store(store: &Store) -> (User, Host) {
         .await
         .unwrap();
     store
-        .upsert_image(Image {
+        .sync_allowlist(vec![Image {
             name: "debian-13".into(),
-            url: "https://example.org/d13.qcow2".into(),
-            kind: Default::default(),
-            pinned_checksum: None,
-            current_checksum: None,
-        })
+            sources: vec![ImageSource {
+                arch: Arch::X86_64,
+                url: "https://example.org/d13.qcow2".into(),
+                pinned: None,
+            }],
+        }])
         .await
         .unwrap();
     store
-        .add_image_version(ImageVersion {
-            checksum: "sha256-aa".into(),
-            image_name: "debian-13".into(),
-            path: "/var/lib/bento/images/sha256-aa.qcow2".into(),
-            size: 1,
-            kind: Default::default(),
-            source_digest: None,
-            fetched_at: datetime!(2026-01-01 0:00 UTC),
-        })
+        .record_host_image(host.id, test_version(), true)
         .await
         .unwrap();
     (user, host)
 }
 
+/// The version `seed_store` gives its machine and `test_instance` uses.
+pub(crate) fn test_version() -> ImageVersion {
+    ImageVersion {
+        checksum: Checksum::filled(0xaa),
+        image_name: "debian-13".into(),
+        arch: Arch::X86_64,
+        size: 1,
+        virtual_size: Some(10 << 30),
+        fetched_at: datetime!(2026-01-01 0:00 UTC),
+    }
+}
+
 pub(crate) fn test_instance(number: usize, name: &str, owner: &User, host: &Host) -> Instance {
     Instance {
-        uuid: format!("uuid-{number:03}"),
+        uuid: InstanceId::from_u128(number as u128),
         name: name.into(),
         owner_id: owner.id,
         host_id: host.id,
         image_name: "debian-13".into(),
-        base_checksum: "sha256-aa".into(),
+        base_checksum: Checksum::filled(0xaa),
+        arch: Arch::X86_64,
         state: State::Stopped,
         desired_state: DesiredState::Running,
-        address: format!("10.100.0.{}", number + 2),
-        mac: format!("52:54:00:00:00:{:02x}", number + 1),
+        address: Ipv4Addr::new(10, 100, 0, u8::try_from(number + 2).unwrap()),
+        mac: MacAddr::from_octets([0x52, 0x54, 0, 0, 0, u8::try_from(number + 1).unwrap()]),
         vcpu: 1,
         memory_mib: 512,
         disk_gib: 10,
@@ -179,7 +171,6 @@ async fn schema_executes() {
         "hosts",
         "images",
         "image_versions",
-        "image_source_versions",
         "instances",
         "shares",
         "released_names",
@@ -222,9 +213,31 @@ async fn instance_name_unique() {
             rusqlite::params![uuid, name, address, mac],
         )
     };
-    insert("uuid-1", "web", "10.100.1.2", "52:54:00:00:00:01").unwrap();
-    assert!(insert("uuid-2", "web", "10.100.1.3", "52:54:00:00:00:02").is_err());
-    assert!(insert("uuid-1", "other", "10.100.1.4", "52:54:00:00:00:03").is_err());
+    insert(
+        &InstanceId::from_u128(1).to_string(),
+        "web",
+        "10.100.1.2",
+        "52:54:00:00:00:01",
+    )
+    .unwrap();
+    assert!(
+        insert(
+            &InstanceId::from_u128(2).to_string(),
+            "web",
+            "10.100.1.3",
+            "52:54:00:00:00:02"
+        )
+        .is_err()
+    );
+    assert!(
+        insert(
+            &InstanceId::from_u128(1).to_string(),
+            "other",
+            "10.100.1.4",
+            "52:54:00:00:00:03"
+        )
+        .is_err()
+    );
 }
 
 #[tokio::test]
@@ -255,104 +268,6 @@ async fn shares_cascade_on_instance_delete() {
 }
 
 #[tokio::test]
-async fn opens_and_migrates_a_pre_oci_database() {
-    let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("legacy.db");
-    let connection = Connection::open(&path).unwrap();
-    connection
-        .execute_batch(
-            "CREATE TABLE images (
-                name TEXT PRIMARY KEY,
-                url TEXT NOT NULL,
-                pinned_checksum TEXT,
-                current_checksum TEXT REFERENCES image_versions(checksum)
-             );
-             CREATE TABLE image_versions (
-                checksum TEXT PRIMARY KEY,
-                image_name TEXT NOT NULL REFERENCES images(name),
-                path TEXT NOT NULL UNIQUE,
-                size INTEGER NOT NULL,
-                fetched_at TEXT NOT NULL
-             );
-             INSERT INTO images (name, url) VALUES ('legacy', 'https://example/legacy.qcow2');",
-        )
-        .unwrap();
-    drop(connection);
-
-    let store = Store::open(&path).await.unwrap();
-    let image = store.image("legacy").await.unwrap();
-    assert_eq!(image.kind, bento_types::ImageKind::Qcow2);
-    store
-        .add_image_version(ImageVersion {
-            checksum: "legacy-checksum".into(),
-            image_name: "legacy".into(),
-            path: "/tmp/legacy-checksum.qcow2".into(),
-            size: 1,
-            kind: Default::default(),
-            source_digest: Some("sha256:source".into()),
-            fetched_at: datetime!(2026-01-01 0:00 UTC),
-        })
-        .await
-        .unwrap();
-    assert_eq!(
-        store.image_versions("legacy").await.unwrap()[0]
-            .source_digest
-            .as_deref(),
-        Some("sha256:source")
-    );
-    assert_eq!(
-        store.image_versions("legacy").await.unwrap()[0].kind,
-        bento_types::ImageKind::Qcow2
-    );
-}
-
-#[tokio::test]
-async fn migrates_bootc_version_provenance_from_the_initial_oci_schema() {
-    let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("initial-oci.db");
-    let connection = Connection::open(&path).unwrap();
-    connection
-        .execute_batch(
-            "CREATE TABLE images (
-                name TEXT PRIMARY KEY,
-                url TEXT NOT NULL,
-                kind TEXT NOT NULL DEFAULT 'qcow2',
-                pinned_checksum TEXT,
-                current_checksum TEXT REFERENCES image_versions(checksum)
-             );
-             CREATE TABLE image_versions (
-                checksum TEXT PRIMARY KEY,
-                image_name TEXT NOT NULL REFERENCES images(name),
-                path TEXT NOT NULL UNIQUE,
-                size INTEGER NOT NULL,
-                source_digest TEXT,
-                fetched_at TEXT NOT NULL
-             );
-             INSERT INTO images (name, url, kind)
-             VALUES ('bootc', 'quay.io/example/os:latest', 'oci');
-             INSERT INTO image_versions
-                 (checksum, image_name, path, size, source_digest, fetched_at)
-             VALUES ('disk-checksum', 'bootc', '/images/disk.qcow2', 1,
-                     'sha256:source', '2026-01-01T00:00:00Z');",
-        )
-        .unwrap();
-    drop(connection);
-
-    let store = Store::open(&path).await.unwrap();
-    let version = store.image_version("disk-checksum").await.unwrap();
-    assert_eq!(version.kind, bento_types::ImageKind::Oci);
-    assert_eq!(
-        store
-            .image_version_for_source("bootc", "sha256:source")
-            .await
-            .unwrap()
-            .unwrap()
-            .checksum,
-        "disk-checksum"
-    );
-}
-
-#[tokio::test]
 async fn a_read_only_store_reads_a_live_database_and_writes_nothing() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("bento.db");
@@ -363,7 +278,7 @@ async fn a_read_only_store_reads_a_live_database_and_writes_nothing() {
 
     let writer = Store::open(&path).await.unwrap();
     writer
-        .register_runner("runner-a", "http://10.0.0.21:10443", "10.0.0.21")
+        .register_runner("runner-a", "http://192.0.2.21:10443", "192.0.2.21")
         .await
         .unwrap();
 
@@ -377,7 +292,7 @@ async fn a_read_only_store_reads_a_live_database_and_writes_nothing() {
     // plane that owns the file.
     assert!(
         reader
-            .register_runner("runner-b", "http://10.0.0.22:10443", "10.0.0.22")
+            .register_runner("runner-b", "http://192.0.2.22:10443", "192.0.2.22")
             .await
             .is_err()
     );

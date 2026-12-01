@@ -5,10 +5,16 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+# rusqlite conversions for the identifiers and wire enums.
+sqlite = ["dep:rusqlite"]
+
 [dependencies]
+rusqlite = { workspace = true, optional = true }
 serde = { workspace = true }
 thiserror = { workspace = true }
 time = { workspace = true }
+uuid = { workspace = true }
 
 [dev-dependencies]
 serde_json = { workspace = true }

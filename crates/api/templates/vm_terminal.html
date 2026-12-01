@@ -1,10 +1,10 @@
 {% extends "layout.html" %}
 {% block content %}
 {% include "partials/vm_header.html" %}
-{#- The web terminal (SPEC 14.6). terminal.js mounts on [data-terminal].
+{#- The web terminal (SPEC 17.6). terminal.js mounts on [data-terminal].
     hx-history="false" stops HTMX from keeping a copy of a live terminal
     in its history cache. Without JavaScript, the fallback stays visible
-    and gives the ssh command (SPEC 14.1). -#}
+    and gives the ssh command (SPEC 17.1). -#}
 <section class="terminal-view" data-terminal data-uuid="{{ vm.uuid }}" data-name="{{ vm.name }}" data-state="{{ vm.state }}" hx-history="false" aria-label="Terminal">
   <p class="hint">This terminal is the same as <code>{{ vm.ssh }}</code>: the same account, the same shell, and the same access. It is not a serial console. The VM must be running, with a working network and <code>sshd</code>.</p>
   <div class="terminal" data-terminal-fallback>

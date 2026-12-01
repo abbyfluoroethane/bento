@@ -4,7 +4,7 @@
 <div class="table-container">
   <table class="table facts-table">
     <tbody>
-      <tr><th scope="row">URL</th><td class="mono"><a href="{{ vm.url }}" target="_blank" rel="noopener">{{ vm.url }}</a></td><th scope="row">Image</th><td class="mono">{{ vm.image }}</td></tr>
+      <tr><th scope="row">URL</th><td class="mono"><a href="{{ vm.url }}" target="_blank" rel="noopener">{{ vm.url }}</a></td><th scope="row">Image</th><td class="mono">{{ vm.image }} <span class="muted">({{ vm.arch }})</span></td></tr>
       <tr><th scope="row">SSH</th><td class="mono">{{ vm.ssh }}</td><th scope="row">Resources</th><td class="mono">{{ vm.vcpu }} vCPU · {{ vm.memory_mib|mib }} · {{ vm.disk_gib }} GiB</td></tr>
       <tr><th scope="row">HTTP port</th><td class="mono">{{ vm.http_port }}</td><th scope="row">Created</th><td class="mono">{{ vm.created }}</td></tr>
     </tbody>

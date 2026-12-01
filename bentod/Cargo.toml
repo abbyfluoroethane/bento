@@ -25,6 +25,7 @@ bento-hypervisor = { workspace = true }
 bento-images = { workspace = true }
 bento-lifecycle = { workspace = true }
 bento-network = { workspace = true }
+bento-preflight = { workspace = true }
 bento-proxy = { workspace = true }
 bento-runner = { workspace = true }
 bento-sshfront = { workspace = true }

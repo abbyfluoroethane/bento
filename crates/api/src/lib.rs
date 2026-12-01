@@ -1,10 +1,10 @@
 //! The control plane's HTTP surface: the JSON API and the server-rendered
-//! dashboard (SPEC section 14).
+//! dashboard (SPEC 17).
 //!
 //! The dashboard exposes every operation represented by its section 15
 //! controls, so the API carries instance CRUD and lifecycle actions, rename,
 //! resize, port, visibility, shares, images, SSH keys, whoami, and the database
-//! download of SPEC 12.1. The pages in [`pages`] render the same operations
+//! download of SPEC 16.3. The pages in [`pages`] render the same operations
 //! as HTML over the same adapters; both routers share one [`Config`].
 
 mod instances;
@@ -24,7 +24,6 @@ pub use placeholder::PlaceholderMetrics;
 #[cfg(test)]
 pub(crate) mod tests;
 
-use std::error::Error as StdError;
 use std::sync::Arc;
 
 #[cfg(test)]
@@ -38,6 +37,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{any, delete, get, post};
 #[cfg(test)]
 use bento_store::Usage;
+use bento_types::InstanceId;
 #[cfg(test)]
 use bento_types::{Instance, Share, SshKey, User, Visibility};
 use serde::{Deserialize, Serialize};
@@ -49,27 +49,24 @@ pub struct Config {
     pub lifecycle: Arc<dyn Lifecycle>,
     pub auth: Arc<dyn Authenticator>,
 
-    /// Gates the operator-only database download (SPEC 12.1). `None` denies
-    /// everyone.
-    pub is_operator: Option<OperatorPredicate>,
-    /// Builds newly appended OCI images. `None` disables runtime additions.
-    pub image_admin: Option<Arc<dyn ImageAdmin>>,
+    /// Names that may download the database (SPEC 19.6).
+    pub operators: std::collections::HashSet<String>,
 
-    /// The documented database path shown to operators (SPEC 12.1).
+    /// The documented database path shown to operators (SPEC 16.3).
     pub db_path: String,
 
     /// Resource measurements behind the dashboard charts.
     pub metrics: Arc<dyn Metrics>,
-    /// Joins the web terminal to a guest shell (SPEC 14.6).
+    /// Joins the web terminal to a guest shell (SPEC 17.6).
     pub console: Arc<dyn Console>,
     /// The control plane's domain, for the SSH hints the pages show.
     pub base_domain: String,
     /// The domain an instance publishes under, for the `name.<domain>` URLs
-    /// the pages show (SPEC 7.1).
+    /// the pages show (SPEC 10.1).
     pub instance_domain: String,
-    /// Names an instance may not take (SPEC 7.4).
+    /// Names an instance may not take (SPEC 10.4).
     pub reserved_names: Vec<String>,
-    /// The operator defaults a new instance starts from (SPEC 15 `new`).
+    /// The operator defaults a new instance starts from (SPEC 18.1 `new`).
     pub defaults: CreateDefaults,
 }
 
@@ -100,7 +97,7 @@ pub fn router(config: Arc<Config>) -> Router {
             get(list_shares).post(add_share),
         )
         .route("/api/instances/{uuid}/shares/{user}", delete(remove_share))
-        .route("/api/images", get(list_images).post(add_image))
+        .route("/api/images", get(list_images))
         .route("/api/ssh-keys", get(list_ssh_keys).post(add_ssh_key))
         .route("/api/ssh-keys/{id}", delete(delete_ssh_key))
         .route("/api/db.sqlite", get(dump_db))
@@ -124,6 +121,13 @@ async fn authenticate(
     }
 }
 
+/// Parses an instance UUID from a request path. A malformed one names no
+/// instance, so it answers like an unknown one.
+pub(crate) fn instance_id(text: &str) -> Result<InstanceId, HandlerError> {
+    text.parse()
+        .map_err(|_| HandlerError::Failure(StoreError::NotFound.into()))
+}
+
 async fn not_found() -> Response {
     error_response(StatusCode::NOT_FOUND, "not found")
 }
@@ -131,12 +135,8 @@ async fn not_found() -> Response {
 #[derive(Debug, Serialize, Deserialize)]
 struct ErrorBody {
     error: String,
-    #[serde(default, skip_serializing_if = "is_zero")]
-    cooldown_seconds: i64,
-}
-
-fn is_zero(value: &i64) -> bool {
-    *value == 0
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cooldown_seconds: Option<u64>,
 }
 
 pub(crate) fn json_response<T: Serialize>(status: StatusCode, value: &T) -> Response {
@@ -156,9 +156,9 @@ pub(crate) fn json_response<T: Serialize>(status: StatusCode, value: &T) -> Resp
 /// The HTTP status and message an error maps to, shared by the JSON
 /// contract and the HTML pages. The cooldown detail is folded into the
 /// message here; the JSON mapping keeps it separately.
-pub(crate) fn error_parts(error: &BoxError) -> (StatusCode, String) {
-    if let Some(store_error) = find_error::<StoreError>(error.as_ref()) {
-        return match store_error {
+pub(crate) fn error_parts(error: &BackendError) -> (StatusCode, String) {
+    match error {
+        BackendError::Store(store_error) => match store_error {
             StoreError::NotFound => (StatusCode::NOT_FOUND, "not found".to_string()),
             StoreError::NameTaken => (StatusCode::CONFLICT, "that name is taken".to_string()),
             StoreError::SshKeyTaken => (
@@ -175,17 +175,20 @@ pub(crate) fn error_parts(error: &BoxError) -> (StatusCode, String) {
                     pages::cooldown_text(remaining.as_secs())
                 ),
             ),
-        };
+        },
+        BackendError::Status(status_error) => {
+            (status_error.http_status(), status_error.to_string())
+        }
+        BackendError::Other(source) => {
+            // A 500 is a server fault. Log it here, the one place every
+            // handler passes through, so the journal holds the cause the
+            // client saw. Display names one layer; the client and the
+            // journal get the chain.
+            let message = bento_types::error_chain(source.as_ref());
+            tracing::error!(error = %message, "request failed with 500");
+            (StatusCode::INTERNAL_SERVER_ERROR, message)
+        }
     }
-    if let Some(status_error) = find_error::<StatusError>(error.as_ref()) {
-        return (status_error.http_status(), status_error.to_string());
-    }
-    // A 500 is a server fault. Log it here, the one place every handler
-    // passes through, so the journal holds the cause the client saw.
-    // Display names one layer. The client and the journal get the chain.
-    let message = bento_types::error_chain(error.as_ref());
-    tracing::error!(error = %message, "request failed with 500");
-    (StatusCode::INTERNAL_SERVER_ERROR, message)
 }
 
 pub(crate) fn error_response(status: StatusCode, message: impl Into<String>) -> Response {
@@ -193,44 +196,31 @@ pub(crate) fn error_response(status: StatusCode, message: impl Into<String>) -> 
         status,
         &ErrorBody {
             error: message.into(),
-            cooldown_seconds: 0,
+            cooldown_seconds: None,
         },
     )
 }
 
-fn find_error<'a, E: StdError + 'static>(error: &'a (dyn StdError + 'static)) -> Option<&'a E> {
-    let mut current = Some(error);
-    while let Some(candidate) = current {
-        if let Some(found) = candidate.downcast_ref::<E>() {
-            return Some(found);
-        }
-        current = candidate.source();
-    }
-    None
-}
-
 /// Maps persistence and lifecycle failures to the established HTTP contract.
-pub(crate) fn mapped_error(error: BoxError) -> Response {
-    if let Some(store_error) = find_error::<StoreError>(error.as_ref())
-        && let StoreError::NameCooldown { remaining, .. } = store_error
-    {
+pub(crate) fn mapped_error(error: BackendError) -> Response {
+    if let BackendError::Store(store_error @ StoreError::NameCooldown { remaining, .. }) = &error {
         return json_response(
             StatusCode::CONFLICT,
             &ErrorBody {
                 error: store_error.to_string(),
-                cooldown_seconds: remaining.as_secs() as i64,
+                cooldown_seconds: Some(remaining.as_secs()),
             },
         );
     }
-    // JSON and HTML use one status decision. This keeps the fleet gate at
-    // HTTP 409 in both paths (MULTI-NODE 13.2).
+    // JSON and HTML share one status decision, so a placement refusal is
+    // HTTP 409 on both paths (SPEC 8.2).
     let (status, message) = error_parts(&error);
     error_response(status, message)
 }
 
 pub(crate) use bento_types::{BAD_NAME, valid_name};
 
-/// The refusal for a name the operator reserved (SPEC 7.4). A reserved name
+/// The refusal for a name the operator reserved (SPEC 10.4). A reserved name
 /// has a valid shape, so it needs its own message; `valid_name` cannot
 /// carry the reason.
 pub(crate) fn reserved_response(name: &str) -> axum::response::Response {
@@ -294,25 +284,25 @@ fn bad_body(error: impl std::fmt::Display) -> HandlerError {
 
 /// What a handler returns in its `Err` arm, so that it can use `?`.
 ///
-/// The JSON handlers carry a [`BoxError`], which [`IntoResponse`] maps
+/// The JSON handlers carry a [`BackendError`], which [`IntoResponse`] maps
 /// through [`mapped_error`] and so through [`error_parts`], the one place
 /// an error becomes a status. The page handlers carry a page they already
 /// rendered, such as an error inside the dashboard shell.
 #[derive(Debug)]
 pub(crate) enum HandlerError {
-    Failure(BoxError),
+    Failure(BackendError),
     Page(Box<Response>),
 }
 
-impl From<BoxError> for HandlerError {
-    fn from(error: BoxError) -> Self {
+impl From<BackendError> for HandlerError {
+    fn from(error: BackendError) -> Self {
         Self::Failure(error)
     }
 }
 
 impl From<StatusError> for HandlerError {
     fn from(error: StatusError) -> Self {
-        Self::Failure(Box::new(error))
+        Self::Failure(error.into())
     }
 }
 
@@ -331,9 +321,6 @@ impl IntoResponse for HandlerError {
     }
 }
 
-pub(crate) fn is_not_found(error: &BoxError) -> bool {
-    matches!(
-        find_error::<StoreError>(error.as_ref()),
-        Some(StoreError::NotFound)
-    )
+pub(crate) fn is_not_found(error: &BackendError) -> bool {
+    matches!(error, BackendError::Store(StoreError::NotFound))
 }

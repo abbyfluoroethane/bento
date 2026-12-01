@@ -1,9 +1,9 @@
 //! The cross-site request check for the whole control plane (SPEC 13).
 //!
-//! The session cookie is valid for the base domain and so for every
-//! subdomain. A guest page at `<name>.<instance_domain>` is same-site with
-//! the dashboard, and `SameSite=Lax` does not stop it from sending an
-//! authenticated POST. Only the `Origin` header tells the two apart.
+//! The session cookie covers the instance domain too (SPEC 13.3). A guest
+//! page at `<name>.<instance_domain>` is same-site with the dashboard, and
+//! `SameSite=Lax` does not stop it from sending an authenticated POST. Only
+//! the `Origin` header tells the two apart.
 //! [`guard_origin`] wraps a finished router, so a route added later is
 //! covered without any work in its handler.
 
@@ -14,7 +14,7 @@ use axum::http::{HeaderMap, Method, Request, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::Response;
 
-use crate::{BoxError, StatusError, error_parts, error_response};
+use crate::{BackendError, StatusError, error_parts, error_response};
 
 /// The origin of the dashboard as a browser writes it in an `Origin`
 /// header. The scheme is always `https`: behind a TLS terminator the
@@ -51,7 +51,7 @@ async fn check(State(base_domain): State<String>, request: Request<Body>, next: 
         origin = ?request.headers().get(header::ORIGIN),
         "cross-site request refused"
     );
-    let error: BoxError = Box::new(StatusError::new(
+    let error: BackendError = BackendError::from(StatusError::new(
         StatusCode::FORBIDDEN,
         "a request that changes state must come from the dashboard",
     ));
@@ -125,7 +125,7 @@ mod tests {
         let status = send(
             &app,
             Method::POST,
-            "/api/instances/uuid-web/stop",
+            "/api/instances/00000000-0000-0000-0000-0000017b573f/stop",
             &[("origin", SIBLING), ("cookie", "bento_session=sid")],
         )
         .await;
@@ -139,7 +139,7 @@ mod tests {
         let status = send(
             &app,
             Method::POST,
-            "/api/instances/uuid-web/stop",
+            "/api/instances/00000000-0000-0000-0000-0000017b573f/stop",
             &[("origin", DASHBOARD), ("cookie", "bento_session=sid")],
         )
         .await;
@@ -152,7 +152,7 @@ mod tests {
         let status = send(
             &app,
             Method::POST,
-            "/api/instances/uuid-web/stop",
+            "/api/instances/00000000-0000-0000-0000-0000017b573f/stop",
             &[("authorization", "Bearer bento_x")],
         )
         .await;
@@ -162,7 +162,7 @@ mod tests {
     #[tokio::test]
     async fn no_origin_with_a_cookie_needs_a_same_origin_fetch_site() {
         let (_fx, app) = guarded_api();
-        let path = "/api/instances/uuid-web/stop";
+        let path = "/api/instances/00000000-0000-0000-0000-0000017b573f/stop";
         let cookie = ("cookie", "bento_session=sid");
         for (site, allowed) in [
             (Some("same-origin"), true),
@@ -187,7 +187,7 @@ mod tests {
             let status = send(
                 &app,
                 Method::POST,
-                "/api/instances/uuid-web/stop",
+                "/api/instances/00000000-0000-0000-0000-0000017b573f/stop",
                 &[("origin", origin)],
             )
             .await;

@@ -1,4 +1,4 @@
-//! The server-rendered dashboard (SPEC 14). Every page is HTML from a
+//! The server-rendered dashboard (SPEC 17). Every page is HTML from a
 //! template over the same [`Store`], [`Lifecycle`], and [`Metrics`]
 //! adapters the JSON API uses; HTMX on the client polls a few fragments
 //! and boosts navigation, and every form still works without it.
@@ -25,12 +25,12 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
 use axum::{Extension, Router};
-use bento_types::{Instance, User};
+use bento_types::{Instance, InstanceId, User, UserId};
 use minijinja::{Environment, Value};
 use serde::Serialize;
 use time::OffsetDateTime;
 
-use crate::{AppState, BoxError, Config, error_parts, is_operator, valid_name};
+use crate::{AppState, BackendError, Config, error_parts, is_operator, valid_name};
 
 /// Builds the page router over a [`Config`] shared with the API router.
 pub fn router(config: Arc<Config>) -> Router {
@@ -60,7 +60,6 @@ pub fn router(config: Arc<Config>) -> Router {
         .route("/vm/{uuid}/delete", post(vm::delete))
         .route("/settings", get(admin::users))
         .route("/settings/configuration", get(admin::configuration))
-        .route("/settings/images", post(admin::add_image))
         .route("/settings/account", get(account::account))
         .route("/settings/account/keys", post(account::add_key))
         .route(
@@ -75,10 +74,10 @@ pub fn router(config: Arc<Config>) -> Router {
         .with_state(state)
 }
 
-/// Resolves the user like the API does. A request without a session should
-/// never get here (the gate answers first), so the failure path only has
-/// to be safe: HTMX gets a redirect header it acts on, a browser gets a
-/// link. Neither redirects to `/`, which would loop when the gate is off.
+/// Resolves the user like the API does. The gate answers a signed-out request
+/// first, so this failure path only has to be safe: HTMX gets a redirect
+/// header, a browser a link. Neither redirects to `/`, which would loop when
+/// the gate is off.
 async fn authenticate(
     State(state): State<AppState>,
     mut request: Request<Body>,
@@ -104,7 +103,6 @@ async fn authenticate(
     }
 }
 
-// ---------------------------------------------------------------------------
 // Templates
 
 static ENV: LazyLock<Environment<'static>> = LazyLock::new(|| {
@@ -205,7 +203,6 @@ fn escape(text: &str) -> String {
         .replace('"', "&quot;")
 }
 
-// ---------------------------------------------------------------------------
 // Formatting helpers, exposed to templates as filters
 
 /// `1536` → `1.5 GiB`, `512` → `512 MiB`.
@@ -270,7 +267,6 @@ pub(crate) fn relative(value: Option<OffsetDateTime>) -> String {
     then.date().to_string()
 }
 
-// ---------------------------------------------------------------------------
 // The shell every page shares
 
 #[derive(Debug, Clone, Serialize)]
@@ -281,7 +277,7 @@ pub(crate) struct Toast {
 
 #[derive(Debug, Clone, Serialize)]
 pub(crate) struct SidebarVm {
-    pub(crate) uuid: String,
+    pub(crate) uuid: InstanceId,
     pub(crate) name: String,
     pub(crate) state: String,
     pub(crate) shared: bool,
@@ -289,7 +285,7 @@ pub(crate) struct SidebarVm {
 
 #[derive(Debug, Clone, Serialize)]
 pub(crate) struct UserCtx {
-    pub(crate) id: i64,
+    pub(crate) id: UserId,
     pub(crate) name: String,
     pub(crate) email: String,
     pub(crate) operator: bool,
@@ -303,7 +299,7 @@ pub(crate) struct Shell {
     pub(crate) vms: Vec<SidebarVm>,
     /// The control plane's domain, for the SSH hints.
     pub(crate) base_domain: String,
-    /// The domain an instance publishes under, for the links (SPEC 7.1).
+    /// The domain an instance publishes under, for the links (SPEC 10.1).
     pub(crate) instance_domain: String,
     pub(crate) path: String,
     pub(crate) toast: Option<Toast>,
@@ -341,7 +337,7 @@ pub(crate) fn toast_from(params: &HashMap<String, String>) -> Option<Toast> {
 pub(crate) async fn visible_instances(
     state: &AppState,
     user: &User,
-) -> Result<Vec<Instance>, BoxError> {
+) -> Result<Vec<Instance>, BackendError> {
     let mut instances = state.0.store.instances_by_owner(user.id).await?;
     instances.extend(state.0.store.instances_shared_with(user.id).await?);
     instances.sort_by(|left, right| left.name.cmp(&right.name));
@@ -353,7 +349,7 @@ pub(crate) async fn shell(
     user: &User,
     path: &str,
     params: &HashMap<String, String>,
-) -> Result<Shell, BoxError> {
+) -> Result<Shell, BackendError> {
     let vms = visible_instances(state, user)
         .await?
         .into_iter()
@@ -398,7 +394,12 @@ pub(crate) fn error_page(shell: Shell, status: StatusCode, message: impl Into<St
 
 /// Maps an adapter error to an error page inside the shell. When even the
 /// shell cannot be built (the store is down), a bare page still says so.
-pub(crate) async fn failed(state: &AppState, user: &User, path: &str, error: BoxError) -> Response {
+pub(crate) async fn failed(
+    state: &AppState,
+    user: &User,
+    path: &str,
+    error: BackendError,
+) -> Response {
     let (status, message) = error_parts(&error);
     match shell(state, user, path, &HashMap::new()).await {
         Ok(shell) => error_page(shell, status, message),
@@ -434,13 +435,14 @@ pub(crate) fn urlencode(text: &str) -> String {
 /// An instance as the templates see it.
 #[derive(Debug, Clone, Serialize)]
 pub(crate) struct VmView {
-    pub(crate) uuid: String,
+    pub(crate) uuid: InstanceId,
     pub(crate) name: String,
     pub(crate) owner: String,
     pub(crate) mine: bool,
     pub(crate) state: String,
-    pub(crate) address: String,
+    pub(crate) address: std::net::Ipv4Addr,
     pub(crate) image: String,
+    pub(crate) arch: String,
     pub(crate) vcpu: u32,
     pub(crate) memory_mib: u64,
     pub(crate) memory_gib: f64,
@@ -468,7 +470,7 @@ pub(crate) async fn vm_view(state: &AppState, instance: Instance, viewer: &User)
             .unwrap_or_default()
     };
     // The link and the SSH host are different domains once the operator
-    // splits them (SPEC 7.1): an instance publishes under the instance
+    // splits them (SPEC 10.1): an instance publishes under the instance
     // domain, but the SSH frontend answers on the control plane.
     let domain = &state.0.instance_domain;
     let ssh_domain = &state.0.base_domain;
@@ -482,6 +484,7 @@ pub(crate) async fn vm_view(state: &AppState, instance: Instance, viewer: &User)
         state: instance.state.to_string(),
         address: instance.address,
         image: instance.image_name,
+        arch: instance.arch.to_string(),
         vcpu: instance.vcpu,
         memory_mib: instance.memory_mib,
         memory_gib: instance.memory_mib as f64 / 1024.0,
@@ -501,7 +504,18 @@ pub(crate) async fn readable_instance(
     state: &AppState,
     uuid: &str,
     user: &User,
-) -> Result<Option<Instance>, BoxError> {
+) -> Result<Option<Instance>, BackendError> {
+    match uuid.parse() {
+        Ok(uuid) => readable_instance_by_id(state, uuid, user).await,
+        Err(_) => Ok(None),
+    }
+}
+
+pub(crate) async fn readable_instance_by_id(
+    state: &AppState,
+    uuid: InstanceId,
+    user: &User,
+) -> Result<Option<Instance>, BackendError> {
     let instance = match state.0.store.instance(uuid).await {
         Ok(instance) => instance,
         Err(error) if crate::is_not_found(&error) => return Ok(None),
@@ -514,17 +528,25 @@ pub(crate) async fn readable_instance(
     }
 }
 
-/// Parses a name the way the API does, with the same messages. The JSON and
-/// HTML paths share this so a reserved name is refused at both (SPEC 7.4).
-pub(crate) fn checked_name(name: &str, reserved: &[String]) -> Result<String, String> {
+/// Validates a name with the API's messages, so the JSON and HTML paths refuse
+/// the same names (SPEC 10.4).
+pub(crate) fn checked_name(name: &str, reserved: &[String]) -> Result<String, NameRefused> {
     let name = name.trim();
     if !valid_name(name) {
-        return Err(crate::BAD_NAME.to_string());
+        return Err(NameRefused::Shape);
     }
     if bento_types::is_reserved(name, reserved) {
-        return Err(bento_types::reserved_name_message(name));
+        return Err(NameRefused::Reserved(name.to_owned()));
     }
-    Ok(name.to_string())
+    Ok(name.to_owned())
+}
+
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+pub(crate) enum NameRefused {
+    #[error("{}", crate::BAD_NAME)]
+    Shape,
+    #[error("{}", bento_types::reserved_name_message(.0))]
+    Reserved(String),
 }
 
 /// Form checkboxes arrive as `on` or not at all.
@@ -532,5 +554,4 @@ pub(crate) fn checked(value: &Option<String>) -> bool {
     value.is_some()
 }
 
-// Re-exported for the handlers' signatures.
 pub(crate) type Viewer = Extension<User>;

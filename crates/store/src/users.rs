@@ -1,13 +1,12 @@
 use std::collections::HashSet;
 use std::net::Ipv4Addr;
 
-use bento_config::Ipv4Prefix;
-use bento_types::User;
+use bento_types::{Ipv4Prefix, User, UserId};
 use rusqlite::{OptionalExtension, params};
 
 use crate::{Error, Result, Store, format_time, get_u64, parse_time};
 
-/// What one user has provisioned (SPEC 6.1). There is no per-user
+/// What one user has provisioned (SPEC 8.1). There is no per-user
 /// limit to compare it against; the dashboard shows it against the host.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Usage {
@@ -19,7 +18,7 @@ pub struct Usage {
 
 impl Store {
     /// Creates a user and allocates the lowest free `/24` from
-    /// `private_range` (SPEC 6.2, 13). The scan and insert share one
+    /// `private_range` (SPEC 9.1, 13.1). The scan and insert share one
     /// transaction, and the unique index on `users.subnet` backs the
     /// allocation. An absent OIDC subject is stored as `NULL`.
     pub async fn register_user(
@@ -42,7 +41,7 @@ impl Store {
     /// Registers a user under `preferred`, or under the first free
     /// `preferred-2`, `preferred-3`, ... when that name is taken.
     ///
-    /// OIDC provisioning needs this (SPEC 13): the account name is derived
+    /// OIDC provisioning needs this (SPEC 13.1): the account name is derived
     /// from claims the provider chose, so two identities can perfectly well
     /// arrive wanting the same one, and there is no human in the loop to ask.
     /// The search shares the insert's transaction, which is `BEGIN
@@ -73,7 +72,7 @@ impl Store {
         private_range: Ipv4Prefix,
         dedupe_name: bool,
     ) -> Result<User> {
-        let now = self.clock();
+        let clock = self.clock.clone();
         self.with_tx(move |tx| {
             let name = if dedupe_name {
                 available_name(tx, &name)?
@@ -81,26 +80,23 @@ impl Store {
                 name
             };
             let mut statement = tx.prepare("SELECT subnet FROM users")?;
-            let subnet_rows = statement.query_map([], |row| row.get::<_, String>(0))?;
+            let subnet_rows = statement.query_map([], |row| row.get::<_, Ipv4Prefix>(0))?;
             let mut used = HashSet::new();
             for subnet in subnet_rows {
                 let subnet = subnet?;
-                let parsed = subnet.parse::<Ipv4Prefix>().map_err(|message| {
-                    Error::InvalidPrivateRange(format!("user subnet {subnet:?}: {message}"))
-                })?;
-                used.insert(masked_address(parsed.addr, parsed.bits));
+                used.insert(masked_address(subnet.addr, subnet.bits));
             }
             drop(statement);
 
             let subnet = next_free_subnet(private_range, &used)?;
-            let created_at = now().to_offset(time::UtcOffset::UTC);
+            let created_at = clock.now().to_offset(time::UtcOffset::UTC);
             tx.execute(
                 "INSERT INTO users (name, email, oidc_subject, subnet, created_at) \
                  VALUES (?, ?, ?, ?, ?)",
                 params![name, email, oidc_subject, subnet, format_time(created_at)?],
             )?;
             Ok(User {
-                id: tx.last_insert_rowid(),
+                id: UserId(tx.last_insert_rowid()),
                 name,
                 email,
                 oidc_subject,
@@ -112,7 +108,7 @@ impl Store {
     }
 
     /// Returns one user by primary key.
-    pub async fn user_by_id(&self, id: i64) -> Result<User> {
+    pub async fn user_by_id(&self, id: UserId) -> Result<User> {
         self.user_by("id", id).await
     }
 
@@ -121,7 +117,7 @@ impl Store {
         self.user_by("name", name.into()).await
     }
 
-    /// Returns one user by OIDC subject (SPEC 13).
+    /// Returns one user by OIDC subject (SPEC 13.1).
     pub async fn user_by_oidc_subject(&self, subject: impl Into<String>) -> Result<User> {
         self.user_by("oidc_subject", subject.into()).await
     }
@@ -144,7 +140,7 @@ impl Store {
 
     /// Returns every user ordered by name. The control plane walks this
     /// list at startup to re-ensure per-user networks and build the
-    /// firewall ruleset (SPEC 6.2, 6.3).
+    /// firewall ruleset (SPEC 9.1, 9.7).
     pub async fn users(&self) -> Result<Vec<User>> {
         self.with_conn(|conn| {
             let mut statement = conn.prepare(
@@ -157,8 +153,8 @@ impl Store {
         .await
     }
 
-    /// Sums what one user has provisioned (SPEC 6.1).
-    pub async fn usage_for(&self, user_id: i64) -> Result<Usage> {
+    /// Sums what one user has provisioned (SPEC 8.1).
+    pub async fn usage_for(&self, user_id: UserId) -> Result<Usage> {
         self.with_conn(move |conn| {
             Ok(conn.query_row(
                 "SELECT COUNT(*), COALESCE(SUM(vcpu), 0), \
@@ -215,7 +211,7 @@ fn available_name(tx: &rusqlite::Transaction<'_>, preferred: &str) -> Result<Str
     Err(Error::NameTaken)
 }
 
-fn next_free_subnet(range: Ipv4Prefix, used: &HashSet<Ipv4Addr>) -> Result<String> {
+fn next_free_subnet(range: Ipv4Prefix, used: &HashSet<Ipv4Addr>) -> Result<Ipv4Prefix> {
     if range.bits > 24 {
         return Err(Error::InvalidPrivateRange(format!(
             "{}/{} is narrower than /24",
@@ -227,7 +223,10 @@ fn next_free_subnet(range: Ipv4Prefix, used: &HashSet<Ipv4Addr>) -> Result<Strin
     for index in 0..count {
         let address = Ipv4Addr::from(base + (index << 8));
         if !used.contains(&address) {
-            return Ok(format!("{address}/24"));
+            return Ok(Ipv4Prefix {
+                addr: address,
+                bits: 24,
+            });
         }
     }
     Err(Error::SubnetsExhausted)
@@ -244,7 +243,7 @@ fn masked_address(address: Ipv4Addr, bits: u8) -> Ipv4Addr {
 
 #[cfg(test)]
 mod tests {
-    use bento_config::Ipv4Prefix;
+    use bento_types::Ipv4Prefix;
 
     use super::Usage;
     use crate::Error;
@@ -259,7 +258,7 @@ mod tests {
                 .register_user(name, format!("{name}@example.org"), None, test_range())
                 .await
                 .unwrap();
-            assert_eq!(user.subnet, expected[index]);
+            assert_eq!(user.subnet, expected[index].parse().unwrap());
         }
     }
 
@@ -283,7 +282,7 @@ mod tests {
             .register_user("dave", "dave@example.org", None, test_range())
             .await
             .unwrap();
-        assert_eq!(user.subnet, "10.100.1.0/24");
+        assert_eq!(user.subnet.to_string(), "10.100.1.0/24");
     }
 
     #[tokio::test]
@@ -411,7 +410,7 @@ mod tests {
             ["alice", "bob", "carol"]
         );
         for user in users {
-            assert!(!user.subnet.is_empty());
+            assert_eq!(user.subnet.bits, 24);
             assert_eq!(
                 user.oidc_subject.as_deref(),
                 Some(format!("sub-{}", user.name).as_str())

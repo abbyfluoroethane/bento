@@ -5,7 +5,7 @@ The JSON API (`src/*.rs`) and the server-rendered dashboard (`src/pages`, `templ
 ## Pages
 
 * A page handler and a JSON handler call the same adapter. Never duplicate logic.
-* Handlers render templates. No HTML strings in Rust beyond the two fallbacks in `pages/mod.rs`.
+* Handlers render templates. No HTML strings in Rust beyond the three plain fallbacks in `pages/mod.rs` (expired session, template error, error shell).
 * Every form works without JavaScript. HTMX adds boosted navigation and polling on top.
 * A polled fragment sets `hx-target="this"`. HTMX inherits `hx-target` down the tree, and a missing one replaces the whole page.
 * A stranger gets 404. A sharer who tries to write gets 403.

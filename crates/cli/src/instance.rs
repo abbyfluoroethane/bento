@@ -1,4 +1,4 @@
-//! Lifecycle commands from SPEC 15: `new`, `rm`, `start`, `stop`, `restart`,
+//! Lifecycle commands from SPEC 18.1: `new`, `rm`, `start`, `stop`, `restart`,
 //! `rename`, `cp`, `resize`, and `console`.
 
 use std::io::{Read, Write};
@@ -13,14 +13,15 @@ impl Cli {
     pub(crate) async fn new_command(&self, env: &mut Env<'_>) -> i32 {
         let flags = match parse_flags(
             env.args,
-            &["image", "memory", "cpu", "disk"],
+            &["image", "arch", "memory", "cpu", "disk"],
             &["nested", "no-ksm"],
         ) {
             Ok(flags) => flags,
             Err(error) => return flag_error(env, error),
         };
         if flags.positionals.len() != 1 {
-            return env.usage("new <name> [--image --memory --cpu --disk --nested --no-ksm]");
+            return env
+                .usage("new <name> [--image --arch --memory --cpu --disk --nested --no-ksm]");
         }
         let name = &flags.positionals[0];
         if let Err(error) = validate_name(name, &self.options.reserved_names) {
@@ -34,17 +35,22 @@ impl Cli {
         else {
             return env.usage("new: --image is required (no default image is configured)");
         };
-        let cpu = match flags.values.get("cpu") {
-            Some(value) => match value.parse::<u32>() {
-                Ok(value) => value,
-                Err(_) => return flag_error(env, format!("invalid value {value:?} for flag -cpu")),
+        let arch = match flags.values.get("arch") {
+            Some(value) => match value.parse::<bento_types::Arch>() {
+                Ok(arch) => Some(arch),
+                Err(_) => {
+                    return env.usage("new: --arch must be x86_64 or aarch64");
+                }
+            },
+            None => None,
+        };
+        let vcpu = match flags.values.get("cpu") {
+            Some(value) => match cpu_flag(env, value) {
+                Ok(count) => count,
+                Err(code) => return code,
             },
             None => self.options.default_vcpu,
         };
-        if cpu < 1 {
-            return env.fail_message("--cpu must be at least 1");
-        }
-        let vcpu = cpu;
         let memory_mib = match flags.values.get("memory") {
             Some(value) => match parse_memory_mib(value) {
                 Ok(value) => value,
@@ -63,6 +69,7 @@ impl Cli {
             owner_id: env.user.id,
             name: name.clone(),
             image,
+            arch,
             vcpu,
             memory_mib,
             disk_gib,
@@ -75,20 +82,17 @@ impl Cli {
         };
         let _ = writeln!(
             env.out,
-            "created {}: image {}, {} vCPU, {} MiB memory, {} GiB disk",
+            "created {}: image {} ({}), {} vCPU, {} MiB memory, {} GiB disk",
             instance.name,
             instance.image_name,
+            instance.arch,
             instance.vcpu,
             instance.memory_mib,
             instance.disk_gib
         );
         let _ = writeln!(env.out, "address {}", instance.address);
-        if !self.options.domain.is_empty() {
-            let _ = writeln!(
-                env.out,
-                "connect with: ssh {}@{}",
-                instance.name, self.options.domain
-            );
+        if let Some(domain) = &self.options.domain {
+            let _ = writeln!(env.out, "connect with: ssh {}@{}", instance.name, domain);
         }
         0
     }
@@ -105,8 +109,8 @@ impl Cli {
         let Some(instance) = self.resolve_owned(env, &name).await else {
             return 1;
         };
-        // SPEC 11.1: rm asks for confirmation; --force is for scripts. The
-        // prompt names the instance (SPEC 14.4).
+        // SPEC 14.2: rm asks for confirmation; --force is for scripts. The
+        // prompt names the instance (SPEC 17.4).
         if !flags.booleans.get("force").copied().unwrap_or(false)
             && !confirm(
                 env.input,
@@ -161,7 +165,7 @@ impl Cli {
             Ok(result) => result,
             Err(error) => return env.fail(error),
         };
-        // SPEC 11.1: report which path the stop took.
+        // SPEC 14.2: report which path the stop took.
         match result {
             StopResult::Graceful => {
                 let _ = writeln!(env.out, "stop: {name} shut down after the ACPI request");
@@ -207,7 +211,7 @@ impl Cli {
         if let Err(error) = validate_name(&new_name, &self.options.reserved_names) {
             return env.fail_message(error);
         }
-        // SPEC 7.3: confirm when visibility is public, stating two facts: the
+        // SPEC 10.3: confirm when visibility is public, stating two facts: the
         // old URL stops working (no redirect), and the SSH user name changes.
         if instance.visibility == bento_types::Visibility::Public {
             let prompt = format!(
@@ -241,7 +245,7 @@ impl Cli {
         let Some(source) = self.resolve(env, &source_name).await else {
             return 1;
         };
-        // SPEC 15: cp copies a stopped instance.
+        // SPEC 14.2: cp copies a stopped instance.
         if source.state != State::Stopped {
             return env.fail_message(format!(
                 "cp: the source {:?} must be stopped, its state is {}",
@@ -255,6 +259,8 @@ impl Cli {
             owner_id: env.user.id,
             name: target,
             image: source.image_name.clone(),
+            // The copy stays on the source's architecture (SPEC 6.2).
+            arch: Some(source.arch),
             vcpu: source.vcpu,
             memory_mib: source.memory_mib,
             disk_gib: source.disk_gib,
@@ -303,15 +309,10 @@ impl Cli {
             };
         }
         if let Some(value) = flags.values.get("cpu") {
-            // `u32` rejects a negative or oversized count at the parse.
-            let cpu = match value.parse::<u32>() {
-                Ok(value) => value,
-                Err(_) => return flag_error(env, format!("invalid value {value:?} for flag -cpu")),
-            };
-            if cpu < 1 {
-                return env.fail_message("--cpu must be at least 1");
+            match cpu_flag(env, value) {
+                Ok(count) => request.vcpu = Some(count),
+                Err(code) => return code,
             }
-            request.vcpu = Some(cpu);
         }
         if let Some(value) = flags.values.get("disk") {
             let disk = match parse_disk_gib(value) {
@@ -334,7 +335,7 @@ impl Cli {
                 "resize: name at least one of --memory, --cpu, --disk, --nested, --no-nested",
             );
         }
-        // SPEC 11.1: tell the user before the change that a restart is needed.
+        // SPEC 14.2: tell the user before the change that a restart is needed.
         let name = instance.name.clone();
         let _ = writeln!(
             env.out,
@@ -367,7 +368,19 @@ impl Cli {
     }
 }
 
-fn flag_error(env: &mut Env<'_>, error: String) -> i32 {
+/// A `--cpu` count of at least 1; on failure, the exit code after the message.
+fn cpu_flag(env: &mut Env<'_>, value: &str) -> Result<u32, i32> {
+    match value.parse::<u32>() {
+        Ok(0) => Err(env.fail_message("--cpu must be at least 1")),
+        Ok(count) => Ok(count),
+        Err(_) => Err(flag_error(
+            env,
+            format!("invalid value {value:?} for flag -cpu"),
+        )),
+    }
+}
+
+fn flag_error(env: &mut Env<'_>, error: impl std::fmt::Display) -> i32 {
     let _ = writeln!(env.err, "{error}");
     2
 }

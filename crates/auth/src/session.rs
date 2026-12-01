@@ -1,4 +1,5 @@
 use async_trait::async_trait;
+use bento_types::UserId;
 use http::HeaderMap;
 use http::header::HeaderValue;
 use std::collections::HashMap;
@@ -6,7 +7,7 @@ use time::macros::format_description;
 use time::{OffsetDateTime, UtcOffset};
 use tokio::sync::RwLock;
 
-use crate::{BoxError, Service, cookie_value, encode_cookie_value, random_token, store_error};
+use crate::{BackendError, Service, cookie_value, encode_cookie_value, random_token};
 
 /// The name of the base-domain session cookie.
 pub const SESSION_COOKIE_NAME: &str = "bento_session";
@@ -16,7 +17,7 @@ pub const SESSION_COOKIE_NAME: &str = "bento_session";
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Session {
     pub id: String,
-    pub user_id: i64,
+    pub user_id: UserId,
     pub created_at: OffsetDateTime,
     pub expires_at: OffsetDateTime,
 }
@@ -27,7 +28,7 @@ pub struct Session {
 #[async_trait]
 pub trait SessionStore: Send + Sync {
     /// Stores or replaces a session.
-    async fn put(&self, session: Session) -> std::result::Result<(), BoxError>;
+    async fn put(&self, session: Session) -> std::result::Result<(), BackendError>;
     /// Returns the session with the given ID.
     async fn get(&self, id: &str) -> Option<Session>;
     /// Removes the session with the given ID. Deleting a missing session
@@ -60,7 +61,7 @@ impl MemorySessionStore {
 
 #[async_trait]
 impl SessionStore for MemorySessionStore {
-    async fn put(&self, session: Session) -> std::result::Result<(), BoxError> {
+    async fn put(&self, session: Session) -> std::result::Result<(), BackendError> {
         self.sessions
             .write()
             .await
@@ -79,8 +80,8 @@ impl SessionStore for MemorySessionStore {
 
 impl Service {
     /// Creates and stores a new session for `user_id`.
-    pub(crate) async fn new_session(&self, user_id: i64) -> crate::Result<Session> {
-        let now = (self.now)();
+    pub(crate) async fn new_session(&self, user_id: UserId) -> crate::Result<Session> {
+        let now = self.clock.now();
         let session = Session {
             id: random_token(),
             user_id,
@@ -90,7 +91,7 @@ impl Service {
         self.sessions
             .put(session.clone())
             .await
-            .map_err(|error| store_error("store session", error))?;
+            .map_err(crate::Error::StoreSession)?;
         Ok(session)
     }
 
@@ -100,7 +101,7 @@ impl Service {
             return None;
         }
         let session = self.sessions.get(id).await?;
-        if session.expires_at <= (self.now)() {
+        if session.expires_at <= self.clock.now() {
             self.sessions.delete(id).await;
             return None;
         }
@@ -122,23 +123,19 @@ impl Service {
         }
         let mut response = crate::redirect_response("/");
         crate::append_cookie(&mut response, self.clear_session_cookie());
-        // Signing out of Bento does not sign the visitor out of the
-        // identity provider, so the landing page's silent probe would
-        // find that session and hand them straight back in -- a logout
-        // button that visibly does nothing. Suppressing the next probe
-        // lands them on the splash instead, where signing in again is a
-        // deliberate click.
-        self.suppress_next_probe(&mut response);
+        // The provider session survives logout, so a silent probe would sign
+        // the visitor straight back in. Declined sends them to the splash.
+        crate::landing::Probe::Declined.write(&mut response);
         response
     }
 
     pub(crate) fn session_cookie(&self, session: &Session) -> HeaderValue {
-        // Domain is set to the base domain so the cookie is sent to every
-        // subdomain; HttpOnly, Secure, and SameSite=Lax per SPEC 13.
+        // Shared parent of dashboard and instance hosts, so a private
+        // instance sees it (SPEC 13.3). The proxy strips it from guest requests.
         cookie_header(
             SESSION_COOKIE_NAME,
             &session.id,
-            Some(&self.base_domain),
+            Some(&self.cookie_domain),
             Some(session.expires_at),
             None,
         )
@@ -148,7 +145,7 @@ impl Service {
         cookie_header(
             SESSION_COOKIE_NAME,
             "",
-            Some(&self.base_domain),
+            Some(&self.cookie_domain),
             None,
             Some(-1),
         )
@@ -192,8 +189,8 @@ fn cookie_header(
 
 #[cfg(test)]
 mod tests {
+    use bento_types::InstanceId;
     use std::collections::HashSet;
-    use std::sync::Arc;
 
     use time::Duration;
 
@@ -206,7 +203,7 @@ mod tests {
         let store = MemorySessionStore::new();
         let session = Session {
             id: "abc".into(),
-            user_id: 7,
+            user_id: UserId(7),
             created_at: TEST_EPOCH,
             expires_at: TEST_EPOCH + Duration::HOUR,
         };
@@ -229,7 +226,7 @@ mod tests {
             store
                 .put(Session {
                     id: id.into(),
-                    user_id: 0,
+                    user_id: UserId(0),
                     created_at: TEST_EPOCH,
                     expires_at,
                 })
@@ -246,15 +243,23 @@ mod tests {
     async fn session_expiry() {
         let clock = FakeClock::new(TEST_EPOCH);
         let (service, _, access, _) = new_test_service(&clock);
-        access.grant("uuid-1", 7);
+        access.grant(InstanceId::from_u128(1), UserId(7));
         let service = service.with_session_ttl(Duration::HOUR);
 
-        let session = service.new_session(7).await.unwrap();
+        let session = service.new_session(UserId(7)).await.unwrap();
         assert_eq!(session.expires_at, TEST_EPOCH + Duration::HOUR);
-        assert_eq!(service.authorize(&session.id, "uuid-1").await.unwrap(), 7);
+        assert_eq!(
+            service
+                .authorize(&session.id, InstanceId::from_u128(1))
+                .await
+                .unwrap(),
+            UserId(7)
+        );
         clock.advance(Duration::HOUR + Duration::SECOND);
         assert!(matches!(
-            service.authorize(&session.id, "uuid-1").await,
+            service
+                .authorize(&session.id, InstanceId::from_u128(1))
+                .await,
             Err(Error::Unauthenticated)
         ));
         assert!(service.sessions.get(&session.id).await.is_none());
@@ -266,7 +271,7 @@ mod tests {
         let (service, _, _, _) = new_test_service(&clock);
         let mut seen = HashSet::new();
         for _ in 0..100 {
-            let session = service.new_session(1).await.unwrap();
+            let session = service.new_session(UserId(1)).await.unwrap();
             assert!(session.id.len() >= 40);
             assert!(seen.insert(session.id));
         }
@@ -278,7 +283,7 @@ mod tests {
         let (service, _, _, _) = new_test_service(&clock);
         let session = Session {
             id: "sid".into(),
-            user_id: 1,
+            user_id: UserId(1),
             created_at: TEST_EPOCH,
             expires_at: TEST_EPOCH + Duration::HOUR,
         };
@@ -294,8 +299,51 @@ mod tests {
         let clear = clear_header.to_str().unwrap();
         assert!(clear.contains("Max-Age=-1"));
         assert!(clear.contains("Domain=bento.example.org"));
+    }
 
-        let memory: Arc<dyn SessionStore> = Arc::new(MemorySessionStore::new());
-        let _ = service.with_session_store(memory);
+    #[test]
+    fn cookie_domain_covers_the_instance_domain() {
+        for (base, instance, want) in [
+            (
+                "bento.example.org",
+                "bento.example.org",
+                "bento.example.org",
+            ),
+            ("bento.example.org", "example.org", "example.org"),
+            ("bento.example.org", "vms.example.org", "example.org"),
+            ("bento.example.org", "example.net", "bento.example.org"),
+            ("bento.example.org", "org", "bento.example.org"),
+            ("bento.example.org", "xample.org", "bento.example.org"),
+        ] {
+            assert_eq!(
+                super::super::shared_domain(base, instance),
+                want,
+                "{base} {instance}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn session_cookie_reaches_a_parent_instance_domain() {
+        let clock = FakeClock::new(TEST_EPOCH);
+        let (service, _, _, _) = new_test_service(&clock);
+        let service = service.with_instance_domain("example.org");
+        let session = Session {
+            id: "sid".into(),
+            user_id: UserId(1),
+            created_at: TEST_EPOCH,
+            expires_at: TEST_EPOCH + Duration::HOUR,
+        };
+        let cookie = service.session_cookie(&session);
+        let cookie = cookie.to_str().unwrap();
+        assert!(cookie.contains("; Domain=example.org;"), "{cookie}");
+        assert!(cookie.contains("; SameSite=Lax"));
+        assert!(
+            service
+                .clear_session_cookie()
+                .to_str()
+                .unwrap()
+                .contains("Domain=example.org")
+        );
     }
 }

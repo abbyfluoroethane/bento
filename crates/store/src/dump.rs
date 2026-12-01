@@ -5,12 +5,12 @@ use std::time::Duration;
 use rusqlite::backup::Backup;
 use rusqlite::{Connection, OpenFlags, TransactionBehavior};
 
-use crate::{Error, Result, Store, migrate, path_text};
+use crate::{Clock, Error, Result, Store, migrate, path_text};
 
 impl Store {
-    /// Writes a consistent database snapshot with SQLite's online backup API
-    /// (SPEC 12.1). WAL makes a raw file copy unsafe. The destination must
-    /// not exist and is never overwritten.
+    /// Writes a consistent snapshot with SQLite's online backup API (SPEC
+    /// 16.3); a raw file copy is unsafe under WAL. The destination must not
+    /// exist.
     pub async fn dump_db(&self, destination: impl AsRef<Path>) -> Result<()> {
         let destination = destination.as_ref().to_path_buf();
         self.with_conn(move |source| {
@@ -43,59 +43,37 @@ impl Store {
 
 impl Store {
     /// Replaces this database with the one at `source`, brought up to the
-    /// current schema (MULTI-NODE 16, SPEC 12.1).
+    /// current schema (SPEC 16.4).
     ///
-    /// The work happens on a temporary copy first, in the directory of
-    /// the live database so that both sit on one file system:
+    /// The work happens on a temporary copy beside the live database:
     ///
-    /// 1. copy `source` to the temporary file;
-    /// 2. run the baseline and every migration on it, and apply the
-    ///    epoch and generation rules;
+    /// 1. copy `source` to it;
+    /// 2. run the baseline and every migration, and apply the epoch and
+    ///    generation rules;
     /// 3. check it (`integrity_check`, `foreign_key_check`);
     /// 4. only then copy its pages into the live connection.
     ///
-    /// A failure in steps 1 to 3 leaves the live database as it was and
-    /// returns [`Error::RestoreNotApplied`]. The temporary file, with any
-    /// `-wal`, `-shm`, and `-journal` file, is removed on every path.
+    /// A failure in steps 1 to 3 returns [`Error::RestoreNotApplied`] and
+    /// leaves the live database as it was. The temporary file and its
+    /// `-wal`, `-shm`, and `-journal` files are removed on every path.
     ///
-    /// Step 4 uses SQLite's backup API into the open live connection, with
-    /// all pages in one step. That is one write transaction on the live
-    /// database: a reader sees the old content or the new, and a failure
-    /// rolls back. A file swap would leave the open connection on the
-    /// replaced inode and would need the live `-wal` and `-shm` files
-    /// removed in step with it. Backup into the connection keeps the live
-    /// database in WAL mode and its WAL consistent. The temporary copy
-    /// stays in rollback-journal mode, so it has no WAL to carry over.
-    ///
-    /// The units must be stopped. This is an operator command, not a
-    /// running-service one, and it does not coordinate with other writers.
+    /// Step 4 is SQLite's backup into the open connection in one step: one
+    /// write transaction, so a reader sees the old content or the new and
+    /// a failure rolls back. A file swap would strand the connection on the
+    /// replaced inode. The units must be stopped; this does not coordinate
+    /// with other writers.
     pub async fn restore_db(&self, source: impl AsRef<Path>) -> Result<()> {
-        self.restore_db_with(source.as_ref().to_path_buf(), crate::prepare_schema)
-            .await
-    }
-
-    /// [`Store::restore_db`] with the schema step given, so a test can
-    /// make it fail.
-    async fn restore_db_with(
-        &self,
-        source: PathBuf,
-        prepare: fn(&mut Connection, crate::Clock) -> Result<()>,
-    ) -> Result<()> {
-        let now = self.clock();
-        self.with_conn_mut(move |target| restore_into(target, &source, now, prepare))
+        let source = source.as_ref().to_path_buf();
+        let clock = self.clock.clone();
+        self.with_conn_mut(move |target| restore_into(target, &source, &clock))
             .await
     }
 }
 
-fn restore_into(
-    target: &mut Connection,
-    source: &Path,
-    now: crate::Clock,
-    prepare: fn(&mut Connection, crate::Clock) -> Result<()>,
-) -> Result<()> {
+fn restore_into(target: &mut Connection, source: &Path, clock: &Clock) -> Result<()> {
     let display = path_text(source);
-    // Read-only, so a source that is not a database is refused here
-    // rather than created as an empty one.
+    // Read-only, so a source that is not a database is refused here rather
+    // than created as an empty one.
     let from =
         Connection::open_with_flags(source, OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(|error| {
             match error {
@@ -107,7 +85,7 @@ fn restore_into(
             }
         })?;
     // A copy that a later build migrated is refused before anything is
-    // written (SPEC 12.1).
+    // written (SPEC 16.2).
     migrate::check_source(&from)?;
     let (live_epoch, live_generations) = read_fences(target)?;
     let live_path = target
@@ -117,18 +95,11 @@ fn restore_into(
         .ok_or(rusqlite::Error::InvalidPath(PathBuf::new()))?;
 
     let temporary = TemporaryDatabase::create(&live_path)?;
-    let prepared = prepare_copy(
-        &from,
-        &temporary.path,
-        live_epoch,
-        live_generations,
-        now,
-        prepare,
-    )
-    .map_err(|error| Error::RestoreNotApplied(Box::new(error)))?;
+    let prepared = prepare_copy(&from, &temporary.path, live_epoch, live_generations, clock)
+        .map_err(|error| Error::RestoreNotApplied(Box::new(error)))?;
     drop(from);
 
-    // The swap. Nothing above wrote to the live database.
+    // Nothing above wrote to the live database.
     {
         let backup = Backup::new(&prepared, target)?;
         backup.run_to_completion(i32::MAX, Duration::from_millis(1), None)?;
@@ -145,8 +116,7 @@ fn prepare_copy(
     path: &Path,
     live_epoch: i64,
     live_generations: Vec<(String, i64)>,
-    now: crate::Clock,
-    prepare: fn(&mut Connection, crate::Clock) -> Result<()>,
+    clock: &Clock,
 ) -> Result<Connection> {
     let mut copy = Connection::open(path)?;
     copy.pragma_update(None, "foreign_keys", true)?;
@@ -154,15 +124,12 @@ fn prepare_copy(
         let backup = Backup::new(from, &mut copy)?;
         backup.run_to_completion(128, Duration::from_millis(1), None)?;
     }
-    prepare(&mut copy, now)?;
+    crate::prepare_schema(&mut copy, clock)?;
 
-    // The copy holds an older controller epoch and older dispatch
-    // generations. A runner refuses every epoch below the one it
-    // accepted, so an epoch that went backwards would fence the
-    // controller out of every runner until it caught up
-    // (MULTI-NODE 11.3). Keep the higher value. The copy may also carry
-    // a live holder from the moment it was taken; the units are
-    // stopped, so no holder is valid (SPEC 12.1).
+    // Keep the higher epoch and generations: a runner refuses an epoch
+    // below the one it accepted, so a lower one would fence the controller
+    // out (SPEC 15.4, 16.4). The copy may carry a holder from when it was
+    // taken; the units are stopped, so none is valid.
     let tx = copy.transaction_with_behavior(TransactionBehavior::Immediate)?;
     tx.execute(
         "UPDATE controller_lease \
@@ -210,7 +177,7 @@ impl TemporaryDatabase {
         let mut name = live.as_os_str().to_os_string();
         name.push(format!(".restore-{}-{nanos}.tmp", std::process::id()));
         let path = PathBuf::from(name);
-        // `create_new` so that this never opens a file that exists.
+        // `create_new`: never open a file that exists.
         OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -281,18 +248,18 @@ mod tests {
             .create_instance(instance.clone(), Duration::ZERO, Capacity::unbounded())
             .await
             .unwrap();
-        store.touch_last_seen(&instance.uuid).await.unwrap();
+        store.touch_last_seen(instance.uuid).await.unwrap();
 
         let output_directory = tempfile::tempdir().unwrap();
         let destination = output_directory.path().join("backup.db");
         store.dump_db(&destination).await.unwrap();
-        store.delete_instance(&instance.uuid).await.unwrap();
+        store.delete_instance(instance.uuid).await.unwrap();
 
         let restored = Store::open(&destination).await.unwrap();
         let user = restored.user_by_name("alice").await.unwrap();
         assert_eq!(user.id, owner.id);
         assert_eq!(user.subnet, owner.subnet);
-        let restored_instance = restored.instance(&instance.uuid).await.unwrap();
+        let restored_instance = restored.instance(instance.uuid).await.unwrap();
         assert_eq!(restored_instance.name, "web");
         assert_eq!(restored_instance.address, instance.address);
         assert!(restored_instance.last_seen_at.is_some());
@@ -313,11 +280,11 @@ mod tests {
         store.dump_db(&backup).await.unwrap();
 
         // Whatever happened after the backup is what the restore undoes.
-        store.delete_instance(&instance.uuid).await.unwrap();
-        assert!(store.instance(&instance.uuid).await.is_err());
+        store.delete_instance(instance.uuid).await.unwrap();
+        assert!(store.instance(instance.uuid).await.is_err());
 
         store.restore_db(&backup).await.unwrap();
-        assert_eq!(store.instance(&instance.uuid).await.unwrap().name, "web");
+        assert_eq!(store.instance(instance.uuid).await.unwrap().name, "web");
         assert_eq!(store.user_by_name("alice").await.unwrap().id, owner.id);
     }
 
@@ -404,8 +371,8 @@ mod tests {
         let output_directory = tempfile::tempdir().unwrap();
         let backup = output_directory.path().join("old.db");
         let old = rusqlite::Connection::open(&backup).unwrap();
-        // A 0.9 database: no machine id, no migration record, and none
-        // of the later tables.
+        // An old database: no machine id, no migration record, and none of
+        // the later tables.
         old.execute_batch(
             "CREATE TABLE images (
                  name TEXT PRIMARY KEY, url TEXT NOT NULL,
@@ -451,16 +418,6 @@ mod tests {
             .unwrap()
     }
 
-    fn fail_in_the_schema_step(
-        conn: &mut rusqlite::Connection,
-        _now: crate::Clock,
-    ) -> crate::Result<()> {
-        // Change the copy first, so a restore that skipped the copy
-        // would show it.
-        conn.execute_batch("DROP TABLE users;")?;
-        Err(crate::Error::Sqlite(rusqlite::Error::InvalidQuery))
-    }
-
     #[tokio::test]
     async fn restore_db_with_a_failing_migration_leaves_the_live_database_and_no_temporary_file() {
         let store = new_test_store().await;
@@ -472,10 +429,18 @@ mod tests {
         let live = live_path(&store).await;
         let files_before = files_beside(&live);
 
-        let error = store
-            .restore_db_with(backup.clone(), fail_in_the_schema_step)
-            .await
-            .unwrap_err();
+        // A copy whose `tokens` table cannot be rebuilt fails in the
+        // migrations, after the copy was made.
+        let broken = rusqlite::Connection::open(&backup).unwrap();
+        broken
+            .execute_batch(
+                "DROP TABLE tokens; CREATE TABLE tokens (id INTEGER PRIMARY KEY, \
+                 expires_at TEXT NOT NULL); DELETE FROM schema_migrations WHERE version >= 9;",
+            )
+            .unwrap();
+        drop(broken);
+
+        let error = store.restore_db(&backup).await.unwrap_err();
 
         assert!(
             matches!(error, crate::Error::RestoreNotApplied(_)),
@@ -533,7 +498,7 @@ mod tests {
 
         assert!(error.to_string().contains("unchanged"), "{error}");
         assert_eq!(
-            store.instance(&instance.uuid).await.unwrap().owner_id,
+            store.instance(instance.uuid).await.unwrap().owner_id,
             owner.id
         );
         assert_eq!(files_beside(&live), files_before);
@@ -574,7 +539,7 @@ mod tests {
             })
             .await
             .unwrap();
-        assert_eq!(version, 11);
+        assert_eq!(version, 13);
         assert_eq!(store.hosts().await.unwrap()[0].name, "linux");
         let lease = store.acquire_lease("b", ttl).await.unwrap();
         assert!(lease.epoch > 3, "epoch went back to {}", lease.epoch);

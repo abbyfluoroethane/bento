@@ -1,10 +1,8 @@
 //! The HTML the control plane writes itself.
 //!
-//! The dashboard is a separate single-page application, built by Vite and
-//! embedded as static assets. These pages exist outside it because they
-//! are reached without a session -- the sign-in landing page and the SSH
-//! key-linking page -- so they cannot rely on a bundle that assumes one,
-//! and they must render without a Node build in the loop.
+//! The sign-in landing page and the SSH key-linking page. They are reached
+//! without a session, so they carry their own styling instead of relying on
+//! the dashboard assets.
 
 pub(crate) fn escape(value: &str) -> String {
     let mut escaped = String::with_capacity(value.len());
@@ -21,9 +19,7 @@ pub(crate) fn escape(value: &str) -> String {
     escaped
 }
 
-/// The shared frame. The dashboard is a separate single-page application;
-/// these pages are the only HTML the control plane writes itself, so they
-/// carry their own styling rather than pulling in that build.
+/// The shared frame, with its own styling.
 pub(crate) fn page(title: &str, body: &str) -> String {
     format!(
         r#"<!doctype html>
@@ -70,13 +66,6 @@ code {{ font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 
     )
 }
 
-/// The sign-in page: the wordmark on the accent to the left with a few
-/// cards about Bento under it, and the sign-in button to the right. On a
-/// phone it is a band with the wordmark, the button, then the cards.
-/// Colors are the dashboard's Catppuccin tokens, Latte and Mocha by the
-/// OS preference. It carries its own styling, since it is served without
-/// a session; the wordmark and font come from the dashboard's ungated
-/// assets.
 /// The sign-in page as a browser sees it, for previews outside the gate.
 pub fn sign_in_page(provider_name: Option<&str>, base_domain: &str) -> String {
     let label = match provider_name {
@@ -89,6 +78,12 @@ pub fn sign_in_page(provider_name: Option<&str>, base_domain: &str) -> String {
 /// The release's codename, shown beside the version on the sign-in page.
 pub const CODENAME: &str = "Katsu";
 
+/// The sign-in page: the wordmark on the accent to the left with a few
+/// cards about Bento under it, and the sign-in button to the right. On a
+/// phone it is a band with the wordmark, the button, then the cards.
+/// Colors are the dashboard's Catppuccin tokens, Latte and Mocha by the
+/// OS preference. The wordmark and font come from the dashboard's ungated
+/// assets.
 pub(crate) fn splash(button_label: &str, base_domain: &str) -> String {
     let domain = escape(base_domain);
     let version = env!("CARGO_PKG_VERSION");

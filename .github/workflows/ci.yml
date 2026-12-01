@@ -48,7 +48,7 @@ jobs:
           key: ${{ matrix.arch }}
 
       # The end-to-end suite runs the real overlay and seed-ISO steps, so
-      # it needs the real binaries (SPEC 4.2, 5.2).
+      # it needs the real binaries (SPEC 4.1, 7.3).
       - name: Install the host binaries the tests shell out to
         run: |
           sudo apt-get update
@@ -56,7 +56,7 @@ jobs:
           qemu-img --version | head -1
           xorriso --version 2>&1 | head -1
 
-      # `bentod serve` refuses to start when /dev/kvm is absent (SPEC 4.2
+      # `bentod serve` refuses to start when /dev/kvm is absent (SPEC 4.1
       # item 1). The x86_64 runners have the device. The arm64 runners
       # offer no nested virtualization at all, so they get a stub node:
       # the end-to-end tier drives a fake libvirtd and never opens the

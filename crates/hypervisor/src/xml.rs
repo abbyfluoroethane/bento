@@ -1,91 +1,66 @@
-use crate::Error;
+use bento_types::{Arch, InstanceId, MacAddr};
 
-/// The libvirt spelling for x86-64.
-pub const ARCH_AMD64: &str = "x86_64";
-/// The libvirt spelling for 64-bit Arm.
-pub const ARCH_ARM64: &str = "aarch64";
+use crate::{Error, XmlError};
 
 /// Every per-instance value interpolated into the one fixed domain XML
-/// template (SPEC 4.1 and section 5).
+/// template (SPEC 5 and 6.1).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DomainSpec {
     pub name: String,
-    pub uuid: String,
+    pub uuid: InstanceId,
     pub vcpu: u32,
     pub memory_mib: u64,
     /// Absolute path of the qcow2 overlay used as the virtio-blk root.
     pub disk_path: String,
-    /// Optional cloud-init NoCloud ISO (SPEC 5.2).
-    pub iso_path: String,
-    /// The owner's libvirt network name (SPEC 6.2).
+    /// Optional cloud-init NoCloud ISO (SPEC 6.3).
+    pub iso_path: Option<String>,
+    /// The owner's libvirt network name (SPEC 9.1).
     pub network: String,
-    /// Bento assigns the MAC; libvirt never generates it (SPEC 5).
-    pub mac: String,
-    /// Selects host-passthrough for nested virtualization (SPEC 5.5).
+    /// Bento assigns the MAC; libvirt never generates it (SPEC 6.1).
+    pub mac: MacAddr,
+    /// Selects host-passthrough for nested virtualization (SPEC 6.6).
     pub nested: bool,
-    /// False emits `<nosharepages/>` (SPEC 5.4).
+    /// False emits `<nosharepages/>` (SPEC 6.5).
     pub ksm: bool,
-    /// Empty selects the host architecture. Bento only runs KVM guests
-    /// of the host's architecture.
-    pub arch: String,
+    /// Guest architecture. KVM runs only the host's own, so callers pass
+    /// `Arch::host()` (SPEC 6.2).
+    pub arch: Arch,
+}
+
+/// A [`DomainSpec`] field that cannot produce valid domain XML.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum SpecError {
+    #[error("name is empty")]
+    EmptyName,
+    #[error("vcpu {0} < 1")]
+    Vcpu(u32),
+    #[error("memory {0} MiB < 1")]
+    Memory(u64),
+    #[error("disk path is empty")]
+    EmptyDiskPath,
+    #[error("network is empty")]
+    EmptyNetwork,
 }
 
 impl DomainSpec {
     /// Rejects values that cannot produce valid domain XML.
-    pub fn validate(&self) -> Result<(), Error> {
-        let invalid = |message: String| Error::Operation(format!("domain spec: {message}"));
+    pub fn validate(&self) -> Result<(), SpecError> {
         if self.name.is_empty() {
-            return Err(invalid("name is empty".to_string()));
-        }
-        if self.uuid.is_empty() {
-            return Err(invalid("uuid is empty".to_string()));
+            return Err(SpecError::EmptyName);
         }
         if self.vcpu < 1 {
-            return Err(invalid(format!("vcpu {} < 1", self.vcpu)));
+            return Err(SpecError::Vcpu(self.vcpu));
         }
         if self.memory_mib < 1 {
-            return Err(invalid(format!("memory {} MiB < 1", self.memory_mib)));
+            return Err(SpecError::Memory(self.memory_mib));
         }
         if self.disk_path.is_empty() {
-            return Err(invalid("disk path is empty".to_string()));
+            return Err(SpecError::EmptyDiskPath);
         }
         if self.network.is_empty() {
-            return Err(invalid("network is empty".to_string()));
-        }
-        if !valid_mac(&self.mac) {
-            return Err(invalid(format!("mac {:?}: invalid MAC address", self.mac)));
-        }
-        if !matches!(self.arch.as_str(), "" | ARCH_AMD64 | ARCH_ARM64) {
-            return Err(invalid(format!(
-                "arch {:?} is not one of {ARCH_AMD64}, {ARCH_ARM64}",
-                self.arch
-            )));
+            return Err(SpecError::EmptyNetwork);
         }
         Ok(())
-    }
-}
-
-fn valid_mac(mac: &str) -> bool {
-    let separator = if mac.contains(':') {
-        ':'
-    } else if mac.contains('-') {
-        '-'
-    } else {
-        return false;
-    };
-    let parts: Vec<_> = mac.split(separator).collect();
-    matches!(parts.len(), 6 | 8)
-        && parts
-            .iter()
-            .all(|part| part.len() == 2 && part.as_bytes().iter().all(u8::is_ascii_hexdigit))
-}
-
-/// Returns the running host architecture in libvirt's spelling.
-pub fn host_arch() -> &'static str {
-    match std::env::consts::ARCH {
-        "x86_64" => ARCH_AMD64,
-        "aarch64" => ARCH_ARM64,
-        architecture => architecture,
     }
 }
 
@@ -115,11 +90,19 @@ fn is_xml_character(character: char) -> bool {
     matches!(character as u32, 0x20..=0xd7ff | 0xe000..=0xfffd | 0x10000..=0x10ffff)
 }
 
-pub(crate) fn domain_identity(xml: &str) -> Result<(String, String), String> {
+pub(crate) fn domain_identity(xml: &str) -> Result<(String, InstanceId), Error> {
+    let (name, uuid) = parse_identity(xml).map_err(Error::InvalidDomainXml)?;
+    let uuid = uuid
+        .parse()
+        .map_err(|error| Error::InvalidDomainXml(XmlError::Uuid(format!("{error}"))))?;
+    Ok((name, uuid))
+}
+
+fn parse_identity(xml: &str) -> Result<(String, String), XmlError> {
     validate_xml(xml)?;
-    let root = first_start_tag(xml).ok_or_else(|| "document has no root element".to_string())?;
+    let root = first_start_tag(xml).ok_or(XmlError::NoRoot)?;
     if root != "domain" {
-        return Err("root element is not domain".to_string());
+        return Err(XmlError::RootNotDomain);
     }
     Ok((direct_text(xml, "name")?, direct_text(xml, "uuid")?))
 }
@@ -143,21 +126,21 @@ fn first_start_tag(xml: &str) -> Option<&str> {
     }
 }
 
-fn direct_text(xml: &str, name: &str) -> Result<String, String> {
+fn direct_text(xml: &str, name: &str) -> Result<String, XmlError> {
     let open = format!("<{name}>");
     let close = format!("</{name}>");
     let start = xml
         .find(&open)
-        .ok_or_else(|| format!("domain xml missing {name}"))?
+        .ok_or_else(|| XmlError::Missing(name.to_string()))?
         + open.len();
     let end = xml[start..]
         .find(&close)
         .map(|offset| start + offset)
-        .ok_or_else(|| format!("domain xml has unclosed {name}"))?;
+        .ok_or_else(|| XmlError::Unclosed(name.to_string()))?;
     decode_entities(&xml[start..end])
 }
 
-fn validate_xml(xml: &str) -> Result<(), String> {
+fn validate_xml(xml: &str) -> Result<(), XmlError> {
     let mut stack: Vec<String> = Vec::new();
     let mut offset = 0;
     let mut roots = 0;
@@ -170,14 +153,14 @@ fn validate_xml(xml: &str) -> Result<(), String> {
         let text = &xml[offset..start];
         validate_text(text)?;
         if stack.is_empty() && !text.trim().is_empty() {
-            return Err("text outside the root element".to_string());
+            return Err(XmlError::TextOutsideRoot);
         }
 
         if xml[start..].starts_with("<!--") {
             let end = xml[start + 4..]
                 .find("-->")
                 .map(|index| start + 4 + index + 3)
-                .ok_or_else(|| "unclosed XML comment".to_string())?;
+                .ok_or(XmlError::UnclosedComment)?;
             offset = end;
             continue;
         }
@@ -185,7 +168,7 @@ fn validate_xml(xml: &str) -> Result<(), String> {
             let end = xml[start + 2..]
                 .find("?>")
                 .map(|index| start + 2 + index + 2)
-                .ok_or_else(|| "unclosed XML processing instruction".to_string())?;
+                .ok_or(XmlError::UnclosedInstruction)?;
             offset = end;
             continue;
         }
@@ -194,15 +177,16 @@ fn validate_xml(xml: &str) -> Result<(), String> {
         if let Some(end_name) = body.strip_prefix('/') {
             let end_name = end_name.trim();
             if end_name.is_empty() || end_name.chars().any(char::is_whitespace) {
-                return Err("invalid XML end tag".to_string());
+                return Err(XmlError::InvalidEndTag);
             }
             let open_name = stack
                 .pop()
-                .ok_or_else(|| format!("unexpected </{end_name}>"))?;
+                .ok_or_else(|| XmlError::UnexpectedEndTag(end_name.to_string()))?;
             if open_name != end_name {
-                return Err(format!(
-                    "mismatched XML tags: <{open_name}> and </{end_name}>"
-                ));
+                return Err(XmlError::MismatchedTags {
+                    open: open_name,
+                    close: end_name.to_string(),
+                });
             }
         } else {
             let self_closing = body.ends_with('/');
@@ -212,13 +196,13 @@ fn validate_xml(xml: &str) -> Result<(), String> {
             let name_end = body.find(char::is_whitespace).unwrap_or(body.len());
             let name = &body[..name_end];
             if !valid_xml_name(name) {
-                return Err(format!("invalid XML element name {name:?}"));
+                return Err(XmlError::InvalidElementName(name.to_string()));
             }
             validate_attributes(&body[name_end..])?;
             if stack.is_empty() {
                 roots += 1;
                 if roots > 1 {
-                    return Err("document has more than one root element".to_string());
+                    return Err(XmlError::ManyRoots);
                 }
             }
             if !self_closing {
@@ -228,15 +212,15 @@ fn validate_xml(xml: &str) -> Result<(), String> {
         offset = end + 1;
     }
     if let Some(name) = stack.last() {
-        return Err(format!("unclosed XML element <{name}>"));
+        return Err(XmlError::UnclosedElement(name.clone()));
     }
     if roots != 1 {
-        return Err("document has no root element".to_string());
+        return Err(XmlError::NoRoot);
     }
     Ok(())
 }
 
-fn tag_end(xml: &str, mut offset: usize) -> Result<usize, String> {
+fn tag_end(xml: &str, mut offset: usize) -> Result<usize, XmlError> {
     let mut quote = None;
     while offset < xml.len() {
         let character = xml[offset..].chars().next().expect("offset is in bounds");
@@ -248,7 +232,7 @@ fn tag_end(xml: &str, mut offset: usize) -> Result<usize, String> {
         }
         offset += character.len_utf8();
     }
-    Err("unclosed XML tag".to_string())
+    Err(XmlError::UnclosedTag)
 }
 
 fn valid_xml_name(name: &str) -> bool {
@@ -259,7 +243,7 @@ fn valid_xml_name(name: &str) -> bool {
         })
 }
 
-fn validate_attributes(mut attributes: &str) -> Result<(), String> {
+fn validate_attributes(mut attributes: &str) -> Result<(), XmlError> {
     while !attributes.trim_start().is_empty() {
         attributes = attributes.trim_start();
         let name_end = attributes
@@ -267,25 +251,25 @@ fn validate_attributes(mut attributes: &str) -> Result<(), String> {
             .unwrap_or(attributes.len());
         let name = &attributes[..name_end];
         if !valid_xml_name(name) {
-            return Err(format!("invalid XML attribute name {name:?}"));
+            return Err(XmlError::InvalidAttributeName(name.to_string()));
         }
         attributes = attributes[name_end..].trim_start();
         attributes = attributes
             .strip_prefix('=')
-            .ok_or_else(|| format!("attribute {name} has no equals sign"))?
+            .ok_or_else(|| XmlError::AttributeWithoutEquals(name.to_string()))?
             .trim_start();
         let quote = attributes
             .chars()
             .next()
             .filter(|quote| matches!(quote, '\'' | '"'))
-            .ok_or_else(|| format!("attribute {name} is not quoted"))?;
+            .ok_or_else(|| XmlError::AttributeNotQuoted(name.to_string()))?;
         attributes = &attributes[quote.len_utf8()..];
         let end = attributes
             .find(quote)
-            .ok_or_else(|| format!("attribute {name} has no closing quote"))?;
+            .ok_or_else(|| XmlError::AttributeUnterminated(name.to_string()))?;
         let value = &attributes[..end];
         if value.contains('<') {
-            return Err(format!("attribute {name} contains an unescaped <"));
+            return Err(XmlError::AttributeContainsMarkup(name.to_string()));
         }
         decode_entities(value)?;
         attributes = &attributes[end + quote.len_utf8()..];
@@ -293,22 +277,20 @@ fn validate_attributes(mut attributes: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn validate_text(text: &str) -> Result<(), String> {
+fn validate_text(text: &str) -> Result<(), XmlError> {
     if text.contains("]]>") {
-        return Err("text contains ]]> outside CDATA".to_string());
+        return Err(XmlError::CdataEnd);
     }
     decode_entities(text).map(drop)
 }
 
-fn decode_entities(text: &str) -> Result<String, String> {
+fn decode_entities(text: &str) -> Result<String, XmlError> {
     let mut decoded = String::with_capacity(text.len());
     let mut rest = text;
     while let Some(index) = rest.find('&') {
         decoded.push_str(&rest[..index]);
         rest = &rest[index + 1..];
-        let end = rest
-            .find(';')
-            .ok_or_else(|| "unclosed XML entity".to_string())?;
+        let end = rest.find(';').ok_or(XmlError::UnclosedEntity)?;
         let entity = &rest[..end];
         let character = match entity {
             "amp" => '&',
@@ -318,19 +300,19 @@ fn decode_entities(text: &str) -> Result<String, String> {
             "apos" => '\'',
             value if value.starts_with("#x") => char::from_u32(
                 u32::from_str_radix(&value[2..], 16)
-                    .map_err(|_| format!("invalid XML entity &{entity};"))?,
+                    .map_err(|_| XmlError::InvalidEntity(entity.to_string()))?,
             )
-            .ok_or_else(|| format!("invalid XML code point &{entity};"))?,
+            .ok_or_else(|| XmlError::InvalidCodePoint(entity.to_string()))?,
             value if value.starts_with('#') => char::from_u32(
                 value[1..]
                     .parse()
-                    .map_err(|_| format!("invalid XML entity &{entity};"))?,
+                    .map_err(|_| XmlError::InvalidEntity(entity.to_string()))?,
             )
-            .ok_or_else(|| format!("invalid XML code point &{entity};"))?,
-            _ => return Err(format!("unknown XML entity &{entity};")),
+            .ok_or_else(|| XmlError::InvalidCodePoint(entity.to_string()))?,
+            _ => return Err(XmlError::UnknownEntity(entity.to_string())),
         };
         if !matches!(character, '\t' | '\n' | '\r') && !is_xml_character(character) {
-            return Err(format!("invalid XML code point &{entity};"));
+            return Err(XmlError::InvalidCodePoint(entity.to_string()));
         }
         decoded.push(character);
         rest = &rest[end + 1..];
@@ -339,17 +321,13 @@ fn decode_entities(text: &str) -> Result<String, String> {
     Ok(decoded)
 }
 
-/// Renders one instance with the fixed device set in SPEC section 5.
+/// Renders one instance with the fixed device set in SPEC 6.1.
 /// The format literal is the sole domain template; every string argument
 /// is XML-escaped before interpolation.
 pub fn domain_xml(spec: &DomainSpec) -> Result<String, Error> {
-    spec.validate()?;
-    let arch = if spec.arch.is_empty() {
-        host_arch()
-    } else {
-        &spec.arch
-    };
-    let arm64 = arch == ARCH_ARM64;
+    spec.validate().map_err(Error::InvalidSpec)?;
+    let arch = spec.arch;
+    let arm64 = arch == Arch::Aarch64;
     let machine = if arm64 { "virt" } else { "q35" };
     let memory_backing = if spec.ksm {
         ""
@@ -366,30 +344,30 @@ pub fn domain_xml(spec: &DomainSpec) -> Result<String, Error> {
     } else {
         "    <apic/>"
     };
-    let iso = if spec.iso_path.is_empty() {
-        String::new()
-    } else {
+    let iso = if let Some(iso_path) = &spec.iso_path {
         let bus = if arm64 { "scsi" } else { "sata" };
         let controller = if arm64 {
-            "    <!-- The aarch64 virt machine has no SATA controller, so the seed\n         CD-ROM of SPEC 5.2 hangs off virtio-scsi instead. -->\n    <controller type='scsi' index='0' model='virtio-scsi'/>\n"
+            "    <!-- The aarch64 virt machine has no SATA controller, so the seed\n         CD-ROM of SPEC 6.3 hangs off virtio-scsi instead. -->\n    <controller type='scsi' index='0' model='virtio-scsi'/>\n"
         } else {
             ""
         };
         format!(
             "    <disk type='file' device='cdrom'>\n      <driver name='qemu' type='raw'/>\n      <source file='{}'/>\n      <target dev='sda' bus='{bus}'/>\n      <readonly/>\n    </disk>\n{controller}",
-            escape_xml(&spec.iso_path)
+            escape_xml(iso_path)
         )
+    } else {
+        String::new()
     };
 
     Ok(format!(
         "<domain type='kvm'>\n  <name>{}</name>\n  <uuid>{}</uuid>\n  <memory unit='MiB'>{}</memory>\n  <vcpu placement='static'>{}</vcpu>\n  <os firmware='efi'>\n    <type arch='{}' machine='{machine}'>hvm</type>\n  </os>\n{memory_backing}  <cpu mode='{cpu_mode}'/>\n  <features>\n    <acpi/>\n{interrupt_controller}\n  </features>\n  <on_poweroff>destroy</on_poweroff>\n  <on_reboot>restart</on_reboot>\n  <on_crash>destroy</on_crash>\n  <devices>\n    <disk type='file' device='disk'>\n      <driver name='qemu' type='qcow2'/>\n      <source file='{}'/>\n      <target dev='vda' bus='virtio'/>\n    </disk>\n{iso}    <interface type='network'>\n      <mac address='{}'/>\n      <source network='{}'/>\n      <model type='virtio'/>\n    </interface>\n    <console type='pty'>\n      <target type='virtio' port='0'/>\n    </console>\n    <channel type='unix'>\n      <source mode='bind'/>\n      <target type='virtio' name='org.qemu.guest_agent.0'/>\n    </channel>\n    <rng model='virtio'>\n      <backend model='random'>/dev/urandom</backend>\n    </rng>\n    <memballoon model='virtio' freePageReporting='on'/>\n  </devices>\n</domain>\n",
         escape_xml(&spec.name),
-        escape_xml(&spec.uuid),
+        spec.uuid,
         spec.memory_mib,
         spec.vcpu,
-        escape_xml(arch),
+        arch,
         escape_xml(&spec.disk_path),
-        escape_xml(&spec.mac),
+        spec.mac,
         escape_xml(&spec.network),
     ))
 }
@@ -404,16 +382,16 @@ mod tests {
     fn base_spec() -> DomainSpec {
         DomainSpec {
             name: "bento-web".to_string(),
-            uuid: "6d1e0f1c-9a3b-4f6e-8a2d-3c5b7e9f1a2b".to_string(),
+            uuid: "6d1e0f1c-9a3b-4f6e-8a2d-3c5b7e9f1a2b".parse().unwrap(),
             vcpu: 2,
             memory_mib: 2048,
             disk_path: "/var/lib/bento/instances/6d1e0f1c.qcow2".to_string(),
-            iso_path: String::new(),
+            iso_path: None,
             network: "bento-user-1".to_string(),
-            mac: "52:54:00:ab:cd:ef".to_string(),
+            mac: "52:54:00:ab:cd:ef".parse().unwrap(),
             nested: false,
             ksm: true,
-            arch: ARCH_AMD64.to_string(),
+            arch: Arch::X86_64,
         }
     }
 
@@ -424,12 +402,12 @@ mod tests {
             ("nested.xml", |spec| spec.nested = true),
             ("noksm.xml", |spec| spec.ksm = false),
             ("iso.xml", |spec| {
-                spec.iso_path = "/var/lib/bento/instances/6d1e0f1c-seed.iso".to_string();
+                spec.iso_path = Some("/var/lib/bento/instances/6d1e0f1c-seed.iso".to_string());
             }),
-            ("arm64.xml", |spec| spec.arch = ARCH_ARM64.to_string()),
+            ("arm64.xml", |spec| spec.arch = Arch::Aarch64),
             ("arm64-iso.xml", |spec| {
-                spec.arch = ARCH_ARM64.to_string();
-                spec.iso_path = "/var/lib/bento/instances/6d1e0f1c-seed.iso".to_string();
+                spec.arch = Arch::Aarch64;
+                spec.iso_path = Some("/var/lib/bento/instances/6d1e0f1c-seed.iso".to_string());
             }),
         ];
         for (golden, mutate) in variants {
@@ -488,14 +466,12 @@ mod tests {
 
     #[test]
     fn domain_xml_architecture_variants() {
-        let mut native = base_spec();
-        native.arch.clear();
-        let xml = domain_xml(&native).unwrap();
-        assert!(xml.contains(&format!("arch='{}'", host_arch())));
+        let xml = domain_xml(&base_spec()).unwrap();
+        assert!(xml.contains("<type arch='x86_64' machine='q35'>hvm</type>"));
 
         let mut arm = base_spec();
-        arm.arch = ARCH_ARM64.to_string();
-        arm.iso_path = "/var/lib/bento/instances/6d1e0f1c-seed.iso".to_string();
+        arm.arch = Arch::Aarch64;
+        arm.iso_path = Some("/var/lib/bento/instances/6d1e0f1c-seed.iso".to_string());
         let xml = domain_xml(&arm).unwrap();
         for required in [
             "<type arch='aarch64' machine='virt'>hvm</type>",
@@ -512,15 +488,8 @@ mod tests {
     }
 
     #[test]
-    fn domain_spec_rejects_an_unknown_architecture() {
-        let mut spec = base_spec();
-        spec.arch = "riscv64".to_string();
-        assert!(spec.validate().is_err());
-    }
-
-    #[test]
     fn domain_xml_escapes_every_hostile_value() {
-        let cases: [HostileCase<'_>; 4] = [
+        let cases: [HostileCase<'_>; 3] = [
             (
                 "element injection in name",
                 |spec| spec.name = "x</name><devices><disk type=\"block\"/></devices>".to_string(),
@@ -535,11 +504,6 @@ mod tests {
                 "double quote and ampersand in network",
                 |spec| spec.network = "net\"&<evil>".to_string(),
                 "\"&<evil>",
-            ),
-            (
-                "injection in uuid",
-                |spec| spec.uuid = "1</uuid><vcpu>999</vcpu>".to_string(),
-                "</uuid><vcpu>",
             ),
         ];
         for (name, apply, raw) in cases {
@@ -564,21 +528,21 @@ mod tests {
 
     #[test]
     fn domain_spec_validation() {
-        let cases: [(&str, MutateSpec); 8] = [
+        let cases: [(&str, MutateSpec); 5] = [
             ("empty name", |spec| spec.name.clear()),
-            ("empty uuid", |spec| spec.uuid.clear()),
             ("zero vcpu", |spec| spec.vcpu = 0),
             ("zero memory", |spec| spec.memory_mib = 0),
             ("empty disk", |spec| spec.disk_path.clear()),
             ("empty network", |spec| spec.network.clear()),
-            ("bad mac", |spec| spec.mac = "not-a-mac".to_string()),
-            ("empty mac", |spec| spec.mac.clear()),
         ];
         assert!(domain_xml(&base_spec()).is_ok());
         for (name, mutate) in cases {
             let mut spec = base_spec();
             mutate(&mut spec);
-            assert!(domain_xml(&spec).is_err(), "{name} should fail");
+            assert!(
+                matches!(domain_xml(&spec), Err(Error::InvalidSpec(_))),
+                "{name} should fail"
+            );
         }
     }
 }

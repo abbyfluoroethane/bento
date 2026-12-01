@@ -2,18 +2,18 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use async_trait::async_trait;
-use bento_types::State;
+use bento_types::{InstanceId, State};
 
-use crate::{DomainInfo, Error, Hypervisor, StopResult};
+use crate::{DomainInfo, Error, Hypervisor, StopResult, XmlError};
 
 /// One domain held by [`Fake`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FakeDomain {
     pub name: String,
-    pub uuid: String,
+    pub uuid: InstanceId,
     pub xml: String,
     pub state: State,
-    /// Create always clears this flag (SPEC 11.2), so it remains false
+    /// Create always clears this flag (SPEC 14.5), so it remains false
     /// unless a test seeds another value.
     pub autostart: bool,
 }
@@ -68,7 +68,7 @@ impl Fake {
     }
 
     /// Seeds a domain directly for tests that need a preexisting state,
-    /// such as host-reboot restoration (SPEC 11.2).
+    /// such as host-reboot restoration (SPEC 14.5).
     pub fn set_domain(&self, domain: FakeDomain) {
         self.lock().domains.insert(domain.name.clone(), domain);
     }
@@ -102,12 +102,9 @@ impl Hypervisor for Fake {
     /// Parses name and UUID from the XML, which also proves the document is
     /// well formed.
     async fn create(&self, xml: &str) -> Result<(), Error> {
-        let (name, uuid) = crate::xml::domain_identity(xml)
-            .map_err(|error| Error::Operation(format!("fake create: bad domain xml: {error}")))?;
-        if name.is_empty() || uuid.is_empty() {
-            return Err(Error::Operation(
-                "fake create: domain xml missing name or uuid".to_string(),
-            ));
+        let (name, uuid) = crate::xml::domain_identity(xml)?;
+        if name.is_empty() {
+            return Err(Error::InvalidDomainXml(XmlError::MissingName));
         }
 
         let mut inner = self.lock();
@@ -166,9 +163,7 @@ impl Hypervisor for Fake {
             .get(name)
             .ok_or_else(|| Error::DomainNotFound(name.to_string()))?;
         if domain.state != State::Running {
-            return Err(Error::Operation(format!(
-                "fake reboot: domain {name} is not running"
-            )));
+            return Err(Error::NotRunning(name.to_string()));
         }
         Ok(())
     }
@@ -190,7 +185,7 @@ impl Hypervisor for Fake {
             .values()
             .map(|domain| DomainInfo {
                 name: domain.name.clone(),
-                uuid: domain.uuid.clone(),
+                uuid: domain.uuid,
                 state: domain.state,
             })
             .collect();
@@ -212,21 +207,23 @@ impl Hypervisor for Fake {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{ARCH_AMD64, DomainSpec, domain_xml};
+    use bento_types::Arch;
+
+    use crate::{DomainSpec, domain_xml};
 
     fn base_spec() -> DomainSpec {
         DomainSpec {
             name: "bento-web".to_string(),
-            uuid: "6d1e0f1c-9a3b-4f6e-8a2d-3c5b7e9f1a2b".to_string(),
+            uuid: "6d1e0f1c-9a3b-4f6e-8a2d-3c5b7e9f1a2b".parse().unwrap(),
             vcpu: 2,
             memory_mib: 2048,
             disk_path: "/var/lib/bento/instances/6d1e0f1c.qcow2".to_string(),
-            iso_path: String::new(),
+            iso_path: None,
             network: "bento-user-1".to_string(),
-            mac: "52:54:00:ab:cd:ef".to_string(),
+            mac: "52:54:00:ab:cd:ef".parse().unwrap(),
             nested: false,
             ksm: true,
-            arch: ARCH_AMD64.to_string(),
+            arch: Arch::X86_64,
         }
     }
 
@@ -303,14 +300,14 @@ mod tests {
         let fake = Fake::default();
         fake.set_domain(FakeDomain {
             name: "b-vm".to_string(),
-            uuid: "u2".to_string(),
+            uuid: InstanceId::from_u128(2),
             xml: String::new(),
             state: State::Stopped,
             autostart: false,
         });
         fake.set_domain(FakeDomain {
             name: "a-vm".to_string(),
-            uuid: "u1".to_string(),
+            uuid: InstanceId::from_u128(1),
             xml: String::new(),
             state: State::Running,
             autostart: false,
@@ -328,7 +325,7 @@ mod tests {
         let fake = fake_with_domain().await;
         fake.set_hook(|operation, name| {
             if operation == "start" && name == "bento-web" {
-                Err(Error::Operation("boom".to_string()))
+                Err(Error::Remote("boom".to_string()))
             } else {
                 Ok(())
             }

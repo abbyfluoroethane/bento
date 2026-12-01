@@ -1,86 +1,134 @@
-//! The runner service for this machine (MULTI-NODE 10.2, 11).
+//! The runner service for this machine (SPEC 3.4, 15).
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
-use bento_hypervisor::{Client, DomainSampler, Hypervisor};
+use bento_hypervisor::{Client, Definer, DomainSampler, Hypervisor};
+use bento_network::InterfaceFlag;
 use bento_runner::{
-    Capabilities, CpuTimeSample, Domain, DomainUsage, Fence, Health, Host, HostError, HostSample,
-    ImageRequest, InstanceRef, Inventory, PROTOCOL_VERSION, RedefineRequest, Reply, Samples,
-    SqliteFence,
+    Capabilities, CpuTimeSample, Domain, DomainUsage, Fence, FenceConfig, Health, Host, HostError,
+    HostSample, ImageRequest, InstanceRef, Inventory, PROTOCOL_VERSION, RedefineRequest, Reply,
+    Samples, SqliteFence,
 };
-use bento_types::State;
+use bento_types::{Arch, Checksum, ImageSource, InstanceId, State};
 
 use crate::setup::{App, host_checks, shutdown_signal};
 
 const MIB: u64 = 1024 * 1024;
 const GIB: u64 = 1024 * 1024 * 1024;
 
-/// The host operations used by the runner protocol.
+/// The host operations behind the runner protocol.
 struct LocalHost {
     hypervisor: Arc<Client>,
     fence: Arc<Fence>,
     machine_id: String,
+    /// What libvirt says this machine runs (SPEC 6.2).
+    arch: Arch,
     hostname: String,
     storage_dir: PathBuf,
-    image_dir: PathBuf,
-    /// Applies the whole nftables table in one transaction (SPEC 6.3).
+    /// Applies the whole nftables table in one transaction (SPEC 9.7).
     firewall: Arc<dyn bento_network::Applier>,
-    /// Applies guest routes and the proxy ARP flag (MULTI-NODE 8.2, 8.3).
+    /// Applies guest routes and the proxy ARP flag (SPEC 9.4).
     routes: Arc<dyn bento_network::RouteApplier>,
-    /// Makes overlays from the image versions this machine holds. It has
-    /// no allowlist: a runner knows its own machine, not the deployment
-    /// (MULTI-NODE 11.2).
-    overlays: Arc<bento_images::Store>,
-    /// Writes the cloud-init seed image (SPEC 5.2).
+    /// Fetches image versions and makes overlays. It has no allowlist: a
+    /// runner fetches what the controller names (SPEC 15.2).
+    images: Arc<bento_images::Store>,
     seeds: Arc<bento_cloudinit::Builder>,
-    /// Grows an overlay with `qemu-img` (SPEC 11.1).
     resizer: Arc<dyn bento_lifecycle::OverlayResizer>,
 }
 
+/// Adapts a source error to a [`HostError`] that names the step.
+fn failed<E>(what: impl Into<String>) -> impl FnOnce(E) -> HostError
+where
+    E: std::error::Error + Send + Sync + 'static,
+{
+    let what = what.into();
+    move |source| HostError::failed(what, source)
+}
+
 impl LocalHost {
-    fn overlay_path(&self, uuid: &str) -> PathBuf {
+    /// A runner builds only guests of its own architecture (SPEC 6.2).
+    fn check_arch(&self, requested: Arch) -> Result<(), HostError> {
+        check_arch(self.arch, requested)
+    }
+
+    fn overlay_path(&self, uuid: InstanceId) -> PathBuf {
         self.storage_dir.join(format!("{uuid}.qcow2"))
     }
 
-    /// The seed image, which exists only until the first boot has read it
-    /// (SPEC 5.2).
-    fn seed_iso_path(&self, uuid: &str) -> PathBuf {
+    /// The seed image exists only until the first boot settles (SPEC 14.7).
+    fn seed_iso_path(&self, uuid: InstanceId) -> PathBuf {
         self.storage_dir.join(format!("{uuid}-seed.iso"))
     }
 
-    /// Renders the domain of one instance with this machine's own paths.
-    /// The controller sends facts and never paths, because only this
-    /// machine knows where its storage is (MULTI-NODE 11.5).
+    async fn seed_present(&self, uuid: InstanceId) -> bool {
+        tokio::fs::try_exists(self.seed_iso_path(uuid))
+            .await
+            .unwrap_or(false)
+    }
+
+    /// Renders a domain with this machine's own paths; the controller sends
+    /// facts, never paths (SPEC 15.6).
     fn render(&self, facts: &DomainFacts<'_>) -> Result<String, HostError> {
-        let uuid = &facts.instance.uuid;
+        let uuid = facts.instance.uuid;
         bento_hypervisor::domain_xml(&bento_hypervisor::DomainSpec {
             name: facts.instance.name.clone(),
-            uuid: uuid.clone(),
+            uuid,
             vcpu: facts.vcpu,
             memory_mib: facts.memory_mib,
             disk_path: self.overlay_path(uuid).display().to_string(),
-            iso_path: if facts.with_seed_iso {
-                self.seed_iso_path(uuid).display().to_string()
-            } else {
-                String::new()
-            },
+            iso_path: facts
+                .with_seed_iso
+                .then(|| self.seed_iso_path(uuid).display().to_string()),
             network: facts.network.to_owned(),
-            mac: facts.mac.to_owned(),
+            mac: facts.mac,
             nested: facts.nested,
             ksm: facts.ksm,
-            // Empty selects this machine's architecture. The controller
-            // never names one: it places only onto a machine of the right
-            // architecture (MULTI-NODE 12).
-            arch: String::new(),
+            arch: facts.arch,
         })
-        .map_err(|error| HostError::new(format!("domain xml for {uuid}: {error}")))
+        .map_err(failed(format!("render the domain of {uuid}")))
+    }
+
+    /// The state libvirt reports after the runner acted. A domain that
+    /// vanished between the action and this read reads as stopped: the
+    /// action itself worked.
+    async fn observed(&self, instance: &InstanceRef) -> State {
+        match self.hypervisor.state(&instance.name).await {
+            Ok(state) => state,
+            Err(error) => {
+                tracing::debug!(name = %instance.name, %error, "state after an action");
+                State::Stopped
+            }
+        }
+    }
+
+    /// Removes what a half-built instance left. A failure is logged, not
+    /// returned: the caller reports why the build failed, and a second error
+    /// would replace the cause with a consequence.
+    async fn unwind_provision(&self, overlay: &Path, seed_iso: Option<&Path>) {
+        for path in [Some(overlay), seed_iso].into_iter().flatten() {
+            match tokio::fs::remove_file(path).await {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    tracing::warn!(path = %path.display(), %error, "could not remove a file of a failed build");
+                }
+            }
+        }
     }
 }
 
-/// What [`LocalHost::render`] needs, shared by a provision and a redefine.
+fn check_arch(host: Arch, requested: Arch) -> Result<(), HostError> {
+    if requested == host {
+        Ok(())
+    } else {
+        Err(HostError::WrongArch { host, requested })
+    }
+}
+
+/// What [`LocalHost::render`] needs, shared by provision and redefine.
 struct DomainFacts<'a> {
     instance: &'a InstanceRef,
     vcpu: u32,
@@ -88,66 +136,78 @@ struct DomainFacts<'a> {
     nested: bool,
     ksm: bool,
     network: &'a str,
-    mac: &'a str,
+    mac: bento_types::MacAddr,
+    arch: Arch,
     with_seed_iso: bool,
+}
+
+impl<'a> DomainFacts<'a> {
+    fn of(request: &'a RedefineRequest, instance: &'a InstanceRef, with_seed_iso: bool) -> Self {
+        DomainFacts {
+            instance,
+            vcpu: request.vcpu,
+            memory_mib: request.memory_mib,
+            nested: request.nested,
+            ksm: request.ksm,
+            network: &request.network,
+            mac: request.mac,
+            arch: request.arch,
+            with_seed_iso,
+        }
+    }
 }
 
 #[async_trait::async_trait]
 impl Host for LocalHost {
     async fn health(&self) -> Result<Health, HostError> {
-        let accepted_epoch = self.fence.accepted_epoch().map_err(HostError::new)?;
         Ok(Health {
             protocol_version: PROTOCOL_VERSION,
             machine_id: self.machine_id.clone(),
             hostname: self.hostname.clone(),
-            accepted_epoch,
+            accepted_epoch: self.fence.accepted_epoch()?,
             boot_id: bento_hostinfo::read_boot_id(),
         })
     }
 
     async fn capabilities(&self) -> Result<Capabilities, HostError> {
-        let memory = bento_hostinfo::read_memory()
-            .map_err(|error| HostError::new(format!("read host memory: {error}")))?;
-        let storage = bento_hostinfo::disk_usage(&self.storage_dir).map_err(|error| {
-            HostError::new(format!(
-                "read storage volume at {}: {error}",
-                self.storage_dir.display()
-            ))
-        })?;
+        let memory = bento_hostinfo::read_memory().map_err(failed("read host memory"))?;
+        let storage = bento_hostinfo::disk_usage(&self.storage_dir).map_err(failed(format!(
+            "read the storage volume at {}",
+            self.storage_dir.display()
+        )))?;
         Ok(Capabilities {
-            arch: std::env::consts::ARCH.to_owned(),
+            arch: self.arch,
             cpu_count: u64::try_from(bento_hostinfo::cpu_count())
-                .map_err(|error| HostError::new(format!("read processor count: {error}")))?,
+                .map_err(failed("read the processor count"))?,
             memory_total_mib: memory.total / MIB,
             storage_total_gib: storage.total / GIB,
             storage_available_gib: storage.available / GIB,
-            // The libvirt client does not expose a version call. This text
-            // states which existing client path the runner uses.
+            // The libvirt client has no version call.
             hypervisor_version: "libvirt local RPC".to_owned(),
         })
     }
 
     async fn inventory(&self) -> Result<Inventory, HostError> {
-        let domains = self
+        let listed = self
             .hypervisor
             .list()
             .await
-            .map_err(HostError::new)?
-            .into_iter()
-            .map(|domain| Domain {
+            .map_err(failed("list domains"))?;
+        let mut domains = Vec::with_capacity(listed.len());
+        for domain in listed {
+            domains.push(Domain {
+                seed_present: self.seed_present(domain.uuid).await,
                 uuid: domain.uuid,
                 name: domain.name,
                 state: domain.state,
-            })
-            .collect();
+            });
+        }
         Ok(Inventory { domains })
     }
 
     async fn sample(&self) -> Result<Samples, HostError> {
-        // A machine that cannot read one figure still reports the rest.
-        // A chart with a gap is worth more than no chart at all, and the
-        // controller already treats a missing processor reading as "no
-        // point yet" (SPEC 14.4).
+        // A figure the machine cannot read leaves a gap in the chart; the
+        // rest still reports (SPEC 17.7).
         let memory = bento_hostinfo::read_memory().unwrap_or_default();
         let storage = bento_hostinfo::disk_usage(&self.storage_dir).unwrap_or_default();
         let host = HostSample {
@@ -166,128 +226,123 @@ impl Host for LocalHost {
         };
 
         let mut domains = Vec::new();
-        for domain in self.hypervisor.list().await.map_err(HostError::new)? {
-            // A domain that is not running has no sample, and one
-            // libvirt failure must not cost the reading of the rest.
+        for domain in self
+            .hypervisor
+            .list()
+            .await
+            .map_err(failed("list domains"))?
+        {
+            // One failed domain must not cost the reading of the rest.
             let sample = match self.hypervisor.sample(&domain.name).await {
                 Ok(Some(sample)) => sample,
                 Ok(None) => continue,
                 Err(error) => {
-                    tracing::debug!(name = %domain.name, %error, "sample: reading a domain");
+                    tracing::debug!(name = %domain.name, %error, "sample of a domain");
                     continue;
                 }
             };
             domains.push(DomainUsage {
-                uuid: domain.uuid.clone(),
+                uuid: domain.uuid,
                 cpu_time_ns: sample.cpu_time_ns,
                 vcpus: sample.vcpus,
                 rss_kib: sample.rss_kib,
-                storage_used_bytes: overlay_bytes(&self.overlay_path(&domain.uuid)),
+                storage_used_bytes: overlay_bytes(&self.overlay_path(domain.uuid)),
             });
         }
         Ok(Samples { host, domains })
     }
 
     async fn ensure_image(&self, image: &ImageRequest) -> Result<Reply, HostError> {
-        // A version this machine already holds is kept. Its overlays are
-        // backed by it, so it may not be replaced by a newer build
-        // (SPEC 5.1).
-        if let Some(have) = &image.have {
-            let hex = sha256_hex(have)?;
-            let path = self.image_dir.join(format!("sha256-{hex}.qcow2"));
-            // The name is a content address, and this runner only writes
-            // that name after checking the content, so its presence is
-            // the whole check.
-            if let Ok(metadata) = tokio::fs::metadata(&path).await
-                && metadata.is_file()
-            {
-                return Ok(Reply::ImageReady {
-                    name: image.name.clone(),
-                    checksum: format!("sha256-{hex}"),
-                    already_present: true,
-                    size: metadata.len(),
-                });
-            }
-        }
-
-        // Otherwise fetch what the URL serves now. The runner names the
-        // result by what it hashed to, not by what anybody expected, so
-        // a newer build lands beside the older one rather than over it.
-        let (checksum, size) = fetch_into(&image.url, &self.image_dir).await?;
+        self.check_arch(image.arch)?;
+        let source = ImageSource {
+            arch: image.arch,
+            url: image.url.clone(),
+            pinned: image.pinned.clone(),
+        };
+        let fetched = self
+            .images
+            .ensure(&source, image.have.as_ref())
+            .await
+            .map_err(failed(format!("fetch image {}", image.name)))?;
         Ok(Reply::ImageReady {
             name: image.name.clone(),
-            checksum,
-            already_present: false,
-            size,
+            arch: image.arch,
+            checksum: fetched.checksum,
+            already_present: fetched.already_present,
+            size: fetched.size,
+            virtual_size: fetched.virtual_size,
         })
+    }
+
+    async fn release_image(&self, checksum: &Checksum) -> Result<bool, HostError> {
+        let deleted = self
+            .images
+            .release_file(checksum)
+            .await
+            .map_err(failed(format!("release image {checksum}")))?;
+        if deleted {
+            tracing::info!(%checksum, "deleted an unused image version");
+        }
+        Ok(deleted)
     }
 
     async fn apply_network(
         &self,
         network: &bento_network::MachineNetwork,
     ) -> Result<Reply, HostError> {
-        // Checked before anything is applied. A wrong next hop or a slot
-        // owned twice produces a black hole that looks exactly like a
-        // healthy machine, so it must not reach the kernel
-        // (MULTI-NODE 8.3).
-        network.check().map_err(HostError::new)?;
+        // A wrong next hop or a doubly owned slot is a black hole that looks
+        // like a healthy machine, so it never reaches the kernel (SPEC 9.4).
+        network.check().map_err(failed("check the network"))?;
 
-        // The order matters and is the order of MULTI-NODE 8.3: the
-        // bridge exists, then the route to a remote slot exists, and only
-        // then does proxy ARP answer for an address in that slot. A proxy
-        // ARP answer without a usable route is a convincing black hole:
-        // the guest gets a MAC and sends the frame, and this machine has
-        // nowhere to forward it.
-        let networks = network.networks().map_err(HostError::new)?;
+        // Bridge, then route, then proxy ARP (SPEC 9.4): an ARP answer
+        // without a usable route is a convincing black hole.
+        let networks = network.networks();
         for user in &networks {
-            let xml = user.xml().map_err(HostError::new)?;
+            let xml = user
+                .xml()
+                .map_err(failed(format!("render network {}", user.name)))?;
             crate::adapters::NetworkEnsurer::ensure_network(
                 self.hypervisor.as_ref(),
                 &user.name,
                 &xml,
             )
             .await
-            .map_err(|error| HostError::new(format!("network {}: {error}", user.name)))?;
+            .map_err(|error| HostError::failed(format!("ensure network {}", user.name), error))?;
         }
 
-        let desired = network.routes().map_err(HostError::new)?;
+        let desired = network.routes().map_err(failed("derive the routes"))?;
         let converged = bento_network::converge(self.routes.as_ref(), &desired)
             .await
-            .map_err(HostError::new)?;
+            .map_err(failed("converge the routes"))?;
 
-        for bridge in network.proxy_arp_bridges().map_err(HostError::new)? {
-            // Forwarding and proxy ARP go on the user bridges only, never
-            // host-wide: answering for an address Bento does not route is
-            // the failure this avoids (MULTI-NODE 8.3).
-            for (flag, value) in [("forwarding", "1"), ("proxy_arp", "1")] {
+        for bridge in network.proxy_arp_bridges() {
+            // User bridges only, never host-wide (SPEC 9.4).
+            for flag in [InterfaceFlag::Forwarding, InterfaceFlag::ProxyArp] {
                 self.routes
-                    .set_interface_flag(&bridge, flag, value)
+                    .enable_interface_flag(&bridge, flag)
                     .await
-                    .map_err(|error| HostError::new(format!("{bridge} {flag}: {error}")))?;
+                    .map_err(failed(format!("enable {flag:?} on {bridge}")))?;
             }
         }
 
-        let ruleset = network.ruleset().map_err(HostError::new)?;
-        bento_network::reload(self.firewall.as_ref(), &ruleset)
+        bento_network::reload(self.firewall.as_ref(), &network.ruleset())
             .await
-            .map_err(HostError::new)?;
+            .map_err(failed("reload the firewall"))?;
 
-        // Only once guest traffic crosses machines. Before that, nothing
-        // is forwarded from off-machine and another table's forward
-        // policy cannot hide anything (MULTI-NODE 8.4).
+        // Only guest traffic across machines can be hidden by another
+        // table's forward policy (SPEC 9.6).
         if !network.remote_slots.is_empty() {
-            match bento_network::foreign_forward_filters("").await {
+            match bento_network::NftApplier::default()
+                .foreign_forward_filters()
+                .await
+            {
                 Ok(tables) if !tables.is_empty() => tracing::warn!(
                     tables = tables.join(", "),
-                    "another nftables table filters the forward hook; Bento cannot \
-                     accept what it rejects. A guest of another machine that cannot \
-                     be reached looks like a missing route. See DEPLOYING.md, \
-                     \"the host firewall\""
+                    "another nftables table filters the forward hook; a guest of another machine \
+                     that cannot be reached looks like a missing route (DEPLOYING.md, \"the host firewall\")"
                 ),
                 Ok(_) => {}
-                Err(error) => {
-                    tracing::debug!(%error, "could not read the other forward filters")
-                }
+                Err(error) => tracing::debug!(%error, "could not read the other forward filters"),
             }
         }
 
@@ -296,7 +351,7 @@ impl Host for LocalHost {
             added = converged.added.len(),
             removed = converged.removed.len(),
             unchanged = converged.unchanged,
-            "runner: network applied"
+            "network applied"
         );
         Ok(Reply::NetworkApplied {
             bridges: networks.len(),
@@ -310,65 +365,63 @@ impl Host for LocalHost {
         &self,
         request: &bento_runner::ProvisionRequest,
     ) -> Result<Reply, HostError> {
-        let uuid = &request.instance.uuid;
+        self.check_arch(request.arch)?;
+        let uuid = request.instance.uuid;
         let overlay = self.overlay_path(uuid);
         let seed_iso = self.seed_iso_path(uuid);
 
-        // The same order and the same unwinding as a create on the
-        // controller's own machine (SPEC 11.1): each step undoes what the
-        // ones before it made, so a failure leaves no half-built instance
-        // for the next attempt to trip over.
-        self.overlays
+        // Same order and unwinding as a local create (SPEC 14.4): each step
+        // undoes the ones before it.
+        self.images
             .create_overlay(&request.base_checksum, &overlay, request.disk_gib)
             .await
-            .map_err(|error| HostError::new(format!("overlay for {uuid}: {error}")))?;
+            .map_err(failed(format!("create the overlay of {uuid}")))?;
 
-        if request.with_seed_iso
-            && let Err(error) = self.seeds.build(&request.seed, &seed_iso).await
-        {
+        if let Err(error) = self.seeds.build(&request.seed, &seed_iso).await {
             self.unwind_provision(&overlay, None).await;
-            return Err(HostError::new(format!("seed image for {uuid}: {error}")));
+            return Err(HostError::failed(
+                format!("build the seed of {uuid}"),
+                error,
+            ));
         }
 
-        let xml = self.render(&DomainFacts {
+        let facts = DomainFacts {
             instance: &request.instance,
             vcpu: request.vcpu,
             memory_mib: request.memory_mib,
             nested: request.nested,
             ksm: request.ksm,
             network: &request.network,
-            mac: &request.mac,
-            with_seed_iso: request.with_seed_iso,
-        });
-        let xml = match xml {
+            mac: request.mac,
+            arch: request.arch,
+            with_seed_iso: true,
+        };
+        let xml = match self.render(&facts) {
             Ok(xml) => xml,
             Err(error) => {
-                self.unwind_provision(&overlay, request.with_seed_iso.then_some(&seed_iso))
-                    .await;
+                self.unwind_provision(&overlay, Some(&seed_iso)).await;
                 return Err(error);
             }
         };
 
-        // `create` defines and starts in one call; `define` leaves the
-        // domain stopped. A create asks for a running instance, and a
-        // restore of a desired-stopped one does not (SPEC 11.2).
+        // `create` defines and starts; `define` leaves the domain stopped,
+        // as a restore of a desired-stopped instance needs (SPEC 14.5).
         let defined = if request.start {
-            bento_hypervisor::Hypervisor::create(self.hypervisor.as_ref(), &xml).await
+            Hypervisor::create(self.hypervisor.as_ref(), &xml).await
         } else {
-            bento_hypervisor::Definer::define(self.hypervisor.as_ref(), &xml).await
+            Definer::define(self.hypervisor.as_ref(), &xml).await
         };
         if let Err(error) = defined {
-            self.unwind_provision(&overlay, request.with_seed_iso.then_some(&seed_iso))
-                .await;
-            return Err(HostError::new(format!("define {uuid}: {error}")));
+            self.unwind_provision(&overlay, Some(&seed_iso)).await;
+            return Err(HostError::failed(format!("define {uuid}"), error));
         }
 
-        let state = self.observed(&request.instance).await?;
+        let state = self.observed(&request.instance).await;
         tracing::info!(
             instance = %request.instance.name,
             uuid = %uuid,
             state = state.as_str(),
-            "runner: instance provisioned"
+            "instance provisioned"
         );
         Ok(Reply::Provisioned { state })
     }
@@ -377,87 +430,67 @@ impl Host for LocalHost {
         self.hypervisor
             .start(&instance.name)
             .await
-            .map_err(HostError::new)?;
-        self.observed(instance).await
+            .map_err(failed(format!("start {}", instance.name)))?;
+        Ok(self.observed(instance).await)
     }
 
     async fn stop(&self, instance: &InstanceRef) -> Result<State, HostError> {
-        // The stop result says how it stopped, gracefully or forced. The
-        // controller stores observed state, not the manner of it, so the
-        // observed state is what travels back (SPEC 11.2).
+        // The controller stores the observed state, not how the stop went.
         self.hypervisor
             .stop(&instance.name)
             .await
-            .map_err(HostError::new)?;
-        self.observed(instance).await
+            .map_err(failed(format!("stop {}", instance.name)))?;
+        Ok(self.observed(instance).await)
     }
 
     async fn reboot(&self, instance: &InstanceRef) -> Result<State, HostError> {
         self.hypervisor
             .reboot(&instance.name)
             .await
-            .map_err(HostError::new)?;
-        self.observed(instance).await
+            .map_err(failed(format!("reboot {}", instance.name)))?;
+        Ok(self.observed(instance).await)
     }
 
     async fn remove(&self, instance: &InstanceRef) -> Result<State, HostError> {
-        // The disk and the seed image live on this machine, so this is the
-        // only place that can delete them. Leaving them behind would fill
-        // the machine with the disks of instances that no longer exist.
+        // The files are on this machine, so only this machine can delete
+        // them.
         remove_instance(
             self.hypervisor.as_ref(),
             &instance.name,
             &[
-                self.overlay_path(&instance.uuid),
-                self.seed_iso_path(&instance.uuid),
+                self.overlay_path(instance.uuid),
+                self.seed_iso_path(instance.uuid),
             ],
         )
-        .await?;
-        // The domain is gone, so there is nothing left to observe. A
-        // removed instance reads as stopped, which is what the controller
-        // records for a domain that no longer runs.
+        .await
+        .map_err(failed(format!("remove {}", instance.name)))?;
         Ok(State::Stopped)
     }
 
     async fn redefine(&self, request: &RedefineRequest) -> Result<State, HostError> {
-        let uuid = &request.instance.uuid;
-        // The seed image stays until the first boot finishes (SPEC 5.2).
-        // It is on this machine, so this machine decides whether the
-        // drive stays attached.
-        let with_seed_iso = tokio::fs::try_exists(self.seed_iso_path(uuid))
-            .await
-            .unwrap_or(false);
-        let facts = |instance| DomainFacts {
-            instance,
-            vcpu: request.vcpu,
-            memory_mib: request.memory_mib,
-            nested: request.nested,
-            ksm: request.ksm,
-            network: &request.network,
-            mac: &request.mac,
-            with_seed_iso,
-        };
-        let xml = self.render(&facts(&request.instance))?;
+        self.check_arch(request.arch)?;
+        let uuid = request.instance.uuid;
+        let with_seed_iso = self.seed_present(uuid).await;
+        let xml = self.render(&DomainFacts::of(request, &request.instance, with_seed_iso))?;
 
         let previous = request
             .previous_name
             .as_deref()
             .filter(|name| *name != request.instance.name);
         let Some(previous) = previous else {
-            // Same name: libvirt replaces the persistent definition in
-            // place. A running domain takes it at its next start
-            // (SPEC 11.1).
-            bento_hypervisor::Definer::define(self.hypervisor.as_ref(), &xml)
+            // Same name: libvirt replaces the persistent definition. A
+            // running domain takes it at its next start (SPEC 14.2).
+            Definer::define(self.hypervisor.as_ref(), &xml)
                 .await
-                .map_err(|error| HostError::new(format!("define {uuid}: {error}")))?;
-            return self.observed(&request.instance).await;
+                .map_err(failed(format!("define {uuid}")))?;
+            return Ok(self.observed(&request.instance).await);
         };
 
         let old = InstanceRef {
-            uuid: uuid.clone(),
+            uuid,
             name: previous.to_owned(),
         };
-        let old_xml = self.render(&facts(&old));
+        let old_xml = self.render(&DomainFacts::of(request, &old, with_seed_iso));
         rename_domain(
             self.hypervisor.as_ref(),
             self.hypervisor.as_ref(),
@@ -466,232 +499,138 @@ impl Host for LocalHost {
             old_xml,
         )
         .await
-        .map_err(|error| HostError::new(format!("rename {uuid}: {error}")))?;
-        tracing::info!(
-            from = %previous,
-            to = %request.instance.name,
-            uuid = %uuid,
-            "runner: instance renamed"
-        );
-        self.observed(&request.instance).await
+        .map_err(failed(format!("rename {uuid}")))?;
+        tracing::info!(from = %previous, to = %request.instance.name, uuid = %uuid, "instance renamed");
+        Ok(self.observed(&request.instance).await)
+    }
+
+    async fn remove_seed(&self, request: &RedefineRequest) -> Result<State, HostError> {
+        self.check_arch(request.arch)?;
+        let uuid = request.instance.uuid;
+        let xml = self.render(&DomainFacts::of(request, &request.instance, false))?;
+        detach_seed(self.hypervisor.as_ref(), &xml, &self.seed_iso_path(uuid))
+            .await
+            .map_err(failed(format!("remove the seed of {uuid}")))?;
+        tracing::info!(instance = %request.instance.name, uuid = %uuid, "first boot complete, seed removed");
+        Ok(self.observed(&request.instance).await)
     }
 
     async fn resize_disk(&self, instance: &InstanceRef, disk_gib: u64) -> Result<State, HostError> {
-        // The overlay is a file on this machine, so the grow runs here
-        // and not on the controller (SPEC 11.1, MULTI-NODE 11.5).
         self.resizer
-            .resize_overlay(&self.overlay_path(&instance.uuid), disk_gib)
+            .resize_overlay(&self.overlay_path(instance.uuid), disk_gib)
             .await
-            .map_err(|error| HostError::new(format!("resize disk {}: {error}", instance.uuid)))?;
-        self.observed(instance).await
+            .map_err(|error| {
+                HostError::failed(format!("resize the disk of {}", instance.uuid), error)
+            })?;
+        Ok(self.observed(instance).await)
     }
 }
 
-impl LocalHost {
-    /// What libvirt says about a domain after the runner acted on it.
-    ///
-    /// The runner reports what it saw rather than what it intended, so
-    /// the controller never records a state that did not happen
-    /// (SPEC 11.2). A domain that vanished between the action and this
-    /// read is reported as stopped, not as an error: the action itself
-    /// succeeded.
-    async fn observed(&self, instance: &InstanceRef) -> Result<State, HostError> {
-        match self.hypervisor.state(&instance.name).await {
-            Ok(state) => Ok(state),
-            Err(_) => Ok(State::Stopped),
-        }
-    }
-
-    /// Removes what a half-built or removed instance left on disk.
-    ///
-    /// Every failure here is logged and none is returned. The caller is
-    /// already reporting why the instance could not be built, and a
-    /// second error about the cleanup would replace the reason with a
-    /// consequence. A file that survives is visible in `reconcile`.
-    async fn unwind_provision(&self, overlay: &Path, seed_iso: Option<&Path>) {
-        for path in [Some(overlay), seed_iso].into_iter().flatten() {
-            match tokio::fs::remove_file(path).await {
-                Ok(()) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => tracing::warn!(
-                    path = %path.display(),
-                    %error,
-                    "runner: could not remove the file of an instance that is gone"
-                ),
-            }
-        }
-    }
-}
-
-/// Reads a `sha256-<hex>` or `sha256:<hex>` content address.
-/// The space an overlay really occupies, not its virtual size. A qcow2
-/// overlay is thin, so the two differ by a lot (SPEC 19). A file that is
-/// not there yet reads as nothing rather than as a failure.
+/// What the overlay really occupies, not its virtual size (SPEC 17.7). A
+/// file that is not there reads as nothing.
 fn overlay_bytes(path: &Path) -> u64 {
     use std::os::unix::fs::MetadataExt;
     std::fs::metadata(path).map_or(0, |meta| meta.blocks() * 512)
 }
 
-fn sha256_hex(checksum: &str) -> Result<String, HostError> {
-    let hex = checksum
-        .strip_prefix("sha256-")
-        .or_else(|| checksum.strip_prefix("sha256:"))
-        .unwrap_or(checksum)
-        .to_ascii_lowercase();
-    if hex.len() != 64 || !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        return Err(HostError::new(format!(
-            "image checksum {checksum:?} is not a sha256 content address"
-        )));
-    }
-    Ok(hex)
+#[derive(Debug, thiserror::Error)]
+enum RemoveError {
+    #[error("remove the domain")]
+    Domain(#[source] bento_hypervisor::Error),
+    #[error("delete {}", paths(.0))]
+    Files(Vec<(PathBuf, std::io::Error)>),
 }
 
-/// Removes a domain and then its files, and can be run again after any
-/// part of it failed (MULTI-NODE 14.2).
-///
-/// A domain that is already gone is not an error: an earlier attempt may
-/// have removed it and stopped before the unlink. A file that is already
-/// gone is not an error either. Any other unlink failure is returned, so
-/// the controller keeps the row and the delete is retried, instead of
-/// forgetting a disk it can no longer find. The files go only after the
-/// domain is undefined, so nothing can still be writing to them.
+fn paths(failures: &[(PathBuf, std::io::Error)]) -> String {
+    failures
+        .iter()
+        .map(|(path, error)| format!("{}: {error}", path.display()))
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+/// Removes a domain and then its files. It can be run again after any part
+/// failed: a domain or file that is already gone is not an error, and the
+/// controller keeps the row until this succeeds (SPEC 14.2). The files go
+/// only after the domain is undefined, so nothing still writes to them.
 async fn remove_instance(
     hypervisor: &dyn Hypervisor,
     name: &str,
     files: &[PathBuf],
-) -> Result<(), HostError> {
+) -> Result<(), RemoveError> {
     match hypervisor.remove(name).await {
         Ok(()) | Err(bento_hypervisor::Error::DomainNotFound(_)) => {}
-        Err(error) => return Err(HostError::new(error)),
+        Err(error) => return Err(RemoveError::Domain(error)),
     }
-    // Try every file even when one fails, so one bad path does not keep
-    // the other file on disk.
+    // Try every file, so one bad path does not keep the others on disk.
     let mut failures = Vec::new();
     for path in files {
         match tokio::fs::remove_file(path).await {
             Ok(()) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => failures.push(format!("remove {}: {error}", path.display())),
+            Err(error) => failures.push((path.clone(), error)),
         }
     }
     if failures.is_empty() {
         Ok(())
     } else {
-        Err(HostError::new(failures.join("; ")))
+        Err(RemoveError::Files(failures))
     }
 }
 
-/// A temporary download that goes away with its owner.
-struct PartialFile(Option<PathBuf>);
+#[derive(Debug, thiserror::Error)]
+enum DetachError {
+    #[error("define the domain without the CD-ROM")]
+    Define(#[source] bento_hypervisor::Error),
+    #[error("delete {}", .0.display())]
+    Delete(PathBuf, #[source] std::io::Error),
+}
 
-impl Drop for PartialFile {
-    fn drop(&mut self) {
-        if let Some(path) = self.0.take() {
-            let _ = std::fs::remove_file(path);
-        }
+/// Redefines the domain without the seed, then deletes the file (SPEC 14.7).
+/// The running guest keeps its device until it stops. Safe to repeat.
+async fn detach_seed(definer: &dyn Definer, xml: &str, seed: &Path) -> Result<(), DetachError> {
+    definer.define(xml).await.map_err(DetachError::Define)?;
+    match tokio::fs::remove_file(seed).await {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(DetachError::Delete(seed.to_owned(), error)),
     }
 }
 
-/// Removes the temporary downloads that a crash left behind.
-///
-/// One runner process owns the image directory, so at start no fetch is
-/// in flight and every `fetch-*.partial` is an orphan (MULTI-NODE 14.2).
-/// Returns how many files went.
+/// Removes the downloads a crash left. One runner process owns the image
+/// directory, so at start none is in flight (SPEC 7.3).
 fn sweep_partial_fetches(directory: &Path) -> usize {
-    let Ok(entries) = std::fs::read_dir(directory) else {
-        return 0;
-    };
-    entries
-        .flatten()
-        .filter(|entry| {
-            let name = entry.file_name();
-            let name = name.to_string_lossy();
-            name.starts_with("fetch-") && name.ends_with(".partial")
-        })
-        .filter(|entry| std::fs::remove_file(entry.path()).is_ok())
+    bento_images::stale_downloads(directory)
+        .into_iter()
+        .filter(|path| std::fs::remove_file(path).is_ok())
         .count()
 }
 
-/// Fetches `url` into `directory` and names the result by its content.
-///
-/// The order here is the whole point. The download lands on a temporary
-/// name, its digest is taken, and only then does it move to the name that
-/// digest gives it. A file carrying a content-addressed name must contain
-/// what that name says, because every later reader treats the name as
-/// proof (SPEC 5.1). A failure removes the temporary file and leaves no
-/// content-addressed name behind.
-async fn fetch_into(url: &str, directory: &Path) -> Result<(String, u64), HostError> {
-    use sha2::Digest;
-    use tokio::io::AsyncWriteExt;
-
-    tokio::fs::create_dir_all(directory)
-        .await
-        .map_err(|error| HostError::new(format!("create image directory: {error}")))?;
-    // One temporary name for each fetch in flight, so two fetches into
-    // the same directory cannot write over each other.
-    let partial = directory.join(format!("fetch-{}.partial", bento_lifecycle::random_uuid()));
-    // The guard removes the file on every way out, also when this future
-    // is dropped half-way (MULTI-NODE 14.2).
-    let mut guard = PartialFile(Some(partial.clone()));
-    let mut response = reqwest::Client::new()
-        .get(url)
-        .send()
-        .await
-        .map_err(|error| HostError::new(format!("fetch {url}: {error}")))?
-        .error_for_status()
-        .map_err(|error| HostError::new(format!("fetch {url}: {error}")))?;
-
-    let mut file = tokio::fs::File::create(&partial)
-        .await
-        .map_err(|error| HostError::new(format!("create {}: {error}", partial.display())))?;
-    let mut hasher = sha2::Sha256::new();
-    let mut size: u64 = 0;
-    let outcome = async {
-        while let Some(chunk) = response
-            .chunk()
-            .await
-            .map_err(|error| HostError::new(format!("read {url}: {error}")))?
-        {
-            hasher.update(&chunk);
-            size = size.saturating_add(u64::try_from(chunk.len()).unwrap_or(u64::MAX));
-            file.write_all(&chunk)
-                .await
-                .map_err(|error| HostError::new(format!("write image: {error}")))?;
-        }
-        file.flush()
-            .await
-            .map_err(|error| HostError::new(format!("flush image: {error}")))?;
-        // The file must be on the disk before the rename, or a power cut
-        // leaves a complete name over incomplete content.
-        file.sync_all()
-            .await
-            .map_err(|error| HostError::new(format!("sync image: {error}")))?;
-        Ok::<_, HostError>(())
-    }
-    .await;
-    drop(file);
-    outcome?;
-
-    let digest = hex_digest(&hasher.finalize());
-    let destination = directory.join(format!("sha256-{digest}.qcow2"));
-    tokio::fs::rename(&partial, &destination)
-        .await
-        .map_err(|error| {
-            HostError::new(format!(
-                "move image into {}: {error}",
-                destination.display()
-            ))
-        })?;
-    guard.0 = None;
-    Ok((format!("sha256-{digest}"), size))
+/// Why a runner cannot tell which architecture it serves.
+#[derive(Debug, thiserror::Error)]
+enum ArchError {
+    #[error("read libvirt capabilities")]
+    Capabilities(#[source] bento_hypervisor::Error),
+    #[error(transparent)]
+    Unsupported(#[from] bento_hypervisor::UnsupportedHostArch),
+    #[error(
+        "libvirt names no host architecture and this binary's ({}) is not supported",
+        std::env::consts::ARCH
+    )]
+    Unknown,
 }
 
-fn hex_digest(bytes: &[u8]) -> String {
-    bytes.iter().fold(String::new(), |mut text, byte| {
-        use std::fmt::Write;
-        let _ = write!(text, "{byte:02x}");
-        text
-    })
+/// The architecture libvirt says it runs; the binary's own only when libvirt
+/// names none (SPEC 6.2).
+async fn libvirt_arch(hypervisor: &Client) -> Result<Arch, ArchError> {
+    let capabilities = hypervisor
+        .capabilities()
+        .await
+        .map_err(ArchError::Capabilities)?;
+    match bento_hypervisor::host_arch(&capabilities)? {
+        Some(arch) => Ok(arch),
+        None => Arch::host().ok_or(ArchError::Unknown),
+    }
 }
 
 pub(crate) async fn run_runner(config: &Path, _args: &[OsString]) -> Result<()> {
@@ -702,99 +641,120 @@ pub(crate) async fn run_runner(config: &Path, _args: &[OsString]) -> Result<()> 
 }
 
 async fn runner_inner(app: &App) -> Result<()> {
-    // Validation must finish before the management listener starts
-    // (MULTI-NODE 11.1).
+    // Validation finishes before the listener starts (SPEC 15.1).
     host_checks(app).await?;
     let hypervisor = app.connect_libvirt().await?;
-    // A runner knows which machine it is without asking anybody. It does
-    // not open the controller's database: that database lives on the
-    // controller, and a runner has no copy of it (MULTI-NODE 11.2). The
-    // controller stores this same value on its host row, which is how the
-    // two agree on identity (MULTI-NODE 16).
-    let machine_id = bento_hostinfo::read_machine_id()
-        .map_err(|error| anyhow::anyhow!("machine identity: {error}"))?;
+    // The runner knows its machine ID without the controller's database;
+    // the controller stores the same value on its host row (SPEC 16.1).
+    let machine_id = bento_hostinfo::read_machine_id().context("read the machine identity")?;
     let hostname = bento_hostinfo::read_hostname();
+    let arch = libvirt_arch(&hypervisor).await?;
     let swept = sweep_partial_fetches(Path::new(&app.cfg.image_dir));
     if swept > 0 {
-        tracing::info!(swept, "runner: removed downloads that an earlier run left");
+        tracing::info!(swept, "removed downloads that an earlier run left");
     }
 
     let fence_store = SqliteFence::open(&app.cfg.runner.fence_db)
         .with_context(|| format!("open runner fence database {}", app.cfg.runner.fence_db))?;
-    let fence = Arc::new(
-        Fence::new(machine_id.clone(), Box::new(fence_store))
-            .with_max_skew(app.cfg.runner.max_clock_skew.std()),
-    );
+    let fence = Arc::new(Fence::new(
+        machine_id.clone(),
+        Box::new(fence_store),
+        FenceConfig {
+            max_skew: app.cfg.runner.max_clock_skew.std(),
+            ..FenceConfig::default()
+        },
+    ));
     let accepted_epoch = fence.accepted_epoch()?;
     let local_host = Arc::new(LocalHost {
         hypervisor: hypervisor.clone(),
         fence: fence.clone(),
-        machine_id,
+        machine_id: machine_id.clone(),
+        arch,
         hostname,
         storage_dir: PathBuf::from(&app.cfg.storage_dir),
-        image_dir: PathBuf::from(&app.cfg.image_dir),
-        overlays: Arc::new(bento_images::Store::for_overlays(&app.cfg.image_dir)),
+        images: Arc::new(bento_images::Store::standalone(&app.cfg.image_dir)),
         seeds: Arc::new(bento_cloudinit::Builder::default()),
         resizer: Arc::new(bento_lifecycle::QemuImgResizer::default()),
         firewall: Arc::new(bento_network::NftApplier::default()),
-        routes: Arc::new(bento_network::IpRouteApplier {
-            path: String::new(),
-            // Bounds what convergence may delete to Bento's own address
-            // space, so a static route the operator installed for
-            // something else is never removed (MULTI-NODE 8.2).
-            private_range: app.plan.range(),
-        }),
+        // Bounded to the private range, so convergence never deletes an
+        // operator's static route (SPEC 9.4).
+        routes: Arc::new(bento_network::IpRouteApplier::new(app.plan.range())),
     });
-    let logged_machine_id = local_host.machine_id.clone();
     let router = bento_runner::server::router(fence, local_host);
 
     let address =
         bento_config::resolve_listen_addr(&app.cfg.runner.listen).map_err(anyhow::Error::msg)?;
     let listener = tokio::net::TcpListener::bind(address).await?;
-    let bound = listener.local_addr()?;
     tracing::info!(
-        addr = %bound,
-        machine_id = %logged_machine_id,
+        addr = %listener.local_addr()?,
+        %machine_id,
         accepted_epoch,
         "runner listening"
     );
 
-    let serve_result = axum::serve(listener, router)
+    let served = axum::serve(listener, router)
         .with_graceful_shutdown(shutdown_signal())
         .await;
     hypervisor.close().await?;
-    Ok(serve_result?)
+    Ok(served?)
 }
 
-/// Renames one stopped domain on this machine (MULTI-NODE 11.5).
-///
-/// libvirt refuses a second domain with the same UUID, so this undefines
-/// the old name first. It uses the hypervisor's own `remove`, which
-/// undefines the domain and its NVRAM and touches no other file. It must
-/// never use `Host::remove`, which also deletes the disk. When the new
-/// definition fails, it puts `old_xml` back, so the instance does not
-/// vanish from libvirt while its row still names it.
+#[derive(Debug, thiserror::Error)]
+enum RenameError {
+    #[error("undefine {name}")]
+    Undefine {
+        name: String,
+        #[source]
+        source: bento_hypervisor::Error,
+    },
+    #[error("a rename needs a stopped domain, and {name} is {state} (SPEC 10.3)")]
+    NotStopped { name: String, state: State },
+    #[error("read the state of {name}")]
+    State {
+        name: String,
+        #[source]
+        source: bento_hypervisor::Error,
+    },
+    #[error("define the new name")]
+    Define(#[source] bento_hypervisor::Error),
+}
+
+/// Renames one stopped domain (SPEC 10.3). libvirt refuses a second domain
+/// with the same UUID, so the old name is undefined first with the
+/// hypervisor's own `remove`, which touches no file; `Host::remove` would
+/// delete the disk. When the new definition fails, `old_xml` goes back, so
+/// the instance does not vanish from libvirt while its row names it.
 async fn rename_domain(
     hypervisor: &dyn Hypervisor,
-    definer: &dyn bento_hypervisor::Definer,
+    definer: &dyn Definer,
     previous: &str,
     xml: &str,
     old_xml: Result<String, HostError>,
-) -> Result<(), String> {
+) -> Result<(), RenameError> {
     match hypervisor.state(previous).await {
-        Ok(State::Stopped) => hypervisor
-            .remove(previous)
-            .await
-            .map_err(|error| format!("undefine {previous}: {error}"))?,
-        Ok(state) => {
-            return Err(format!(
-                "a rename needs a stopped domain, and {previous} is {state} (SPEC 7.3)"
-            ));
+        Ok(State::Stopped) => {
+            hypervisor
+                .remove(previous)
+                .await
+                .map_err(|source| RenameError::Undefine {
+                    name: previous.to_owned(),
+                    source,
+                })?
         }
-        // Nothing is defined under the old name, so there is nothing to
-        // undefine.
+        Ok(state) => {
+            return Err(RenameError::NotStopped {
+                name: previous.to_owned(),
+                state,
+            });
+        }
+        // Nothing is defined under the old name.
         Err(bento_hypervisor::Error::DomainNotFound(_)) => {}
-        Err(error) => return Err(format!("state of {previous}: {error}")),
+        Err(source) => {
+            return Err(RenameError::State {
+                name: previous.to_owned(),
+                source,
+            });
+        }
     }
     if let Err(error) = definer.define(xml).await {
         let restored = match old_xml {
@@ -805,10 +765,10 @@ async fn rename_domain(
             tracing::error!(
                 instance = %previous,
                 error = %restore_error,
-                "runner: rename failed and the old domain could not be defined again"
+                "rename failed and the old domain could not be defined again"
             );
         }
-        return Err(format!("define the new name: {error}"));
+        return Err(RenameError::Define(error));
     }
     Ok(())
 }
@@ -835,13 +795,11 @@ mod tests {
             };
             let name = field("name");
             if self.refuse == Some(name.as_str()) {
-                return Err(bento_hypervisor::Error::Operation(format!(
-                    "refused {name}"
-                )));
+                return Err(bento_hypervisor::Error::Remote(format!("refused {name}")));
             }
             self.fake.set_domain(bento_hypervisor::FakeDomain {
                 name,
-                uuid: field("uuid"),
+                uuid: field("uuid").parse().expect("test XML carries a uuid"),
                 xml: xml.to_owned(),
                 state: State::Stopped,
                 autostart: false,
@@ -853,24 +811,41 @@ mod tests {
     fn domain(name: &str, state: State) -> bento_hypervisor::FakeDomain {
         bento_hypervisor::FakeDomain {
             name: name.to_owned(),
-            uuid: "u-1".to_owned(),
-            xml: format!("<name>{name}</name><uuid>u-1</uuid>"),
+            uuid: "00000000-0000-0000-0000-0000000000a1".parse().unwrap(),
+            xml: format!("<name>{name}</name><uuid>00000000-0000-0000-0000-0000000000a1</uuid>"),
             state,
             autostart: false,
         }
     }
 
+    #[test]
+    fn a_runner_refuses_a_guest_of_another_architecture() {
+        assert!(check_arch(Arch::Aarch64, Arch::Aarch64).is_ok());
+        let error = check_arch(Arch::Aarch64, Arch::X86_64).unwrap_err();
+        assert!(matches!(
+            error,
+            HostError::WrongArch {
+                host: Arch::Aarch64,
+                requested: Arch::X86_64
+            }
+        ));
+    }
+
     fn xml(name: &str) -> String {
-        format!("<name>{name}</name><uuid>u-1</uuid>")
+        format!("<name>{name}</name><uuid>00000000-0000-0000-0000-0000000000a1</uuid>")
     }
 
     #[tokio::test]
     async fn a_remove_with_no_domain_still_removes_the_files() {
         // A crash between the domain remove and the unlink leaves files
-        // and no domain. The retry must finish the job (MULTI-NODE 14.2).
+        // and no domain. The retry must finish the job (SPEC 14.2).
         let storage = tempfile::tempdir().unwrap();
-        let overlay = storage.path().join("u-1.qcow2");
-        let seed = storage.path().join("u-1-seed.iso");
+        let overlay = storage
+            .path()
+            .join("00000000-0000-0000-0000-0000000000a1.qcow2");
+        let seed = storage
+            .path()
+            .join("00000000-0000-0000-0000-0000000000a1-seed.iso");
         std::fs::write(&overlay, b"guest data").unwrap();
         let fake = bento_hypervisor::Fake::default();
 
@@ -887,9 +862,13 @@ mod tests {
     async fn a_file_that_cannot_be_removed_fails_the_remove() {
         let storage = tempfile::tempdir().unwrap();
         // A directory cannot be unlinked as a file.
-        let overlay = storage.path().join("u-1.qcow2");
+        let overlay = storage
+            .path()
+            .join("00000000-0000-0000-0000-0000000000a1.qcow2");
         std::fs::create_dir(&overlay).unwrap();
-        let seed = storage.path().join("u-1-seed.iso");
+        let seed = storage
+            .path()
+            .join("00000000-0000-0000-0000-0000000000a1-seed.iso");
         std::fs::write(&seed, b"seed").unwrap();
         let fake = bento_hypervisor::Fake::default();
         fake.set_domain(domain("web", State::Stopped));
@@ -898,7 +877,12 @@ mod tests {
             .await
             .unwrap_err();
 
-        assert!(error.0.contains("u-1.qcow2"), "{error}");
+        assert!(
+            error
+                .to_string()
+                .contains("00000000-0000-0000-0000-0000000000a1.qcow2"),
+            "{error}"
+        );
         assert!(fake.domain("web").is_none());
         // The other file still went.
         assert!(!seed.exists());
@@ -907,7 +891,7 @@ mod tests {
     #[test]
     fn the_start_sweep_removes_only_partial_downloads() {
         let directory = tempfile::tempdir().unwrap();
-        let orphan = directory.path().join("fetch-1234.partial");
+        let orphan = directory.path().join("download-1234");
         let image = directory.path().join("sha256-00.qcow2");
         std::fs::write(&orphan, b"half").unwrap();
         std::fs::write(&image, b"whole").unwrap();
@@ -921,40 +905,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_dropped_download_leaves_no_partial_file() {
-        // The server sends a header and then stalls, so the fetch is cut
-        // off while the partial file exists.
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let _server = tokio::spawn(async move {
-            use tokio::io::{AsyncReadExt, AsyncWriteExt};
-            let (mut stream, _) = listener.accept().await.unwrap();
-            let mut scratch = [0_u8; 1024];
-            let _ = stream.read(&mut scratch).await;
-            let _ = stream
-                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nabc")
-                .await;
-            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
-        });
-        install_provider();
-        let directory = tempfile::tempdir().unwrap();
-
-        let cut = tokio::time::timeout(
-            std::time::Duration::from_millis(500),
-            fetch_into(&format!("http://{address}/image.qcow2"), directory.path()),
-        )
-        .await;
-
-        assert!(cut.is_err(), "the fetch must still be waiting");
-        assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 0);
-    }
-
-    #[tokio::test]
     async fn a_rename_keeps_the_disk() {
-        // The bug this test exists for: a rename on a runner went through
-        // `RemoveInstance`, which deleted the overlay (MULTI-NODE 11.5).
+        // A rename once went through `RemoveInstance` and deleted the
+        // overlay (SPEC 15.6).
         let storage = tempfile::tempdir().unwrap();
-        let overlay = storage.path().join("u-1.qcow2");
+        let overlay = storage
+            .path()
+            .join("00000000-0000-0000-0000-0000000000a1.qcow2");
         std::fs::write(&overlay, b"guest data").unwrap();
         let fake = Arc::new(bento_hypervisor::Fake::default());
         fake.set_domain(domain("web", State::Stopped));
@@ -968,7 +925,10 @@ mod tests {
             .unwrap();
 
         assert!(fake.domain("web").is_none());
-        assert_eq!(fake.domain("api").unwrap().uuid, "u-1");
+        assert_eq!(
+            fake.domain("api").unwrap().uuid.to_string(),
+            "00000000-0000-0000-0000-0000000000a1"
+        );
         assert_eq!(std::fs::read(&overlay).unwrap(), b"guest data");
     }
 
@@ -985,7 +945,7 @@ mod tests {
             .await
             .unwrap_err();
 
-        assert!(error.contains("stopped"), "{error}");
+        assert!(matches!(error, RenameError::NotStopped { .. }), "{error}");
         assert!(fake.domain("web").is_some());
         assert!(fake.domain("api").is_none());
     }
@@ -1009,78 +969,39 @@ mod tests {
         assert!(fake.domain("api").is_none());
     }
 
-    /// Serves fixed bytes on loopback, so the fetch path is tested with
-    /// no network beyond this machine.
-    async fn serve(body: &'static [u8]) -> (String, tokio::task::JoinHandle<()>) {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let handle = tokio::spawn(async move {
-            if let Ok((mut stream, _)) = listener.accept().await {
-                use tokio::io::{AsyncReadExt, AsyncWriteExt};
-                let mut scratch = [0_u8; 1024];
-                let _ = stream.read(&mut scratch).await;
-                let header = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len());
-                let _ = stream.write_all(header.as_bytes()).await;
-                let _ = stream.write_all(body).await;
-                let _ = stream.flush().await;
-            }
-        });
-        (format!("http://{address}/image.qcow2"), handle)
-    }
+    #[tokio::test]
+    async fn detaching_the_seed_redefines_the_domain_and_deletes_the_file() {
+        let storage = tempfile::tempdir().unwrap();
+        let seed = storage.path().join("seed.iso");
+        std::fs::write(&seed, b"keys").unwrap();
+        let fake = Arc::new(bento_hypervisor::Fake::default());
+        fake.set_domain(domain("web", State::Running));
+        let definer = FakeDefiner {
+            fake: fake.clone(),
+            refuse: None,
+        };
 
-    /// `main` installs this for the real binary. A test builds its own
-    /// client, so it installs the same one (CLAUDE.md: every TLS user is
-    /// `ring`).
-    fn install_provider() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
-    }
+        detach_seed(&definer, &xml("web"), &seed).await.unwrap();
 
-    const BODY: &[u8] = b"bento test image";
-
-    fn body_digest() -> String {
-        use sha2::Digest;
-        hex_digest(&sha2::Sha256::digest(BODY))
+        assert!(!seed.exists());
+        // A repeat after the file is gone still succeeds.
+        detach_seed(&definer, &xml("web"), &seed).await.unwrap();
     }
 
     #[tokio::test]
-    async fn a_fetch_is_named_by_what_it_contains() {
-        // The bug this test exists for: the file was renamed into place
-        // and only then hashed, so the bytes could land under a name that
-        // promised different content, and every later reader believed the
-        // name.
-        let directory = tempfile::tempdir().unwrap();
-        install_provider();
-        let (url, server) = serve(BODY).await;
+    async fn a_failed_redefine_keeps_the_seed_for_the_next_poll() {
+        let storage = tempfile::tempdir().unwrap();
+        let seed = storage.path().join("seed.iso");
+        std::fs::write(&seed, b"keys").unwrap();
+        let fake = Arc::new(bento_hypervisor::Fake::default());
+        let definer = FakeDefiner {
+            fake,
+            refuse: Some("web"),
+        };
 
-        let (checksum, size) = fetch_into(&url, directory.path()).await.unwrap();
-        assert_eq!(checksum, format!("sha256-{}", body_digest()));
-        assert_eq!(size, u64::try_from(BODY.len()).unwrap());
+        let error = detach_seed(&definer, &xml("web"), &seed).await.unwrap_err();
 
-        let landed = directory.path().join(format!("{checksum}.qcow2"));
-        assert_eq!(std::fs::read(&landed).unwrap(), BODY);
-
-        // Only the content-addressed name is left; no partial file.
-        let left: Vec<_> = std::fs::read_dir(directory.path())
-            .unwrap()
-            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
-            .collect();
-        assert_eq!(left, vec![format!("{checksum}.qcow2")]);
-        server.abort();
-    }
-
-    #[tokio::test]
-    async fn a_fetch_that_fails_leaves_no_content_addressed_name() {
-        let directory = tempfile::tempdir().unwrap();
-        install_provider();
-        // Nothing listens here, so the fetch cannot succeed.
-        let error = fetch_into("http://127.0.0.1:1/image.qcow2", directory.path())
-            .await
-            .expect_err("an unreachable URL must fail");
-        assert!(error.to_string().contains("fetch"), "{error}");
-        assert_eq!(
-            std::fs::read_dir(directory.path()).unwrap().count(),
-            0,
-            "a failed fetch left a file behind"
-        );
+        assert!(matches!(error, DetachError::Define(_)));
+        assert!(seed.exists());
     }
 }

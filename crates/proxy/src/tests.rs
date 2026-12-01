@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use bento_types::{DesiredState, Instance, State, Visibility};
+use bento_types::{DesiredState, HostId, Instance, State, UserId, Visibility};
 use bytes::Bytes;
 use http::{Method, Request, Response, StatusCode, header};
 use http_body_util::BodyExt;
@@ -46,9 +46,9 @@ impl FakeSource {
 
 #[async_trait]
 impl InstanceSource for FakeSource {
-    async fn instance_by_name(&self, name: &str) -> Result<Option<Instance>, BoxError> {
+    async fn instance_by_name(&self, name: &str) -> Result<Option<Instance>, StoreError> {
         if self.error {
-            return Err(io::Error::other("db locked").into());
+            return Err(StoreError(io::Error::other("db locked").into()));
         }
         Ok(self.instances.get(name).cloned())
     }
@@ -56,7 +56,7 @@ impl InstanceSource for FakeSource {
 
 struct FakeSessions {
     access: Access,
-    checked: Mutex<Vec<String>>,
+    checked: Mutex<Vec<InstanceId>>,
 }
 
 impl FakeSessions {
@@ -70,8 +70,8 @@ impl FakeSessions {
 
 #[async_trait]
 impl SessionChecker for FakeSessions {
-    async fn access(&self, _: &Request<ProxyBody>, uuid: &str) -> Access {
-        self.checked.lock().unwrap().push(uuid.to_owned());
+    async fn access(&self, _: &Request<ProxyBody>, uuid: InstanceId) -> Access {
+        self.checked.lock().unwrap().push(uuid);
         self.access
     }
 }
@@ -90,12 +90,15 @@ struct FakeTransport {
 
 #[async_trait]
 impl Transport for FakeTransport {
-    async fn send(&self, request: Request<ProxyBody>) -> Result<Response<ProxyBody>, BoxError> {
+    async fn send(
+        &self,
+        request: Request<ProxyBody>,
+    ) -> Result<Response<ProxyBody>, TransportError> {
         assert!(!self.panic_if_called, "transport must not be called");
         if self.error {
-            return Err(
+            return Err(TransportError(
                 io::Error::new(io::ErrorKind::ConnectionRefused, "connection refused").into(),
-            );
+            ));
         }
         self.seen.lock().unwrap().push(SeenRequest {
             uri: request.uri().clone(),
@@ -133,8 +136,77 @@ fn panic_transport() -> Arc<dyn Transport> {
     })
 }
 
+/// Test-only chain over [`ProxyConfig`] with the usual defaults.
+struct ProxyBuilder(ProxyConfig);
+
+impl ProxyBuilder {
+    fn new(base_domain: &str, instances: Arc<dyn InstanceSource>) -> Self {
+        Self(ProxyConfig {
+            base_domain: base_domain.to_owned(),
+            instance_domain: None,
+            instances,
+            sessions: None,
+            control: None,
+            login_url: None,
+            transport: http_transport(),
+            last_seen: None,
+            tunnel_interval: TUNNEL_REVALIDATE_INTERVAL,
+            main_port: DEFAULT_PORT,
+            high_ports: HIGH_PORT_MIN..=HIGH_PORT_MAX,
+        })
+    }
+
+    fn with_instance_domain(mut self, domain: &str) -> Self {
+        self.0.instance_domain = Some(domain.to_owned());
+        self
+    }
+
+    fn with_sessions(mut self, sessions: Arc<dyn SessionChecker>) -> Self {
+        self.0.sessions = Some(sessions);
+        self
+    }
+
+    fn with_control(mut self, control: Arc<dyn ControlPlane>) -> Self {
+        self.0.control = Some(control);
+        self
+    }
+
+    fn with_transport(mut self, transport: Arc<dyn Transport>) -> Self {
+        self.0.transport = transport;
+        self
+    }
+
+    fn with_last_seen(mut self, recorder: Arc<dyn LastSeenRecorder>) -> Self {
+        self.0.last_seen = Some(recorder);
+        self
+    }
+
+    fn with_tunnel_revalidation(mut self, interval: Duration) -> Self {
+        self.0.tunnel_interval = interval;
+        self
+    }
+
+    fn with_ports(mut self, main: u16, high: std::ops::RangeInclusive<u16>) -> Self {
+        self.0.main_port = main;
+        self.0.high_ports = high;
+        self
+    }
+
+    fn build(self) -> Result<Proxy, Error> {
+        Proxy::new(self.0)
+    }
+}
+
 fn builder(source: Arc<dyn InstanceSource>) -> ProxyBuilder {
-    Proxy::builder(TEST_BASE, source)
+    ProxyBuilder::new(TEST_BASE, source)
+}
+
+/// A stable id for a test instance, derived from its name.
+fn instance_id(name: &str) -> InstanceId {
+    InstanceId::from_u128(
+        name.bytes()
+            .fold(1u128, |id, byte| id * 257 + u128::from(byte)),
+    )
 }
 
 fn request(host: &str) -> Request<ProxyBody> {
@@ -148,16 +220,17 @@ fn request(host: &str) -> Request<ProxyBody> {
 
 fn running_instance(name: &str, visibility: Visibility) -> Instance {
     Instance {
-        uuid: format!("uuid-{name}"),
+        uuid: instance_id(name),
         name: name.to_owned(),
-        owner_id: 42,
-        host_id: 1,
+        owner_id: UserId(42),
+        host_id: HostId(1),
         image_name: "debian".to_owned(),
-        base_checksum: "checksum".to_owned(),
+        base_checksum: bento_types::Checksum::filled(1),
+        arch: bento_types::Arch::X86_64,
         state: State::Running,
         desired_state: DesiredState::Running,
-        address: "10.42.1.2".to_owned(),
-        mac: "02:00:00:00:00:01".to_owned(),
+        address: Ipv4Addr::new(10, 42, 1, 2),
+        mac: "02:00:00:00:00:01".parse().unwrap(),
         vcpu: 2,
         memory_mib: 2048,
         disk_gib: 20,
@@ -178,9 +251,18 @@ async fn response_parts(response: Response<ProxyBody>) -> (StatusCode, http::Hea
     (status, headers, body)
 }
 
+struct StaticControl;
+
+#[async_trait]
+impl ControlPlane for StaticControl {
+    async fn handle(&self, _request: Request<ProxyBody>) -> Response<ProxyBody> {
+        Response::new(full_body("control"))
+    }
+}
+
 #[tokio::test]
 async fn base_domain_routing() {
-    let control = control_handler(|_| async { Response::new(full_body("control")) });
+    let control = Arc::new(StaticControl);
     let proxy = builder(FakeSource::empty())
         .with_control(control)
         .build()
@@ -196,7 +278,7 @@ async fn base_domain_routing() {
 }
 
 /// The operator can publish instances under a parent of the base domain
-/// (SPEC 7.1). The control plane keeps the base domain, instances answer one
+/// (SPEC 10.1). The control plane keeps the base domain, instances answer one
 /// label under the instance domain, and the apex belongs to neither.
 #[tokio::test]
 async fn split_control_and_instance_domains() {
@@ -209,9 +291,9 @@ async fn split_control_and_instance_domains() {
         instances,
         error: false,
     });
-    let control = control_handler(|_| async { Response::new(full_body("control")) });
+    let control = Arc::new(StaticControl);
     let (transport, _seen) = ok_transport();
-    let proxy = Proxy::builder("bento.foid.space", source)
+    let proxy = ProxyBuilder::new("bento.foid.space", source)
         .with_instance_domain("foid.space")
         .with_control(control)
         .with_transport(transport)
@@ -249,7 +331,7 @@ async fn split_control_and_instance_domains() {
 
 /// A name that never existed, a name in release cooldown, an instance with
 /// visibility off, and an invalid nested label produce byte-identical
-/// responses (SPEC 9.2).
+/// responses (SPEC 11.4).
 #[tokio::test]
 async fn not_found_responses_are_identical() {
     let mut instances = HashMap::new();
@@ -413,7 +495,7 @@ async fn authorization_runs_per_request_and_keys_on_uuid() {
             .status(),
         StatusCode::OK
     );
-    assert_eq!(&*sessions.checked.lock().unwrap(), &["uuid-box"]);
+    assert_eq!(&*sessions.checked.lock().unwrap(), &[instance_id("box")]);
 
     let (transport, _) = ok_transport();
     let forbidden_proxy = builder(source)
@@ -581,7 +663,7 @@ async fn forwarded_from(remote: SocketAddr, headers: &[(&str, &str)]) -> http::H
 
 /// The TLS terminator on this machine reaches the proxy from loopback. Its
 /// report of the client reaches the guest, so an app that requires HTTPS
-/// sees HTTPS and the client address (SPEC 8, 9).
+/// sees HTTPS and the client address (SPEC 11.1, 11.2).
 #[tokio::test]
 async fn the_terminator_reports_the_client_scheme_and_address() {
     for peer in ["127.0.0.1:40000", "[::1]:40000", "[::ffff:127.0.0.1]:40000"] {
@@ -697,7 +779,7 @@ struct HeaderSpy(Mutex<Vec<(Option<String>, Option<String>)>>);
 
 #[async_trait]
 impl SessionChecker for HeaderSpy {
-    async fn access(&self, request: &Request<ProxyBody>, _: &str) -> Access {
+    async fn access(&self, request: &Request<ProxyBody>, _: InstanceId) -> Access {
         let get = |name| {
             request
                 .headers()
@@ -767,7 +849,7 @@ async fn forward_end_to_end() {
             .unwrap();
     });
     let mut instance = running_instance("box", Visibility::Public);
-    instance.address = address.ip().to_string();
+    instance.address = address.ip().to_string().parse().unwrap();
     instance.http_port = address.port();
     let proxy = builder(FakeSource::with(instance)).build().unwrap();
     let (status, _, body) = response_parts(
@@ -873,18 +955,18 @@ async fn unavailable_page_escapes_instance_name() {
     assert!(body.contains("&lt;script&gt;"));
 }
 
-struct FakeLastSeen(Mutex<Vec<String>>);
+struct FakeLastSeen(Mutex<Vec<InstanceId>>);
 
 #[async_trait]
 impl LastSeenRecorder for FakeLastSeen {
-    async fn touch_last_seen(&self, uuid: &str) -> Result<(), BoxError> {
-        self.0.lock().unwrap().push(uuid.to_owned());
+    async fn touch_last_seen(&self, uuid: InstanceId) -> Result<(), StoreError> {
+        self.0.lock().unwrap().push(uuid);
         Ok(())
     }
 }
 
 /// A forwarded request touches last_seen_at; a 503 that never reaches the
-/// instance does not (SPEC 12).
+/// instance does not (SPEC 16.1).
 #[tokio::test]
 async fn last_seen_is_touched_only_on_forward() {
     let running = running_instance("box", Visibility::Public);
@@ -909,7 +991,7 @@ async fn last_seen_is_touched_only_on_forward() {
             .status(),
         StatusCode::OK
     );
-    assert_eq!(&*recorder.0.lock().unwrap(), &["uuid-box"]);
+    assert_eq!(&*recorder.0.lock().unwrap(), &[instance_id("box")]);
     assert_eq!(
         proxy
             .handle(request(&format!("idle.{TEST_BASE}")), DEFAULT_PORT, REMOTE)
@@ -917,7 +999,7 @@ async fn last_seen_is_touched_only_on_forward() {
             .status(),
         StatusCode::SERVICE_UNAVAILABLE
     );
-    assert_eq!(&*recorder.0.lock().unwrap(), &["uuid-box"]);
+    assert_eq!(&*recorder.0.lock().unwrap(), &[instance_id("box")]);
 }
 
 #[tokio::test]
@@ -976,10 +1058,10 @@ fn request_host_normalization() {
 /// default-port rules move with it.
 #[tokio::test]
 async fn routing_uses_the_listener_port_and_follows_a_moved_main_port() {
-    let control = control_handler(|_| async { Response::new(full_body("control")) });
+    let control = Arc::new(StaticControl);
     let proxy = builder(FakeSource::empty())
         .with_control(control)
-        .with_ports(10443, 3000, 9999)
+        .with_ports(10443, 3000..=9999)
         .build()
         .unwrap();
     let request_with_misleading_header_port = request(&format!("{TEST_BASE}:3456"));
@@ -994,10 +1076,10 @@ async fn routing_uses_the_listener_port_and_follows_a_moved_main_port() {
 #[test]
 fn builder_validation_and_normalization() {
     assert!(matches!(
-        Proxy::builder("", FakeSource::empty()).build(),
+        ProxyBuilder::new("", FakeSource::empty()).build(),
         Err(Error::EmptyBaseDomain)
     ));
-    let proxy = Proxy::builder("Bento.Example.Org.", FakeSource::empty())
+    let proxy = ProxyBuilder::new("Bento.Example.Org.", FakeSource::empty())
         .build()
         .unwrap();
     assert_eq!(proxy.base_domain, TEST_BASE);
@@ -1014,26 +1096,27 @@ fn ports_cover_the_spec_range() {
 }
 
 #[test]
+#[allow(clippy::reversed_empty_ranges)]
 fn with_ports_moves_and_validates_the_listener_layout() {
     let proxy = builder(FakeSource::empty())
-        .with_ports(10443, 3000, 3002)
+        .with_ports(10443, 3000..=3002)
         .build()
         .unwrap();
     assert_eq!(proxy.ports(), [10443, 3000, 3001, 3002]);
     let proxy = builder(FakeSource::empty())
-        .with_ports(0, 3000, 3001)
+        .with_ports(DEFAULT_PORT, 3000..=3001)
         .build()
         .unwrap();
     assert_eq!(proxy.ports()[0], DEFAULT_PORT);
     assert!(matches!(
         builder(FakeSource::empty())
-            .with_ports(3500, 3000, 9999)
+            .with_ports(3500, 3000..=9999)
             .build(),
         Err(Error::MainPortInHighRange { .. })
     ));
     assert!(matches!(
         builder(FakeSource::empty())
-            .with_ports(0, 9999, 3000)
+            .with_ports(DEFAULT_PORT, 9999..=3000)
             .build(),
         Err(Error::EmptyHighPortRange { .. })
     ));
@@ -1056,49 +1139,61 @@ impl Listener for FakeListener {
     }
 }
 
+/// Records every address and hands out listeners that open no socket.
+#[derive(Default)]
+struct FakeBinder {
+    addresses: Mutex<Vec<String>>,
+    opened: Mutex<Vec<Arc<AtomicBool>>>,
+    refuse_suffix: Option<&'static str>,
+}
+
+#[async_trait]
+impl Binder for FakeBinder {
+    async fn bind(&self, address: String) -> io::Result<Box<dyn Listener>> {
+        if self
+            .refuse_suffix
+            .is_some_and(|suffix| address.ends_with(suffix))
+        {
+            return Err(io::Error::new(io::ErrorKind::AddrInUse, "address in use"));
+        }
+        self.addresses.lock().unwrap().push(address);
+        let closed = Arc::new(AtomicBool::new(false));
+        self.opened.lock().unwrap().push(closed.clone());
+        Ok(Box::new(FakeListener { closed }))
+    }
+}
+
 #[tokio::test]
 async fn listen_all_binds_every_port() {
-    let addresses = Arc::new(Mutex::new(Vec::new()));
-    let recorded = addresses.clone();
-    let listen = listen_fn(move |network, address| {
-        let recorded = recorded.clone();
-        async move {
-            assert_eq!(network, "tcp");
-            recorded.lock().unwrap().push(address);
-            Ok(FakeListener {
-                closed: Arc::new(AtomicBool::new(false)),
-            })
-        }
-    });
+    let binder = FakeBinder::default();
     let proxy = builder(FakeSource::empty()).build().unwrap();
-    let listeners = listen_all("0.0.0.0", &proxy.ports(), listen).await.unwrap();
+    let listeners = listen_all(Some("0.0.0.0".parse().unwrap()), &proxy.ports(), &binder)
+        .await
+        .unwrap();
     assert_eq!(listeners.len(), 7001);
-    let addresses = addresses.lock().unwrap();
+    let addresses = binder.addresses.lock().unwrap();
     assert_eq!(addresses[0], "0.0.0.0:443");
     assert_eq!(addresses.last().unwrap(), "0.0.0.0:9999");
 }
 
 #[tokio::test]
 async fn listen_all_failure_closes_every_bound_listener() {
-    let opened = Arc::new(Mutex::new(Vec::<Arc<AtomicBool>>::new()));
-    let states = opened.clone();
-    let listen = listen_fn(move |_, address| {
-        let states = states.clone();
-        async move {
-            if address.ends_with(":3001") {
-                return Err(io::Error::new(io::ErrorKind::AddrInUse, "address in use"));
-            }
-            let closed = Arc::new(AtomicBool::new(false));
-            states.lock().unwrap().push(closed.clone());
-            Ok(FakeListener { closed })
-        }
-    });
-    let error = match listen_all("127.0.0.1", &[443, 3000, 3001, 3002], listen).await {
+    let binder = FakeBinder {
+        refuse_suffix: Some(":3001"),
+        ..FakeBinder::default()
+    };
+    let error = match listen_all(
+        Some("127.0.0.1".parse().unwrap()),
+        &[443, 3000, 3001, 3002],
+        &binder,
+    )
+    .await
+    {
         Ok(_) => panic!("listen_all succeeded, want error"),
         Err(error) => error,
     };
     assert!(error.to_string().contains("3001"));
-    let opened = opened.lock().unwrap();
+    let opened = binder.opened.lock().unwrap();
     assert_eq!(opened.len(), 2);
     assert!(opened.iter().all(|state| state.load(Ordering::SeqCst)));
 }
@@ -1107,19 +1202,14 @@ async fn listen_all_failure_closes_every_bound_listener() {
 async fn serve_stops_when_shutdown_is_cancelled() {
     let proxy = Arc::new(
         builder(FakeSource::empty())
-            .with_ports(10443, 13000, 13002)
+            .with_ports(10443, 13000..=13002)
             .build()
             .unwrap(),
     );
-    let listen = listen_fn(|_, _| async {
-        Ok(FakeListener {
-            closed: Arc::new(AtomicBool::new(false)),
-        })
-    });
     let shutdown = CancellationToken::new();
     let task = tokio::spawn(proxy.serve(
-        "127.0.0.1",
-        Some(listen),
+        Some("127.0.0.1".parse().unwrap()),
+        Arc::new(FakeBinder::default()),
         shutdown.clone().cancelled_owned(),
     ));
     tokio::task::yield_now().await;
@@ -1137,7 +1227,7 @@ struct SwitchSource(Mutex<Instance>);
 
 #[async_trait]
 impl InstanceSource for SwitchSource {
-    async fn instance_by_name(&self, name: &str) -> Result<Option<Instance>, BoxError> {
+    async fn instance_by_name(&self, name: &str) -> Result<Option<Instance>, StoreError> {
         let instance = self.0.lock().unwrap().clone();
         Ok((instance.name == name).then_some(instance))
     }
@@ -1147,7 +1237,7 @@ struct SwitchSessions(Mutex<Access>);
 
 #[async_trait]
 impl SessionChecker for SwitchSessions {
-    async fn access(&self, _: &Request<ProxyBody>, _: &str) -> Access {
+    async fn access(&self, _: &Request<ProxyBody>, _: InstanceId) -> Access {
         *self.0.lock().unwrap()
     }
 }
@@ -1256,14 +1346,14 @@ async fn assert_tunnel_closes(client: &mut tokio::net::TcpStream) {
 
 fn instance_at(upstream: SocketAddr, visibility: Visibility) -> Instance {
     let mut instance = running_instance("box", visibility);
-    instance.address = upstream.ip().to_string();
+    instance.address = upstream.ip().to_string().parse().unwrap();
     instance.http_port = upstream.port();
     instance
 }
 
 /// The upgrade request is authorized once, so the tunnel must be checked
 /// again: an owner who turns visibility off cuts the open connection
-/// (SPEC 9.2).
+/// (SPEC 11.4).
 #[tokio::test]
 async fn tunnel_ends_when_visibility_turns_off() {
     let upstream = echo_upstream().await;
@@ -1323,7 +1413,7 @@ async fn tunnel_ends_when_the_name_changes_hands() {
     let front = serve_front(Arc::new(proxy)).await;
 
     let mut client = open_tunnel(front, "box").await;
-    source.0.lock().unwrap().uuid = "uuid-other".to_owned();
+    source.0.lock().unwrap().uuid = instance_id("other");
     assert_tunnel_closes(&mut client).await;
 }
 
@@ -1343,4 +1433,23 @@ async fn tunnel_ends_on_shutdown() {
         .await
         .expect("shutdown ends the tunnel")
         .unwrap();
+}
+
+#[test]
+fn a_recheck_revokes_a_missing_or_replaced_instance_and_tolerates_a_lookup_failure() {
+    let current = instance_at("127.0.0.1:1".parse().unwrap(), Visibility::Public);
+    let uuid = current.uuid;
+    assert!(matches!(
+        Recheck::of(Ok(Some(current.clone())), uuid),
+        Recheck::Authorize(_)
+    ));
+    assert!(matches!(
+        Recheck::of(Ok(Some(current)), instance_id("other")),
+        Recheck::Revoked
+    ));
+    assert!(matches!(Recheck::of(Ok(None), uuid), Recheck::Revoked));
+    assert!(matches!(
+        Recheck::of(Err(StoreError("database is locked".into())), uuid),
+        Recheck::LookupFailed
+    ));
 }

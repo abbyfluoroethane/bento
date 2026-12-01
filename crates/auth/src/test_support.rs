@@ -3,12 +3,13 @@ use std::io;
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use bento_types::{Pairing, Token, User};
+use bento_types::{Clock, InstanceId, Pairing, Token, User, UserId};
 use time::{Duration, OffsetDateTime, macros::datetime};
 
 use crate::{
-    AccessStore, BoxError, Claims, Exchanger, InstanceNames, LinkOutcome, NewAccount, PairingStore,
-    Provisioner, Service, TokenLookup, TokenStore, UserStore, Verifier,
+    AccessStore, BackendError, Claims, Exchanger, InstanceNames, LinkOutcome, NewAccount,
+    PairingStore, ProviderError, Provisioner, Service, TokenFault, TokenLookup, TokenStore,
+    UserStore, Verifier,
 };
 
 pub(crate) const TEST_EPOCH: OffsetDateTime = datetime!(2026-08-10 12:00 UTC);
@@ -21,13 +22,15 @@ impl FakeClock {
         Self(Arc::new(Mutex::new(now)))
     }
 
-    pub(crate) fn now(&self) -> OffsetDateTime {
-        *self.0.lock().unwrap()
-    }
-
     pub(crate) fn advance(&self, duration: Duration) {
         let mut now = self.0.lock().unwrap();
         *now += duration;
+    }
+}
+
+impl Clock for FakeClock {
+    fn now(&self) -> OffsetDateTime {
+        *self.0.lock().unwrap()
     }
 }
 
@@ -44,7 +47,7 @@ impl FakeUserStore {
         }
     }
 
-    pub(crate) fn insert(&self, subject: &str, id: i64, name: &str) {
+    pub(crate) fn insert(&self, subject: &str, id: UserId, name: &str) {
         self.users.lock().unwrap().insert(
             subject.into(),
             User {
@@ -52,7 +55,7 @@ impl FakeUserStore {
                 name: name.into(),
                 email: format!("{name}@example.org"),
                 oidc_subject: Some(subject.into()),
-                subnet: "10.100.0.0/24".into(),
+                subnet: "10.100.0.0/24".parse().unwrap(),
                 created_at: TEST_EPOCH,
             },
         );
@@ -64,16 +67,16 @@ impl UserStore for FakeUserStore {
     async fn user_by_oidc_subject(
         &self,
         subject: &str,
-    ) -> std::result::Result<Option<User>, BoxError> {
+    ) -> std::result::Result<Option<User>, BackendError> {
         if *self.failed.lock().unwrap() {
-            return Err(Box::new(io::Error::other("db is on fire")));
+            return Err(BackendError(Box::new(io::Error::other("db is on fire"))));
         }
         Ok(self.users.lock().unwrap().get(subject).cloned())
     }
 
-    async fn user_by_id(&self, id: i64) -> std::result::Result<Option<User>, BoxError> {
+    async fn user_by_id(&self, id: UserId) -> std::result::Result<Option<User>, BackendError> {
         if *self.failed.lock().unwrap() {
-            return Err(Box::new(io::Error::other("db is on fire")));
+            return Err(BackendError(Box::new(io::Error::other("db is on fire"))));
         }
         Ok(self
             .users
@@ -112,11 +115,11 @@ impl FakeProvisioner {
 
 #[async_trait]
 impl Provisioner for FakeProvisioner {
-    async fn provision(&self, account: NewAccount) -> std::result::Result<User, BoxError> {
+    async fn provision(&self, account: NewAccount) -> std::result::Result<User, BackendError> {
         if *self.fail.lock().unwrap() {
-            return Err(Box::new(io::Error::other("no subnets left")));
+            return Err(BackendError(Box::new(io::Error::other("no subnets left"))));
         }
-        let id = 100 + self.created.lock().unwrap().len() as i64;
+        let id = UserId(100 + self.created.lock().unwrap().len() as i64);
         self.created.lock().unwrap().push(account.clone());
         self.users
             .insert(&account.oidc_subject, id, &account.preferred_name);
@@ -131,7 +134,7 @@ impl Provisioner for FakeProvisioner {
 #[derive(Default)]
 pub(crate) struct FakePairingStore {
     pairings: Mutex<HashMap<String, Pairing>>,
-    linked: Mutex<Vec<(i64, i64)>>,
+    linked: Mutex<Vec<(i64, UserId)>>,
     keys: Mutex<Vec<String>>,
 }
 
@@ -168,7 +171,7 @@ impl FakePairingStore {
         pairing
     }
 
-    pub(crate) fn linked(&self) -> Vec<(i64, i64)> {
+    pub(crate) fn linked(&self) -> Vec<(i64, UserId)> {
         self.linked.lock().unwrap().clone()
     }
 }
@@ -178,15 +181,15 @@ impl PairingStore for FakePairingStore {
     async fn pairing_by_token_hash(
         &self,
         token_hash: &str,
-    ) -> std::result::Result<Option<Pairing>, BoxError> {
+    ) -> std::result::Result<Option<Pairing>, BackendError> {
         Ok(self.pairings.lock().unwrap().get(token_hash).cloned())
     }
 
     async fn link_pairing(
         &self,
         id: i64,
-        user_id: i64,
-    ) -> std::result::Result<LinkOutcome, BoxError> {
+        user_id: UserId,
+    ) -> std::result::Result<LinkOutcome, BackendError> {
         let mut pairings = self.pairings.lock().unwrap();
         let Some(pairing) = pairings.values_mut().find(|pairing| pairing.id == id) else {
             return Ok(LinkOutcome::Gone);
@@ -208,7 +211,7 @@ impl PairingStore for FakePairingStore {
 }
 
 pub(crate) struct FakeAccessStore {
-    allowed: Mutex<HashMap<String, HashSet<i64>>>,
+    allowed: Mutex<HashMap<InstanceId, HashSet<UserId>>>,
     failed: Mutex<bool>,
 }
 
@@ -220,17 +223,17 @@ impl FakeAccessStore {
         }
     }
 
-    pub(crate) fn grant(&self, instance_uuid: &str, user_id: i64) {
+    pub(crate) fn grant(&self, instance_uuid: InstanceId, user_id: UserId) {
         self.allowed
             .lock()
             .unwrap()
-            .entry(instance_uuid.into())
+            .entry(instance_uuid)
             .or_default()
             .insert(user_id);
     }
 
-    pub(crate) fn revoke(&self, instance_uuid: &str, user_id: i64) {
-        if let Some(users) = self.allowed.lock().unwrap().get_mut(instance_uuid) {
+    pub(crate) fn revoke(&self, instance_uuid: InstanceId, user_id: UserId) {
+        if let Some(users) = self.allowed.lock().unwrap().get_mut(&instance_uuid) {
             users.remove(&user_id);
         }
     }
@@ -244,17 +247,17 @@ impl FakeAccessStore {
 impl AccessStore for FakeAccessStore {
     async fn has_access(
         &self,
-        instance_uuid: &str,
-        user_id: i64,
-    ) -> std::result::Result<bool, BoxError> {
+        instance_uuid: InstanceId,
+        user_id: UserId,
+    ) -> std::result::Result<bool, BackendError> {
         if *self.failed.lock().unwrap() {
-            return Err(Box::new(io::Error::other("db is on fire")));
+            return Err(BackendError(Box::new(io::Error::other("db is on fire"))));
         }
         Ok(self
             .allowed
             .lock()
             .unwrap()
-            .get(instance_uuid)
+            .get(&instance_uuid)
             .is_some_and(|users| users.contains(&user_id)))
     }
 }
@@ -286,10 +289,10 @@ impl FakeTokenStore {
 impl TokenStore for FakeTokenStore {
     async fn create_token(
         &self,
-        user_id: i64,
+        user_id: UserId,
         hash: &str,
         expires_at: Option<OffsetDateTime>,
-    ) -> std::result::Result<Token, BoxError> {
+    ) -> std::result::Result<Token, BackendError> {
         let mut state = self.state.lock().unwrap();
         state.next_id += 1;
         let token = Token {
@@ -303,7 +306,7 @@ impl TokenStore for FakeTokenStore {
         Ok(token)
     }
 
-    async fn token_by_hash(&self, hash: &str) -> std::result::Result<TokenLookup, BoxError> {
+    async fn token_by_hash(&self, hash: &str) -> std::result::Result<TokenLookup, BackendError> {
         let state = self.state.lock().unwrap();
         Ok(match state.by_hash.get(hash).cloned() {
             Some(token) => TokenLookup::Found(token),
@@ -311,13 +314,13 @@ impl TokenStore for FakeTokenStore {
         })
     }
 
-    async fn delete_token(&self, id: i64) -> std::result::Result<(), BoxError> {
+    async fn delete_token(&self, id: i64) -> std::result::Result<(), BackendError> {
         let mut state = self.state.lock().unwrap();
         let hash = state
             .by_hash
             .iter()
             .find_map(|(hash, token)| (token.id == id).then(|| hash.clone()))
-            .ok_or_else(|| Box::new(io::Error::other("no such token")) as BoxError)?;
+            .ok_or_else(|| BackendError(Box::new(io::Error::other("no such token"))))?;
         state.by_hash.remove(&hash);
         Ok(())
     }
@@ -334,14 +337,14 @@ pub(crate) fn new_test_service(
     let users = Arc::new(FakeUserStore::new());
     let access = Arc::new(FakeAccessStore::new());
     let tokens = Arc::new(FakeTokenStore::new());
-    let service = Service::new(
+    let service = Service::for_test(
         "bento.example.org",
         users.clone(),
         access.clone(),
         tokens.clone(),
     );
     let service_clock = clock.clone();
-    let service = service.with_clock(move || service_clock.now());
+    let service = service.with_clock(Arc::new(service_clock));
     (service, users, access, tokens)
 }
 
@@ -368,11 +371,11 @@ impl Exchanger for FakeExchanger {
         format!("https://id.example.org/authorize?state={state}")
     }
 
-    async fn exchange(&self, code: &str) -> std::result::Result<String, BoxError> {
+    async fn exchange(&self, code: &str) -> std::result::Result<String, ProviderError> {
         if code == "good-code" {
             Ok("raw-token".into())
         } else {
-            Err(Box::new(io::Error::other("unknown code")))
+            Err(ProviderError::NoIdToken)
         }
     }
 }
@@ -399,13 +402,13 @@ impl FakeVerifier {
 
 #[async_trait]
 impl Verifier for FakeVerifier {
-    async fn verify(&self, raw_id_token: &str) -> std::result::Result<Claims, BoxError> {
+    async fn verify(&self, raw_id_token: &str) -> std::result::Result<Claims, ProviderError> {
         self.claims
             .lock()
             .unwrap()
             .get(raw_id_token)
             .cloned()
-            .ok_or_else(|| Box::new(io::Error::other("bad token")) as BoxError)
+            .ok_or_else(|| ProviderError::IdToken(TokenFault::Unverified))
     }
 }
 
@@ -430,7 +433,7 @@ pub(crate) fn new_oidc_service_with_signups() -> TestOidc {
 fn build_oidc_service(signups: bool) -> TestOidc {
     let clock = FakeClock::new(TEST_EPOCH);
     let (service, users, _, _) = new_test_service(&clock);
-    users.insert("subject-1", 42, "shaun");
+    users.insert("subject-1", UserId(42), "shaun");
     let exchanger = Arc::new(FakeExchanger::new());
     let verifier = Arc::new(FakeVerifier::new());
     let provisioner = Arc::new(FakeProvisioner::new(users));

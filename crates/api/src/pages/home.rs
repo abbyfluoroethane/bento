@@ -7,7 +7,7 @@ use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::{Extension, Form};
-use bento_types::{User, Visibility};
+use bento_types::{HostId, User, Visibility};
 use serde::{Deserialize, Serialize};
 
 use super::{
@@ -82,14 +82,11 @@ fn mib(value: f64) -> String {
     super::mib(bento_types::whole_u64(value))
 }
 
-/// One machine's card on the front page: its charts and its bars.
-///
-/// Capacity belongs to a machine (SPEC 6.1, MULTI-NODE 12), so every
-/// figure here is about one machine and nothing is summed across the
-/// deployment.
+/// One machine's card on the front page. Capacity belongs to a machine, so
+/// nothing here is summed across the deployment (SPEC 8.1).
 #[derive(Debug, Serialize)]
 pub(crate) struct HostFigures {
-    host_id: i64,
+    host_id: HostId,
     host_name: String,
     memory_total_mib: u64,
     memory_provisioned_mib: u64,
@@ -131,20 +128,14 @@ fn ratio(used: f64, max: f64) -> f64 {
     }
 }
 
-/// The viewer's provisioned resources. There are no per-user quotas
-/// (issue #22): the machines are the only limit.
-///
-/// A ceiling is shown only when the deployment has one machine. Adding
-/// the memory of machines that cannot share it would describe a machine
-/// that does not exist, and no VM could ever use that figure
-/// (MULTI-NODE 20). With more than one machine the tiles state what the
-/// account has taken, and the per-machine cards below carry the
-/// capacity, one machine at a time.
+/// The viewer's provisioned resources. There are no per-user quotas (issue
+/// #22). A ceiling shows only with one machine, because the memory of several
+/// machines does not add up to a size any VM could use (SPEC 17.7).
 async fn usage_tiles(
     state: &AppState,
     user: &User,
     hosts: &[crate::HostMetrics],
-) -> Result<Vec<UsageTile>, crate::BoxError> {
+) -> Result<Vec<UsageTile>, crate::BackendError> {
     let host = (hosts.len() == 1).then(|| &hosts[0]);
     let usage = state.0.store.usage_for(user.id).await?;
     let tile = |label, used: u64, max: Option<u64>, fmt: fn(u64) -> String| UsageTile {
@@ -178,9 +169,7 @@ async fn usage_tiles(
 /// this machine holds); usage figures come from [`crate::Metrics`],
 /// which may be the placeholder.
 fn host_figures(all: &[bento_types::Instance], host: &crate::HostMetrics) -> HostFigures {
-    // Only the instances on this machine count against it. Summing the
-    // whole deployment against one machine's size would show a machine
-    // as full because another one is (SPEC 6.1).
+    // Only this machine's instances count against it (SPEC 8.1).
     let mine = all.iter().filter(|i| i.host_id == host.host_id);
     let (memory_provisioned_mib, storage_provisioned_gib) = mine
         .fold((0, 0), |(memory, disk), i| {
@@ -219,7 +208,7 @@ fn host_figures(all: &[bento_types::Instance], host: &crate::HostMetrics) -> Hos
 async fn views(
     state: &AppState,
     user: &User,
-) -> Result<(Vec<VmView>, StateCounts), crate::BoxError> {
+) -> Result<(Vec<VmView>, StateCounts), crate::BackendError> {
     let mut views = Vec::new();
     let mut counts = StateCounts::default();
     for instance in visible_instances(state, user).await? {
@@ -242,15 +231,11 @@ pub(crate) async fn home(
     let result = async {
         let shell = shell(&state, &user, "/", &params).await?;
         let (instances, counts) = views(&state, &user).await?;
-        // A control plane that has not taken its first reading yet
-        // reports no machine. The page still renders: the instance table
-        // is the primary view, and a chart that is not there yet is not
-        // an error (SPEC 14.4).
+        // Before the first reading there is no machine; the page still renders
+        // because the instance table is the primary view (SPEC 17.4).
         let hosts = state.0.metrics.hosts(Duration::from_secs(60)).await?;
         let tiles = usage_tiles(&state, &user, &hosts).await?;
-        // Every machine gets its own card. Capacity belongs to a machine
-        // (MULTI-NODE 12), so the deployment is shown one machine at a
-        // time rather than as one total that belongs to nobody.
+        // One card per machine, never a deployment total (SPEC 8.1).
         let all = state.0.store.instances().await?;
         let hosts = hosts
             .iter()
@@ -267,7 +252,7 @@ pub(crate) async fn home(
             },
             hosts,
         };
-        Ok::<_, crate::BoxError>(render(StatusCode::OK, "home.html", &Page { shell, data }))
+        Ok::<_, crate::BackendError>(render(StatusCode::OK, "home.html", &Page { shell, data }))
     }
     .await;
     match result {
@@ -276,7 +261,7 @@ pub(crate) async fn home(
     }
 }
 
-/// The instance table alone, for the 10 s poll (SPEC 14.4).
+/// The instance table alone, for the 10 s poll (SPEC 17.4).
 pub(crate) async fn instances_fragment(
     State(state): State<AppState>,
     Extension(user): Viewer,
@@ -353,13 +338,13 @@ pub(crate) async fn host_metrics(
         let hosts = state.0.metrics.hosts(window).await?;
         let host = match params.get("host") {
             Some(host_id) => host_id
-                .parse::<i64>()
+                .parse::<HostId>()
                 .ok()
                 .and_then(|host_id| hosts.into_iter().find(|host| host.host_id == host_id)),
             None => hosts.into_iter().next(),
         }
-        .ok_or_else(|| Box::new(crate::StoreError::NotFound) as crate::BoxError)?;
-        Ok::<_, crate::BoxError>(host)
+        .ok_or_else(|| crate::BackendError::from(crate::StoreError::NotFound))?;
+        Ok::<_, crate::BackendError>(host)
     }
     .await;
     match result {
@@ -386,6 +371,8 @@ pub(crate) fn window_from(params: &std::collections::HashMap<String, String>) ->
 struct NewData<'a> {
     title: &'static str,
     images: Vec<String>,
+    /// Offered only when the fleet mixes architectures.
+    arches: Vec<String>,
     form: NewForm,
     error: Option<&'a str>,
 }
@@ -397,6 +384,9 @@ pub(crate) struct NewForm {
     pub(crate) name: String,
     #[serde(default)]
     pub(crate) image: String,
+    /// Empty means any architecture.
+    #[serde(default)]
+    pub(crate) arch: String,
     #[serde(default)]
     pub(crate) vcpu: u32,
     /// Memory in GiB, as the form shows it; halves are allowed.
@@ -418,6 +408,7 @@ impl NewForm {
         Self {
             name: String::new(),
             image: String::new(),
+            arch: String::new(),
             vcpu: defaults.vcpu,
             memory_gib: defaults.memory_mib as f64 / 1024.0,
             disk_gib: defaults.disk_gib,
@@ -428,15 +419,25 @@ impl NewForm {
     }
 }
 
-async fn image_names(state: &AppState) -> Result<Vec<String>, crate::BoxError> {
+async fn image_names(state: &AppState) -> Result<Vec<String>, crate::BackendError> {
     Ok(state
         .0
         .store
         .images()
         .await?
         .into_iter()
+        .filter(|image| !image.is_retired())
         .map(|image| image.name)
         .collect())
+}
+
+async fn arch_choices(state: &AppState) -> Result<Vec<String>, crate::BackendError> {
+    let arches = state.0.store.fleet_arches().await?;
+    Ok(if arches.len() > 1 {
+        arches.iter().map(ToString::to_string).collect()
+    } else {
+        Vec::new()
+    })
 }
 
 async fn render_new(
@@ -451,10 +452,11 @@ async fn render_new(
         let data = NewData {
             title: "New VM",
             images: image_names(state).await?,
+            arches: arch_choices(state).await?,
             form,
             error,
         };
-        Ok::<_, crate::BoxError>(render(status, "new.html", &Page { shell, data }))
+        Ok::<_, crate::BackendError>(render(status, "new.html", &Page { shell, data }))
     }
     .await;
     match result {
@@ -468,47 +470,63 @@ pub(crate) async fn new_form(State(state): State<AppState>, Extension(user): Vie
     render_new(&state, &user, form, StatusCode::OK, None).await
 }
 
-/// Creates the instance, then applies the public switch as a second step:
-/// creation always starts `off`, the same as the CLI (SPEC 9.2).
-pub(crate) async fn create(
-    State(state): State<AppState>,
-    Extension(user): Viewer,
-    Form(form): Form<NewForm>,
-) -> Response {
-    let name = match checked_name(&form.name, &state.0.reserved_names) {
-        Ok(name) => name,
-        Err(message) => {
-            return render_new(&state, &user, form, StatusCode::BAD_REQUEST, Some(&message)).await;
-        }
-    };
+#[derive(Debug, PartialEq, thiserror::Error)]
+enum CreateRefused {
+    #[error(transparent)]
+    Name(#[from] super::NameRefused),
+    #[error("choose an image")]
+    NoImage,
+    #[error("vCPU, memory, and disk must all be set")]
+    Resources,
+    #[error("architecture must be x86_64 or aarch64")]
+    Arch,
+}
+
+/// Turns the form into a create request, or says which field is wrong. An
+/// empty architecture lets placement choose.
+fn create_spec(form: &NewForm, reserved: &[String]) -> Result<CreateSpec, CreateRefused> {
+    let name = checked_name(&form.name, reserved)?;
     if form.image.is_empty() {
-        return render_new(
-            &state,
-            &user,
-            form,
-            StatusCode::BAD_REQUEST,
-            Some("choose an image"),
-        )
-        .await;
+        return Err(CreateRefused::NoImage);
     }
     if form.vcpu < 1 || form.memory_gib < 0.125 || form.disk_gib < 1 {
-        return render_new(
-            &state,
-            &user,
-            form,
-            StatusCode::BAD_REQUEST,
-            Some("vCPU, memory, and disk must all be set"),
-        )
-        .await;
+        return Err(CreateRefused::Resources);
     }
-    let spec = CreateSpec {
+    let arch = match form.arch.as_str() {
+        "" => None,
+        text => Some(text.parse().map_err(|_| CreateRefused::Arch)?),
+    };
+    Ok(CreateSpec {
         name,
         image: form.image.clone(),
+        arch,
         vcpu: form.vcpu,
         memory_mib: bento_types::mib_from_gib(form.memory_gib),
         disk_gib: form.disk_gib,
         nested: checked(&form.nested),
         ksm: checked(&form.ksm),
+    })
+}
+
+/// Creates the instance, then applies the public switch as a second step:
+/// creation always starts `off`, the same as the CLI (SPEC 14.4).
+pub(crate) async fn create(
+    State(state): State<AppState>,
+    Extension(user): Viewer,
+    Form(form): Form<NewForm>,
+) -> Response {
+    let spec = match create_spec(&form, &state.0.reserved_names) {
+        Ok(spec) => spec,
+        Err(error) => {
+            return render_new(
+                &state,
+                &user,
+                form,
+                StatusCode::BAD_REQUEST,
+                Some(&error.to_string()),
+            )
+            .await;
+        }
     };
     let instance = match state.0.lifecycle.create(user.clone(), spec).await {
         Ok(instance) => instance,
@@ -521,7 +539,7 @@ pub(crate) async fn create(
         && let Err(error) = state
             .0
             .lifecycle
-            .set_visibility(&instance.uuid, Visibility::Public)
+            .set_visibility(instance.uuid, Visibility::Public)
             .await
     {
         let (_, message) = error_parts(&error);
@@ -536,4 +554,66 @@ pub(crate) async fn create(
         &format!("/vm/{}", instance.uuid),
         &format!("Created {}", instance.name),
     )
+}
+
+#[cfg(test)]
+mod create_tests {
+    use super::*;
+
+    fn form() -> NewForm {
+        NewForm {
+            name: "api".into(),
+            image: "debian-13".into(),
+            arch: String::new(),
+            vcpu: 2,
+            memory_gib: 2.0,
+            disk_gib: 20,
+            public: None,
+            ksm: None,
+            nested: None,
+        }
+    }
+
+    #[test]
+    fn a_complete_form_becomes_a_spec_with_any_architecture() {
+        let spec = create_spec(&form(), &[]).unwrap();
+        assert_eq!(
+            (spec.name.as_str(), spec.arch, spec.memory_mib),
+            ("api", None, 2048)
+        );
+    }
+
+    #[test]
+    fn each_bad_field_names_its_refusal() {
+        let reserved = ["www".to_owned()];
+        type Break = fn(&mut NewForm);
+        let cases: [(Break, CreateRefused); 5] = [
+            (|f| f.image.clear(), CreateRefused::NoImage),
+            (|f| f.vcpu = 0, CreateRefused::Resources),
+            (|f| f.memory_gib = 0.1, CreateRefused::Resources),
+            (|f| f.disk_gib = 0, CreateRefused::Resources),
+            (|f| f.arch = "sparc".into(), CreateRefused::Arch),
+        ];
+        for (mutate, expected) in cases {
+            let mut bad = form();
+            mutate(&mut bad);
+            assert_eq!(create_spec(&bad, &reserved).unwrap_err(), expected);
+        }
+        let mut reserved_name = form();
+        reserved_name.name = "www".into();
+        assert!(matches!(
+            create_spec(&reserved_name, &reserved),
+            Err(CreateRefused::Name(_))
+        ));
+    }
+
+    #[test]
+    fn a_known_architecture_is_kept() {
+        let mut f = form();
+        f.arch = "aarch64".into();
+        assert_eq!(
+            create_spec(&f, &[]).unwrap().arch,
+            Some(bento_types::Arch::Aarch64)
+        );
+    }
 }

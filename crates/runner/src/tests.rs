@@ -1,5 +1,6 @@
 use std::time::Duration;
 
+use bento_types::InstanceId;
 use time::OffsetDateTime;
 
 use crate::protocol::Refusal;
@@ -12,9 +13,22 @@ fn at(seconds: i64) -> OffsetDateTime {
     OffsetDateTime::UNIX_EPOCH + Duration::from_secs(seconds as u64)
 }
 
+use crate::fence::FixedClock;
+
+fn fence_with(max_skew: Duration) -> Fence {
+    Fence::new(
+        MACHINE,
+        Box::new(SqliteFence::in_memory().unwrap()),
+        FenceConfig {
+            max_skew,
+            clock: std::sync::Arc::new(FixedClock(at(1_000))),
+        },
+    )
+}
+
 /// A fence whose clock is fixed, so lease rules are tested exactly.
 fn fence() -> Fence {
-    Fence::new(MACHINE, Box::new(SqliteFence::in_memory().unwrap())).with_clock(|| at(1_000))
+    fence_with(Duration::from_secs(60))
 }
 
 fn envelope(op: Operation) -> Envelope {
@@ -33,7 +47,7 @@ fn envelope(op: Operation) -> Envelope {
 
 fn instance() -> InstanceRef {
     InstanceRef {
-        uuid: "uuid-web".into(),
+        uuid: InstanceId::from_u128(1),
         name: "web".into(),
     }
 }
@@ -43,7 +57,7 @@ fn change(generation: i64, digest: &str, request_id: &str) -> Envelope {
     Envelope {
         request_id: request_id.into(),
         object: Some(ObjectFence {
-            object_id: instance().uuid,
+            object_id: instance().uuid.to_string(),
             generation,
             digest: digest.into(),
         }),
@@ -64,12 +78,12 @@ impl Host for FakeHost {
             machine_id: MACHINE.into(),
             hostname: "tsukasa.example.org".into(),
             accepted_epoch: 0,
-            boot_id: "boot-1".into(),
+            boot_id: Some("boot-1".into()),
         })
     }
     async fn capabilities(&self) -> Result<Capabilities, HostError> {
         Ok(Capabilities {
-            arch: "aarch64".into(),
+            arch: bento_types::Arch::Aarch64,
             cpu_count: 8,
             memory_total_mib: 7549,
             storage_total_gib: 165,
@@ -105,7 +119,9 @@ impl Host for FakeHost {
     async fn ensure_image(&self, _: &crate::ImageRequest) -> Result<crate::Reply, HostError> {
         Ok(crate::Reply::ImageReady {
             name: "debian-13".into(),
-            checksum: "sha256-00".into(),
+            arch: bento_types::Arch::Aarch64,
+            checksum: bento_types::Checksum::filled(0),
+            virtual_size: None,
             already_present: true,
             size: 0,
         })
@@ -141,6 +157,12 @@ impl Host for FakeHost {
     async fn redefine(&self, _: &RedefineRequest) -> Result<bento_types::State, HostError> {
         Ok(bento_types::State::Stopped)
     }
+    async fn remove_seed(&self, _: &RedefineRequest) -> Result<bento_types::State, HostError> {
+        Ok(bento_types::State::Running)
+    }
+    async fn release_image(&self, _: &bento_types::Checksum) -> Result<bool, HostError> {
+        Ok(true)
+    }
     async fn resize_disk(&self, _: &InstanceRef, _: u64) -> Result<bento_types::State, HostError> {
         Ok(bento_types::State::Stopped)
     }
@@ -161,7 +183,7 @@ fn a_change_must_name_the_object_it_changes() {
 fn a_late_order_from_an_overtaken_controller_is_refused() {
     // `request_id` catches a message that arrives twice. This catches a
     // different thing: a message that arrives late, carrying an older
-    // idea of what the instance should be (MULTI-NODE 11.3).
+    // idea of what the instance should be (SPEC 15.5).
     let fence = fence();
     assert!(matches!(
         fence.admit(&change(5, "digest-new", "r-new")).unwrap(),
@@ -185,7 +207,7 @@ fn a_late_order_from_an_overtaken_controller_is_refused() {
 #[test]
 fn two_orders_at_one_generation_that_disagree_are_both_refused() {
     // One of them is wrong and the runner cannot tell which, so it takes
-    // neither (MULTI-NODE 11.3).
+    // neither (SPEC 15.5).
     let fence = fence();
     assert!(matches!(
         fence.admit(&change(3, "digest-a", "r-a")).unwrap(),
@@ -210,7 +232,7 @@ fn two_orders_at_one_generation_that_disagree_are_both_refused() {
 #[tokio::test]
 async fn a_change_is_recorded_before_its_answer_leaves() {
     // The controller may never see the reply. Its retry must be answered
-    // from memory, not run a second time (MULTI-NODE 11.3).
+    // from memory, not run a second time (SPEC 15.5).
     let fence = fence();
     let request = change(1, "digest-a", "r-once");
 
@@ -269,7 +291,7 @@ fn a_request_addressed_to_another_machine_is_refused() {
 #[test]
 fn an_unaddressed_read_is_answered_and_an_unaddressed_change_is_not() {
     // First contact: an operator wrote an endpoint, and only the machine
-    // can say which machine it is (MULTI-NODE 11.1). A read answers. A
+    // can say which machine it is (SPEC 15.2). A read answers. A
     // change must never act on a machine nobody could name.
     let fence = fence();
     let mut request = envelope(Operation::Health);
@@ -305,8 +327,8 @@ fn a_clock_that_disagrees_in_either_direction_fails_closed() {
     // that cannot have its lease judged, so the runner refuses rather
     // than guesses. Both directions must be caught: a runner running
     // fast would otherwise read every live lease as expired and report
-    // the wrong reason (MULTI-NODE 11.3).
-    let fence = fence().with_max_skew(Duration::from_secs(60));
+    // the wrong reason (SPEC 15.4).
+    let fence = fence();
 
     // The controller is far behind this runner.
     let mut behind = envelope(Operation::Health);
@@ -397,7 +419,7 @@ fn a_retried_mutation_answers_from_memory_instead_of_running_twice() {
 
 #[test]
 fn a_runner_cannot_be_talked_backwards() {
-    // MULTI-NODE 11.4: a controller with a restored, older database must
+    // SPEC 15.8: a controller with a restored, older database must
     // not be able to lower what a runner has accepted.
     let store = SqliteFence::in_memory().unwrap();
     store.accept_epoch(9).unwrap();
@@ -408,9 +430,8 @@ fn a_runner_cannot_be_talked_backwards() {
 #[test]
 fn a_read_only_operation_never_moves_the_epoch() {
     // This is what lets a recovering controller read fencing state before
-    // it is allowed to change anything (MULTI-NODE 11.4).
-    let store = SqliteFence::in_memory().unwrap();
-    let fence = Fence::new(MACHINE, Box::new(store)).with_clock(|| at(1_000));
+    // it is allowed to change anything (SPEC 15.8).
+    let fence = fence();
     let mut envelope = envelope(Operation::Health);
     envelope.epoch = 42;
     assert!(!envelope.op.mutates());
@@ -434,13 +455,13 @@ async fn a_permitted_request_reaches_the_host() {
     let Outcome::Done(Reply::Capabilities(capabilities)) = outcome else {
         panic!("expected capabilities, got {outcome:?}");
     };
-    assert_eq!(capabilities.arch, "aarch64");
+    assert_eq!(capabilities.arch, bento_types::Arch::Aarch64);
     assert_eq!(capabilities.storage_available_gib, 154);
 }
 
 /// A sample is a read: the controller sends one to every machine every
 /// 30 seconds, and it must not record a generation or take a fence slot
-/// (SPEC 14.4, MULTI-NODE 11.5).
+/// (SPEC 17.7, 15.6).
 #[tokio::test]
 async fn a_sample_is_a_read_and_carries_counters_rather_than_rates() {
     let fence = fence();
@@ -454,7 +475,7 @@ async fn a_sample_is_a_read_and_carries_counters_rather_than_rates() {
     assert_eq!(samples.domains.len(), 1);
     let domain = &samples.domains[0];
     // The UUID identifies the guest, not the name, so a rename in flight
-    // cannot move a reading onto another guest (SPEC 7.2).
+    // cannot move a reading onto another guest (SPEC 10.2).
     assert_eq!(domain.uuid, instance().uuid);
     assert_eq!(domain.cpu_time_ns, 30_000_000_000);
     assert_eq!(
@@ -506,6 +527,12 @@ async fn a_refused_request_never_reaches_the_host() {
             panic!("the host was asked despite a refusal");
         }
         async fn redefine(&self, _: &RedefineRequest) -> Result<bento_types::State, HostError> {
+            panic!("the host was asked despite a refusal");
+        }
+        async fn remove_seed(&self, _: &RedefineRequest) -> Result<bento_types::State, HostError> {
+            panic!("the host was asked despite a refusal");
+        }
+        async fn release_image(&self, _: &bento_types::Checksum) -> Result<bool, HostError> {
             panic!("the host was asked despite a refusal");
         }
         async fn resize_disk(
@@ -629,6 +656,12 @@ impl Host for Recording {
     async fn redefine(&self, r: &RedefineRequest) -> Result<bento_types::State, HostError> {
         FakeHost.redefine(r).await
     }
+    async fn remove_seed(&self, r: &RedefineRequest) -> Result<bento_types::State, HostError> {
+        FakeHost.remove_seed(r).await
+    }
+    async fn release_image(&self, c: &bento_types::Checksum) -> Result<bool, HostError> {
+        FakeHost.release_image(c).await
+    }
     async fn resize_disk(&self, i: &InstanceRef, g: u64) -> Result<bento_types::State, HostError> {
         FakeHost.resize_disk(i, g).await
     }
@@ -639,7 +672,7 @@ async fn two_changes_to_one_object_run_one_after_the_other() {
     // Admission records the generation before the host acts. Without a
     // lock for the object, a stop at generation 5 and a start at 6 would
     // run together and the last state would depend on timing
-    // (MULTI-NODE 11.3).
+    // (SPEC 15.5).
     let fence = fence();
     let host = Recording::new();
     let mut stop = change(5, "digest-stop", "r-stop");
@@ -715,4 +748,86 @@ async fn changes_to_different_objects_do_not_wait_for_each_other() {
     }
     host.stop_gate.notify_one();
     stopped.await.unwrap();
+}
+
+#[tokio::test]
+async fn an_image_release_and_a_seed_removal_are_recorded_changes() {
+    let fence = fence();
+    let release = Envelope {
+        request_id: "r-release".into(),
+        object: Some(ObjectFence {
+            object_id: "image:0".into(),
+            generation: 1,
+            digest: "d".into(),
+        }),
+        op: Operation::ReleaseImage {
+            checksum: bento_types::Checksum::filled(1),
+        },
+        ..envelope(Operation::Health)
+    };
+    assert!(release.op.mutates());
+    let outcome = serve_one(&fence, &FakeHost, release.clone()).await.unwrap();
+    assert!(matches!(
+        outcome,
+        Outcome::Done(Reply::ImageReleased { deleted: true, .. })
+    ));
+    assert!(matches!(
+        serve_one(&fence, &FakeHost, release).await.unwrap(),
+        Outcome::Replayed(_)
+    ));
+}
+
+/// The admission rules as a table over the pure decision, with the ledger
+/// each case starts from.
+#[test]
+fn admission_decisions_over_one_ledger() {
+    use crate::fence::{Decision, Ledger, decide};
+
+    let ledger = Ledger {
+        accepted_epoch: 5,
+        object: Some((3, "digest-a".into())),
+        outcome: None,
+    };
+    let decide_with = |envelope: &Envelope, ledger: &Ledger| {
+        decide(
+            envelope,
+            envelope.op.mutates(),
+            MACHINE,
+            at(1_000),
+            Duration::from_secs(60),
+            ledger,
+        )
+        .unwrap()
+    };
+    let mut current = change(3, "digest-a", "r1");
+    current.epoch = 5;
+    assert_eq!(decide_with(&current, &ledger), Decision::Change);
+
+    let mut older = current.clone();
+    older.epoch = 4;
+    assert!(matches!(
+        decide_with(&older, &ledger),
+        Decision::Refuse(Refusal::StaleEpoch { .. })
+    ));
+
+    let finished = Ledger {
+        outcome: Some("{}".into()),
+        ..ledger.clone()
+    };
+    assert_eq!(
+        decide_with(&current, &finished),
+        Decision::Replay("{}".into())
+    );
+
+    // A stale generation is refused even when the request already finished.
+    let mut late = current.clone();
+    late.object.as_mut().unwrap().generation = 2;
+    assert!(matches!(
+        decide_with(&late, &finished),
+        Decision::Refuse(Refusal::StaleGeneration { .. })
+    ));
+
+    let mut read = envelope(Operation::Inventory);
+    read.epoch = 5;
+    assert_eq!(decide_with(&read, &ledger), Decision::Read);
 }

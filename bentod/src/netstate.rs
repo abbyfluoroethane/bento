@@ -1,10 +1,9 @@
-//! What each machine's network should be (MULTI-NODE 8).
+//! The desired network state of each machine (SPEC 9).
 //!
-//! One function answers that for every machine, including this one. The
-//! controller applies its own answer directly and sends each runner the
-//! answer for that machine, so both sides render from the same code. Two
-//! code paths would drift, and a drift here is two machines overwriting
-//! each other's firewall every convergence tick.
+//! One function answers for every machine, this one included: the
+//! controller applies its own answer and sends each runner its own, so both
+//! sides render from the same code. Two paths would drift, and a drift
+//! makes machines overwrite each other's firewall every tick.
 
 use std::collections::HashMap;
 use std::net::Ipv4Addr;
@@ -12,29 +11,53 @@ use std::net::Ipv4Addr;
 use anyhow::Result;
 use bento_network::{MachineNetwork, MachineUser, Plan, PortRange, PublishedInstance, RemoteSlot};
 use bento_store::Store;
-use bento_types::{SlotState, Visibility};
+#[cfg(test)]
+use bento_types::{Handover, SlotNumber, SlotState};
+use bento_types::{Host, HostId, UserId, Visibility};
 
-/// Builds the desired network state of one machine.
-///
-/// `host_id` is the machine being described. `controller_host_id` is the
-/// machine running the frontends, which is permitted to reach a guest's
-/// published ports from off-machine (MULTI-NODE 8.4).
+/// Why a slot gets no route on a machine. A guessed route black-holes the
+/// traffic while the machine looks healthy (SPEC 9.4), so each case
+/// is left unrouted and logged.
+#[derive(Debug, thiserror::Error)]
+enum Unrouted {
+    #[error("its machine has no underlay address")]
+    NoUnderlay,
+    #[error("slot is moving and has no single owner (SPEC 9.1)")]
+    Moving,
+}
+
+fn underlay_address(host: &Host) -> Option<Ipv4Addr> {
+    host.underlay.as_deref()?.parse().ok()
+}
+
+fn route_to(
+    slot: &bento_types::Slot,
+    owner_underlay: Option<Ipv4Addr>,
+) -> Result<RemoteSlot, Unrouted> {
+    if slot.state.is_moving() {
+        return Err(Unrouted::Moving);
+    }
+    Ok(RemoteSlot {
+        slot: slot.number,
+        next_hop: owner_underlay.ok_or(Unrouted::NoUnderlay)?,
+    })
+}
+
+/// Builds the desired network state of `host_id`. `controller_host_id` runs
+/// the frontends, which may reach a guest's published ports from off-machine
+/// (SPEC 9.7, rule R7).
 pub(crate) async fn machine_network(
     store: &Store,
     plan: Plan,
     high_ports: PortRange,
-    host_id: i64,
-    controller_host_id: i64,
+    host_id: HostId,
+    controller_host_id: HostId,
 ) -> Result<MachineNetwork> {
     let deployment = store.deployment().await?;
     let hosts = store.hosts().await?;
-    let by_id: HashMap<i64, &bento_types::Host> =
-        hosts.iter().map(|host| (host.id, host)).collect();
+    let by_id: HashMap<HostId, &Host> = hosts.iter().map(|host| (host.id, host)).collect();
 
-    // A slot this machine does not own needs a route to the machine that
-    // does (MULTI-NODE 8.2). A slot whose owner has no underlay address
-    // is skipped rather than guessed: an invented next hop black-holes
-    // the traffic and looks like a healthy machine.
+    // A route for every slot another machine owns (SPEC 9.4).
     let mut remote_slots = Vec::new();
     for slot in store.slots().await? {
         if slot.owner_host_id == host_id {
@@ -43,119 +66,93 @@ pub(crate) async fn machine_network(
         let Some(owner) = by_id.get(&slot.owner_host_id) else {
             continue;
         };
-        let next_hop = owner
-            .underlay
-            .as_deref()
-            .and_then(|text| text.parse::<Ipv4Addr>().ok());
-        let Some(next_hop) = next_hop else {
-            tracing::warn!(
-                slot = slot.slot,
-                owner = %owner.name,
-                "slot has no route: its machine has no underlay address"
-            );
-            continue;
-        };
-        // A slot being moved has no single owner, so no machine may route
-        // it yet (MULTI-NODE 17).
-        if slot.state == SlotState::Moving {
-            tracing::warn!(slot = slot.slot, "slot is moving, so it gets no route");
-            continue;
+        match route_to(&slot, underlay_address(owner)) {
+            Ok(remote) => remote_slots.push(remote),
+            Err(reason) => {
+                tracing::warn!(slot = %slot.number, owner = %owner.name, %reason, "slot gets no route");
+            }
         }
-        let Ok(number) = u32::try_from(slot.slot) else {
-            tracing::warn!(slot = slot.slot, "slot number is too large for a route");
-            continue;
-        };
-        remote_slots.push(RemoteSlot {
-            slot: number,
-            next_hop,
-        });
     }
 
-    // Only the instances this machine runs. Another machine's instance is
-    // reached by a route, and its policy is enforced where it runs.
-    let mut by_owner: HashMap<i64, Vec<PublishedInstance>> = HashMap::new();
+    // Only the instances this machine runs; another machine's are reached by
+    // a route and its policy is enforced where they run.
+    let mut by_owner: HashMap<UserId, Vec<PublishedInstance>> = HashMap::new();
     for instance in store.instances().await? {
         if instance.host_id != host_id {
             continue;
         }
-        let Ok(address) = instance.address.parse::<Ipv4Addr>() else {
-            continue;
-        };
-        let mut published = PublishedInstance {
-            address,
-            http_ports: Vec::new(),
-            port_ranges: Vec::new(),
-        };
-        if matches!(
+        let published = matches!(
             instance.visibility,
             Visibility::Private | Visibility::Public
-        ) {
-            published.http_ports.push(instance.effective_http_port());
-            published.port_ranges.push(high_ports);
-        }
+        );
         by_owner
             .entry(instance.owner_id)
             .or_default()
-            .push(published);
+            .push(PublishedInstance {
+                address: instance.address,
+                http_ports: if published {
+                    vec![instance.effective_http_port()]
+                } else {
+                    Vec::new()
+                },
+                port_ranges: if published {
+                    vec![high_ports]
+                } else {
+                    Vec::new()
+                },
+            });
     }
 
-    // Every user gets a bridge on every machine, not only the users with
-    // an instance here. The gateway `.1` then exists wherever a guest of
-    // that user is placed later (MULTI-NODE 7.2).
+    // Every user gets a bridge on every machine, not only users with an
+    // instance here (SPEC 9.4).
     let mut users = Vec::new();
     for user in store.users().await? {
-        let Ok(subnet) = user.subnet.parse::<bento_config::Ipv4Prefix>() else {
-            tracing::warn!(user = %user.name, subnet = %user.subnet, "user subnet skipped");
-            continue;
-        };
+        let subnet = user.subnet;
         let Ok(index) = plan.index(subnet) else {
             tracing::warn!(user = %user.name, subnet = %user.subnet, "user subnet outside range");
             continue;
         };
         users.push(MachineUser {
-            index: index as i64,
+            index,
             subnet,
             instances: by_owner.remove(&user.id).unwrap_or_default(),
         });
     }
 
-    // The machine running the frontends reaches its own guests through
-    // the output chain, so it needs no entry for itself.
-    let mut frontends = Vec::new();
-    if host_id != controller_host_id
-        && let Some(controller) = by_id.get(&controller_host_id)
-        && let Some(address) = controller
-            .underlay
-            .as_deref()
-            .and_then(|text| text.parse::<Ipv4Addr>().ok())
-    {
-        frontends.push(address);
-    }
+    // The frontend machine reaches its own guests through the output chain,
+    // so it needs no entry for itself.
+    let frontends = if host_id == controller_host_id {
+        Vec::new()
+    } else {
+        by_id
+            .get(&controller_host_id)
+            .and_then(|controller| underlay_address(controller))
+            .into_iter()
+            .collect()
+    };
 
-    // Every machine's management and underlay address is off limits to a
-    // guest (MULTI-NODE 11.1). The controller address is the controller
-    // host's underlay, so it is already among them. Names that do not
-    // parse as IPv4 are skipped: config validation refuses them before a
-    // host record goes active (MULTI-NODE 8.5).
-    let mut management = Vec::new();
-    for host in &hosts {
-        let endpoint = host
-            .endpoint
-            .as_deref()
-            .and_then(bento_config::endpoint_host);
-        for text in [endpoint, host.underlay.as_deref()].into_iter().flatten() {
-            if let Ok(address) = text.parse::<Ipv4Addr>() {
-                management.push(address);
-            }
-        }
-    }
+    // A guest may reach no machine's endpoint or underlay address
+    // (SPEC 15.1); the controller address is among them. Names that
+    // are not IPv4 are skipped: config validation refuses them before a host
+    // goes active (SPEC 4.3).
+    let mut management: Vec<Ipv4Addr> = hosts
+        .iter()
+        .flat_map(|host| {
+            let endpoint = host
+                .endpoint
+                .as_deref()
+                .and_then(bento_config::endpoint_host);
+            [endpoint, host.underlay.as_deref()]
+        })
+        .flatten()
+        .filter_map(|text| text.parse().ok())
+        .collect();
     management.sort();
     management.dedup();
 
-    // Both lists are sorted so the same database state always produces
-    // the same description. The controller digests this state to decide
-    // whether a machine needs telling again, and an unstable order would
-    // make every tick look like a change and re-apply the network.
+    // Sorted so equal database state gives an equal description: the
+    // controller digests it to decide whether to re-send, and an unstable
+    // order would re-apply the network every tick.
     users.sort_by_key(|user| user.index);
     remote_slots.sort_by_key(|remote| remote.slot);
 
@@ -173,6 +170,7 @@ pub(crate) async fn machine_network(
 mod tests {
     use bento_network::Plan;
     use bento_store::HostSeen;
+    use bento_types::HostId;
 
     use super::*;
 
@@ -189,12 +187,12 @@ mod tests {
 
     /// Two machines, two users, and one `/25` slot each. This is the
     /// shape of a two-machine deployment.
-    async fn fleet() -> (tempfile::TempDir, Store, i64, i64) {
+    async fn fleet() -> (tempfile::TempDir, Store, HostId, HostId) {
         let directory = tempfile::tempdir().unwrap();
         let store = Store::open(directory.path().join("bento.db"))
             .await
             .unwrap();
-        // The first machine takes slot 0 by itself (MULTI-NODE 7.2).
+        // The first machine takes slot 0 by itself (SPEC 9.1).
         let konata = store
             .ensure_host(KONATA, "konata", "qemu:///system")
             .await
@@ -220,7 +218,7 @@ mod tests {
             .await
             .unwrap();
         store.set_runner_prefix(25).await.unwrap();
-        store.claim_slot(1, tsukasa.id).await.unwrap();
+        store.claim_slot(SlotNumber(1), tsukasa.id).await.unwrap();
         for name in ["riley", "abby"] {
             store
                 .register_user(name, format!("{name}@example.org"), None, plan().range())
@@ -239,7 +237,7 @@ mod tests {
             .unwrap();
         assert_eq!(here.runner_prefix, 25);
         assert_eq!(here.remote_slots.len(), 1);
-        assert_eq!(here.remote_slots[0].slot, 1);
+        assert_eq!(here.remote_slots[0].slot, SlotNumber(1));
         assert_eq!(
             here.remote_slots[0].next_hop.to_string(),
             "10.0.0.97",
@@ -250,7 +248,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(there.remote_slots.len(), 1);
-        assert_eq!(there.remote_slots[0].slot, 0);
+        assert_eq!(there.remote_slots[0].slot, SlotNumber(0));
         assert_eq!(there.remote_slots[0].next_hop.to_string(), "10.0.0.188");
 
         // Two users, so two routes on each machine.
@@ -267,7 +265,7 @@ mod tests {
             let network = machine_network(&store, plan(), HIGH_PORTS, host, konata)
                 .await
                 .unwrap();
-            let rendered = network.ruleset().unwrap().render().unwrap();
+            let rendered = network.ruleset().render().unwrap();
             assert_eq!(
                 network
                     .management
@@ -295,7 +293,7 @@ mod tests {
         assert!(here.frontends.is_empty());
 
         // tsukasa's guests are reached over the underlay, so it permits
-        // konata's address (MULTI-NODE 8.4).
+        // konata's address (SPEC 9.7, rule R7).
         let there = machine_network(&store, plan(), HIGH_PORTS, tsukasa, konata)
             .await
             .unwrap();
@@ -313,7 +311,7 @@ mod tests {
     async fn every_user_gets_a_bridge_on_every_machine() {
         // A machine carries a bridge for a user it runs nothing for, so
         // the gateway exists before an instance is placed there
-        // (MULTI-NODE 7.2).
+        // (SPEC 9.4).
         let (_dir, store, _konata, tsukasa) = fleet().await;
         let there = machine_network(&store, plan(), HIGH_PORTS, tsukasa, tsukasa)
             .await
@@ -321,7 +319,7 @@ mod tests {
         assert_eq!(there.users.len(), 2);
         assert!(there.users.iter().all(|user| user.instances.is_empty()));
         assert_eq!(
-            there.proxy_arp_bridges().unwrap(),
+            there.proxy_arp_bridges(),
             ["bento0", "bento1"],
             "proxy ARP belongs on the user bridges"
         );
@@ -330,7 +328,7 @@ mod tests {
     #[tokio::test]
     async fn a_machine_with_no_underlay_gets_no_route_rather_than_a_guess() {
         // An invented next hop black-holes the traffic and still looks
-        // like a healthy machine (MULTI-NODE 8.3), so a slot whose owner
+        // like a healthy machine (SPEC 9.4), so a slot whose owner
         // has no address is left unrouted and logged.
         let (_dir, store, konata, tsukasa) = fleet().await;
         store
@@ -346,10 +344,36 @@ mod tests {
             "a slot was routed to a machine with no address"
         );
         assert!(here.routes().unwrap().is_empty());
-        // With no remote slot, the machine keeps the single-machine
-        // policy and admits nothing from the underlay.
-        assert!(!here.ruleset().unwrap().underlay_peers);
+        // No remote slot: nothing is admitted from the underlay.
+        assert!(!here.ruleset().render().unwrap().contains("# R6:"));
         let _ = tsukasa;
+    }
+
+    #[test]
+    fn a_slot_is_routed_only_to_an_owner_with_an_underlay_while_it_is_not_moving() {
+        let underlay = Some(Ipv4Addr::new(10, 0, 0, 97));
+        let slot = |number: u32, state| bento_types::Slot {
+            state,
+            ownership_epoch: 1,
+            ..bento_types::Slot::new(SlotNumber(number), HostId(2))
+        };
+        let moving = SlotState::Moving(Handover {
+            source: HostId(2),
+            destination: HostId(1),
+            operation_id: "op".into(),
+        });
+        let routed = route_to(&slot(1, SlotState::Active), underlay).unwrap();
+        assert_eq!(routed.slot, SlotNumber(1));
+        assert_eq!(routed.next_hop, Ipv4Addr::new(10, 0, 0, 97));
+        assert!(route_to(&slot(1, SlotState::Draining), underlay).is_ok());
+        assert!(matches!(
+            route_to(&slot(1, moving), underlay),
+            Err(Unrouted::Moving)
+        ));
+        assert!(matches!(
+            route_to(&slot(1, SlotState::Active), None),
+            Err(Unrouted::NoUnderlay)
+        ));
     }
 
     #[tokio::test]
@@ -372,9 +396,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_single_machine_deployment_is_unchanged() {
-        // The version-1 shape: one machine, one /24-wide slot, no routes,
-        // and no underlay policy.
+    async fn a_single_machine_deployment_has_no_routes_and_no_underlay_policy() {
+        // One machine, one /24-wide slot.
         let directory = tempfile::tempdir().unwrap();
         let store = Store::open(directory.path().join("bento.db"))
             .await
@@ -395,8 +418,8 @@ mod tests {
         assert!(here.remote_slots.is_empty());
         assert!(here.frontends.is_empty());
         assert!(here.routes().unwrap().is_empty());
-        let ruleset = here.ruleset().unwrap();
-        assert!(!ruleset.underlay_peers);
-        assert!(ruleset.render().unwrap().contains("policy drop;"));
+        let text = here.ruleset().render().unwrap();
+        assert!(!text.contains("# R6:"), "{text}");
+        assert!(text.contains("policy drop;"));
     }
 }

@@ -1,21 +1,17 @@
 //! `bento-monitor`: a terminal screen over the systemd units that run
 //! Bento on one host (DEPLOYING.md sections 4 and 6).
 //!
-//! It is a shim, on purpose. It installs the two binaries, the
-//! directories, the configuration, and the units this machine's role
-//! calls for; it starts, stops, restarts, enables, and disables them; and
-//! it reports what systemd, libvirt, the host, and the controller say. It
-//! holds no state of its own and it changes nothing behind the operator:
-//! every action is shown as the command it is, and that command runs in
-//! this terminal, where `sudo` can still ask for a password and the
-//! operator can read what happened.
+//! A shim over `systemctl`. It installs the binaries, directories,
+//! configuration, and units that this machine's role needs, and it starts,
+//! stops, enables, and disables them. Every action shows as the command it
+//! is and runs in this terminal, so `sudo` can ask for a password and the
+//! operator can read the result. It keeps no state of its own.
 //!
-//! It reads the fleet as well as the machine it runs on (MULTI-NODE 20).
-//! It never dispatches to a runner: the controller holds the lease, and
-//! taking one would fence the running control plane out of its own
-//! deployment. See `fleet.rs`.
+//! It also reads the fleet (SPEC 19.4). It never dispatches to a runner:
+//! taking the lease would fence the running control plane out (SPEC 15.4).
 
 mod app;
+mod error;
 mod fleet;
 mod host;
 mod install;
@@ -203,9 +199,17 @@ struct Options {
     paths: Paths,
 }
 
+#[derive(Debug, thiserror::Error)]
+enum UsageError {
+    #[error("flag needs an argument: {0}")]
+    MissingValue(String),
+    #[error("flag provided but not defined: {0}")]
+    UnknownFlag(String),
+}
+
 /// Reads the flags. They follow `bentod`: one leading dash or two, and a
 /// value either after a space or after `=`.
-fn parse_args(args: Vec<OsString>) -> Result<Option<Options>, String> {
+fn parse_args(args: Vec<OsString>) -> Result<Option<Options>, UsageError> {
     let mut config = PathBuf::from(DEFAULT_CONFIG);
     let mut binary = PathBuf::from(DEFAULT_BINARY);
     let mut monitor = PathBuf::from(DEFAULT_MONITOR);
@@ -220,13 +224,13 @@ fn parse_args(args: Vec<OsString>) -> Result<Option<Options>, String> {
             Some((name, value)) => (name.to_string(), Some(value.to_string())),
             None => (text.clone(), None),
         };
-        let mut value = || -> Result<String, String> {
+        let mut value = || -> Result<String, UsageError> {
             match inline.clone() {
                 Some(value) => Ok(value),
                 None => iter
                     .next()
                     .map(|arg| arg.to_string_lossy().into_owned())
-                    .ok_or_else(|| format!("flag needs an argument: {name}")),
+                    .ok_or_else(|| UsageError::MissingValue(name.clone())),
             }
         };
         match name.as_str() {
@@ -234,7 +238,7 @@ fn parse_args(args: Vec<OsString>) -> Result<Option<Options>, String> {
             "-binary" | "--binary" => binary = PathBuf::from(value()?),
             "-monitor" | "--monitor" => monitor = PathBuf::from(value()?),
             "-source" | "--source" => source = Some(PathBuf::from(value()?)),
-            other => return Err(format!("flag provided but not defined: {other}")),
+            other => return Err(UsageError::UnknownFlag(other.to_string())),
         }
     }
 
@@ -295,7 +299,7 @@ fn usage(writer: &mut dyn Write) {
 mod tests {
     use super::*;
 
-    fn parse(args: &[&str]) -> Result<Option<Options>, String> {
+    fn parse(args: &[&str]) -> Result<Option<Options>, UsageError> {
         parse_args(args.iter().map(OsString::from).collect())
     }
 

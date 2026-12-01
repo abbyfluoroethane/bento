@@ -15,9 +15,12 @@ client_secret = "secret"
 
 [[images]]
 name = "debian-13"
+
+[[images.sources]]
+arch = "x86_64"
 url = "https://cloud.example.org/debian-13-genericcloud-amd64.qcow2"
 
-# Private, behind the TLS terminator (SPEC 8). The port stays 443 so the
+# Private, behind the TLS terminator (SPEC 11.1). The port stays 443 so the
 # privileged-port checks still apply.
 [listen]
 https = "127.0.0.1:443"
@@ -101,7 +104,6 @@ fn a_healthy_controller_meets_every_requirement() {
             "qemu-img",
             "xorriso",
             "nft-binary",
-            "podman",
             "libvirt-socket",
             "dedicated-host",
             "nft-permitted",
@@ -116,8 +118,6 @@ fn a_healthy_controller_meets_every_requirement() {
             "image-dir-writable",
             "storage-dir",
             "storage-dir-writable",
-            "container-storage",
-            "container-storage-writable",
             "base-domain",
             "front-proxy",
             "oidc-settings",
@@ -146,7 +146,7 @@ fn groups_are_contiguous_and_in_enum_order() {
 fn a_missing_configuration_runs_only_the_checks_that_need_none() {
     let input = Input {
         config: None,
-        config_error: Some("config: base_domain is required".into()),
+        config_error: Some("base_domain is required".into()),
         config_path: None,
         role: Role::Controller,
         online: true,
@@ -158,7 +158,7 @@ fn a_missing_configuration_runs_only_the_checks_that_need_none() {
     let loads = find(&report, "config-loads");
     assert_eq!(loads.status, Status::Unmet);
     assert!(loads.fatal);
-    assert_eq!(loads.detail, "config: base_domain is required");
+    assert_eq!(loads.detail, "base_domain is required");
     assert!(!report.ok());
     for id in [
         "kvm-device",
@@ -265,7 +265,7 @@ fn hypervisor_failures_keep_their_severity_and_get_a_fix() {
     );
     assert_eq!(
         ksm.detail,
-        "/sys/kernel/mm/ksm/run is 0. KSM does not share memory between guests, so the host holds fewer guests (SPEC 5.4)."
+        "/sys/kernel/mm/ksm/run is 0. KSM does not share memory between guests, so the host holds fewer guests (SPEC 6.5)."
     );
     assert!(report.ok());
 
@@ -335,22 +335,6 @@ fn missing_binaries_get_a_dnf_fix_on_fedora_and_a_manual_fix_elsewhere() {
         "ID=\"rocky\"\nID_LIKE=\"rhel centos fedora\"\n"
     ));
     assert!(!fedora_like("ID=debian\n"));
-}
-
-#[test]
-fn podman_is_fatal_only_with_a_static_oci_image() {
-    let without = probe().without("podman");
-    let report = check(&config(""), &without);
-    assert_eq!(find(&report, "podman").status, Status::Warn);
-
-    let oci = config(&format!(
-        "[bootc]\nbuilder_image = \"quay.example.org/builder@sha256:{}\"\n\n\
-         [[images]]\nname = \"fedora-bootc\"\noci = \"quay.example.org/fedora-bootc:44\"\n",
-        "a".repeat(64)
-    ));
-    let report = check(&oci, &without);
-    let podman = find(&report, "podman");
-    assert_eq!((podman.status, podman.fatal), (Status::Unmet, true));
 }
 
 #[test]
@@ -505,11 +489,6 @@ fn a_refused_nft_check_is_fatal_and_a_missing_nft_is_skipped() {
 
     let report = check(&config, &probe().without("nft"));
     assert_eq!(find(&report, "nft-permitted").status, Status::Skipped);
-    assert_eq!(
-        check_nft_permitted(&refused).status,
-        Status::Unmet,
-        "serve uses the same decision"
-    );
 }
 
 #[test]
@@ -785,7 +764,7 @@ fn plain_http_on_a_public_address_warns() {
     );
 }
 
-/// Keys from the Bento that terminated TLS still load (SPEC 8), and the
+/// Keys from the Bento that terminated TLS still load (SPEC 11.1), and the
 /// check asks for their removal without stopping startup.
 #[test]
 fn retired_tls_keys_warn() {
@@ -830,7 +809,7 @@ fn oidc_discovery_runs_only_online_and_warns_on_failure() {
 
     let url = "https://id.example.org/.well-known/openid-configuration";
     for response in [
-        Err("connection refused".to_string()),
+        Err(std::io::ErrorKind::ConnectionRefused),
         Ok((404, String::new())),
         Ok((200, "<html>".to_string())),
         Ok((200, r#"{"issuer":"https://other.example.org"}"#.to_string())),
@@ -872,21 +851,51 @@ fn an_empty_allowlist_only_warns() {
 }
 
 #[test]
-fn an_image_for_the_other_architecture_warns() {
+fn image_arch_checks_each_source_url_and_the_machine_architecture() {
     let config = config("");
-    let mut probe = probe();
-    probe.arch = "aarch64".into();
-    let requirement = find(&check(&config, &probe), "image-arch").clone();
-    assert_eq!(requirement.status, Status::Warn);
-    assert!(requirement.detail.contains("debian-13"));
+    let healthy = find(&check(&config, &probe()), "image-arch").clone();
+    assert_eq!(healthy.status, Status::Met);
 
-    let arm = config_from(&HEALTHY.replace("amd64", "arm64"));
-    assert_eq!(find(&check(&arm, &probe), "image-arch").status, Status::Met);
-    probe.arch = "x86_64".into();
-    assert_eq!(
-        find(&check(&arm, &probe), "image-arch").status,
-        Status::Warn
+    // A source that declares aarch64 but names amd64.
+    let mislabeled = config_from(&HEALTHY.replace("x86_64", "aarch64"));
+    let mut arm = probe();
+    arm.arch = Some(Arch::Aarch64);
+    let requirement = find(&check(&mislabeled, &arm), "image-arch").clone();
+    assert_eq!(requirement.status, Status::Warn);
+    assert!(requirement.detail.contains("debian-13 (aarch64)"));
+
+    // Only an x86_64 source, on an aarch64 machine.
+    let requirement = find(&check(&config, &arm), "image-arch").clone();
+    assert_eq!(requirement.status, Status::Warn);
+    assert!(
+        requirement
+            .detail
+            .contains("No image has a source for aarch64")
     );
+    assert_eq!(
+        find(&check(&config, &arm), "images-fetched").status,
+        Status::Skipped
+    );
+
+    // Two sources, each right for its architecture.
+    let both = config_from(&HEALTHY.replace(
+        "[listen]",
+        "[[images.sources]]\narch = \"aarch64\"\nurl = \"https://cloud.example.org/debian-13-arm64.qcow2\"\n\n[listen]",
+    ));
+    assert_eq!(find(&check(&both, &arm), "image-arch").status, Status::Met);
+    assert_eq!(
+        find(&check(&both, &probe()), "image-arch").status,
+        Status::Met
+    );
+}
+
+#[test]
+fn an_unsupported_machine_architecture_warns() {
+    let mut unknown = probe();
+    unknown.arch = None;
+    let requirement = find(&check(&config(""), &unknown), "image-arch").clone();
+    assert_eq!(requirement.status, Status::Warn);
+    assert!(requirement.detail.contains("not supported"));
 }
 
 #[test]
@@ -902,7 +911,12 @@ fn unfetched_images_suggest_fetch_images_with_the_config_path() {
     assert_eq!(requirement.title, "Image files present");
     assert_eq!(
         fix_argv(requirement),
-        argv(&["bentod", "-config", "/etc/bento/bento.toml", "fetch-images"])
+        argv(&[
+            "bentod",
+            "--config",
+            "/etc/bento/bento.toml",
+            "fetch-images"
+        ])
     );
 
     let mut no_path = input(&config);
@@ -946,16 +960,20 @@ fn report_ok_unmet_and_counts_follow_the_statuses() {
 }
 
 #[test]
-fn detect_role_needs_an_underlay_listener_and_no_runner_list() {
-    assert_eq!(detect_role(None), Role::Controller);
-    assert_eq!(detect_role(Some(&config(""))), Role::Controller);
+fn detect_role_needs_an_underlay_listener_no_runner_list_and_no_serve_unit() {
+    assert_eq!(detect_role(None, false), Role::Controller);
+    assert_eq!(detect_role(Some(&config("")), false), Role::Controller);
     let runner = config("[runner]\nlisten = \"192.0.2.10:10443\"\n");
-    assert_eq!(detect_role(Some(&runner)), Role::Runner);
+    assert_eq!(detect_role(Some(&runner), false), Role::Runner);
+    assert_eq!(detect_role(Some(&runner), true), Role::Controller);
+    let probe = FakeProbe::healthy().with_file("/etc/systemd/system/bentod-serve.service", "");
+    assert!(probe.unit_installed(SERVE_UNIT));
+    assert!(!FakeProbe::healthy().unit_installed(SERVE_UNIT));
     let controller = config(
         "[runner]\nlisten = \"192.0.2.10:10443\"\n\n\
          [[runners]]\nname = \"r1\"\nendpoint = \"192.0.2.11:10443\"\n",
     );
-    assert_eq!(detect_role(Some(&controller)), Role::Controller);
+    assert_eq!(detect_role(Some(&controller), false), Role::Controller);
 }
 
 #[test]
@@ -1010,7 +1028,7 @@ fn a_met_image_check_says_that_it_only_counts_files() {
     assert!(
         requirement
             .detail
-            .contains("The Images step of the Install tab checks each allowlist entry"),
+            .contains("only finds one or more image files"),
         "{}",
         requirement.detail
     );
@@ -1027,11 +1045,7 @@ fn unprivileged(mut probe: FakeProbe) -> FakeProbe {
     probe.nft = NftOutcome::Refused(
         "netlink: Error: cache initialization failed: Operation not permitted".into(),
     );
-    for directory in [
-        "/var/lib/bento/images",
-        "/var/lib/bento/storage",
-        bento_config::defaults::CONTAINER_STORAGE,
-    ] {
+    for directory in ["/var/lib/bento/images", "/var/lib/bento/storage"] {
         probe.unwritable.insert(directory.into());
     }
     probe.bind_errors.insert(22, ErrorKind::PermissionDenied);
@@ -1062,7 +1076,6 @@ fn an_observer_skips_exactly_the_checks_that_need_root() {
         "port-ssh",
         "image-dir-writable",
         "storage-dir-writable",
-        "container-storage-writable",
     ] {
         let requirement = find(&report, id);
         assert_eq!(requirement.status, Status::Skipped, "{requirement:#?}");
@@ -1104,7 +1117,6 @@ fn an_observer_skips_exactly_the_checks_that_need_root() {
         "proxy-high-ports",
         "image-dir-writable",
         "storage-dir-writable",
-        "container-storage-writable",
     ];
     for requirement in &report.requirements {
         if !changed.contains(&requirement.id.as_str()) {
@@ -1114,8 +1126,6 @@ fn an_observer_skips_exactly_the_checks_that_need_root() {
 
     // The same host checked for this process itself fails each of them.
     let report = run(&input(&config), &probe);
-    // Container storage is not fatal without a bootc OCI entry, so it
-    // warns.
     for id in changed {
         let status = find(&report, id).status;
         assert!(
@@ -1196,4 +1206,69 @@ fn a_run_without_binds_skips_every_port_bind() {
         assert!(requirement.detail.contains("F5"), "{id}");
     }
     assert!(report.ok());
+}
+
+#[test]
+fn startup_requirements_are_the_spec_4_2_list_and_refuse_on_a_fatal_failure() {
+    let config = config("");
+    let startup = |probe: &FakeProbe| host_requirements(&config, true, Privilege::Actual, probe);
+
+    let report = startup(&probe());
+    assert!(report.ok());
+    let ids: Vec<&str> = report.requirements.iter().map(|r| r.id.as_str()).collect();
+    assert_eq!(
+        ids,
+        [
+            "kvm-device",
+            "ksm",
+            "nested-virtualization",
+            "qemu-img",
+            "xorriso",
+            "libvirt-socket",
+            "image-dir",
+            "image-dir-writable",
+            "storage-dir",
+            "storage-dir-writable",
+        ]
+    );
+
+    for (case, broken) in [
+        ("kvm-device", probe().without("/dev/kvm")),
+        (
+            "libvirt-socket",
+            probe().without(bento_hypervisor::DEFAULT_SOCKET_PATH),
+        ),
+        ("xorriso", probe().without("xorriso")),
+        (
+            "storage-dir",
+            probe().without(bento_config::defaults::STORAGE_DIR),
+        ),
+    ] {
+        let report = startup(&broken);
+        assert!(!report.ok(), "{case} must refuse startup");
+        assert_eq!(find(&report, case).status, Status::Unmet);
+    }
+    let mut unwritable = probe();
+    unwritable
+        .unwritable
+        .insert(bento_config::defaults::IMAGE_DIR.into());
+    assert_eq!(
+        find(&startup(&unwritable), "image-dir-writable").status,
+        Status::Unmet
+    );
+
+    let ksm_off = startup(&probe().with_file("/sys/kernel/mm/ksm/run", "0\n"));
+    assert!(ksm_off.ok(), "KSM only warns");
+    assert_eq!(find(&ksm_off, "ksm").status, Status::Warn);
+}
+
+#[test]
+fn only_an_explicit_socket_query_overrides_the_default_libvirt_socket() {
+    let default = PathBuf::from(bento_hypervisor::DEFAULT_SOCKET_PATH);
+    assert_eq!(libvirt_socket_path("qemu:///system"), default);
+    assert_eq!(libvirt_socket_path(""), default);
+    assert_eq!(
+        libvirt_socket_path("qemu:///system?socket=/run/libvirt/virtqemud-sock"),
+        PathBuf::from("/run/libvirt/virtqemud-sock")
+    );
 }

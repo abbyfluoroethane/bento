@@ -1,4 +1,4 @@
-//! Read and settings commands from SPEC 15: `ls`, `port`, `visibility`,
+//! Read and settings commands from SPEC 18.1: `ls`, `port`, `visibility`,
 //! `share`, `images`, `ssh-key`, and `whoami`.
 
 use std::io::Read;
@@ -19,7 +19,7 @@ impl Cli {
             Err(error) => return env.fail(error),
         };
         sort_instances(&mut own);
-        let now = (self.options.now)();
+        let now = self.options.clock.now();
         if own.is_empty() {
             let _ = writeln!(env.out, "no instances; create one with: new <name>");
         } else {
@@ -28,6 +28,7 @@ impl Cli {
                 "STATE",
                 "ADDRESS",
                 "IMAGE",
+                "ARCH",
                 "VISIBILITY",
                 "LAST USE",
             ])];
@@ -35,8 +36,9 @@ impl Cli {
                 vec![
                     instance.name.clone(),
                     instance.state.to_string(),
-                    instance.address.clone(),
+                    instance.address.to_string(),
                     instance.image_name.clone(),
+                    instance.arch.to_string(),
                     instance.visibility.to_string(),
                     ago(now, instance.last_seen_at),
                 ]
@@ -61,7 +63,7 @@ impl Cli {
                 rows.push(vec![
                     instance.name,
                     instance.state.to_string(),
-                    instance.address,
+                    instance.address.to_string(),
                     owner,
                     ago(now, instance.last_seen_at),
                 ]);
@@ -89,7 +91,7 @@ impl Cli {
             }
         };
         // Through the lifecycle: a port change reloads the nftables table
-        // (SPEC 6.3), so it must not wait for the convergence tick.
+        // (SPEC 9.7), so it must not wait for the convergence tick.
         let name = instance.name.clone();
         if let Err(error) = self.lifecycle.set_http_port(instance, port).await {
             return env.fail(error);
@@ -116,8 +118,8 @@ impl Cli {
             "public" => Visibility::Public,
             _ => return env.usage("visibility <name> <off|private|public>"),
         };
-        // Through the lifecycle: published ports follow visibility, and SPEC
-        // 6.3 reloads the nftables table on every change.
+        // Through the lifecycle: published ports follow visibility, and every
+        // change reloads the nftables table (SPEC 9.7).
         let name = instance.name.clone();
         if let Err(error) = self.lifecycle.set_visibility(instance, visibility).await {
             return env.fail(error);
@@ -168,14 +170,14 @@ impl Cli {
         let target_name = &flags.positionals[1];
         let target = match self.store.user_by_name(target_name).await {
             Ok(user) => user,
-            Err(error) if is_not_found(error.as_ref()) => {
+            Err(error) if is_not_found(&error) => {
                 return env.fail_message(format!("share: no such user: {target_name}"));
             }
             Err(error) => return env.fail(error),
         };
         if revoke {
-            if let Err(error) = self.store.remove_share(&instance.uuid, target.id).await {
-                if is_not_found(error.as_ref()) {
+            if let Err(error) = self.store.remove_share(instance.uuid, target.id).await {
+                if is_not_found(&error) {
                     return env.fail_message(format!(
                         "share: {} has no share on {}",
                         target.name, instance.name
@@ -193,7 +195,7 @@ impl Cli {
         if target.id == env.user.id {
             return env.fail_message(format!("share: you own {} already", instance.name));
         }
-        if let Err(error) = self.store.add_share(&instance.uuid, target.id).await {
+        if let Err(error) = self.store.add_share(instance.uuid, target.id).await {
             return env.fail(error);
         }
         let _ = writeln!(
@@ -205,7 +207,7 @@ impl Cli {
     }
 
     async fn list_shares(&self, env: &mut Env<'_>, instance: Instance) -> i32 {
-        let shares = match self.store.shares_for(&instance.uuid).await {
+        let shares = match self.store.shares_for(instance.uuid).await {
             Ok(shares) => shares,
             Err(error) => return env.fail(error),
         };
@@ -227,74 +229,52 @@ impl Cli {
     }
 
     pub(crate) async fn images(&self, env: &mut Env<'_>) -> i32 {
-        if env.args.first().map(String::as_str) == Some("add") {
-            if env.args.len() != 3 {
-                return env.usage("images add <name> <oci-reference>");
-            }
-            if !self
-                .options
-                .is_operator
-                .as_ref()
-                .is_some_and(|predicate| predicate(&env.user))
-            {
-                let _ = writeln!(env.err, "bento: operator only");
-                return 1;
-            }
-            let Some(admin) = &self.image_admin else {
-                let _ = writeln!(env.err, "bento: runtime image management is unavailable");
-                return 1;
-            };
-            return match admin.add_oci_image(&env.args[1], &env.args[2]).await {
-                Ok(()) => {
-                    let _ = writeln!(
-                        env.out,
-                        "images: added {} from {}",
-                        env.args[1], env.args[2]
-                    );
-                    0
-                }
-                Err(error) => env.fail(error),
-            };
-        }
         if !env.args.is_empty() {
-            return env.usage("images [add <name> <oci-reference>]");
+            return env.usage("images");
         }
-        let mut images = match self.store.images().await {
+        let mut images = match self.store.image_status().await {
             Ok(images) => images,
             Err(error) => return env.fail(error),
         };
-        let instances = match self.store.instances().await {
-            Ok(instances) => instances,
-            Err(error) => return env.fail(error),
-        };
         images.sort_by(|left, right| left.name.cmp(&right.name));
-        // SPEC 5.1: show each image, its current checksum, and how many
-        // instances hold an older version.
+        // SPEC 7.7: one row per image and architecture, with the machines
+        // that hold the current version and the instances on older ones.
         let mut rows = vec![cells(&[
-            "NAME",
-            "KIND",
-            "SOURCE",
-            "CURRENT CHECKSUM",
-            "ON OLDER VERSIONS",
+            "IMAGE", "ARCH", "SOURCE", "PIN", "HOLDERS", "OLDER",
         ])];
         for image in images {
-            let older = instances
-                .iter()
-                .filter(|instance| {
-                    instance.image_name == image.name
-                        && Some(instance.base_checksum.as_str())
-                            != image.current_checksum.as_deref()
-                })
-                .count();
-            rows.push(vec![
-                image.name,
-                image.kind.as_str().to_owned(),
-                image.url,
-                image
-                    .current_checksum
-                    .unwrap_or_else(|| "(never fetched)".into()),
-                older.to_string(),
-            ]);
+            if image.arches.is_empty() {
+                rows.push(cells(&[&image.name, "-", "retired", "-", "-", "-"]));
+                continue;
+            }
+            for arch in image.arches {
+                let holders = if arch.holders.is_empty() {
+                    "none".to_string()
+                } else {
+                    arch.holders
+                        .iter()
+                        .map(|holder| {
+                            let checksum = holder.checksum.to_string();
+                            format!("{} {}", holder.host, &checksum[..checksum.len().min(14)])
+                        })
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                };
+                rows.push(vec![
+                    image.name.clone(),
+                    arch.arch.to_string(),
+                    arch.url,
+                    arch.pinned.map_or_else(
+                        || "no".to_string(),
+                        |pin| {
+                            let pin = pin.to_string();
+                            pin[..pin.len().min(14)].to_string()
+                        },
+                    ),
+                    holders,
+                    arch.older_instances.to_string(),
+                ]);
+            }
         }
         render_table(env.out, &rows);
         0
@@ -322,7 +302,7 @@ impl Cli {
                     }
                 };
                 if let Err(error) = self.store.delete_ssh_key(env.user.id, id).await {
-                    if is_not_found(error.as_ref()) {
+                    if is_not_found(&error) {
                         return env.fail_message(format!("ssh-key: you have no key with id {id}"));
                     }
                     return env.fail(error);
@@ -362,7 +342,7 @@ impl Cli {
         if raw.trim().is_empty() {
             let mut limited = env.input.take(64 * 1024);
             if let Err(error) = limited.read_to_string(&mut raw) {
-                return env.fail(Box::new(error));
+                return env.fail(crate::BackendError::other(error));
             }
         }
         let key = match parse_authorized_key(&raw) {
@@ -399,7 +379,7 @@ impl Cli {
             &[
                 vec!["name".into(), env.user.name.clone()],
                 vec!["email".into(), env.user.email.clone()],
-                vec!["subnet".into(), env.user.subnet.clone()],
+                vec!["subnet".into(), env.user.subnet.to_string()],
             ],
         );
         0

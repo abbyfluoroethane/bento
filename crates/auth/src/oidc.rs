@@ -10,12 +10,12 @@ use serde::Deserialize;
 use tokio::sync::RwLock;
 use url::Url;
 
-use bento_types::User;
+use bento_types::{User, error_chain};
 
 use crate::session::host_cookie;
 use crate::{
-    BoxError, Service, append_cookie, cookie_value, query_value, random_token, redirect_response,
-    text_response,
+    BackendError, Service, append_cookie, cookie_value, query_value, random_token,
+    redirect_response, text_response,
 };
 
 /// The ID token claims Bento uses. The subject maps to the
@@ -28,9 +28,8 @@ pub struct Claims {
     pub email: String,
     #[serde(default)]
     pub nonce: String,
-    /// The account name the provider suggests. Pocket ID sends this;
-    /// providers that do not are covered by the fallbacks in
-    /// [`account_name_from`].
+    /// The account name the provider suggests; [`account_name_from`] falls
+    /// back to the email and display name.
     #[serde(default)]
     pub preferred_username: String,
     /// The display name. Only a fallback source for the account name.
@@ -48,35 +47,28 @@ pub struct NewAccount {
     pub oidc_subject: String,
 }
 
-/// Creates the Bento account behind an OIDC identity (SPEC 13): the users
-/// row, the subnet, and the libvirt network.
-///
-/// Wiring one makes the identity provider the gate on who has an account.
-/// Leaving it unwired closes signups: a verified login for an unknown
-/// subject is then refused.
+/// Creates the account behind an OIDC identity (SPEC 13): the users row, the
+/// subnet, and the libvirt network. Without one, signups are closed.
 #[async_trait]
 pub trait Provisioner: Send + Sync {
-    async fn provision(&self, account: NewAccount) -> std::result::Result<User, BoxError>;
+    async fn provision(&self, account: NewAccount) -> std::result::Result<User, BackendError>;
 }
 
-/// Checks a raw ID token and returns its claims. Tests use a fake and do
-/// not contact an identity provider.
+/// Checks a raw ID token and returns its claims.
 #[async_trait]
 pub trait Verifier: Send + Sync {
-    async fn verify(&self, raw_id_token: &str) -> std::result::Result<Claims, BoxError>;
+    async fn verify(&self, raw_id_token: &str) -> std::result::Result<Claims, ProviderError>;
 }
 
-/// Drives the OAuth2 authorization code flow. Tests use a fake and do not
-/// contact an identity provider.
+/// Drives the OAuth2 authorization code flow.
 #[async_trait]
 pub trait Exchanger: Send + Sync {
     /// Returns the provider URL to redirect the browser to.
     fn auth_code_url(&self, state: &str, nonce: &str) -> String;
 
-    /// The same URL with `prompt=none`, for the silent single-sign-on
-    /// probe on the landing page. The provider must answer without
-    /// showing anything: either a code, if the visitor already has a
-    /// session there, or an `error=login_required` redirect.
+    /// The same URL with `prompt=none`, for the landing page's silent
+    /// single-sign-on probe: the provider answers with a code or
+    /// `error=login_required`, never a page.
     fn auth_code_url_silent(&self, state: &str, nonce: &str) -> String {
         let url = self.auth_code_url(state, nonce);
         let separator = if url.contains('?') { '&' } else { '?' };
@@ -85,18 +77,47 @@ pub trait Exchanger: Send + Sync {
 
     /// Redeems the authorization code and returns the raw ID token from
     /// the token response.
-    async fn exchange(&self, code: &str) -> std::result::Result<String, BoxError>;
+    async fn exchange(&self, code: &str) -> std::result::Result<String, ProviderError>;
 }
 
-/// An OIDC discovery, exchange, JWKS, or verification failure.
+/// An OIDC discovery, exchange, key-set, or verification failure.
 #[derive(Debug, thiserror::Error)]
-#[error("{0}")]
-pub struct ProviderError(String);
+pub enum ProviderError {
+    #[error("OIDC discovery for {issuer} failed")]
+    Discovery {
+        issuer: String,
+        #[source]
+        source: reqwest::Error,
+    },
+    #[error("OIDC discovery for {issuer} reported issuer {found:?}")]
+    IssuerMismatch { issuer: String, found: String },
+    #[error("OIDC discovery for {issuer} returned an invalid {name} {endpoint:?}")]
+    Endpoint {
+        issuer: String,
+        name: &'static str,
+        endpoint: String,
+        #[source]
+        source: url::ParseError,
+    },
+    #[error("fetching the OIDC key set failed")]
+    KeySet(#[source] reqwest::Error),
+    #[error("OAuth2 code exchange failed")]
+    Exchange(#[source] reqwest::Error),
+    #[error("token response has no id_token")]
+    NoIdToken,
+    #[error("ID token rejected")]
+    IdToken(#[source] TokenFault),
+}
 
-impl ProviderError {
-    fn message(message: impl Into<String>) -> Self {
-        Self(message.into())
-    }
+/// Why an ID token did not verify.
+#[derive(Debug, thiserror::Error)]
+pub enum TokenFault {
+    #[error("no matching key in the OIDC key set")]
+    NoMatchingKey,
+    #[error("signature did not verify")]
+    Unverified,
+    #[error(transparent)]
+    Jwt(#[from] jsonwebtoken::errors::Error),
 }
 
 #[derive(Debug, Deserialize)]
@@ -139,33 +160,31 @@ impl ProviderClient {
             issuer.trim_end_matches('/')
         );
         let client = reqwest::Client::new();
+        let discovery_error = |source| ProviderError::Discovery {
+            issuer: issuer.clone(),
+            source,
+        };
         let discovery: Discovery = client
             .get(&discovery_url)
             .send()
             .await
-            .map_err(|error| {
-                ProviderError::message(format!("oidc discovery for {issuer}: {error}"))
-            })?
-            .error_for_status()
-            .map_err(|error| {
-                ProviderError::message(format!("oidc discovery for {issuer}: {error}"))
-            })?
+            .and_then(reqwest::Response::error_for_status)
+            .map_err(discovery_error)?
             .json()
             .await
-            .map_err(|error| {
-                ProviderError::message(format!("oidc discovery for {issuer}: {error}"))
-            })?;
+            .map_err(discovery_error)?;
         if discovery.issuer != issuer {
-            return Err(ProviderError::message(format!(
-                "oidc discovery for {issuer}: issuer was {:?}",
-                discovery.issuer
-            )));
+            return Err(ProviderError::IssuerMismatch {
+                issuer,
+                found: discovery.issuer,
+            });
         }
-        let parse_endpoint = |name: &str, endpoint: String| {
-            Url::parse(&endpoint).map_err(|error| {
-                ProviderError::message(format!(
-                    "oidc discovery for {issuer}: invalid {name} {endpoint:?}: {error}"
-                ))
+        let parse_endpoint = |name: &'static str, endpoint: String| {
+            Url::parse(&endpoint).map_err(|source| ProviderError::Endpoint {
+                issuer: issuer.clone(),
+                name,
+                endpoint,
+                source,
             })
         };
         let authorization_endpoint =
@@ -191,12 +210,11 @@ impl ProviderClient {
             .get(self.jwks_uri.clone())
             .send()
             .await
-            .map_err(|error| ProviderError::message(format!("fetch OIDC JWKS: {error}")))?
-            .error_for_status()
-            .map_err(|error| ProviderError::message(format!("fetch OIDC JWKS: {error}")))?
+            .and_then(reqwest::Response::error_for_status)
+            .map_err(ProviderError::KeySet)?
             .json::<JwkSet>()
             .await
-            .map_err(|error| ProviderError::message(format!("decode OIDC JWKS: {error}")))?;
+            .map_err(ProviderError::KeySet)?;
         let keys = Arc::new(keys);
         *self.jwks.write().await = Some(Arc::clone(&keys));
         Ok(keys)
@@ -243,18 +261,17 @@ impl ProviderClient {
         request
             .send()
             .await
-            .map_err(|error| ProviderError::message(format!("oauth2 exchange: {error}")))?
-            .error_for_status()
-            .map_err(|error| ProviderError::message(format!("oauth2 exchange: {error}")))?
+            .and_then(reqwest::Response::error_for_status)
+            .map_err(ProviderError::Exchange)?
             .json::<TokenResponse>()
             .await
-            .map_err(|error| ProviderError::message(format!("oauth2 exchange: {error}")))
+            .map_err(ProviderError::Exchange)
     }
 
     fn verify_with_jwks(&self, raw: &str, keys: &JwkSet) -> VerifyAttempt {
         let header = match decode_header(raw) {
             Ok(header) => header,
-            Err(error) => return VerifyAttempt::Final(error.to_string()),
+            Err(error) => return VerifyAttempt::Final(error.into()),
         };
         let candidates: Vec<&Jwk> = keys
             .keys
@@ -272,15 +289,15 @@ impl ProviderClient {
             })
             .collect();
         if candidates.is_empty() {
-            return VerifyAttempt::Refresh("no matching key in the OIDC JWKS".into());
+            return VerifyAttempt::Refresh(TokenFault::NoMatchingKey);
         }
 
-        let mut signature_error = None;
+        let mut signature_error: Option<TokenFault> = None;
         for key in candidates {
             let decoding_key = match DecodingKey::from_jwk(key) {
                 Ok(key) => key,
                 Err(error) => {
-                    signature_error = Some(error.to_string());
+                    signature_error = Some(error.into());
                     continue;
                 }
             };
@@ -291,14 +308,12 @@ impl ProviderClient {
             match decode::<Claims>(raw, &decoding_key, &validation) {
                 Ok(token) => return VerifyAttempt::Verified(token.claims),
                 Err(error) if matches!(error.kind(), JwtErrorKind::InvalidSignature) => {
-                    signature_error = Some(error.to_string());
+                    signature_error = Some(error.into());
                 }
-                Err(error) => return VerifyAttempt::Final(error.to_string()),
+                Err(error) => return VerifyAttempt::Final(error.into()),
             }
         }
-        VerifyAttempt::Refresh(
-            signature_error.unwrap_or_else(|| "ID token signature did not verify".into()),
-        )
+        VerifyAttempt::Refresh(signature_error.unwrap_or(TokenFault::Unverified))
     }
 
     #[cfg(test)]
@@ -324,8 +339,9 @@ fn install_tls_provider() {
 
 enum VerifyAttempt {
     Verified(Claims),
-    Refresh(String),
-    Final(String),
+    /// The key set may be stale: refetch once and try again.
+    Refresh(TokenFault),
+    Final(TokenFault),
 }
 
 #[derive(Deserialize)]
@@ -348,21 +364,15 @@ impl Exchanger for ProviderClient {
         url.into()
     }
 
-    async fn exchange(&self, code: &str) -> std::result::Result<String, BoxError> {
-        // OAuth2 providers disagree on whether client credentials belong
-        // in Basic auth or the form body. Probe the standards-preferred
-        // header first, then the body, matching the established flow.
+    async fn exchange(&self, code: &str) -> std::result::Result<String, ProviderError> {
+        // Providers disagree on Basic auth versus form-body credentials;
+        // try the standard header first, then the body.
         let response = match self.exchange_request(code, true).await {
             Ok(response) => response,
-            Err(_) => self
-                .exchange_request(code, false)
-                .await
-                .map_err(|error| Box::new(error) as BoxError)?,
+            Err(_) => self.exchange_request(code, false).await?,
         };
         if response.id_token.is_empty() {
-            return Err(Box::new(ProviderError::message(
-                "token response has no id_token",
-            )));
+            return Err(ProviderError::NoIdToken);
         }
         Ok(response.id_token)
     }
@@ -370,49 +380,30 @@ impl Exchanger for ProviderClient {
 
 #[async_trait]
 impl Verifier for ProviderClient {
-    async fn verify(&self, raw_id_token: &str) -> std::result::Result<Claims, BoxError> {
-        let (keys, was_cached) = self
-            .cached_or_fetch_jwks()
-            .await
-            .map_err(|error| Box::new(error) as BoxError)?;
-        match self.verify_with_jwks(raw_id_token, &keys) {
-            VerifyAttempt::Verified(claims) => Ok(claims),
-            VerifyAttempt::Final(error) => Err(Box::new(ProviderError::message(format!(
-                "verify id token: {error}"
-            )))),
-            VerifyAttempt::Refresh(_error) if was_cached => {
-                let fresh = self
-                    .fetch_jwks()
-                    .await
-                    .map_err(|error| Box::new(error) as BoxError)?;
+    async fn verify(&self, raw_id_token: &str) -> std::result::Result<Claims, ProviderError> {
+        let (keys, was_cached) = self.cached_or_fetch_jwks().await?;
+        let fault = match self.verify_with_jwks(raw_id_token, &keys) {
+            VerifyAttempt::Verified(claims) => return Ok(claims),
+            VerifyAttempt::Refresh(_) if was_cached => {
+                let fresh = self.fetch_jwks().await?;
                 match self.verify_with_jwks(raw_id_token, &fresh) {
-                    VerifyAttempt::Verified(claims) => Ok(claims),
-                    VerifyAttempt::Refresh(fresh_error) | VerifyAttempt::Final(fresh_error) => {
-                        Err(Box::new(ProviderError::message(format!(
-                            "verify id token: {fresh_error}"
-                        ))))
-                    }
+                    VerifyAttempt::Verified(claims) => return Ok(claims),
+                    VerifyAttempt::Refresh(fault) | VerifyAttempt::Final(fault) => fault,
                 }
             }
-            VerifyAttempt::Refresh(error) => Err(Box::new(ProviderError::message(format!(
-                "verify id token: {error}"
-            )))),
-        }
+            VerifyAttempt::Refresh(fault) | VerifyAttempt::Final(fault) => fault,
+        };
+        Err(ProviderError::IdToken(fault))
     }
 }
 
-/// The longest account name a provisioned user gets. The column allows 32;
-/// the slack leaves room for the `-2`, `-3` suffix the store appends when
-/// the name is taken.
+/// Leaves room under the 32-character column for the `-2` suffix the store
+/// appends when a name is taken.
 const MAX_DERIVED_NAME: usize = 28;
 
-/// Derives an account name from an identity provider's claims.
-///
-/// Nothing about a claim is guaranteed to be a legal account name — a
-/// display name has spaces and capitals, an email has an `@` — so each
-/// candidate is reduced to the lowercase-digit-hyphen grammar and the
-/// first that survives wins. `user` is the floor, because a nameless
-/// account is worse than a dull one; the store makes it unique.
+/// Derives an account name from claims. Each candidate is reduced to the
+/// lowercase-digit-hyphen grammar and the first that survives wins; `user`
+/// is the floor, and the store makes it unique.
 fn account_name_from(claims: &Claims) -> String {
     let email_local = claims.email.split('@').next().unwrap_or_default();
     [
@@ -435,8 +426,7 @@ fn sanitize_account_name(value: &str) -> String {
         if lowered.is_ascii_lowercase() || lowered.is_ascii_digit() {
             name.push(lowered);
         } else if !name.ends_with('-') && !name.is_empty() {
-            // Runs of punctuation collapse to one hyphen, and a leading
-            // one never starts.
+            // Punctuation runs collapse to one hyphen, never leading.
             name.push('-');
         }
         if name.len() >= MAX_DERIVED_NAME {
@@ -445,6 +435,103 @@ fn sanitize_account_name(value: &str) -> String {
     }
     name.truncate(MAX_DERIVED_NAME);
     name.trim_end_matches('-').to_owned()
+}
+
+/// Why the callback refused a login. Each refusal maps to one status and
+/// one log line, in [`LoginRefusal::into_response`].
+enum LoginRefusal {
+    Provider(String),
+    MissingState,
+    StateMismatch,
+    Exchange(ProviderError),
+    IdToken(ProviderError),
+    NonceMismatch {
+        cookie_present: bool,
+    },
+    UserLookup(BackendError),
+    Provision {
+        subject: String,
+        source: BackendError,
+    },
+    SignupsClosed {
+        subject: String,
+        email: String,
+    },
+    Session(crate::Error),
+}
+
+impl LoginRefusal {
+    fn into_response(self) -> crate::HttpResponse {
+        match self {
+            Self::Provider(error) => {
+                tracing::warn!(error = %error, "login refused by the provider");
+                text_response(
+                    StatusCode::FORBIDDEN,
+                    format!("login failed at the provider: {error}\n"),
+                )
+            }
+            Self::MissingState => {
+                tracing::warn!(
+                    hint = "the flow cookies are SameSite=Lax and expire in 10 minutes",
+                    "login rejected: no state cookie on the callback"
+                );
+                text_response(
+                    StatusCode::BAD_REQUEST,
+                    "missing login state; start again at /login\n",
+                )
+            }
+            Self::StateMismatch => {
+                tracing::warn!("login rejected: state mismatch");
+                text_response(StatusCode::BAD_REQUEST, "state mismatch\n")
+            }
+            Self::Exchange(error) => {
+                tracing::error!(error = %error_chain(&error), "login rejected: code exchange failed");
+                text_response(StatusCode::BAD_GATEWAY, "code exchange failed\n")
+            }
+            Self::IdToken(error) => {
+                tracing::error!(error = %error_chain(&error), "login rejected: ID token did not verify");
+                text_response(StatusCode::UNAUTHORIZED, "invalid ID token\n")
+            }
+            Self::NonceMismatch { cookie_present } => {
+                tracing::warn!(cookie_present, "login rejected: nonce mismatch");
+                text_response(StatusCode::BAD_REQUEST, "nonce mismatch\n")
+            }
+            Self::UserLookup(error) => {
+                tracing::error!(error = %error_chain(&error), "login rejected: user lookup failed");
+                text_response(StatusCode::INTERNAL_SERVER_ERROR, "user lookup failed\n")
+            }
+            Self::Provision { subject, source } => {
+                tracing::error!(
+                    error = %error_chain(&source),
+                    %subject,
+                    "login rejected: account creation failed"
+                );
+                text_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "account creation failed\n",
+                )
+            }
+            Self::SignupsClosed { subject, email } => {
+                tracing::warn!(
+                    %subject,
+                    %email,
+                    hint = "set oidc_subject on the user's row to this value",
+                    "login rejected: signups are closed and no users row carries this OIDC subject"
+                );
+                text_response(
+                    StatusCode::FORBIDDEN,
+                    "no Bento account for this login, and signups are closed\n",
+                )
+            }
+            Self::Session(error) => {
+                tracing::error!(error = %error, "login rejected: session creation failed");
+                text_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "session creation failed\n",
+                )
+            }
+        }
+    }
 }
 
 const STATE_COOKIE_NAME: &str = "bento_oauth_state";
@@ -508,125 +595,19 @@ impl Service {
                 "OIDC is not configured\n",
             );
         };
-        let (oauth, verifier) = (&oidc.exchanger, &oidc.verifier);
-        let silent = cookie_value(headers, crate::landing::SILENT_COOKIE_NAME)
-            .is_some_and(|value| value == "1");
-        if let Some(error) = query_value(uri, "error").filter(|error| !error.is_empty()) {
-            if silent {
-                // The whole point of the probe is that the provider may
-                // say no. `login_required` is the specified answer for a
-                // visitor with no session there, so this is the ordinary
-                // path for a stranger, not a failure worth an error page.
+        let probe = crate::landing::Probe::from_headers(headers);
+        let user = match self.authenticate_callback(&oidc, headers, uri).await {
+            Ok(user) => user,
+            // `login_required` is the probe's expected answer, not a failure.
+            Err(LoginRefusal::Provider(error)) if probe == crate::landing::Probe::InFlight => {
                 tracing::debug!(error = %error, "silent sign-on probe found no session");
                 return self.probe_failed_response();
             }
-            tracing::warn!(error = %error, "login refused by the provider");
-            return text_response(
-                StatusCode::FORBIDDEN,
-                format!("login failed at the provider: {error}\n"),
-            );
-        }
-        let Some(state_cookie) = cookie_value(headers, STATE_COOKIE_NAME).filter(|v| !v.is_empty())
-        else {
-            tracing::warn!(
-                hint = "the flow cookies are SameSite=Lax and expire in 10 minutes",
-                "login rejected: no state cookie on the callback"
-            );
-            return text_response(
-                StatusCode::BAD_REQUEST,
-                "missing login state; start again at /login\n",
-            );
+            Err(refusal) => return refusal.into_response(),
         };
-        if query_value(uri, "state").as_deref() != Some(&state_cookie) {
-            tracing::warn!("login rejected: state mismatch");
-            return text_response(StatusCode::BAD_REQUEST, "state mismatch\n");
-        }
-        let code = query_value(uri, "code").unwrap_or_default();
-        let raw_id_token = match oauth.exchange(&code).await {
-            Ok(token) => token,
-            Err(error) => {
-                tracing::error!(error = %error, "login rejected: code exchange failed");
-                return text_response(StatusCode::BAD_GATEWAY, "code exchange failed\n");
-            }
-        };
-        let claims = match verifier.verify(&raw_id_token).await {
-            Ok(claims) => claims,
-            Err(error) => {
-                tracing::error!(error = %error, "login rejected: ID token did not verify");
-                return text_response(StatusCode::UNAUTHORIZED, "invalid ID token\n");
-            }
-        };
-        let nonce_cookie = cookie_value(headers, NONCE_COOKIE_NAME);
-        if nonce_cookie.as_deref().filter(|value| !value.is_empty()) != Some(&claims.nonce) {
-            tracing::warn!(
-                cookie_present = nonce_cookie.is_some(),
-                "login rejected: nonce mismatch"
-            );
-            return text_response(StatusCode::BAD_REQUEST, "nonce mismatch\n");
-        }
-        let existing = match self.users.user_by_oidc_subject(&claims.subject).await {
-            Ok(user) => user,
-            Err(error) => {
-                tracing::error!(error = %error, "login rejected: user lookup failed");
-                return text_response(StatusCode::INTERNAL_SERVER_ERROR, "user lookup failed\n");
-            }
-        };
-        let user = match (existing, self.provisioner.as_ref()) {
-            (Some(user), _) => user,
-            (None, Some(provisioner)) => {
-                let account = NewAccount {
-                    preferred_name: account_name_from(&claims),
-                    email: claims.email.clone(),
-                    oidc_subject: claims.subject.clone(),
-                };
-                match provisioner.provision(account).await {
-                    Ok(user) => {
-                        tracing::info!(
-                            user = %user.name,
-                            subject = %claims.subject,
-                            subnet = %user.subnet,
-                            "account created from an OIDC login"
-                        );
-                        user
-                    }
-                    Err(error) => {
-                        tracing::error!(
-                            error = %error,
-                            subject = %claims.subject,
-                            "login rejected: account creation failed"
-                        );
-                        return text_response(
-                            StatusCode::INTERNAL_SERVER_ERROR,
-                            "account creation failed\n",
-                        );
-                    }
-                }
-            }
-            (None, None) => {
-                // Signups are closed. The subject is the value an operator
-                // would put on a users row to let this identity in, and the
-                // provider is the only other place to read it from.
-                tracing::warn!(
-                    subject = %claims.subject,
-                    email = %claims.email,
-                    hint = "set oidc_subject on the user's row to this value",
-                    "login rejected: signups are closed and no users row carries this OIDC subject"
-                );
-                return text_response(
-                    StatusCode::FORBIDDEN,
-                    "no Bento account for this login, and signups are closed\n",
-                );
-            }
-        };
-        tracing::info!(user = %user.name, subject = %claims.subject, "dashboard login");
         let session = match self.new_session(user.id).await {
             Ok(session) => session,
-            Err(_) => {
-                return text_response(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "session creation failed\n",
-                );
-            }
+            Err(error) => return LoginRefusal::Session(error).into_response(),
         };
         let next = match cookie_value(headers, NEXT_COOKIE_NAME) {
             Some(next) => self.checked_next(&next).await,
@@ -636,20 +617,89 @@ impl Service {
         append_cookie(&mut response, flow_cookie(STATE_COOKIE_NAME, ""));
         append_cookie(&mut response, flow_cookie(NONCE_COOKIE_NAME, ""));
         append_cookie(&mut response, flow_cookie(NEXT_COOKIE_NAME, ""));
-        // A signed-in visitor never meets the gate, but clearing these
-        // means a later sign-out probes again instead of going straight
-        // to the splash on a stale cookie.
-        self.clear_probe_cookies(&mut response);
+        // A later sign-out probes again instead of landing on the splash.
+        crate::landing::Probe::Untried.write(&mut response);
         append_cookie(&mut response, self.session_cookie(&session));
         response
     }
 
+    /// Checks state, redeems the code, verifies the ID token and nonce, and
+    /// resolves the subject to a user, creating the account when a
+    /// provisioner is wired.
+    async fn authenticate_callback(
+        &self,
+        oidc: &crate::Oidc,
+        headers: &HeaderMap,
+        uri: &Uri,
+    ) -> std::result::Result<User, LoginRefusal> {
+        if let Some(error) = query_value(uri, "error").filter(|error| !error.is_empty()) {
+            return Err(LoginRefusal::Provider(error));
+        }
+        let state_cookie = cookie_value(headers, STATE_COOKIE_NAME)
+            .filter(|value| !value.is_empty())
+            .ok_or(LoginRefusal::MissingState)?;
+        if query_value(uri, "state").as_deref() != Some(&state_cookie) {
+            return Err(LoginRefusal::StateMismatch);
+        }
+        let code = query_value(uri, "code").unwrap_or_default();
+        let raw_id_token = oidc
+            .exchanger
+            .exchange(&code)
+            .await
+            .map_err(LoginRefusal::Exchange)?;
+        let claims = oidc
+            .verifier
+            .verify(&raw_id_token)
+            .await
+            .map_err(LoginRefusal::IdToken)?;
+        let nonce_cookie = cookie_value(headers, NONCE_COOKIE_NAME);
+        if nonce_cookie.as_deref().filter(|value| !value.is_empty()) != Some(&claims.nonce) {
+            return Err(LoginRefusal::NonceMismatch {
+                cookie_present: nonce_cookie.is_some(),
+            });
+        }
+        let existing = self
+            .users
+            .user_by_oidc_subject(&claims.subject)
+            .await
+            .map_err(LoginRefusal::UserLookup)?;
+        let user = match (existing, self.provisioner.as_ref()) {
+            (Some(user), _) => user,
+            (None, Some(provisioner)) => {
+                let account = NewAccount {
+                    preferred_name: account_name_from(&claims),
+                    email: claims.email.clone(),
+                    oidc_subject: claims.subject.clone(),
+                };
+                let user = provisioner.provision(account).await.map_err(|source| {
+                    LoginRefusal::Provision {
+                        subject: claims.subject.clone(),
+                        source,
+                    }
+                })?;
+                tracing::info!(
+                    user = %user.name,
+                    subject = %claims.subject,
+                    subnet = %user.subnet,
+                    "account created from an OIDC login"
+                );
+                user
+            }
+            (None, None) => {
+                return Err(LoginRefusal::SignupsClosed {
+                    subject: claims.subject,
+                    email: claims.email,
+                });
+            }
+        };
+        tracing::info!(user = %user.name, subject = %claims.subject, "dashboard login");
+        Ok(user)
+    }
+
     /// Returns `next` when it is a same-site relative path or an absolute
-    /// HTTPS URL on the base domain or one of its subdomains, otherwise
-    /// `/`. The subdomain form is what the HTTP proxy sends when a private
-    /// instance redirects to login (SPEC 9.2, 13): the session cookie is
-    /// valid for every subdomain, so the flow can return there. Everything
-    /// else stops open redirects through the login flow.
+    /// HTTPS URL on the base domain or a subdomain, otherwise `/`. The
+    /// subdomain form is what the proxy sends for a private instance
+    /// (SPEC 11.4, 13).
     fn safe_next(&self, next: &str) -> String {
         if next.is_empty() {
             return "/".into();
@@ -677,17 +727,16 @@ impl Service {
             return next.into();
         }
         // Exactly one label under the instance domain. A deeper name is not
-        // an instance, and the proxy would not route it either (SPEC 9).
+        // an instance, and the proxy would not route it either (SPEC 11.2).
         match host.strip_suffix(&format!(".{}", self.instance_domain)) {
             Some(label) if !label.contains('.') && bento_types::valid_name(label) => next.into(),
             _ => "/".into(),
         }
     }
 
-    /// The post-login redirect. `safe_next` settles the shape; this also
-    /// requires that a host under the instance domain names a real instance.
-    /// The instance domain can hold names that point at another host, so the
-    /// suffix test alone would leave an open redirect (SPEC 13).
+    /// The post-login redirect: `safe_next` settles the shape, and a host
+    /// under the instance domain must name a real instance, since the suffix
+    /// alone would leave an open redirect (SPEC 13).
     async fn checked_next(&self, next: &str) -> String {
         let next = self.safe_next(next);
         if next.starts_with('/') {
@@ -716,6 +765,7 @@ impl Service {
 #[cfg(test)]
 mod tests {
     use base64::Engine;
+    use bento_types::UserId;
     use http::header::{COOKIE, LOCATION, SET_COOKIE};
     use jsonwebtoken::jwk::JwkSet;
     use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
@@ -826,7 +876,10 @@ mod tests {
         assert!(session_cookie.contains("Domain=bento.example.org"));
         assert!(session_cookie.contains("HttpOnly"));
         assert!(session_cookie.contains("Secure"));
-        assert_eq!(service.sessions.get(&session_id).await.unwrap().user_id, 42);
+        assert_eq!(
+            service.sessions.get(&session_id).await.unwrap().user_id,
+            UserId(42)
+        );
         for name in [STATE_COOKIE_NAME, NONCE_COOKIE_NAME, NEXT_COOKIE_NAME] {
             let cleared = response_cookies
                 .iter()
@@ -1215,7 +1268,7 @@ mod tests {
     #[tokio::test]
     async fn logout() {
         let TestOidc { service, .. } = new_oidc_service();
-        let session = service.new_session(42).await.unwrap();
+        let session = service.new_session(UserId(42)).await.unwrap();
         let mut headers = HeaderMap::new();
         headers.insert(
             COOKIE,

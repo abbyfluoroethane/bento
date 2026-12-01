@@ -12,7 +12,7 @@ pub const SSHD: &str = "bentod-sshd.service";
 pub const RUNNER: &str = "bentod-runner.service";
 
 /// One unit of the deployment. The binary holds every process as a
-/// subcommand (SPEC 4), so the units differ only in that subcommand, in
+/// subcommand (SPEC 3.1), so the units differ only in that subcommand, in
 /// what they wait for, and in the descriptor limit the proxy needs.
 #[derive(Debug, Clone, Copy)]
 pub struct Unit {
@@ -59,7 +59,7 @@ pub const UNITS: [Unit; 4] = [
         description: "Bento runner service",
         // It waits for nothing else Bento runs. A machine that only holds
         // guests runs this unit alone: the control plane, the proxy, and
-        // the SSH frontend live on the controller (MULTI-NODE 19).
+        // the SSH frontend live on the controller (SPEC 3.4).
         after: &[],
         service_lines: &[],
     },
@@ -82,7 +82,7 @@ pub fn unit_file(unit: &Unit, binary: &str, config: Option<&str>) -> String {
     ];
     after.extend(unit.after.iter().map(|name| (*name).to_string()));
     let exec = match config {
-        Some(path) => format!("{binary} -config {path} {}", unit.subcommand),
+        Some(path) => format!("{binary} --config {path} {}", unit.subcommand),
         None => format!("{binary} {}", unit.subcommand),
     };
     let mut text = format!(
@@ -113,17 +113,17 @@ pub struct UnitStatus {
     pub description: String,
     pub load_state: String,
     pub active_state: String,
-    pub sub_state: String,
+    pub sub_state: Option<String>,
     pub file_state: String,
     pub main_pid: u32,
     pub memory: Option<u64>,
     pub tasks: Option<u64>,
     pub restarts: u32,
-    pub fragment_path: String,
-    pub result: String,
+    pub fragment_path: Option<String>,
+    pub result: Option<String>,
     /// Microseconds since boot at which the unit went active.
     pub active_since_monotonic: Option<u64>,
-    /// Whether this machine's role runs this unit (MULTI-NODE 19). A
+    /// Whether this machine's role runs this unit (SPEC 3.4). A
     /// unit that is not wanted here is still shown, because one left
     /// running on a machine that should not have it is worth seeing.
     pub wanted: bool,
@@ -133,7 +133,7 @@ impl UnitStatus {
     /// A unit systemd has no file for. `systemctl show` answers for such a
     /// unit as well, which is why the install screen can report it.
     pub fn installed(&self) -> bool {
-        self.load_state != "not-found" && !self.fragment_path.is_empty()
+        self.load_state != "not-found" && self.fragment_path.is_some()
     }
 
     pub fn running(&self) -> bool {
@@ -141,7 +141,11 @@ impl UnitStatus {
     }
 
     pub fn failed(&self) -> bool {
-        self.active_state == "failed" || (self.result != "success" && !self.result.is_empty())
+        self.active_state == "failed"
+            || self
+                .result
+                .as_deref()
+                .is_some_and(|result| result != "success")
     }
 
     pub fn enabled(&self) -> bool {
@@ -178,7 +182,7 @@ pub fn parse_show(output: &str) -> Vec<UnitStatus> {
                 "Description" => status.description = value.to_string(),
                 "LoadState" => status.load_state = value.to_string(),
                 "ActiveState" => status.active_state = value.to_string(),
-                "SubState" => status.sub_state = value.to_string(),
+                "SubState" => status.sub_state = some_text(value),
                 "UnitFileState" => status.file_state = value.to_string(),
                 "MainPID" => status.main_pid = value.parse().unwrap_or_default(),
                 // An unset limit or counter reads as the u64 maximum, which
@@ -186,8 +190,8 @@ pub fn parse_show(output: &str) -> Vec<UnitStatus> {
                 "MemoryCurrent" => status.memory = value.parse().ok().filter(|v| *v != u64::MAX),
                 "TasksCurrent" => status.tasks = value.parse().ok().filter(|v| *v != u64::MAX),
                 "NRestarts" => status.restarts = value.parse().unwrap_or_default(),
-                "FragmentPath" => status.fragment_path = value.to_string(),
-                "Result" => status.result = value.to_string(),
+                "FragmentPath" => status.fragment_path = some_text(value),
+                "Result" => status.result = some_text(value),
                 "ActiveEnterTimestampMonotonic" => {
                     status.active_since_monotonic = value.parse().ok();
                 }
@@ -199,6 +203,11 @@ pub fn parse_show(output: &str) -> Vec<UnitStatus> {
         }
     }
     units
+}
+
+/// `systemctl show` prints an unset property as an empty value.
+fn some_text(value: &str) -> Option<String> {
+    (!value.is_empty()).then(|| value.to_string())
 }
 
 /// Asks for every unit in one call.
@@ -297,7 +306,7 @@ mod tests {
     fn a_configuration_path_reaches_the_exec_line() {
         let text = unit_file(&UNITS[2], "/usr/local/bin/bentod", Some("/srv/bento.toml"));
         assert!(
-            text.contains("ExecStart=/usr/local/bin/bentod -config /srv/bento.toml sshd"),
+            text.contains("ExecStart=/usr/local/bin/bentod --config /srv/bento.toml sshd"),
             "{text}"
         );
     }

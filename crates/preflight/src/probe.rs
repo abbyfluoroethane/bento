@@ -1,17 +1,29 @@
 //! Every host touch of the preflight, behind one trait, with the real
 //! host and an in-memory fake.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::io::{self, Write};
 use std::net::{SocketAddr, TcpListener, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use bento_hypervisor::{CheckDeps, FileKind};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::net::UnixStream;
+
+use bento_types::{Arch, error_chain};
+
+/// Where an installed Bento unit file lives.
+const UNIT_DIRS: [&str; 2] = ["/etc/systemd/system", "/usr/lib/systemd/system"];
+
+/// The kind of filesystem entry that [`Probe::stat`] found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileKind {
+    File,
+    Directory,
+}
 
 /// The ruleset that `nft -c` parses. Check mode needs the same netlink
 /// access as a real load, so it answers the permission question without
@@ -30,6 +42,19 @@ pub enum NftOutcome {
     Refused(String),
 }
 
+/// Why an HTTP probe got no response. The text carries the whole cause
+/// chain, because the top of a reqwest error never says whether DNS, the
+/// connection, or TLS failed.
+#[derive(Debug, thiserror::Error)]
+pub enum HttpError {
+    #[error("{0}")]
+    Runtime(#[from] io::Error),
+    #[error("{}", error_chain(.0))]
+    Request(#[from] reqwest::Error),
+    #[error("the HTTP probe thread panicked")]
+    Panicked,
+}
+
 /// The process that holds a listening TCP port.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Holder {
@@ -40,13 +65,23 @@ pub struct Holder {
 
 /// Every touch of the host that the preflight makes. None changes a host
 /// setting: a bind closes at once, `nft` runs in check mode, and the write
-/// probe of [`Probe::check_deps`] deletes the file it makes.
+/// probe of [`Probe::write_probe`] deletes the file it makes.
 pub trait Probe: Send + Sync {
-    /// The hooks of the SPEC 4.2 host checks, which this crate reuses
-    /// from `bento-hypervisor`. `look_path` also answers for `nft`.
-    fn check_deps(&self) -> CheckDeps;
+    fn stat(&self, path: &Path) -> io::Result<FileKind>;
+    /// The path of an executable on `PATH`.
+    fn look_path(&self, name: &str) -> io::Result<PathBuf>;
+    /// Makes and deletes `.bento-write-probe` in a directory.
+    fn write_probe(&self, directory: &Path) -> io::Result<()>;
+    /// Whether a Unix socket accepts a connection.
+    fn ping_unix(&self, path: &Path) -> io::Result<()>;
     fn read_file(&self, path: &Path) -> io::Result<Vec<u8>>;
     fn exists(&self, path: &Path) -> bool;
+    /// Whether a systemd unit file of that name is installed.
+    fn unit_installed(&self, unit: &str) -> bool {
+        UNIT_DIRS
+            .iter()
+            .any(|directory| self.exists(&Path::new(directory).join(unit)))
+    }
     /// The entry names of a directory.
     fn list_dir(&self, path: &Path) -> io::Result<Vec<String>>;
     /// Runs `nft -c -f -` with [`NFT_PROBE_RULESET`] on standard input.
@@ -58,11 +93,11 @@ pub trait Probe: Send + Sync {
     /// it reads every file descriptor of every process.
     fn port_holders(&self) -> HashMap<u16, Holder>;
     /// A GET with a timeout. Returns the status and the body.
-    fn http_get(&self, url: &str, timeout: Duration) -> Result<(u16, Vec<u8>), String>;
+    fn http_get(&self, url: &str, timeout: Duration) -> Result<(u16, Vec<u8>), HttpError>;
     /// Resolves a host name through the system resolver.
-    fn resolve(&self, host: &str) -> Result<(), String>;
-    /// The CPU architecture, as `std::env::consts::ARCH` names it.
-    fn arch(&self) -> String;
+    fn resolve(&self, host: &str) -> io::Result<()>;
+    /// The CPU architecture, or `None` on one that Bento does not support.
+    fn arch(&self) -> Option<Arch>;
 }
 
 /// The real host.
@@ -70,8 +105,41 @@ pub trait Probe: Send + Sync {
 pub struct HostProbe;
 
 impl Probe for HostProbe {
-    fn check_deps(&self) -> CheckDeps {
-        bento_hypervisor::default_check_deps()
+    fn stat(&self, path: &Path) -> io::Result<FileKind> {
+        Ok(if fs::metadata(path)?.is_dir() {
+            FileKind::Directory
+        } else {
+            FileKind::File
+        })
+    }
+
+    fn look_path(&self, name: &str) -> io::Result<PathBuf> {
+        let path = std::env::var_os("PATH")
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "PATH is not set"))?;
+        std::env::split_paths(&path)
+            .map(|directory| directory.join(name))
+            .find(|candidate| {
+                fs::metadata(candidate)
+                    .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+            })
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::NotFound, format!("{name} not found in PATH"))
+            })
+    }
+
+    fn write_probe(&self, directory: &Path) -> io::Result<()> {
+        let probe = directory.join(".bento-write-probe");
+        fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&probe)?;
+        fs::remove_file(probe)
+    }
+
+    fn ping_unix(&self, path: &Path) -> io::Result<()> {
+        UnixStream::connect(path).map(drop)
     }
 
     fn read_file(&self, path: &Path) -> io::Result<Vec<u8>> {
@@ -165,7 +233,7 @@ impl Probe for HostProbe {
         holders
     }
 
-    fn http_get(&self, url: &str, timeout: Duration) -> Result<(u16, Vec<u8>), String> {
+    fn http_get(&self, url: &str, timeout: Duration) -> Result<(u16, Vec<u8>), HttpError> {
         // A caller may already run inside a Tokio runtime, where a second
         // runtime cannot block. A scoped thread owns a small runtime of its
         // own, so this stays a plain blocking call for every caller.
@@ -175,60 +243,30 @@ impl Probe for HostProbe {
                     let _ = rustls::crypto::ring::default_provider().install_default();
                     let runtime = tokio::runtime::Builder::new_current_thread()
                         .enable_all()
-                        .build()
-                        .map_err(|error| error.to_string())?;
+                        .build()?;
                     runtime.block_on(async {
-                        let client = reqwest::Client::builder()
-                            .timeout(timeout)
-                            .build()
-                            .map_err(|error| error.to_string())?;
-                        let response = client
-                            .get(url)
-                            .send()
-                            .await
-                            .map_err(|error| error_chain(&error))?;
+                        let client = reqwest::Client::builder().timeout(timeout).build()?;
+                        let response = client.get(url).send().await?;
                         let status = response.status().as_u16();
-                        let body = response
-                            .bytes()
-                            .await
-                            .map_err(|error| error_chain(&error))?;
+                        let body = response.bytes().await?;
                         Ok((status, body.to_vec()))
                     })
                 })
                 .join()
-                .unwrap_or_else(|_| Err("the HTTP probe thread panicked".to_string()))
+                .unwrap_or(Err(HttpError::Panicked))
         })
     }
 
-    fn resolve(&self, host: &str) -> Result<(), String> {
-        let mut addresses = (host, 443).to_socket_addrs().map_err(|e| e.to_string())?;
-        match addresses.next() {
+    fn resolve(&self, host: &str) -> io::Result<()> {
+        match (host, 443).to_socket_addrs()?.next() {
             Some(_) => Ok(()),
-            None => Err("no address".to_string()),
+            None => Err(io::Error::new(io::ErrorKind::NotFound, "no address")),
         }
     }
 
-    fn arch(&self) -> String {
-        std::env::consts::ARCH.to_string()
+    fn arch(&self) -> Option<Arch> {
+        Arch::host()
     }
-}
-
-/// An error and each of its sources, joined with ": ". The top of a
-/// reqwest error says only "error sending request"; the sources say
-/// whether DNS, the connection, or TLS failed.
-pub fn error_chain(error: &dyn std::error::Error) -> String {
-    let mut text = error.to_string();
-    let mut source = error.source();
-    while let Some(cause) = source {
-        let cause_text = cause.to_string();
-        // Some layers repeat the text of their source.
-        if !text.ends_with(&cause_text) {
-            text.push_str(": ");
-            text.push_str(&cause_text);
-        }
-        source = cause.source();
-    }
-    text
 }
 
 /// The local port and socket inode of each LISTEN row (state `0A`) of
@@ -282,10 +320,10 @@ pub struct FakeProbe {
     pub bind_errors: BTreeMap<u16, io::ErrorKind>,
     pub holders: BTreeMap<u16, Holder>,
     /// Responses by URL. A URL not here fails to connect.
-    pub http: BTreeMap<String, Result<(u16, String), String>>,
+    pub http: BTreeMap<String, Result<(u16, String), io::ErrorKind>>,
     /// Host names that resolve.
     pub resolvable: BTreeSet<String>,
-    pub arch: String,
+    pub arch: Option<Arch>,
     holder_scans: AtomicUsize,
 }
 
@@ -295,7 +333,7 @@ impl FakeProbe {
     /// socket, run as root outside a container.
     pub fn healthy() -> Self {
         let mut probe = FakeProbe {
-            arch: "x86_64".to_string(),
+            arch: Some(Arch::X86_64),
             ..Default::default()
         };
         for (path, content) in [
@@ -326,11 +364,8 @@ impl FakeProbe {
             .insert(bento_config::defaults::STORAGE_DIR.into(), Vec::new());
         probe
             .dirs
-            .insert(bento_config::defaults::CONTAINER_STORAGE.into(), Vec::new());
-        probe
-            .dirs
             .insert("/sys/class/net".into(), vec!["lo".into(), "eth0".into()]);
-        for binary in ["qemu-img", "xorriso", "nft", "podman"] {
+        for binary in ["qemu-img", "xorriso", "nft"] {
             probe.binaries.insert(binary.to_string());
         }
         probe
@@ -361,60 +396,46 @@ impl FakeProbe {
 }
 
 impl Probe for FakeProbe {
-    fn check_deps(&self) -> CheckDeps {
-        let files: HashMap<PathBuf, Vec<u8>> = self.files.clone().into_iter().collect();
-        let dirs: HashSet<PathBuf> = self.dirs.keys().cloned().collect();
-        let sockets: HashSet<PathBuf> = self.sockets.iter().cloned().collect();
-        let unwritable: HashSet<PathBuf> = self.unwritable.iter().cloned().collect();
-        let binaries: HashSet<String> = self.binaries.iter().cloned().collect();
-        let files = Arc::new(files);
-        let stat_files = files.clone();
-        CheckDeps {
-            stat: Arc::new(move |path| {
-                if dirs.contains(path) {
-                    Ok(FileKind::Directory)
-                } else if stat_files.contains_key(path) {
-                    Ok(FileKind::File)
-                } else {
-                    Err(io::Error::from(io::ErrorKind::NotFound))
-                }
-            }),
-            read_file: Arc::new(move |path| {
-                files
-                    .get(path)
-                    .cloned()
-                    .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))
-            }),
-            look_path: Arc::new(move |name| {
-                if binaries.contains(name) {
-                    Ok(PathBuf::from(format!("/usr/bin/{name}")))
-                } else {
-                    Err(io::Error::new(
-                        io::ErrorKind::NotFound,
-                        format!("{name} not found in PATH"),
-                    ))
-                }
-            }),
-            write_probe: Arc::new(move |path| {
-                if unwritable.contains(path) {
-                    Err(io::Error::new(
-                        io::ErrorKind::PermissionDenied,
-                        "Permission denied (os error 13)",
-                    ))
-                } else {
-                    Ok(())
-                }
-            }),
-            ping_libvirt: Arc::new(move |path| {
-                if sockets.contains(path) {
-                    Ok(())
-                } else {
-                    Err(io::Error::new(
-                        io::ErrorKind::NotFound,
-                        "No such file or directory (os error 2)",
-                    ))
-                }
-            }),
+    fn stat(&self, path: &Path) -> io::Result<FileKind> {
+        if self.dirs.contains_key(path) {
+            Ok(FileKind::Directory)
+        } else if self.files.contains_key(path) {
+            Ok(FileKind::File)
+        } else {
+            Err(io::Error::from(io::ErrorKind::NotFound))
+        }
+    }
+
+    fn look_path(&self, name: &str) -> io::Result<PathBuf> {
+        if self.binaries.contains(name) {
+            Ok(PathBuf::from(format!("/usr/bin/{name}")))
+        } else {
+            Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("{name} not found in PATH"),
+            ))
+        }
+    }
+
+    fn write_probe(&self, directory: &Path) -> io::Result<()> {
+        if self.unwritable.contains(directory) {
+            Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "Permission denied (os error 13)",
+            ))
+        } else {
+            Ok(())
+        }
+    }
+
+    fn ping_unix(&self, path: &Path) -> io::Result<()> {
+        if self.sockets.contains(path) {
+            Ok(())
+        } else {
+            Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "No such file or directory (os error 2)",
+            ))
         }
     }
 
@@ -452,24 +473,26 @@ impl Probe for FakeProbe {
         self.holders.clone().into_iter().collect()
     }
 
-    fn http_get(&self, url: &str, _timeout: Duration) -> Result<(u16, Vec<u8>), String> {
+    fn http_get(&self, url: &str, _timeout: Duration) -> Result<(u16, Vec<u8>), HttpError> {
         match self.http.get(url) {
             Some(Ok((status, body))) => Ok((*status, body.clone().into_bytes())),
-            Some(Err(error)) => Err(error.clone()),
-            None => Err("connection refused".to_string()),
+            Some(Err(kind)) => Err(io::Error::from(*kind).into()),
+            None => Err(io::Error::from(io::ErrorKind::ConnectionRefused).into()),
         }
     }
 
-    fn resolve(&self, host: &str) -> Result<(), String> {
+    fn resolve(&self, host: &str) -> io::Result<()> {
         if self.resolvable.contains(host) {
             Ok(())
         } else {
-            Err("failed to lookup address information: Name or service not known".to_string())
+            Err(io::Error::other(
+                "failed to lookup address information: Name or service not known",
+            ))
         }
     }
 
-    fn arch(&self) -> String {
-        self.arch.clone()
+    fn arch(&self) -> Option<Arch> {
+        self.arch
     }
 }
 
@@ -490,36 +513,6 @@ mod tests {
         let text = "header\n\
            0: 00000000000000000000000000000000:2382 00000000000000000000000000000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 777 1 0000000000000000 100 0 0 10 0\n";
         assert_eq!(parse_listeners(text), vec![(9090, 777)]);
-    }
-
-    #[test]
-    fn an_error_chain_names_every_source_once() {
-        #[derive(Debug)]
-        struct Layer(&'static str, Option<Box<Layer>>);
-        impl std::fmt::Display for Layer {
-            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str(self.0)
-            }
-        }
-        impl std::error::Error for Layer {
-            fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-                self.1.as_deref().map(|layer| layer as _)
-            }
-        }
-        let error = Layer(
-            "error sending request",
-            Some(Box::new(Layer(
-                "client error (Connect)",
-                Some(Box::new(Layer(
-                    "dns error",
-                    Some(Box::new(Layer("dns error", None))),
-                ))),
-            ))),
-        );
-        assert_eq!(
-            error_chain(&error),
-            "error sending request: client error (Connect): dns error"
-        );
     }
 
     #[test]

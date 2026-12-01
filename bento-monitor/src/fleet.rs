@@ -1,38 +1,33 @@
 //! Every machine of the deployment, not only the one the screen runs on
-//! (MULTI-NODE 20).
+//! (SPEC 19.4).
 //!
-//! A runner answers only the controller. Its one endpoint is fenced: a
-//! request must carry the controller epoch and an unexpired lease, and a
-//! runner refuses everything else (MULTI-NODE 11.3). The monitor holds no
-//! lease and must never take one, because taking one raises the epoch and
-//! fences the running control plane out of its own fleet.
+//! A runner refuses any request without the controller epoch and an
+//! unexpired lease (SPEC 15.3, 15.4), and taking a lease would fence the
+//! running control plane out. So the monitor never calls a runner. It reads
+//! what the controller recorded in `host_observations` on its poll tick
+//! (SPEC 17.7).
 //!
-//! So the monitor does not call runners. It reads what the controller
-//! already recorded about them. The controller polls every runner on a
-//! thirty-second tick and writes what it saw into `host_observations`
-//! (MULTI-NODE 20), which is exactly the per-runner report an operator
-//! wants and costs the fleet nothing to read.
-//!
-//! On a machine that runs no control plane there is no such database. That
-//! machine reads its own fence instead: the controller epoch it has
-//! accepted is what says which controller it is following.
+//! A machine with no control plane has no such database. It reads its own
+//! fence instead: the accepted epoch says which controller it follows.
 
 use std::path::Path;
 
 use bento_config::Config;
-use bento_store::{HostHealth, Observation, Store};
-use bento_types::{Deployment, Host, Lease, Placement, Slot, SlotState};
+use bento_store::{Observation, Store};
+use bento_types::{Arch, Deployment, Host, Lease, Placement, Slot, SlotNumber, SlotState};
+use bento_types::{HostHealth, HostId};
 use time::OffsetDateTime;
 
+use crate::error::ReadError;
 use crate::role::Role;
 
 /// What the Fleet screen shows, which depends on what this machine is.
 #[derive(Debug)]
 pub enum View {
     /// The controller's record of every machine.
-    Controller(Result<Fleet, String>),
+    Controller(Result<Fleet, ReadError>),
     /// A runner has no fleet record. It knows which controller it follows.
-    Runner(Result<Fence, String>),
+    Runner(Result<Fence, ReadError>),
 }
 
 impl View {
@@ -45,12 +40,9 @@ impl View {
         machine_id: Option<&str>,
     ) -> View {
         let Some(config) = config else {
-            let reason = "the configuration has not loaded, so nothing here knows where \
-                          the deployment state is. The Config tab says why."
-                .to_string();
             return match role {
-                Role::Controller => View::Controller(Err(reason)),
-                Role::Runner => View::Runner(Err(reason)),
+                Role::Controller => View::Controller(Err(ReadError::NoConfig)),
+                Role::Runner => View::Runner(Err(ReadError::NoConfig)),
             };
         };
         match role {
@@ -68,7 +60,7 @@ pub struct Fleet {
     pub runners: Vec<Runner>,
     /// Instances across every machine. This is a count of rows, not a
     /// capacity: memory added across machines that cannot share it
-    /// describes a machine that does not exist (MULTI-NODE 20).
+    /// describes a machine that does not exist (SPEC 19.4).
     pub instances: usize,
     /// Instances whose `host_id` matches no host row.
     pub orphans: usize,
@@ -87,17 +79,17 @@ impl Fleet {
         runtime: &tokio::runtime::Runtime,
         db_path: &str,
         machine_id: Option<&str>,
-    ) -> Result<Fleet, String> {
+    ) -> Result<Fleet, ReadError> {
         if !Path::new(db_path).is_file() {
-            return Err(format!(
-                "no controller database at {db_path}.\n\
-                 A machine that holds only guests has none: the controller keeps it."
-            ));
+            return Err(ReadError::NoControllerDb(db_path.to_string()));
         }
         runtime.block_on(async move {
             let store = Store::open_read_only(db_path)
                 .await
-                .map_err(|error| format!("{db_path}: {error}"))?;
+                .map_err(|source| ReadError::Open {
+                    path: db_path.to_string(),
+                    source,
+                })?;
             let fleet = collect(&store, machine_id).await;
             let _ = store.close().await;
             fleet
@@ -111,50 +103,49 @@ impl Fleet {
     }
 }
 
-async fn collect(store: &Store, machine_id: Option<&str>) -> Result<Fleet, String> {
-    let text = |error: bento_store::Error| error.to_string();
-
-    let deployment = store.deployment().await.map_err(text)?;
-    let lease = store.lease().await.map_err(text)?;
-    let hosts = store.hosts().await.map_err(text)?;
-    let slots = store.slots().await.map_err(text)?;
-    let instances = store.instances().await.map_err(text)?;
-    let images = store.images().await.map_err(text)?;
-
-    let wanted: Vec<(String, String)> = images
-        .iter()
-        .filter_map(|image| {
-            image
-                .current_checksum
-                .clone()
-                .map(|checksum| (image.name.clone(), checksum))
-        })
-        .collect();
+async fn collect(store: &Store, machine_id: Option<&str>) -> Result<Fleet, ReadError> {
+    let deployment = store.deployment().await?;
+    let lease = store.lease().await?;
+    let hosts = store.hosts().await?;
+    let slots = store.slots().await?;
+    let instances = store.instances().await?;
+    let images = store.images().await?;
 
     let mut runners = Vec::with_capacity(hosts.len());
     for host in &hosts {
-        let observation = store.host_observation(host.id).await.map_err(text)?;
-        let held = store.host_images(host.id).await.map_err(text)?;
-        let ready = wanted
-            .iter()
-            .filter(|(name, checksum)| {
-                held.iter().any(|(held_name, held_checksum)| {
-                    held_name == name && held_checksum == checksum
-                })
-            })
-            .count();
+        let observation = store.host_observation(host.id).await?;
+        let arch = observation.as_ref().and_then(|seen| seen.arch);
+        let mut ready = 0;
+        let mut wanted = 0;
+        // A machine runs only its own architecture, so an image counts for
+        // it only when the image has a source for that one (SPEC 7.4).
+        if let Some(arch) = arch {
+            for image in images
+                .iter()
+                .filter(|image| image.sources.iter().any(|source| source.arch == arch))
+            {
+                wanted += 1;
+                if store
+                    .host_current_version(host.id, &image.name)
+                    .await?
+                    .is_some()
+                {
+                    ready += 1;
+                }
+            }
+        }
         runners.push(Runner::new(
             host,
             observation,
             &slots,
             &instances,
             ready,
-            wanted.len(),
+            wanted,
             machine_id,
         ));
     }
 
-    let known: Vec<i64> = hosts.iter().map(|host| host.id).collect();
+    let known: Vec<HostId> = hosts.iter().map(|host| host.id).collect();
     Ok(Fleet {
         deployment,
         lease,
@@ -163,15 +154,15 @@ async fn collect(store: &Store, machine_id: Option<&str>) -> Result<Fleet, Strin
             .iter()
             .filter(|instance| !known.contains(&instance.host_id))
             .count(),
-        images: wanted.len(),
+        images: images.iter().filter(|image| !image.is_retired()).count(),
         runners,
     })
 }
 
-/// One machine, as the controller last saw it (MULTI-NODE 20).
+/// One machine, as the controller last saw it (SPEC 19.4).
 #[derive(Debug, Clone)]
 pub struct Runner {
-    pub id: i64,
+    pub id: HostId,
     pub name: String,
     pub machine_id: Option<String>,
     pub endpoint: Option<String>,
@@ -181,7 +172,7 @@ pub struct Runner {
     pub health: HostHealth,
     pub last_contact_at: Option<OffsetDateTime>,
     pub accepted_epoch: i64,
-    pub arch: Option<String>,
+    pub arch: Option<Arch>,
     pub cpu_count: Option<u64>,
     pub memory_total_mib: Option<u64>,
     pub storage_total_gib: Option<u64>,
@@ -189,10 +180,10 @@ pub struct Runner {
     pub hypervisor_version: Option<String>,
     pub last_error: Option<String>,
     /// The slots this machine owns, and what each one is doing.
-    pub slots: Vec<(u64, SlotState)>,
+    pub slots: Vec<(SlotNumber, SlotState)>,
     pub instances: usize,
     pub running: usize,
-    /// What the instance rows on this machine reserve (MULTI-NODE 12).
+    /// What the instance rows on this machine reserve (SPEC 8.1).
     pub vcpu: u64,
     pub memory_mib: u64,
     pub disk_gib: u64,
@@ -249,7 +240,7 @@ impl Runner {
             slots: slots
                 .iter()
                 .filter(|slot| slot.owner_host_id == host.id)
-                .map(|slot| (slot.slot, slot.state))
+                .map(|slot| (slot.number, slot.state.clone()))
                 .collect(),
             instances: mine.len(),
             running: mine
@@ -269,7 +260,7 @@ impl Runner {
     }
 
     /// Whether the controller may place a new instance here, and why not
-    /// when it may not (MULTI-NODE 18).
+    /// when it may not (SPEC 8.2).
     pub fn refusal(&self) -> Option<&'static str> {
         if !self.enabled {
             return Some("disabled");
@@ -296,7 +287,7 @@ impl Runner {
 }
 
 /// What a runner machine knows without a controller database
-/// (MULTI-NODE 11.3).
+/// (SPEC 15.4).
 #[derive(Debug, Clone, Default)]
 pub struct Fence {
     pub machine_id: Option<String>,
@@ -312,23 +303,27 @@ pub struct Fence {
 }
 
 impl Fence {
-    pub fn read(config: &Config, machine_id: Option<&str>) -> Result<Fence, String> {
+    pub fn read(config: &Config, machine_id: Option<&str>) -> Result<Fence, ReadError> {
         let path = config.runner.fence_db.clone();
         if !Path::new(&path).is_file() {
-            return Err(format!(
-                "no fence database at {path}.\n\
-                 The runner service writes it when it first answers a controller."
-            ));
+            return Err(ReadError::NoFenceDb(path));
         }
         let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE
             | rusqlite::OpenFlags::SQLITE_OPEN_URI
             | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
-        let conn = rusqlite::Connection::open_with_flags(&path, flags)
-            .map_err(|error| format!("{path}: {error}"))?;
+        let conn = rusqlite::Connection::open_with_flags(&path, flags).map_err(|source| {
+            ReadError::Fence {
+                path: path.clone(),
+                source,
+            }
+        })?;
         // The runner owns this file. The monitor only reads it, and
         // SQLite is told so rather than trusted to be asked politely.
         conn.pragma_update(None, "query_only", true)
-            .map_err(|error| format!("{path}: {error}"))?;
+            .map_err(|source| ReadError::Fence {
+                path: path.clone(),
+                source,
+            })?;
 
         let count = |table: &str| -> i64 {
             conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
@@ -348,7 +343,10 @@ impl Fence {
                 .query_row("SELECT accepted_epoch FROM fence WHERE id = 1", [], |row| {
                     row.get(0)
                 })
-                .map_err(|error| format!("{path}: {error}"))?,
+                .map_err(|source| ReadError::Fence {
+                    path: path.clone(),
+                    source,
+                })?,
             objects: count("object_generations"),
             outcomes: count("request_outcomes"),
             last_change_at: last.and_then(|text| {
@@ -359,7 +357,7 @@ impl Fence {
     }
 }
 
-/// The machine this screen runs on (MULTI-NODE 16). The hostname is a
+/// The machine this screen runs on (SPEC 16.1). The hostname is a
 /// label and drifts; `/etc/machine-id` is the key. It is read the way
 /// `bentod` reads it, with the D-Bus fallback and the refusal of an empty
 /// or uninitialized file, so that both name one machine the same way.
@@ -398,6 +396,9 @@ pub fn until(deadline: OffsetDateTime, now: OffsetDateTime) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bento_store::HostSeen;
+    use bento_types::Handover;
+    use bento_types::{Checksum, HostId, Image, ImageSource, ImageVersion, InstanceId, UserId};
     use time::macros::datetime;
 
     #[test]
@@ -407,7 +408,7 @@ mod tests {
 
     fn host(id: i64, name: &str, machine_id: Option<&str>) -> Host {
         Host {
-            id,
+            id: HostId(id),
             machine_id: machine_id.map(str::to_owned),
             name: name.to_string(),
             libvirt_uri: String::new(),
@@ -421,16 +422,17 @@ mod tests {
 
     fn instance(host_id: i64, state: bento_types::State) -> bento_types::Instance {
         bento_types::Instance {
-            uuid: format!("uuid-{host_id}-{}", state.as_str()),
+            uuid: InstanceId::from_u128(u128::try_from(host_id).unwrap() * 16 + state as u128),
             name: "vm".to_string(),
-            owner_id: 1,
-            host_id,
+            owner_id: UserId(1),
+            host_id: HostId(host_id),
             image_name: "debian-13".to_string(),
-            base_checksum: "abc".to_string(),
+            base_checksum: Checksum::filled(0xaa),
+            arch: Arch::X86_64,
             state,
             desired_state: bento_types::DesiredState::Running,
-            address: "10.100.1.10".to_string(),
-            mac: "52:54:00:00:00:01".to_string(),
+            address: "10.100.1.10".parse().unwrap(),
+            mac: "52:54:00:00:00:01".parse().unwrap(),
             vcpu: 2,
             memory_mib: 2048,
             disk_gib: 20,
@@ -440,27 +442,31 @@ mod tests {
             visibility: bento_types::Visibility::Private,
             created_at: datetime!(2026-01-01 0:00 UTC),
             last_seen_at: None,
-            slot: Some(0),
+            slot: Some(SlotNumber(0)),
         }
     }
 
-    fn slot(number: u64, owner: i64, state: SlotState) -> Slot {
+    fn slot(number: u32, owner: i64, state: SlotState) -> Slot {
         Slot {
-            slot: number,
             state,
-            owner_host_id: owner,
             ownership_epoch: 1,
-            source_host_id: None,
-            destination_host_id: None,
-            operation_id: None,
+            ..Slot::new(SlotNumber(number), HostId(owner))
         }
+    }
+
+    fn moving() -> SlotState {
+        SlotState::Moving(Handover {
+            source: HostId(2),
+            destination: HostId(1),
+            operation_id: "op".into(),
+        })
     }
 
     fn runner(host: &Host, observation: Option<Observation>) -> Runner {
         Runner::new(
             host,
             observation,
-            &[slot(0, 1, SlotState::Active), slot(1, 2, SlotState::Moving)],
+            &[slot(0, 1, SlotState::Active), slot(1, 2, moving())],
             &[
                 instance(1, bento_types::State::Running),
                 instance(1, bento_types::State::Stopped),
@@ -477,7 +483,7 @@ mod tests {
             health,
             last_contact_at: Some(datetime!(2026-01-01 0:00 UTC)),
             accepted_epoch: 7,
-            arch: Some("aarch64".to_string()),
+            arch: Some(Arch::Aarch64),
             cpu_count: Some(8),
             memory_total_mib: Some(15685),
             storage_total_gib: Some(400),
@@ -496,7 +502,7 @@ mod tests {
         assert_eq!(runner.memory_mib, 4096);
         assert_eq!(runner.disk_gib, 40);
         assert_eq!(runner.vcpu, 4);
-        assert_eq!(runner.slots, vec![(0, SlotState::Active)]);
+        assert_eq!(runner.slots, vec![(SlotNumber(0), SlotState::Active)]);
         assert!(runner.is_local, "the machine ids match");
         assert_eq!(runner.refusal(), None);
     }
@@ -512,7 +518,7 @@ mod tests {
         // The rows are still counted: the controller placed them, and a
         // machine it cannot reach still holds them.
         assert_eq!(runner.instances, 1);
-        assert_eq!(runner.slots, vec![(1, SlotState::Moving)]);
+        assert_eq!(runner.slots, vec![(SlotNumber(1), moving())]);
     }
 
     #[test]
@@ -537,18 +543,110 @@ mod tests {
     }
 
     #[test]
+    fn readiness_is_counted_per_architecture_in_a_mixed_fleet() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let directory = tempfile::tempdir().expect("tempdir");
+        let db = directory.path().join("bento.db").display().to_string();
+        let fleet = runtime.block_on(async {
+            let store = Store::open(&db).await.expect("open");
+            let source = |arch, name: &str| ImageSource {
+                arch,
+                url: format!("https://example.org/{name}.qcow2"),
+                pinned: None,
+            };
+            store
+                .sync_allowlist(vec![
+                    Image {
+                        name: "debian-13".to_string(),
+                        sources: vec![
+                            source(Arch::X86_64, "debian-amd64"),
+                            source(Arch::Aarch64, "debian-arm64"),
+                        ],
+                    },
+                    Image {
+                        name: "fedora-44".to_string(),
+                        sources: vec![source(Arch::X86_64, "fedora-amd64")],
+                    },
+                ])
+                .await
+                .expect("allowlist");
+            let mut ids = Vec::new();
+            for (machine, name, arch) in [
+                ("00000000000000000000000000000001", "konata", Arch::X86_64),
+                ("00000000000000000000000000000002", "tsukasa", Arch::Aarch64),
+            ] {
+                let host = store
+                    .ensure_host(machine, name, "qemu:///system")
+                    .await
+                    .expect("host");
+                store
+                    .observe_host(
+                        host.id,
+                        HostSeen {
+                            machine_id: Some(machine.to_string()),
+                            arch: Some(arch),
+                            ..HostSeen::default()
+                        },
+                    )
+                    .await
+                    .expect("observation");
+                ids.push(host.id);
+            }
+            // Only the x86_64 machine holds a version.
+            store
+                .record_host_image(
+                    ids[0],
+                    ImageVersion {
+                        checksum: Checksum::filled(0xaa),
+                        image_name: "debian-13".to_string(),
+                        arch: Arch::X86_64,
+                        size: 1,
+                        virtual_size: None,
+                        fetched_at: datetime!(2026-01-01 0:00 UTC),
+                    },
+                    true,
+                )
+                .await
+                .expect("version");
+            let fleet = collect(&store, None).await.expect("fleet");
+            store.close().await.expect("close");
+            fleet
+        });
+        let counts: Vec<_> = fleet
+            .runners
+            .iter()
+            .map(|runner| {
+                (
+                    runner.name.as_str(),
+                    runner.images_ready,
+                    runner.images_wanted,
+                )
+            })
+            .collect();
+        // The aarch64 machine wants only the image with an aarch64 source.
+        assert_eq!(counts, vec![("konata", 1, 2), ("tsukasa", 0, 1)]);
+    }
+
+    #[test]
     fn a_missing_database_names_the_path_rather_than_reporting_an_empty_fleet() {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .expect("runtime");
         let error = Fleet::read(&runtime, "/no/such/bento.db", None).expect_err("no database");
+        assert!(matches!(error, ReadError::NoControllerDb(_)));
+        let error = error.to_string();
         assert!(error.contains("/no/such/bento.db"), "{error}");
         assert!(error.contains("only guests"), "{error}");
 
         let mut config = Config::default();
         config.runner.fence_db = "/no/such/runner.db".to_string();
         let error = Fence::read(&config, None).expect_err("no fence");
+        assert!(matches!(error, ReadError::NoFenceDb(_)));
+        let error = error.to_string();
         assert!(error.contains("/no/such/runner.db"), "{error}");
     }
 

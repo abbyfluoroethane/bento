@@ -13,3 +13,5 @@ tokio = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
+# `test-util` gives the stop-timeout tests a paused clock.
+tokio = { workspace = true, features = ["test-util"] }

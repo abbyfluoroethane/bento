@@ -1,21 +1,37 @@
 use std::error::Error as StdError;
 use std::path::Path;
 use std::pin::Pin;
-use std::sync::Arc;
 
 use async_trait::async_trait;
 use axum::http::{HeaderMap, StatusCode};
 use bento_store::Usage;
-use bento_types::{Instance, Share, SshKey, User, Visibility};
+use bento_types::{HostId, Instance, InstanceId, Share, SshKey, User, UserId, Visibility};
 
-/// An error returned through a consumer-side interface.
-pub type BoxError = Box<dyn StdError + Send + Sync + 'static>;
+/// Why a call through a consumer-side interface failed. The producer picks
+/// the variant; [`crate::error_parts`] maps each to one HTTP status.
+#[derive(Debug, thiserror::Error)]
+pub enum BackendError {
+    /// A persistence failure with its own answer (404, 409).
+    #[error(transparent)]
+    Store(#[from] StoreError),
+    /// A failure whose producer chose the status.
+    #[error(transparent)]
+    Status(#[from] StatusError),
+    /// Anything else. It answers 500.
+    #[error(transparent)]
+    Other(Box<dyn StdError + Send + Sync + 'static>),
+}
+
+impl BackendError {
+    /// Wraps a failure that has no status of its own.
+    pub fn other(error: impl Into<Box<dyn StdError + Send + Sync + 'static>>) -> Self {
+        Self::Other(error.into())
+    }
+}
 
 /// An error whose producer chooses the HTTP response status.
 ///
-/// Lifecycle and authentication implementations use this when a failure has
-/// a meaningful client-facing status. Errors without this wrapper receive the
-/// safe default of HTTP 500.
+/// Without it an error answers 500.
 #[derive(Debug, thiserror::Error)]
 #[error("{message}")]
 pub struct StatusError {
@@ -23,25 +39,24 @@ pub struct StatusError {
     message: String,
 }
 
-/// Persistence failures whose response carries structured or stable API
-/// semantics. The binary maps corresponding data-layer errors into these
-/// variants when wiring [`Store`] and [`Lifecycle`].
+/// Persistence failures with a stable API status. The binary maps the data
+/// layer's errors into these when it wires [`Store`] and [`Lifecycle`].
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
-    #[error("store: not found")]
+    #[error("not found")]
     NotFound,
-    #[error("store: name is taken by an existing instance")]
+    #[error("name is taken by an existing instance")]
     NameTaken,
     /// The fingerprint is already registered (SPEC 13).
-    #[error("store: that SSH key is already registered")]
+    #[error("that SSH key is already registered")]
     SshKeyTaken,
-    /// Every runner refused the request (MULTI-NODE 12).
-    #[error("store: no runner can take this instance: {reasons}")]
+    /// Every runner refused the request (SPEC 8.2).
+    #[error("no runner can take this instance: {reasons}")]
     NoPlacement { reasons: String },
     /// A create or resize would provision more than the host holds
-    /// (SPEC 6.1). There is no per-user limit to report.
+    /// (SPEC 8.1). There is no per-user limit to report.
     #[error(
-        "store: the host has no room: the {resource} limit is {limit}, {used} provisioned, {requested} requested"
+        "the host has no room: the {resource} limit is {limit}, {used} provisioned, {requested} requested"
     )]
     Capacity {
         resource: String,
@@ -50,7 +65,7 @@ pub enum StoreError {
         limit: u64,
     },
     #[error(
-        "store: name {name:?} was released by another user and is in cooldown for another {remaining:?}"
+        "name {name:?} was released by another user and is in cooldown for another {remaining:?}"
     )]
     NameCooldown {
         name: String,
@@ -77,42 +92,49 @@ impl StatusError {
 /// The binary wires the persistence implementation; tests use a fake.
 #[async_trait]
 pub trait Store: Send + Sync + 'static {
-    async fn user_by_id(&self, id: i64) -> Result<User, BoxError>;
-    async fn user_by_name(&self, name: &str) -> Result<User, BoxError>;
+    async fn user_by_id(&self, id: UserId) -> Result<User, BackendError>;
+    async fn user_by_name(&self, name: &str) -> Result<User, BackendError>;
     /// Every account, sorted by name.
-    async fn users(&self) -> Result<Vec<User>, BoxError>;
-    async fn usage_for(&self, user_id: i64) -> Result<Usage, BoxError>;
+    async fn users(&self) -> Result<Vec<User>, BackendError>;
+    async fn usage_for(&self, user_id: UserId) -> Result<Usage, BackendError>;
 
-    async fn instance(&self, uuid: &str) -> Result<Instance, BoxError>;
-    async fn instances_by_owner(&self, owner_id: i64) -> Result<Vec<Instance>, BoxError>;
-    async fn instances_shared_with(&self, user_id: i64) -> Result<Vec<Instance>, BoxError>;
-    async fn instances(&self) -> Result<Vec<Instance>, BoxError>;
+    async fn instance(&self, uuid: InstanceId) -> Result<Instance, BackendError>;
+    async fn instances_by_owner(&self, owner_id: UserId) -> Result<Vec<Instance>, BackendError>;
+    async fn instances_shared_with(&self, user_id: UserId) -> Result<Vec<Instance>, BackendError>;
+    async fn instances(&self) -> Result<Vec<Instance>, BackendError>;
 
-    async fn add_share(&self, instance_uuid: &str, user_id: i64) -> Result<(), BoxError>;
-    async fn remove_share(&self, instance_uuid: &str, user_id: i64) -> Result<(), BoxError>;
-    async fn shares_for(&self, instance_uuid: &str) -> Result<Vec<Share>, BoxError>;
+    async fn add_share(
+        &self,
+        instance_uuid: InstanceId,
+        user_id: UserId,
+    ) -> Result<(), BackendError>;
+    async fn remove_share(
+        &self,
+        instance_uuid: InstanceId,
+        user_id: UserId,
+    ) -> Result<(), BackendError>;
+    async fn shares_for(&self, instance_uuid: InstanceId) -> Result<Vec<Share>, BackendError>;
 
-    async fn images(&self) -> Result<Vec<bento_types::Image>, BoxError>;
+    async fn images(&self) -> Result<Vec<bento_types::Image>, BackendError>;
+    /// Per image and architecture: sources, holders, and instances on an
+    /// older version (SPEC 7.7).
+    async fn image_status(&self) -> Result<Vec<bento_types::ImageStatus>, BackendError>;
+    /// The architectures of the machines that take new instances.
+    async fn fleet_arches(&self) -> Result<Vec<bento_types::Arch>, BackendError>;
 
     async fn add_ssh_key(
         &self,
-        user_id: i64,
+        user_id: UserId,
         public_key: &str,
         fingerprint: &str,
         comment: &str,
-    ) -> Result<i64, BoxError>;
-    async fn ssh_keys_for_user(&self, user_id: i64) -> Result<Vec<SshKey>, BoxError>;
-    async fn delete_ssh_key(&self, user_id: i64, key_id: i64) -> Result<(), BoxError>;
+    ) -> Result<i64, BackendError>;
+    async fn ssh_keys_for_user(&self, user_id: UserId) -> Result<Vec<SshKey>, BackendError>;
+    async fn delete_ssh_key(&self, user_id: UserId, key_id: i64) -> Result<(), BackendError>;
 
-    /// Writes a consistent snapshot with the SQLite backup API (SPEC 12.1).
+    /// Writes a consistent snapshot with the SQLite backup API (SPEC 16.3).
     /// `destination` must not exist.
-    async fn dump_db(&self, destination: &Path) -> Result<(), BoxError>;
-}
-
-/// Operator-only mutations of the persistent image allowlist.
-#[async_trait]
-pub trait ImageAdmin: Send + Sync + 'static {
-    async fn add_oci_image(&self, name: &str, reference: &str) -> Result<(), BoxError>;
+    async fn dump_db(&self, destination: &Path) -> Result<(), BackendError>;
 }
 
 /// What the dashboard sends to create an instance. Zero resource values mean
@@ -121,6 +143,8 @@ pub trait ImageAdmin: Send + Sync + 'static {
 pub struct CreateSpec {
     pub name: String,
     pub image: String,
+    /// `None` lets placement choose.
+    pub arch: Option<bento_types::Arch>,
     pub vcpu: u32,
     pub memory_mib: u64,
     pub disk_gib: u64,
@@ -138,37 +162,38 @@ pub struct ResizeSpec {
     pub nested: bool,
 }
 
-/// The consumer-side view of instance lifecycle orchestration (SPEC 11.1).
+/// The consumer-side view of instance lifecycle orchestration (SPEC 14).
 /// Every operation touching libvirt, an overlay, the firewall, or cloud-init
 /// goes through this interface.
 #[async_trait]
 pub trait Lifecycle: Send + Sync + 'static {
-    async fn create(&self, owner: User, spec: CreateSpec) -> Result<Instance, BoxError>;
-    async fn delete(&self, uuid: &str) -> Result<(), BoxError>;
-    async fn start(&self, uuid: &str) -> Result<(), BoxError>;
-    async fn stop(&self, uuid: &str) -> Result<(), BoxError>;
-    async fn restart(&self, uuid: &str) -> Result<(), BoxError>;
-    async fn rename(&self, uuid: &str, new_name: &str) -> Result<(), BoxError>;
-    async fn resize(&self, uuid: &str, spec: ResizeSpec) -> Result<(), BoxError>;
+    async fn create(&self, owner: User, spec: CreateSpec) -> Result<Instance, BackendError>;
+    async fn delete(&self, uuid: InstanceId) -> Result<(), BackendError>;
+    async fn start(&self, uuid: InstanceId) -> Result<(), BackendError>;
+    async fn stop(&self, uuid: InstanceId) -> Result<(), BackendError>;
+    async fn restart(&self, uuid: InstanceId) -> Result<(), BackendError>;
+    async fn rename(&self, uuid: InstanceId, new_name: &str) -> Result<(), BackendError>;
+    async fn resize(&self, uuid: InstanceId, spec: ResizeSpec) -> Result<(), BackendError>;
 
     /// This lives on the lifecycle because a port change must also reload the
-    /// nftables table (SPEC 6.3 rule 1).
-    async fn set_http_port(&self, uuid: &str, port: u16) -> Result<(), BoxError>;
+    /// nftables table (SPEC 9.7, rule R1).
+    async fn set_http_port(&self, uuid: InstanceId, port: u16) -> Result<(), BackendError>;
 
     /// This lives here for the same reason: published ports follow visibility,
-    /// and SPEC 6.3 reloads the whole table on every change.
-    async fn set_visibility(&self, uuid: &str, visibility: Visibility) -> Result<(), BoxError>;
+    /// and SPEC 9.7 reloads the whole table on every change.
+    async fn set_visibility(
+        &self,
+        uuid: InstanceId,
+        visibility: Visibility,
+    ) -> Result<(), BackendError>;
 }
 
 /// Resolves the user behind a request. An error means the request is
 /// unauthenticated and the API answers HTTP 401 (SPEC 13).
 #[async_trait]
 pub trait Authenticator: Send + Sync + 'static {
-    async fn user_from_headers(&self, headers: &HeaderMap) -> Result<User, BoxError>;
+    async fn user_from_headers(&self, headers: &HeaderMap) -> Result<User, BackendError>;
 }
-
-/// The operator-only route predicate supplied by the binary.
-pub type OperatorPredicate = Arc<dyn Fn(&User) -> bool + Send + Sync>;
 
 /// One sample of a time series: Unix seconds and the value at that time.
 #[derive(Debug, Clone, Copy, PartialEq, serde::Serialize)]
@@ -178,9 +203,9 @@ pub struct Point {
 }
 
 /// Host-wide resource figures for the dashboard's front page.
-#[derive(Debug, Clone, Default, serde::Serialize)]
+#[derive(Debug, Clone, serde::Serialize)]
 pub struct HostMetrics {
-    pub host_id: i64,
+    pub host_id: HostId,
     pub host_name: String,
     /// CPU busy time as a percentage of all cores, oldest first.
     pub cpu_pct: Vec<Point>,
@@ -217,22 +242,22 @@ pub struct UserMetrics {
     pub placeholder: bool,
 }
 
-/// Resource measurements behind the dashboard charts (SPEC 14.1). The
+/// Resource measurements behind the dashboard charts (SPEC 17.7). The
 /// binary wires the sampler that reads the host and libvirt.
 /// [`crate::PlaceholderMetrics`] generates plausible figures instead, for
 /// the tests and the dashboard preview server.
 #[async_trait]
 pub trait Metrics: Send + Sync + 'static {
-    /// Returns one series per runner, sorted by host ID (MULTI-NODE 20).
+    /// Returns one series per runner, sorted by host ID (SPEC 17.7).
     /// Bento deliberately returns no deployment total. Memory on machines
     /// that cannot share it does not describe a machine that exists.
-    async fn hosts(&self, window: std::time::Duration) -> Result<Vec<HostMetrics>, BoxError>;
+    async fn hosts(&self, window: std::time::Duration) -> Result<Vec<HostMetrics>, BackendError>;
     async fn instance(
         &self,
-        uuid: &str,
+        uuid: InstanceId,
         window: std::time::Duration,
-    ) -> Result<InstanceMetrics, BoxError>;
-    async fn user(&self, user_id: i64) -> Result<UserMetrics, BoxError>;
+    ) -> Result<InstanceMetrics, BackendError>;
+    async fn user(&self, user_id: UserId) -> Result<UserMetrics, BackendError>;
 }
 
 /// The operator's defaults for a new instance, shown in the form.
@@ -250,7 +275,7 @@ pub struct TerminalSize {
     pub rows: u32,
 }
 
-/// The browser side of one web terminal (SPEC 14.6).
+/// The browser side of one web terminal (SPEC 17.6).
 pub struct ConsoleTerminal {
     /// The size of the first PTY.
     pub size: TerminalSize,
@@ -277,7 +302,7 @@ pub enum ConsoleEnd {
 }
 
 /// Joins a web terminal to a shell in an instance, as the SSH frontend
-/// joins an SSH session (SPEC 10 steps 7 to 10, SPEC 14.6). The caller has
+/// joins an SSH session (SPEC 12, 17.6). The caller has
 /// checked the access. The binary wires the SSH frontend; tests use a fake.
 #[async_trait]
 pub trait Console: Send + Sync + 'static {

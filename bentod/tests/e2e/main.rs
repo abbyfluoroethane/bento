@@ -13,3 +13,4 @@ mod cases;
 mod harness;
 mod imageserver;
 mod libvirtd;
+mod mixed;

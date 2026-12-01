@@ -1,41 +1,38 @@
 use std::ffi::OsString;
 use std::path::PathBuf;
 
-use crate::store::{Error, Result, Store, io_error, normalize_checksum};
+use bento_types::Checksum;
+
+use crate::store::{Error, Result, Store, io_error};
 
 impl Store {
     /// Creates the root volume of a new instance as a copy-on-write qcow2
     /// overlay backed by the stored image version with the given checksum,
-    /// then resizes it to the requested disk size (SPEC section 5.2). It
-    /// holds the store lock for the whole operation, so a concurrent
-    /// fetch-images collection cannot delete the backing version mid-create
-    /// (SPEC section 19).
+    /// then resizes it to the requested disk size (SPEC 6.3). It holds the
+    /// store lock for the whole operation, so a collection cannot delete
+    /// the backing version mid-create (SPEC 7.5).
     ///
     /// Recording the backing checksum in the instances row is the caller's
-    /// job: the caller passes the checksum in, and [`Store::backing_path`]
-    /// derives the path it was built on.
+    /// job.
     pub async fn create_overlay(
         &self,
-        checksum: &str,
+        checksum: &Checksum,
         overlay_path: impl Into<PathBuf>,
         disk_gib: u64,
     ) -> Result<()> {
-        let checksum = normalize_checksum(checksum)?;
         if disk_gib == 0 {
-            return Err(Error::Invalid(format!(
-                "overlay disk size must be positive, got {disk_gib} GiB"
-            )));
+            return Err(Error::EmptyOverlay);
         }
         let overlay_path = overlay_path.into();
         let _guard = self.acquire_lock().await?;
-        let backing = self.path_normalized(&checksum);
+        let backing = self.path(checksum);
         match tokio::fs::metadata(&backing).await {
             Ok(_) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Err(Error::Invalid(format!(
-                    "image version {checksum} is not in the store (expected {})",
-                    backing.display()
-                )));
+                return Err(Error::MissingBacking {
+                    checksum: checksum.clone(),
+                    path: backing,
+                });
             }
             Err(error) => return Err(io_error("stat backing file", error)),
         }
@@ -92,11 +89,11 @@ mod tests {
     #[tokio::test]
     async fn create_overlay() {
         let temp = tempfile::tempdir().expect("tempdir");
-        let checksum = "ab".repeat(32);
+        let checksum = Checksum::filled(0xab);
         let runner = FakeRunner::default();
         let store = Store::new(temp.path(), FakeDb::new()).with_runner(runner.clone());
         std::fs::create_dir_all(store.dir()).expect("create dir");
-        let backing = store.path(&checksum).expect("path");
+        let backing = store.path(&checksum);
         std::fs::write(&backing, "base").expect("write backing");
         let overlay = store.dir().join("overlay.qcow2");
 
@@ -127,46 +124,39 @@ mod tests {
     #[tokio::test]
     async fn create_overlay_missing_backing_file() {
         let temp = tempfile::tempdir().expect("tempdir");
-        let checksum = "cd".repeat(32);
+        let checksum = Checksum::filled(0xcd);
         let runner = FakeRunner::default();
         let store = Store::new(temp.path(), FakeDb::new()).with_runner(runner.clone());
         let error = store
             .create_overlay(&checksum, store.dir().join("o.qcow2"), 10)
             .await
             .expect_err("missing backing");
-        assert!(error.to_string().contains(&checksum));
+        assert!(error.to_string().contains(&checksum.to_string()));
         assert!(runner.calls().is_empty());
     }
 
     #[tokio::test]
-    async fn create_overlay_invalid_input() {
+    async fn create_overlay_refuses_an_empty_disk() {
         let temp = tempfile::tempdir().expect("tempdir");
         let runner = FakeRunner::default();
         let store = Store::new(temp.path(), FakeDb::new()).with_runner(runner.clone());
-        assert!(
-            store
-                .create_overlay("nothex", "/x/o.qcow2", 10)
-                .await
-                .is_err()
-        );
-        assert!(
-            store
-                .create_overlay(&"ab".repeat(32), "/x/o.qcow2", 0)
-                .await
-                .is_err()
-        );
+        let error = store
+            .create_overlay(&Checksum::filled(0xab), "/x/o.qcow2", 0)
+            .await
+            .expect_err("zero GiB");
+        assert!(matches!(error, Error::EmptyOverlay));
         assert!(runner.calls().is_empty());
     }
 
     #[tokio::test]
     async fn create_overlay_resize_failure_cleans_up() {
         let temp = tempfile::tempdir().expect("tempdir");
-        let checksum = "ef".repeat(32);
+        let checksum = Checksum::filled(0xef);
         let runner =
             FakeRunner::failing(1, RunError::new(io::Error::other("resize failed"), b"boom"));
         let store = Store::new(temp.path(), FakeDb::new()).with_runner(runner);
         std::fs::create_dir_all(store.dir()).expect("create dir");
-        std::fs::write(store.path(&checksum).expect("path"), "base").expect("write backing");
+        std::fs::write(store.path(&checksum), "base").expect("write backing");
         let overlay = store.dir().join("overlay.qcow2");
         std::fs::write(&overlay, "overlay").expect("write overlay");
 

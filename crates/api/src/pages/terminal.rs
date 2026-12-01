@@ -1,4 +1,4 @@
-//! The web terminal socket (SPEC 14.6). One WebSocket is one guest shell,
+//! The web terminal socket (SPEC 17.6). One WebSocket is one guest shell,
 //! with the same access as `ssh $NAME@` the base domain.
 
 use std::time::Duration;
@@ -8,33 +8,30 @@ use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use bento_types::{Instance, User};
+use bento_types::{Instance, InstanceId, User};
 use futures::{SinkExt, StreamExt};
 use serde::Deserialize;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::mpsc;
 
 use super::{Viewer, readable_instance};
-use crate::{AppState, BoxError, ConsoleEnd, ConsoleTerminal, StatusError, TerminalSize};
+use crate::{AppState, BackendError, ConsoleEnd, ConsoleTerminal, StatusError, TerminalSize};
 
-/// The largest size a page may ask for, in each direction (SPEC 14.6).
+/// The largest size a page may ask for, in each direction (SPEC 17.6).
 const MAX_CELLS: u32 = 1000;
-/// Keyboard input arrives a key or a paste at a time.
 const MAX_MESSAGE: usize = 1 << 20;
-/// The close code for a stopped instance the page did not ask to start.
-/// Codes 4000 to 4999 are free for the application (RFC 6455 7.4.2).
+/// A stopped instance the page did not ask to start. 4000 to 4999 belong to
+/// the application (RFC 6455 7.4.2).
 pub(crate) const CLOSE_NOT_RUNNING: u16 = 4409;
-/// How often an open terminal checks again that its session is valid and
-/// that the user can still read the instance (SPEC 14.6).
-/// Tests cannot pause the clock here (tokio's `test-util` feature is not
-/// enabled), so they run with a short period.
+/// How often an open terminal re-checks the session and the user's access
+/// (SPEC 17.6). Tests run with a short period because they cannot pause the
+/// clock (tokio `test-util` is off).
 const RECHECK_EVERY: Duration = if cfg!(test) {
     Duration::from_millis(50)
 } else {
     Duration::from_secs(30)
 };
-/// The close code for a socket whose session ended or whose access was
-/// removed: policy violation (RFC 6455 7.4.1).
+/// Session ended or access removed: policy violation (RFC 6455 7.4.1).
 pub(crate) const CLOSE_ACCESS_ENDED: u16 = 1008;
 /// A close reason has at most 123 bytes (RFC 6455 5.5).
 const MAX_REASON: usize = 123;
@@ -62,12 +59,12 @@ fn clamped(cols: Option<u32>, rows: Option<u32>) -> TerminalSize {
     }
 }
 
-fn refuse(error: BoxError) -> Response {
+fn refuse(error: BackendError) -> Response {
     let (status, message) = crate::error_parts(&error);
     (status, message).into_response()
 }
 
-/// Checks SPEC 14.6 steps 2 to 4, then upgrades. The pages router has done
+/// Checks SPEC 17.6 steps 2 to 4, then upgrades. The pages router has done
 /// step 1: a request that reaches a handler has a session.
 pub(crate) async fn socket(
     State(state): State<AppState>,
@@ -86,7 +83,7 @@ pub(crate) async fn socket(
         .and_then(|value| value.to_str().ok());
     if origin != Some(expected.as_str()) {
         tracing::warn!(user = %user.name, %uuid, ?origin, "web terminal: origin refused");
-        return refuse(Box::new(StatusError::new(
+        return refuse(BackendError::from(StatusError::new(
             StatusCode::FORBIDDEN,
             "the terminal only opens from the dashboard",
         )));
@@ -95,7 +92,7 @@ pub(crate) async fn socket(
     // UUID that does not exist.
     let instance = match readable_instance(&state, &uuid, &user).await {
         Ok(Some(instance)) => instance,
-        Ok(None) => return refuse(Box::new(crate::StoreError::NotFound)),
+        Ok(None) => return refuse(BackendError::from(crate::StoreError::NotFound)),
         Err(error) => return refuse(error),
     };
     let upgrade = match upgrade {
@@ -110,11 +107,10 @@ pub(crate) async fn socket(
 }
 
 /// Returns when the session has ended or the user may no longer read the
-/// instance. The checks of `socket` happen once, before the upgrade, and a
-/// shell can outlive them by hours: a removed share or a logout must close
-/// it (SPEC 14.6). A store error does not end the shell, because the answer
-/// is unknown; an authentication error does, since the session is gone.
-async fn access_ended(state: &AppState, headers: &HeaderMap, uuid: &str) {
+/// instance (SPEC 17.6). A shell outlives the checks made before the upgrade,
+/// so a removed share or a logout must close it. A store error leaves the
+/// shell open, because the answer is unknown.
+async fn access_ended(state: &AppState, headers: &HeaderMap, uuid: InstanceId) {
     let mut ticks =
         tokio::time::interval_at(tokio::time::Instant::now() + RECHECK_EVERY, RECHECK_EVERY);
     loop {
@@ -123,7 +119,7 @@ async fn access_ended(state: &AppState, headers: &HeaderMap, uuid: &str) {
             Ok(user) => user,
             Err(_) => return,
         };
-        match readable_instance(state, uuid, &user).await {
+        match crate::pages::readable_instance_by_id(state, uuid, &user).await {
             Ok(Some(_)) => {}
             Ok(None) => return,
             Err(error) => {
@@ -143,7 +139,7 @@ async fn run(
     start: bool,
 ) {
     let console = state.0.console.clone();
-    let uuid = instance.uuid.clone();
+    let uuid = instance.uuid;
     tracing::info!(user = %user.name, %uuid, "web terminal opened");
 
     let (mut sink, mut stream) = socket.split();
@@ -178,8 +174,8 @@ async fn run(
         }
     };
 
-    // Guest to browser, then the close frame. The output ends when the
-    // session ends, so the last bytes arrive before the close.
+    // Guest to browser. The output ends when the shell does, so the last
+    // bytes arrive before the close frame.
     let session = async {
         let to_browser = async {
             let mut buffer = vec![0_u8; 32 * 1024];
@@ -196,32 +192,41 @@ async fn run(
             }
         };
         let (end, ()) = tokio::join!(console.attach(instance, terminal), to_browser);
-        let _ = sink.send(Message::Close(Some(close_frame(&end)))).await;
         end
     };
 
-    let mut ended = false;
-    // When the page goes first, dropping the session future closes the
-    // guest connection. The server keeps no session (SPEC 14.6).
-    tokio::select! {
-        end = session => {
-            tracing::info!(user = %user.name, %uuid, ?end, "web terminal closed");
-        }
-        () = from_browser => {
-            tracing::info!(user = %user.name, %uuid, "web terminal closed by the page");
-        }
-        () = access_ended(&state, &headers, &uuid) => {
-            tracing::info!(user = %user.name, %uuid, "web terminal closed: access ended");
-            ended = true;
-        }
-    }
-    if ended {
-        // The select dropped the guest connection; tell the page why.
-        let frame = CloseFrame {
-            code: CLOSE_ACCESS_ENDED,
-            reason: "access ended".into(),
-        };
+    // The first future to finish ends the socket; dropping the others closes
+    // the guest connection, so the server keeps no session (SPEC 17.6).
+    let closed = tokio::select! {
+        end = session => Closed::Shell(end),
+        () = from_browser => Closed::Page,
+        () = access_ended(&state, &headers, uuid) => Closed::AccessEnded,
+    };
+    tracing::info!(user = %user.name, %uuid, ?closed, "web terminal closed");
+    if let Some(frame) = closed.frame() {
         let _ = sink.send(Message::Close(Some(frame))).await;
+    }
+}
+
+/// Why a terminal socket ended. Only the page closing first needs no close
+/// frame, since the page already left.
+#[derive(Debug)]
+enum Closed {
+    Shell(ConsoleEnd),
+    Page,
+    AccessEnded,
+}
+
+impl Closed {
+    fn frame(&self) -> Option<CloseFrame> {
+        match self {
+            Self::Shell(end) => Some(close_frame(end)),
+            Self::Page => None,
+            Self::AccessEnded => Some(CloseFrame {
+                code: CLOSE_ACCESS_ENDED,
+                reason: "access ended".into(),
+            }),
+        }
     }
 }
 
@@ -255,6 +260,18 @@ fn truncate(text: &str, limit: usize) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn closing_frames_by_cause() {
+        assert!(Closed::Page.frame().is_none());
+        let ended = Closed::AccessEnded.frame().unwrap();
+        assert_eq!(
+            (ended.code, ended.reason.as_str()),
+            (CLOSE_ACCESS_ENDED, "access ended")
+        );
+        let exited = Closed::Shell(ConsoleEnd::Exited(3)).frame().unwrap();
+        assert_eq!((exited.code, exited.reason.as_str()), (1000, "exit 3"));
+    }
 
     #[test]
     fn sizes_are_clamped_and_defaulted() {

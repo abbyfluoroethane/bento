@@ -1,17 +1,17 @@
-use bento_types::Token;
+use bento_types::{Token, UserId};
 use rusqlite::{OptionalExtension, params};
 use time::OffsetDateTime;
 
 use crate::{Error, Result, Store, format_time, parse_time};
 
 impl Store {
-    /// Stores a programmatic access token (SPEC 13). `None` for
+    /// Stores a programmatic access token (SPEC 13.4). `None` for
     /// `expires_at` stores a token that never expires. Only the hash arrives
     /// here; the store never sees the token itself. The caller hashes the
     /// secret and hands out the plaintext once.
     pub async fn create_token(
         &self,
-        user_id: i64,
+        user_id: UserId,
         hash: impl Into<String>,
         expires_at: Option<OffsetDateTime>,
     ) -> Result<i64> {
@@ -28,7 +28,7 @@ impl Store {
 
     /// Looks a token up by hash. Unknown hashes return [`Error::NotFound`].
     /// The row comes back whatever its expiry: the auth service enforces
-    /// expiry against its own clock (SPEC 13).
+    /// expiry against its own clock (SPEC 13.4).
     pub async fn token_by_hash(&self, hash: impl Into<String>) -> Result<Token> {
         let hash = hash.into();
         self.with_conn(move |conn| {
@@ -44,7 +44,7 @@ impl Store {
     }
 
     /// Revokes one token belonging to one user.
-    pub async fn delete_token(&self, user_id: i64, token_id: i64) -> Result<()> {
+    pub async fn delete_token(&self, user_id: UserId, token_id: i64) -> Result<()> {
         self.with_conn(move |conn| {
             let changed = conn.execute(
                 "DELETE FROM tokens WHERE id = ? AND user_id = ?",
@@ -87,12 +87,12 @@ mod tests {
 
     use crate::Error;
     use crate::tests::{
-        FakeClock, new_test_store, new_test_store_with_clock, seed_store, test_range,
+        new_test_store, new_test_store_with_clock, seed_store, test_clock, test_range,
     };
 
     #[tokio::test]
     async fn tokens() {
-        let clock = FakeClock::new();
+        let clock = test_clock();
         let store = new_test_store_with_clock(clock.clone()).await;
         let (user, _) = seed_store(&store).await;
         let expiry = clock.now() + Duration::HOUR;
@@ -110,7 +110,7 @@ mod tests {
         ));
         clock.advance(Duration::hours(2));
         // The row still comes back: the auth service enforces expiry
-        // against its own clock (SPEC 13).
+        // against its own clock (SPEC 13.4).
         let past = store.token_by_hash("hash-of-secret").await.unwrap();
         assert_eq!(past.id, id);
         assert_eq!(past.expires_at, Some(expiry));

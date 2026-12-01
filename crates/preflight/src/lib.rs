@@ -1,31 +1,17 @@
-//! The deployment preflight: a read-only list of what a host needs before
-//! Bento can run on it (SPEC 4.2, DEPLOYING.md sections 1, 2, and 6).
+//! The host checks: a read-only list of what a host needs before Bento can
+//! run on it (SPEC 4.2, DEPLOYING.md sections 1, 2, and 6).
 //!
-//! `serve` refuses to start on a failed SPEC 4.2 check, one at a time. The
-//! preflight reports every requirement at once, with a fix for each, so an
-//! operator (or `bento-monitor`) sees the whole list before the first
-//! start. It changes no host setting. Three probes touch the host for a
-//! moment: a port bind closes at once, `nft` runs in check mode, and the
-//! directory write probe makes the file `.bento-write-probe` in each
-//! checked directory and deletes it again (SPEC 4.2).
-//!
-//! # Fatal and not fatal
+//! One implementation serves three callers. `serve` and `runner` call
+//! [`host_requirements`] at startup and refuse to start on an unmet fatal
+//! requirement. `bentod check` calls [`run`] and prints every requirement
+//! with a fix. `bento-monitor` shows [`host_requirements`] on its Host tab.
 //!
 //! A requirement is fatal only when a Bento process refuses to start
-//! without it: `serve`, `runner`, `proxy`, or `sshd` stops at startup, or
-//! the configuration does not load. The monitor blocks its Start step on
-//! a fatal requirement, so a fatal flag on a setting that no process
-//! enforces blocks a host that can run. A missing setting that only
-//! disables a feature, for example OIDC (nobody can sign in) or the image
-//! allowlist (nobody can make an instance), is a warning. Its detail says
-//! what does not work.
+//! without it. A missing setting that only disables a feature (OIDC, the
+//! image allowlist) is a warning whose detail says what stops working.
 //!
-//! # Privilege
-//!
-//! The units run as root (DEPLOYING.md section 6). A check that runs as a
-//! different user cannot test all that root can do. [`Privilege`] says
-//! whether the result stands for this process or for the root units that
-//! this process only observes.
+//! [`Privilege`] says whether a result stands for this process or for the
+//! root units that this process only observes.
 //!
 //! Every decision is a function of what a [`Probe`] reads. The real host
 //! is [`HostProbe`]; tests use [`FakeProbe`].
@@ -36,13 +22,13 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use bento_config::{Config, resolve_listen_addr};
-use bento_hypervisor::{CheckConfig, CheckDeps, CheckReport, CheckResult};
+use bento_types::Arch;
 use serde::Serialize;
 
 mod probe;
 pub use probe::{
-    FakeProbe, Holder, HostProbe, NFT_PROBE_RULESET, NftOutcome, Probe, parse_listeners,
-    parse_socket_link,
+    FakeProbe, FileKind, Holder, HostProbe, HttpError, NFT_PROBE_RULESET, NftOutcome, Probe,
+    parse_listeners, parse_socket_link,
 };
 
 #[cfg(test)]
@@ -152,7 +138,7 @@ impl Report {
     }
 }
 
-/// The part this machine plays (MULTI-NODE 4).
+/// The part this machine plays (SPEC 3.4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Role {
     Controller,
@@ -160,7 +146,7 @@ pub enum Role {
 }
 
 impl Role {
-    pub fn as_str(self) -> &'static str {
+    pub const fn as_str(self) -> &'static str {
         match self {
             Role::Controller => "controller",
             Role::Runner => "runner",
@@ -191,12 +177,12 @@ pub struct Input<'a> {
     /// `Unmet` fatal `config-loads` with `config_error` as its detail.
     pub config: Option<&'a Config>,
     pub config_error: Option<String>,
-    /// Goes into fix commands such as `bentod -config <path> fetch-images`.
+    /// Goes into fix commands such as `bentod --config <path> fetch-images`.
     pub config_path: Option<PathBuf>,
     pub role: Role,
     /// Permits network probes: OIDC discovery and DNS.
     pub online: bool,
-    /// An instance requests nested virtualization (SPEC 4.2 item 7).
+    /// An instance requests nested virtualization (SPEC 4.2).
     pub nested_wanted: bool,
     pub privilege: Privilege,
     /// Permits the port binds. `false` leaves every port requirement
@@ -206,12 +192,24 @@ pub struct Input<'a> {
     pub binds: bool,
 }
 
-/// A machine with a runner listener on an underlay address and no runner
-/// list is a runner. Anything else is a controller, which is also what a
-/// fresh host installs as (MULTI-NODE 4).
-pub fn detect_role(config: Option<&Config>) -> Role {
+/// The unit that only a controller has.
+pub const SERVE_UNIT: &str = "bentod-serve.service";
+
+/// The role of a machine (SPEC 3.4). The order of the tests is the
+/// definition:
+///
+/// 1. A configuration that lists runners is the controller's.
+/// 2. A machine with the `serve` unit installed is a controller.
+/// 3. A runner listener on an underlay address, with neither of those, is
+///    a machine pointed at a controller elsewhere.
+/// 4. Anything else is a controller, the default of a fresh host.
+pub fn detect_role(config: Option<&Config>, serve_unit_installed: bool) -> Role {
     match config {
-        Some(config) if config.runners.is_empty() && is_underlay(&config.runner.listen) => {
+        Some(config)
+            if config.runners.is_empty()
+                && !serve_unit_installed
+                && is_underlay(&config.runner.listen) =>
+        {
             Role::Runner
         }
         _ => Role::Controller,
@@ -256,43 +254,88 @@ const FOREIGN_BRIDGES: [&str; 6] = ["virbr", "docker", "podman", "cni-", "br-", 
 /// Runs every requirement for the role. Reads the host through `probe`
 /// and changes nothing.
 pub fn run(input: &Input, probe: &dyn Probe) -> Report {
-    let mut run = Run {
-        input,
-        probe,
-        deps: probe.check_deps(),
-        holders: None,
-        out: Vec::new(),
-    };
+    let mut run = Run::new(input, probe);
     run.all();
-    let mut requirements = run.out;
-    // The groups print as sections, so each group is contiguous whatever
-    // order the checks ran in. The sort is stable.
-    requirements.sort_by_key(|requirement| requirement.group as u8);
-    Report {
-        role: input.role.as_str().to_string(),
-        requirements,
-    }
+    run.finish()
 }
 
-/// The `nft-permitted` requirement alone. `serve` and `runner` call it at
-/// startup through the shared host checks, so
-/// a host that cannot load the Bento table stops at the check and not at
-/// the first nftables load (SPEC 4.2).
-pub fn check_nft_permitted(probe: &dyn Probe) -> Requirement {
-    nft_permitted(&probe.check_deps(), Privilege::Actual, probe)
+/// The requirements that SPEC 4.2 makes a condition of startup: KVM,
+/// libvirtd, `qemu-img`, `xorriso`, and the writable directories are fatal;
+/// KSM and nested virtualization warn. `serve` and `runner` stop on
+/// [`Report::ok`] being false, and the monitor shows the list.
+pub fn host_requirements(
+    config: &Config,
+    nested_wanted: bool,
+    privilege: Privilege,
+    probe: &dyn Probe,
+) -> Report {
+    let input = Input {
+        config: Some(config),
+        config_error: None,
+        config_path: None,
+        role: detect_role(Some(config), probe.unit_installed(SERVE_UNIT)),
+        online: false,
+        nested_wanted,
+        privilege,
+        binds: false,
+    };
+    let mut run = Run::new(&input, probe);
+    run.spec_requirements(config);
+    run.finish()
 }
 
 struct Run<'a> {
     input: &'a Input<'a>,
     probe: &'a dyn Probe,
-    deps: CheckDeps,
+    /// Fedora-like hosts get `dnf` fix commands.
+    fedora: bool,
     /// Filled on the first busy port. The scan reads every descriptor of
     /// every process, so it runs at most once.
     holders: Option<HashMap<u16, Holder>>,
     out: Vec<Requirement>,
 }
 
-impl Run<'_> {
+impl<'a> Run<'a> {
+    fn new(input: &'a Input<'a>, probe: &'a dyn Probe) -> Self {
+        let os_release = probe.read_file(Path::new(OS_RELEASE)).unwrap_or_default();
+        Run {
+            input,
+            probe,
+            fedora: fedora_like(&String::from_utf8_lossy(&os_release)),
+            holders: None,
+            out: Vec::new(),
+        }
+    }
+
+    /// Sorts by group so each prints as one section. The sort is stable.
+    fn finish(mut self) -> Report {
+        self.out.sort_by_key(|requirement| requirement.group as u8);
+        Report {
+            role: self.input.role.as_str().to_string(),
+            requirements: self.out,
+        }
+    }
+
+    /// KVM, KSM, nested virtualization, `qemu-img`, `xorriso`, the libvirt
+    /// socket, and the two directories (SPEC 4.2).
+    fn spec_requirements(&mut self, config: &Config) {
+        self.base_requirements();
+        self.push(libvirt_socket(config, self.probe));
+        self.directories(config);
+    }
+
+    fn base_requirements(&mut self) {
+        let fedora = self.fedora;
+        self.push(kvm_device(self.probe));
+        self.push(ksm(fedora, self.probe));
+        if self.input.nested_wanted {
+            self.push(nested_virtualization(self.probe));
+        }
+        for program in ["qemu-img", "xorriso"] {
+            self.push(required_program(program, fedora, self.probe));
+        }
+    }
+
     fn observer(&self) -> bool {
         self.input.privilege == Privilege::Observer
     }
@@ -303,68 +346,15 @@ impl Run<'_> {
         self.push(root_privileges(self.input.privilege, self.probe));
         self.push(container(self.probe));
 
-        let hypervisor = bento_hypervisor::check(check_config(self.input), &self.deps);
-        let fedora = fedora_like(&self.read_text(OS_RELEASE).unwrap_or_default());
-        self.push(from_hypervisor(
-            &hypervisor,
-            "kvm device",
-            "kvm-device",
-            Group::Host,
-            "KVM device",
-            Some(manual(
-                "Turn on virtualization in the firmware. Load the kvm module and give Bento access to /dev/kvm.",
-            )),
-        ));
-        let ksm = from_hypervisor(
-            &hypervisor,
-            "ksm run",
-            "ksm",
-            Group::Host,
-            "KSM",
-            Some(ksm_fix(fedora)),
-        );
-        self.push(ksm_detail(ksm, self.probe));
-        if self.input.nested_wanted {
-            self.push(from_hypervisor(
-                &hypervisor,
-                "nested virtualization",
-                "nested-virtualization",
-                Group::Host,
-                "Nested virtualization",
-                Some(manual(
-                    "Set kvm_intel.nested=1 or kvm_amd.nested=1. Then load the module again.",
-                )),
-            ));
-        }
-        for (name, id, title, package) in [
-            ("qemu-img binary", "qemu-img", "qemu-img binary", "qemu-img"),
-            ("xorriso binary", "xorriso", "xorriso binary", "xorriso"),
-        ] {
-            self.push(from_hypervisor(
-                &hypervisor,
-                name,
-                id,
-                Group::Host,
-                title,
-                Some(install(package, fedora)),
-            ));
-        }
-        self.push(nft_binary(&self.deps, fedora));
-        self.push(from_hypervisor(
-            &hypervisor,
-            "podman binary",
-            "podman",
-            Group::Host,
-            "podman binary",
-            Some(install("podman", fedora)),
-        ));
+        self.base_requirements();
+        self.push(nft_binary(self.fedora, self.probe));
 
         if let Some(config) = self.input.config {
-            self.push(libvirt_socket(config, &hypervisor, &self.deps, self.probe));
+            self.push(libvirt_socket(config, self.probe));
         }
 
         self.push(dedicated_host(self.probe));
-        self.push(nft_permitted(&self.deps, self.input.privilege, self.probe));
+        self.push(nft_permitted(self.input.privilege, self.probe));
         self.push(ip_forward(self.probe));
 
         let Some(config) = self.input.config else {
@@ -382,93 +372,7 @@ impl Run<'_> {
             self.push(requirement);
         }
 
-        for (name, id, title, directory) in [
-            (
-                "image directory",
-                "image-dir",
-                "Image directory",
-                &config.image_dir,
-            ),
-            (
-                "storage directory",
-                "storage-dir",
-                "Storage directory",
-                &config.storage_dir,
-            ),
-            (
-                "container storage directory",
-                "container-storage",
-                "Container storage directory",
-                &config.bootc.container_storage,
-            ),
-        ] {
-            let mut requirement = from_hypervisor(
-                &hypervisor,
-                name,
-                id,
-                Group::Storage,
-                title,
-                Some(root_fix(
-                    &format!("Make the directory {directory}."),
-                    &[&["mkdir", "-p", directory]],
-                )),
-            );
-            // The hypervisor check reports a missing directory as the bare
-            // OS error. Name the directory, which the operator needs.
-            if requirement.status != Status::Met && !requirement.detail.contains(directory.as_str())
-            {
-                requirement.detail = format!("{directory}: {}", requirement.detail);
-            }
-            self.push(requirement);
-            let writable = format!("{name} writable");
-            let requirement = match hypervisor.results.iter().find(|r| r.name == writable) {
-                // The directories are root's (DEPLOYING.md section 4). A
-                // user that is not root gets EACCES there, which says
-                // nothing about the root units.
-                Some(result)
-                    if !result.ok
-                        && self.observer()
-                        && EACCES_WORDS.iter().any(|word| result.detail.contains(word)) =>
-                {
-                    Requirement::new(
-                        &format!("{id}-writable"),
-                        Group::Storage,
-                        &format!("{title} writable"),
-                        result.fatal,
-                    )
-                    .skipped(&format!(
-                        "This user cannot write to {directory}. The units run as root. {RUN_AS_ROOT}"
-                    ))
-                }
-                Some(_) => from_hypervisor(
-                    &hypervisor,
-                    &writable,
-                    &format!("{id}-writable"),
-                    Group::Storage,
-                    &format!("{title} writable"),
-                    Some(manual(&format!(
-                        "Give the Bento user write access to {directory}. Bento runs as root (DEPLOYING.md section 1)."
-                    ))),
-                ),
-                None => {
-                    // The hypervisor check writes only into a directory
-                    // that exists. Keep the id in the report anyway.
-                    let fatal = hypervisor
-                        .results
-                        .iter()
-                        .find(|r| r.name == name)
-                        .is_some_and(|r| r.fatal);
-                    Requirement::new(
-                        &format!("{id}-writable"),
-                        Group::Storage,
-                        &format!("{title} writable"),
-                        fatal,
-                    )
-                    .skipped(&format!("{directory} does not exist."))
-                }
-            };
-            self.push(requirement);
-        }
+        self.directories(config);
 
         if controller {
             self.push(base_domain(config));
@@ -477,12 +381,28 @@ impl Run<'_> {
             self.push(oidc_discovery(config, self.input.online, self.probe));
             self.push(dns(config, self.input.online, self.probe));
             self.push(image_allowlist(config));
-            self.push(image_arch(config, &self.probe.arch()));
+            self.push(image_arch(config, self.probe.arch()));
             self.push(images_fetched(
                 config,
                 self.input.config_path.as_deref(),
                 self.probe,
             ));
+        }
+    }
+
+    /// The image and storage directories exist and the units can write
+    /// to them (SPEC 4.1).
+    fn directories(&mut self, config: &Config) {
+        for (id, title, directory) in [
+            ("image-dir", "Image directory", &config.image_dir),
+            ("storage-dir", "Storage directory", &config.storage_dir),
+        ] {
+            let exists = directory_exists(id, title, directory, self.probe);
+            let usable = exists.status == Status::Met;
+            self.push(exists);
+            let writable =
+                directory_writable(id, title, directory, usable, self.observer(), self.probe);
+            self.push(writable);
         }
     }
 
@@ -528,8 +448,7 @@ impl Run<'_> {
         self.holders.get_or_insert_with(|| probe.port_holders())
     }
 
-    /// Binds one listen address (SPEC 4). A port that `bentod` already
-    /// holds is met: the check then runs next to a live deployment.
+    /// Binds one listen address (SPEC 3.3).
     fn bind_check(&mut self, id: &str, title: &str, listen: &str, field: &str) -> Requirement {
         let requirement = Requirement::new(id, Group::Ports, title, true);
         if !self.input.binds {
@@ -550,44 +469,9 @@ impl Run<'_> {
         match self.probe.bind(address) {
             Ok(()) => requirement.met(&format!("{address} is free.")),
             Err(error) => match error.kind() {
-                std::io::ErrorKind::AddrInUse => match self.holders().get(&address.port()) {
-                    Some(holder) if holder.comm == "bentod" => requirement.met(&format!(
-                        "{address} is in use by bentod (pid {}).",
-                        holder.pid
-                    )),
-                    Some(holder) => requirement.fail(
-                        &format!(
-                            "{address} is in use by {} (pid {}).",
-                            holder.comm, holder.pid
-                        ),
-                        Some(manual(&format!(
-                            "Stop {}, or change {field} (DEPLOYING.md section 2).",
-                            holder.comm
-                        ))),
-                    ),
-                    // A root bentod holds its ports, and a user that is
-                    // not root cannot see who holds them. That is the
-                    // usual state of a live deployment, so an observer
-                    // only warns.
-                    None if observer => {
-                        let mut requirement = requirement;
-                        requirement.fatal = false;
-                        requirement.fail(
-                            &format!(
-                                "{address} is in use by a process that this user cannot see. Run the check as root to see the holder."
-                            ),
-                            Some(manual(&format!(
-                                "If bentod does not hold the port, stop the holder, or change {field} (DEPLOYING.md section 2)."
-                            ))),
-                        )
-                    }
-                    None => requirement.fail(
-                        &format!("{address} is in use by a process that this user cannot see."),
-                        Some(manual(&format!(
-                            "Find the holder with ss -tlnp as root. Stop it, or change {field} (DEPLOYING.md section 2)."
-                        ))),
-                    ),
-                },
+                std::io::ErrorKind::AddrInUse => {
+                    self.port_in_use(requirement, address, field, observer)
+                }
                 // The units have CAP_NET_BIND_SERVICE as root.
                 std::io::ErrorKind::PermissionDenied if observer => requirement.skipped(&format!(
                     "Port {} needs CAP_NET_BIND_SERVICE, which this user does not have. The units run as root. {RUN_AS_ROOT}",
@@ -607,8 +491,55 @@ impl Run<'_> {
         }
     }
 
+    /// A busy port is met when `bentod` holds it, because the check then
+    /// runs next to a live deployment.
+    fn port_in_use(
+        &mut self,
+        mut requirement: Requirement,
+        address: SocketAddr,
+        field: &str,
+        observer: bool,
+    ) -> Requirement {
+        match self.holders().get(&address.port()) {
+            Some(holder) if holder.comm == "bentod" => requirement.met(&format!(
+                "{address} is in use by bentod (pid {}).",
+                holder.pid
+            )),
+            Some(holder) => requirement.fail(
+                &format!(
+                    "{address} is in use by {} (pid {}).",
+                    holder.comm, holder.pid
+                ),
+                Some(manual(&format!(
+                    "Stop {}, or change {field} (DEPLOYING.md section 2).",
+                    holder.comm
+                ))),
+            ),
+            // A root bentod holds its ports and a non-root user cannot see
+            // who holds them, the usual state of a live deployment, so an
+            // observer only warns.
+            None if observer => {
+                requirement.fatal = false;
+                requirement.fail(
+                    &format!(
+                        "{address} is in use by a process that this user cannot see. Run the check as root to see the holder."
+                    ),
+                    Some(manual(&format!(
+                        "If bentod does not hold the port, stop the holder, or change {field} (DEPLOYING.md section 2)."
+                    ))),
+                )
+            }
+            None => requirement.fail(
+                &format!("{address} is in use by a process that this user cannot see."),
+                Some(manual(&format!(
+                    "Find the holder with ss -tlnp as root. Stop it, or change {field} (DEPLOYING.md section 2)."
+                ))),
+            ),
+        }
+    }
+
     /// Binds each port of the proxy range on the HTTPS address. The proxy
-    /// fails when one port of the range is busy (SPEC 9.1, DEPLOYING.md
+    /// fails when one port of the range is busy (SPEC 11.3, DEPLOYING.md
     /// section 2).
     fn proxy_high_ports(&mut self, config: &Config) -> Requirement {
         let requirement =
@@ -819,12 +750,12 @@ fn install(package: &str, fedora: bool) -> Fix {
     }
 }
 
-/// ksmtuned turns KSM on when memory gets low (SPEC 5.4). Fedora has it as
+/// ksmtuned turns KSM on when memory gets low (SPEC 6.5). Fedora has it as
 /// a package. Elsewhere the name of the package can be different.
 fn ksm_fix(fedora: bool) -> Fix {
     if fedora {
         root_fix(
-            "Install and start ksmtuned to get the memory sharing of SPEC 5.4.",
+            "Install and start ksmtuned to get the memory sharing of SPEC 6.5.",
             &[
                 &["dnf", "install", "-y", "ksmtuned"],
                 &["systemctl", "enable", "--now", "ksmtuned"],
@@ -832,30 +763,12 @@ fn ksm_fix(fedora: bool) -> Fix {
         )
     } else {
         manual(
-            "Install the ksmtuned package with the package manager of this distribution. Then start the ksmtuned service (SPEC 5.4).",
+            "Install the ksmtuned package with the package manager of this distribution. Then start the ksmtuned service (SPEC 6.5).",
         )
     }
 }
 
 const KSM_RUN: &str = "/sys/kernel/mm/ksm/run";
-
-/// Replaces the detail of a failed KSM check. The hypervisor crate writes
-/// a lowercase log phrase, and the report shows full sentences.
-fn ksm_detail(mut requirement: Requirement, probe: &dyn Probe) -> Requirement {
-    if !matches!(requirement.status, Status::Unmet | Status::Warn) {
-        return requirement;
-    }
-    requirement.detail = match probe.read_file(Path::new(KSM_RUN)) {
-        Ok(bytes) => format!(
-            "{KSM_RUN} is {}. KSM does not share memory between guests, so the host holds fewer guests (SPEC 5.4).",
-            String::from_utf8_lossy(&bytes).trim()
-        ),
-        Err(error) => format!(
-            "Cannot read {KSM_RUN}: {error}. This kernel possibly does not have KSM (SPEC 5.4)."
-        ),
-    };
-    requirement
-}
 
 /// Fedora, or a distribution that says it is like Fedora or RHEL.
 pub fn fedora_like(os_release: &str) -> bool {
@@ -874,33 +787,9 @@ pub fn fedora_like(os_release: &str) -> bool {
     })
 }
 
-/// The SPEC 4.2 check settings for this configuration. With no
-/// configuration, the directories and socket are the defaults; only the
-/// checks that need no configuration read them.
-fn check_config(input: &Input) -> CheckConfig {
-    let mut check = CheckConfig {
-        nested_wanted: input.nested_wanted,
-        ..Default::default()
-    };
-    if let Some(config) = input.config {
-        check.socket_path = socket_path(&config.libvirt_uri);
-        check.image_dir = PathBuf::from(&config.image_dir);
-        check.storage_dir = PathBuf::from(&config.storage_dir);
-        check.container_storage = PathBuf::from(&config.bootc.container_storage);
-        check.podman_required = podman_required(config);
-    }
-    check
-}
-
-/// A static OCI entry makes the Podman checks fatal (DEPLOYING.md
-/// section 1, "Bootc OCI images").
-fn podman_required(config: &Config) -> bool {
-    config.images.iter().any(|image| !image.oci.is_empty())
-}
-
-/// The Unix socket of a libvirt URI, as `bentod` resolves it: only an
-/// explicit `?socket=` overrides the default (`bentod/src/setup.rs`).
-fn socket_path(uri: &str) -> PathBuf {
+/// The Unix socket of a libvirt URI: an explicit `?socket=` overrides the
+/// default socket (SPEC 5).
+pub fn libvirt_socket_path(uri: &str) -> PathBuf {
     url::Url::parse(uri)
         .ok()
         .and_then(|url| {
@@ -911,36 +800,140 @@ fn socket_path(uri: &str) -> PathBuf {
         .unwrap_or_else(|| PathBuf::from(bento_hypervisor::DEFAULT_SOCKET_PATH))
 }
 
-fn from_hypervisor(
-    report: &CheckReport,
-    name: &str,
-    id: &str,
-    group: Group,
-    title: &str,
-    fix: Option<Fix>,
-) -> Requirement {
-    match report.results.iter().find(|result| result.name == name) {
-        Some(CheckResult {
-            ok, fatal, detail, ..
-        }) => {
-            let requirement = Requirement::new(id, group, title, *fatal);
-            if *ok {
-                requirement.met(detail)
-            } else {
-                requirement.fail(&sentence(detail), fix)
-            }
-        }
-        None => Requirement::new(id, group, title, false).skipped("Not checked."),
-    }
-}
-
-/// Ends a detail with a full stop, for text that other crates wrote.
+/// Ends a detail with a full stop, for text that an OS error wrote.
 fn sentence(text: &str) -> String {
     let text = text.trim();
     if text.is_empty() || text.ends_with('.') || text.ends_with(')') {
         text.to_string()
     } else {
         format!("{text}.")
+    }
+}
+
+const KVM_PATH: &str = "/dev/kvm";
+
+fn kvm_device(probe: &dyn Probe) -> Requirement {
+    let requirement = Requirement::new("kvm-device", Group::Host, "KVM device", true);
+    match probe.stat(Path::new(KVM_PATH)) {
+        Ok(_) => requirement.met(KVM_PATH),
+        Err(error) => requirement.fail(
+            &sentence(&error.to_string()),
+            Some(manual(
+                "Turn on virtualization in the firmware. Load the kvm module and give Bento access to /dev/kvm.",
+            )),
+        ),
+    }
+}
+
+/// KSM only saves memory, so a host without it still starts (SPEC 6.5).
+fn ksm(fedora: bool, probe: &dyn Probe) -> Requirement {
+    let requirement = Requirement::new("ksm", Group::Host, "KSM", false);
+    match probe.read_file(Path::new(KSM_RUN)) {
+        Ok(bytes) if String::from_utf8_lossy(&bytes).trim() != "0" => requirement.met(&format!(
+            "{KSM_RUN} = {}",
+            String::from_utf8_lossy(&bytes).trim()
+        )),
+        Ok(_) => requirement.fail(
+            &format!(
+                "{KSM_RUN} is 0. KSM does not share memory between guests, so the host holds fewer guests (SPEC 6.5)."
+            ),
+            Some(ksm_fix(fedora)),
+        ),
+        Err(error) => requirement.fail(
+            &format!(
+                "Cannot read {KSM_RUN}: {error}. This kernel possibly does not have KSM (SPEC 6.5)."
+            ),
+            Some(ksm_fix(fedora)),
+        ),
+    }
+}
+
+/// Checked only when an instance asks for nested virtualization (SPEC 4.2).
+fn nested_virtualization(probe: &dyn Probe) -> Requirement {
+    use bento_hypervisor::NestedState;
+    let requirement = Requirement::new(
+        "nested-virtualization",
+        Group::Host,
+        "Nested virtualization",
+        false,
+    );
+    let fix = || {
+        Some(manual(
+            "Set kvm_intel.nested=1 or kvm_amd.nested=1. Then load the module again.",
+        ))
+    };
+    match bento_hypervisor::nested_state(|path| probe.read_file(path)) {
+        NestedState::On(path) => requirement.met(&format!("{} is on.", path.display())),
+        NestedState::Off(path) => requirement.fail(
+            &format!(
+                "{} is off, and instances request nested virtualization.",
+                path.display()
+            ),
+            fix(),
+        ),
+        NestedState::Missing => requirement.fail("No kvm nested parameter exists.", fix()),
+    }
+}
+
+fn required_program(program: &str, fedora: bool, probe: &dyn Probe) -> Requirement {
+    let requirement = Requirement::new(program, Group::Host, &format!("{program} binary"), true);
+    match probe.look_path(program) {
+        Ok(path) => requirement.met(&path.display().to_string()),
+        Err(error) => requirement.fail(
+            &sentence(&error.to_string()),
+            Some(install(program, fedora)),
+        ),
+    }
+}
+
+fn directory_exists(id: &str, title: &str, directory: &str, probe: &dyn Probe) -> Requirement {
+    let requirement = Requirement::new(id, Group::Storage, title, true);
+    let fix = || {
+        Some(root_fix(
+            &format!("Make the directory {directory}."),
+            &[&["mkdir", "-p", directory]],
+        ))
+    };
+    match probe.stat(Path::new(directory)) {
+        Ok(FileKind::Directory) => requirement.met(directory),
+        Ok(FileKind::File) => requirement.fail(&format!("{directory} is not a directory."), fix()),
+        Err(error) => requirement.fail(&format!("{directory}: {error}."), fix()),
+    }
+}
+
+/// A user that is not root gets EACCES on the root-owned directories
+/// (DEPLOYING.md section 4), which says nothing about the root units, so
+/// an observer skips the check.
+fn directory_writable(
+    id: &str,
+    title: &str,
+    directory: &str,
+    exists: bool,
+    observer: bool,
+    probe: &dyn Probe,
+) -> Requirement {
+    let requirement = Requirement::new(
+        &format!("{id}-writable"),
+        Group::Storage,
+        &format!("{title} writable"),
+        true,
+    );
+    if !exists {
+        return requirement.skipped(&format!("{directory} is not a usable directory."));
+    }
+    match probe.write_probe(Path::new(directory)) {
+        Ok(()) => requirement.met(directory),
+        Err(error) if observer && EACCES_WORDS.iter().any(|word| error.to_string().contains(word)) => {
+            requirement.skipped(&format!(
+                "This user cannot write to {directory}. The units run as root. {RUN_AS_ROOT}"
+            ))
+        }
+        Err(error) => requirement.fail(
+            &format!("{directory}: {error}."),
+            Some(manual(&format!(
+                "Give the Bento user write access to {directory}. Bento runs as root (DEPLOYING.md section 1)."
+            ))),
+        ),
     }
 }
 
@@ -1078,9 +1071,9 @@ fn container(probe: &dyn Probe) -> Requirement {
     )
 }
 
-fn nft_binary(deps: &CheckDeps, fedora: bool) -> Requirement {
+fn nft_binary(fedora: bool, probe: &dyn Probe) -> Requirement {
     let requirement = Requirement::new("nft-binary", Group::Host, "nft binary", true);
-    match (deps.look_path)("nft") {
+    match probe.look_path("nft") {
         Ok(path) => requirement.met(&path.display().to_string()),
         Err(error) => requirement.fail(
             &sentence(&error.to_string()),
@@ -1090,32 +1083,21 @@ fn nft_binary(deps: &CheckDeps, fedora: bool) -> Requirement {
 }
 
 /// A daemon binary on `PATH` or in `/usr/sbin`.
-fn daemon_installed(name: &str, deps: &CheckDeps, probe: &dyn Probe) -> bool {
-    (deps.look_path)(name).is_ok() || probe.exists(&Path::new(SBIN).join(name))
+fn daemon_installed(name: &str, probe: &dyn Probe) -> bool {
+    probe.look_path(name).is_ok() || probe.exists(&Path::new(SBIN).join(name))
 }
 
-fn libvirt_socket(
-    config: &Config,
-    report: &CheckReport,
-    deps: &CheckDeps,
-    probe: &dyn Probe,
-) -> Requirement {
-    let socket = socket_path(&config.libvirt_uri);
+fn libvirt_socket(config: &Config, probe: &dyn Probe) -> Requirement {
+    let socket = libvirt_socket_path(&config.libvirt_uri);
     let requirement = Requirement::new("libvirt-socket", Group::Libvirt, "libvirt socket", true);
-    let Some(result) = report
-        .results
-        .iter()
-        .find(|result| result.name == "libvirtd socket")
-    else {
-        return requirement.skipped("Not checked.");
+    let error = match probe.ping_unix(&socket) {
+        Ok(()) => return requirement.met(&format!("{} answers.", socket.display())),
+        Err(error) => error,
     };
-    if result.ok {
-        return requirement.met(&format!("{} answers.", socket.display()));
-    }
-    let detail = format!("{}: {}", socket.display(), sentence(&result.detail));
-    let virtqemud = daemon_installed("virtqemud", deps, probe);
-    let libvirtd = daemon_installed("libvirtd", deps, probe);
-    let virtqemud_answers = (deps.ping_libvirt)(Path::new(VIRTQEMUD_SOCKET)).is_ok();
+    let detail = format!("{}: {}", socket.display(), sentence(&error.to_string()));
+    let virtqemud = daemon_installed("virtqemud", probe);
+    let libvirtd = daemon_installed("libvirtd", probe);
+    let virtqemud_answers = probe.ping_unix(Path::new(VIRTQEMUD_SOCKET)).is_ok();
     let default_socket = Path::new(bento_hypervisor::DEFAULT_SOCKET_PATH);
     let set_uri = format!(
         "This host has the modular libvirt daemons. Set libvirt_uri = \"qemu:///system?socket={VIRTQEMUD_SOCKET}\" in the configuration."
@@ -1127,10 +1109,8 @@ fn libvirt_socket(
         "virtqemud.socket",
         "virtnetworkd.socket",
     ];
-    // Current Fedora runs the modular daemons, which have no
-    // libvirt-sock. Only libvirtd supplies the default socket, so no
-    // systemctl command makes it appear; the URI is the fix (DEPLOYING.md
-    // section 1, "Modular libvirt daemons").
+    // Modular daemons have no libvirt-sock, so no systemctl command makes
+    // the default socket appear; the URI is the fix (DEPLOYING.md section 1).
     let fix = if virtqemud && socket == default_socket && !probe.exists(default_socket) {
         if virtqemud_answers {
             manual(&set_uri)
@@ -1208,14 +1188,14 @@ fn dedicated_host(probe: &dyn Probe) -> Requirement {
 /// other refusal is still `Unmet`. Inside a user namespace, root gets the
 /// same EPERM, because the namespace does not own the host network
 /// namespace (DEPLOYING.md section 9). There the observer does not skip.
-fn nft_permitted(deps: &CheckDeps, privilege: Privilege, probe: &dyn Probe) -> Requirement {
+fn nft_permitted(privilege: Privilege, probe: &dyn Probe) -> Requirement {
     let requirement = Requirement::new(
         "nft-permitted",
         Group::Network,
         "nftables changes permitted",
         true,
     );
-    if (deps.look_path)("nft").is_err() {
+    if probe.look_path("nft").is_err() {
         return requirement.skipped("nft is not on PATH.");
     }
     match probe.nft_check() {
@@ -1261,7 +1241,7 @@ fn ip_forward(probe: &dyn Probe) -> Requirement {
 }
 
 /// The proxy binds every port of its range, so a control plane inside it
-/// takes a port from the proxy (SPEC 9.1).
+/// takes a port from the proxy (SPEC 11.3).
 fn control_plane_outside_range(config: &Config) -> Requirement {
     let requirement = Requirement::new(
         "control-plane-outside-range",
@@ -1349,11 +1329,15 @@ fn base_domain(config: &Config) -> Requirement {
 }
 
 /// The proxy serves plain HTTP; a TLS terminator in front of Bento owns
-/// the certificate (SPEC 8). A public bind and keys left from the time the
+/// the certificate (SPEC 11.1). A public bind and keys left from the time the
 /// proxy terminated TLS only warn: the proxy starts with either.
 fn front_proxy(config: &Config) -> Requirement {
-    let mut requirement =
-        Requirement::new("front-proxy", Group::Config, "Behind a TLS terminator", false);
+    let mut requirement = Requirement::new(
+        "front-proxy",
+        Group::Config,
+        "Behind a TLS terminator",
+        false,
+    );
     let public = resolve_listen_addr(&config.listen.https)
         .map(|address| !address.ip().is_loopback())
         .unwrap_or(false);
@@ -1372,14 +1356,12 @@ fn front_proxy(config: &Config) -> Requirement {
     }
     if !config.retired_keys.is_empty() {
         let keys = config.retired_keys.join(" and ");
-        problems.push(format!(
-            "{keys} no longer have an effect: Bento does not terminate TLS (SPEC 8)."
-        ));
+        problems.push(format!("{keys} no longer have an effect (SPEC 11.1)."));
         fixes.push(format!("Remove {keys} from the configuration."));
     }
     if problems.is_empty() {
         return requirement.met(&format!(
-            "Plain HTTP on {}. The TLS terminator owns the certificate (SPEC 8).",
+            "Plain HTTP on {}. The TLS terminator owns the certificate (SPEC 11.1).",
             config.listen.https
         ));
     }
@@ -1388,11 +1370,14 @@ fn front_proxy(config: &Config) -> Requirement {
 }
 
 fn oidc_settings(config: &Config) -> Requirement {
-    // `serve` starts without OIDC and only warns (bentod/src/serve.rs),
+    // `serve` starts without OIDC and only warns (bentod/src/serve/mod.rs),
     // so this is not fatal.
     let requirement = Requirement::new("oidc-settings", Group::Config, "OIDC settings", false);
     let missing: Vec<&str> = [
-        ("oidc.issuer", &config.oidc.issuer),
+        (
+            "oidc.issuer",
+            config.oidc.issuer.as_deref().unwrap_or_default(),
+        ),
         ("oidc.client_id", &config.oidc.client_id),
         ("oidc.client_secret", &config.oidc.client_secret),
     ]
@@ -1401,11 +1386,14 @@ fn oidc_settings(config: &Config) -> Requirement {
     .map(|(name, _)| name)
     .collect();
     if missing.is_empty() {
-        return requirement.met(&format!("Issuer {}.", config.oidc.issuer));
+        return requirement.met(&format!(
+            "Issuer {}.",
+            config.oidc.issuer.as_deref().unwrap_or_default()
+        ));
     }
     requirement.fail(
         &format!(
-            "{} is empty. Bento starts, but nobody can sign in to the dashboard (SPEC 13).",
+            "{} is empty. Bento starts, but nobody can sign in to the dashboard (SPEC 13.1).",
             missing.join(", ")
         ),
         Some(manual(&format!(
@@ -1428,28 +1416,30 @@ fn oidc_discovery(config: &Config, online: bool, probe: &dyn Probe) -> Requireme
     if !online {
         return requirement.skipped("Run the check with -online to fetch the discovery document.");
     }
-    if config.oidc.issuer.is_empty() {
+    let Some(issuer) = config
+        .oidc
+        .issuer
+        .as_deref()
+        .filter(|issuer| !issuer.is_empty())
+    else {
         return requirement.skipped("oidc.issuer is empty.");
-    }
-    let url = discovery_url(&config.oidc.issuer);
+    };
+    let url = discovery_url(issuer);
     let fix = Some(manual(
         "Make sure that oidc.issuer is the issuer URL of the provider and that this host can get to it.",
     ));
     match probe.http_get(&url, DISCOVERY_TIMEOUT) {
         Ok((200, body)) => {
-            let issuer = serde_json::from_slice::<serde_json::Value>(&body)
+            let found = serde_json::from_slice::<serde_json::Value>(&body)
                 .ok()
                 .and_then(|document| document.get("issuer")?.as_str().map(str::to_string));
-            match issuer {
-                Some(issuer)
-                    if issuer.trim_end_matches('/') == config.oidc.issuer.trim_end_matches('/') =>
-                {
+            match found {
+                Some(found) if found.trim_end_matches('/') == issuer.trim_end_matches('/') => {
                     requirement.met(&format!("{url} answers."))
                 }
-                Some(issuer) => requirement.fail(
+                Some(found) => requirement.fail(
                     &format!(
-                        "{url} names the issuer {issuer}, not {}. Token verification fails.",
-                        config.oidc.issuer
+                        "{url} names the issuer {found}, not {issuer}. Token verification fails."
                     ),
                     fix,
                 ),
@@ -1495,7 +1485,7 @@ fn image_allowlist(config: &Config) -> Requirement {
     let requirement = Requirement::new("image-allowlist", Group::Images, "Image allowlist", false);
     if config.images.is_empty() {
         return requirement.fail(
-            "The configuration has no [[images]] entry. Bento starts, but nobody can make an instance (SPEC 5.1).",
+            "The configuration has no [[images]] entry. Bento starts, but nobody can make an instance (SPEC 7.1).",
             Some(manual("Add an [[images]] entry (DEPLOYING.md section 4).")),
         );
     }
@@ -1507,48 +1497,76 @@ fn image_allowlist(config: &Config) -> Requirement {
     requirement.met(&names.join(", "))
 }
 
-/// The architecture words that a URL for the other architecture carries.
-fn foreign_arch_words(arch: &str) -> &'static [&'static str] {
+/// The words that a URL for the other architecture carries.
+fn foreign_arch_words(arch: Arch) -> &'static [&'static str] {
     match arch {
-        "x86_64" => &["arm64", "aarch64"],
-        "aarch64" => &["amd64", "x86_64"],
-        _ => &[],
+        Arch::X86_64 => &["arm64", "aarch64"],
+        Arch::Aarch64 => &["amd64", "x86_64"],
     }
 }
 
-/// The guest architecture is the host architecture (DEPLOYING.md
-/// section 1, "Guest architecture"). One requirement names every image
-/// that does not agree, so the id stays unique.
-fn image_arch(config: &Config, arch: &str) -> Requirement {
+/// Each source's URL must not name the other architecture, and some image
+/// must have a source for this machine's architecture (SPEC 7.4). Both
+/// problems go in one requirement, so the id stays unique.
+fn image_arch(config: &Config, machine: Option<Arch>) -> Requirement {
     let requirement = Requirement::new("image-arch", Group::Images, "Image architecture", false);
-    let words = foreign_arch_words(arch);
-    let wrong: Vec<&str> = config
+    let mismatched: Vec<String> = config
         .images
         .iter()
-        .filter(|image| {
-            let url = image.url.to_ascii_lowercase();
-            words.iter().any(|word| url.contains(word))
+        .flat_map(|image| image.sources.iter().map(move |source| (image, source)))
+        .filter(|(_, source)| {
+            let url = source.url.to_ascii_lowercase();
+            foreign_arch_words(source.arch)
+                .iter()
+                .any(|word| url.contains(word))
         })
-        .map(|image| image.name.as_str())
+        .map(|(image, source)| format!("{} ({})", image.name, source.arch))
         .collect();
-    if wrong.is_empty() {
-        return requirement.met(&format!(
-            "No image URL names an architecture other than {arch}."
+    let mut problems = Vec::new();
+    let mut fixes = Vec::new();
+    if !mismatched.is_empty() {
+        problems.push(format!(
+            "The URL of {} names a different architecture than its source declares.",
+            mismatched.join(", ")
         ));
+        fixes.push("Declare the architecture that the URL serves.".to_string());
     }
-    requirement.fail(
-        &format!(
-            "The URL of {} names a different architecture. This host is {arch}, and guests use the host architecture.",
-            wrong.join(", ")
-        ),
-        Some(manual(&format!("Use an image URL for {arch}."))),
-    )
+    match machine {
+        None => problems.push(format!(
+            "This machine's architecture, {}, is not supported.",
+            std::env::consts::ARCH
+        )),
+        Some(arch) if !offers(config, arch) && !config.images.is_empty() => {
+            problems.push(format!(
+                "No image has a source for {arch}, the architecture of this machine. Nobody can make an instance here."
+            ));
+            fixes.push(format!(
+                "Add an [[images.sources]] entry with arch = \"{arch}\" to an image."
+            ));
+        }
+        Some(_) => {}
+    }
+    if problems.is_empty() {
+        return requirement.met("Each source URL agrees with its architecture, and an image is offered for this machine.");
+    }
+    requirement.fail(&problems.join(" "), Some(manual(&fixes.join(" "))))
 }
 
-/// Only a file count. The versions that each allowlist entry needs are
-/// rows of the database, and the preflight does not open it: opening it
-/// can migrate it. The Images step of the monitor reads it read-only and
-/// checks each entry.
+fn offers(config: &Config, arch: Arch) -> bool {
+    config
+        .images
+        .iter()
+        .any(|image| image.sources.iter().any(|source| source.arch == arch))
+}
+
+/// Only a file count. A machine fetches only sources of its own
+/// architecture, so each file here is a version for it (SPEC 7.4). The
+/// versions that each entry needs are rows of the database, which this
+/// check does not open; the monitor reads them read-only.
+fn machine_offers(config: &Config, probe: &dyn Probe) -> bool {
+    probe.arch().is_some_and(|arch| offers(config, arch))
+}
+
 fn images_fetched(config: &Config, config_path: Option<&Path>, probe: &dyn Probe) -> Requirement {
     let requirement = Requirement::new(
         "images-fetched",
@@ -1556,6 +1574,9 @@ fn images_fetched(config: &Config, config_path: Option<&Path>, probe: &dyn Probe
         "Image files present",
         false,
     );
+    if !machine_offers(config, probe) {
+        return requirement.skipped("No image has a source for the architecture of this machine, so there is nothing to fetch.");
+    }
     let fetched = probe
         .list_dir(Path::new(&config.image_dir))
         .unwrap_or_default()
@@ -1565,13 +1586,13 @@ fn images_fetched(config: &Config, config_path: Option<&Path>, probe: &dyn Probe
     if fetched > 0 {
         let files = if fetched == 1 { "file" } else { "files" };
         return requirement.met(&format!(
-            "{} holds {fetched} image {files}. This check only finds one or more image files. The Images step of the Install tab checks each allowlist entry.",
+            "{} holds {fetched} image {files}. This check only finds one or more image files.",
             config.image_dir
         ));
     }
     let mut argv: Vec<String> = vec!["bentod".to_string()];
     if let Some(path) = config_path {
-        argv.push("-config".to_string());
+        argv.push("--config".to_string());
         argv.push(path.display().to_string());
     }
     argv.push("fetch-images".to_string());
@@ -1581,7 +1602,7 @@ fn images_fetched(config: &Config, config_path: Option<&Path>, probe: &dyn Probe
             config.image_dir
         ),
         Some(Fix {
-            summary: "Download the allowlisted images (SPEC 5.1).".to_string(),
+            summary: "Download the allowlisted images (SPEC 7.1).".to_string(),
             commands: vec![argv],
             root: true,
         }),

@@ -46,14 +46,10 @@ const PROC_DOMAIN_GET_STATE: u32 = 212;
 const PROC_DOMAIN_UNDEFINE_FLAGS: u32 = 231;
 const PROC_CONNECT_LIST_ALL_DOMAINS: u32 = 273;
 
-/// The longest one libvirt exchange, or one handshake, may take.
-///
-/// The slowest calls are a domain start (QEMU must spawn) and a destroy
-/// (libvirt waits for QEMU to exit before it answers). Both finish in
-/// seconds on a healthy host; a busy one can take tens of seconds. Two
-/// minutes is far above that, so only a hung daemon reaches it. Without
-/// a limit a hung daemon blocks every caller, because all calls share
-/// one socket (SPEC 4.1).
+/// The longest one libvirt exchange, or one handshake, may take. Start and
+/// destroy are the slowest calls and take seconds, so only a hung daemon
+/// reaches this; without it a hung daemon would block every caller on the
+/// shared socket (SPEC 5).
 const CALL_DEADLINE: Duration = Duration::from_secs(120);
 
 const AUTH_NONE: i32 = 0;
@@ -144,8 +140,7 @@ async fn read_packet(stream: &mut UnixStream) -> Result<Packet, ApiError> {
 }
 
 fn decode_error(payload: &[u8]) -> Result<LibvirtError, ApiError> {
-    // remote_error begins with code, domain id, optional message, and level.
-    // Later optional diagnostic fields are irrelevant to operation matching.
+    // Only the leading code, domain id, message, and level matter.
     let mut reader = Reader::new(payload);
     let code = reader.i32()?;
     let _domain_id = reader.i32()?;
@@ -188,20 +183,27 @@ struct Transport {
     stream: Mutex<UnixStream>,
     serial: AtomicI32,
     /// True from the moment a request starts to be written until its
-    /// reply is read in full. A caller can drop the future in between
-    /// (a timeout, a client that left), and `read_exact` is not cancel
-    /// safe, so the next reply on the socket could be stale or half
-    /// read. A poisoned transport is never used again.
+    /// reply is read in full. A caller can drop the future in between and
+    /// `read_exact` is not cancel safe, so the next reply could be stale
+    /// or half read. A poisoned transport is never used again.
     poisoned: AtomicBool,
 }
 
 impl Transport {
     async fn connect(path: &Path) -> Result<Self, ApiError> {
-        Ok(Self {
-            stream: Mutex::new(UnixStream::connect(path).await?),
+        Ok(Self::new(UnixStream::connect(path).await?))
+    }
+
+    fn new(stream: UnixStream) -> Self {
+        Self {
+            stream: Mutex::new(stream),
             serial: AtomicI32::new(0),
             poisoned: AtomicBool::new(false),
-        })
+        }
+    }
+
+    fn is_poisoned(&self) -> bool {
+        self.poisoned.load(Ordering::SeqCst)
     }
 
     async fn request(&self, procedure: u32, payload: Vec<u8>) -> Result<Vec<u8>, ApiError> {
@@ -227,16 +229,13 @@ impl Transport {
         stream.flush().await?;
         loop {
             let packet = read_packet(&mut stream).await?;
-            // Notifications share the socket with replies. This crate does not
-            // subscribe to events, but a daemon may still send a message while
-            // a request is outstanding, so consume it before awaiting the reply.
+            // Skip event messages that share the socket with replies.
             if packet.header.packet_type == PACKET_MESSAGE {
                 continue;
             }
             let result = process_reply(packet, serial, procedure);
-            // A full, valid reply leaves the socket in step. That holds
-            // for a libvirt error reply too. Any framing or header
-            // fault keeps the transport poisoned.
+            // A full valid reply, error reply included, leaves the socket in
+            // step. Any framing or header fault keeps it poisoned.
             if matches!(result, Ok(_) | Err(ApiError::Libvirt(_))) {
                 self.poisoned.store(false, Ordering::SeqCst);
             }
@@ -245,24 +244,69 @@ impl Transport {
     }
 }
 
-/// One libvirt connection that outlives the daemon behind it.
+/// Where a [`RpcApi`] stands with its socket (SPEC 5).
 ///
-/// virtqemud restarts on a package update, and an idle modular daemon
-/// can exit on its own. Each restart closes the socket. A client that
-/// kept the first socket for its whole life then failed every call with
-/// "Broken pipe" until the process restarted, and a runner stopped
-/// observing its machine (SPEC 4.1).
+/// ```text
+/// Disconnected --open--> Connected --call cut short or I/O error--> Poisoned
+///      ^                    |                                         |
+///      +------ close ------+          next call opens a new socket ---+
+/// ```
 ///
-/// An I/O error therefore drops the socket, and the next call opens a
-/// new one with the full handshake. The call that saw the error is not
-/// sent again: when the reply is lost, libvirt can already have done
-/// the work, and a create or a destroy must not run twice.
+/// Both `Disconnected` and `Poisoned` hold no socket, and the next call
+/// opens a new one with the full handshake. The call that saw the error is
+/// never sent again: a lost reply may still mean libvirt did the work.
+#[derive(Debug)]
+enum Link {
+    /// No socket: closed on purpose or not yet opened.
+    Disconnected,
+    Connected(Arc<Transport>),
+    /// The last socket was dropped because a call left it out of step.
+    Poisoned,
+}
+
+impl Link {
+    /// The socket for the next call, if one is usable. A connected
+    /// transport that a dropped call left out of step becomes `Poisoned`.
+    fn usable(&mut self) -> Option<Arc<Transport>> {
+        match self {
+            Self::Connected(transport) if !transport.is_poisoned() => Some(Arc::clone(transport)),
+            Self::Connected(_) => {
+                *self = Self::Poisoned;
+                None
+            }
+            Self::Disconnected | Self::Poisoned => None,
+        }
+    }
+
+    fn opened(&mut self, transport: Arc<Transport>) {
+        *self = Self::Connected(transport);
+    }
+
+    /// Records the outcome of a call made on `used`. Another call may have
+    /// opened a newer socket since, and that one stays.
+    fn finished(&mut self, used: &Arc<Transport>, broken: bool) {
+        if broken && matches!(self, Self::Connected(open) if Arc::ptr_eq(open, used)) {
+            *self = Self::Poisoned;
+        }
+    }
+
+    fn close(&mut self) -> Option<Arc<Transport>> {
+        match std::mem::replace(self, Self::Disconnected) {
+            Self::Connected(transport) => Some(transport),
+            Self::Disconnected | Self::Poisoned => None,
+        }
+    }
+}
+
+/// One libvirt connection that outlives the daemon behind it. virtqemud
+/// restarts on a package update and an idle daemon can exit, each closing
+/// the socket, so a runner must reconnect instead of failing every call
+/// until it restarts (SPEC 5).
 #[derive(Debug)]
 pub(crate) struct RpcApi {
     path: PathBuf,
     flags: u32,
-    /// `None` after an I/O error, until the next call opens a new socket.
-    current: Mutex<Option<Arc<Transport>>>,
+    link: Mutex<Link>,
     deadline: Duration,
 }
 
@@ -280,64 +324,32 @@ impl RpcApi {
         Ok(Self {
             path: path.to_path_buf(),
             flags,
-            current: Mutex::new(Some(Arc::new(transport))),
+            link: Mutex::new(Link::Connected(Arc::new(transport))),
             deadline,
         })
     }
 
     async fn request(&self, procedure: u32, payload: Vec<u8>) -> Result<Vec<u8>, ApiError> {
         let transport = {
-            let mut current = self.current.lock().await;
-            match current.as_ref() {
-                Some(transport) if !transport.poisoned.load(Ordering::SeqCst) => {
-                    Arc::clone(transport)
-                }
-                _ => {
+            let mut link = self.link.lock().await;
+            match link.usable() {
+                Some(transport) => transport,
+                None => {
                     let transport =
                         Arc::new(within(self.deadline, open(&self.path, self.flags)).await?);
-                    *current = Some(Arc::clone(&transport));
+                    link.opened(Arc::clone(&transport));
                     transport
                 }
             }
         };
         let result = within(self.deadline, transport.request(procedure, payload)).await;
-        if transport.poisoned.load(Ordering::SeqCst) || matches!(&result, Err(ApiError::Io(_))) {
-            // The socket is gone, or a call was cut short (an I/O error,
-            // a timeout, a bad frame) and the next reply would be read
-            // out of step. Either way it is unusable. Another call may
-            // already have opened a new socket; keep it.
-            let mut current = self.current.lock().await;
-            if current
-                .as_ref()
-                .is_some_and(|open| Arc::ptr_eq(open, &transport))
-            {
-                *current = None;
-            }
+        // A timeout, an I/O error, or a bad frame leaves the next reply out
+        // of step, so the socket is unusable either way.
+        let broken = transport.is_poisoned() || matches!(&result, Err(ApiError::Io(_)));
+        if broken {
+            self.link.lock().await.finished(&transport, true);
         }
         result
-    }
-
-    /// Sends `ConnectClose`. A connection the daemon already closed is
-    /// closed, so that is not an error: a runner stopping after a
-    /// libvirt restart must exit cleanly.
-    pub(crate) async fn close(&self) -> Result<(), ApiError> {
-        let Some(transport) = self.current.lock().await.take() else {
-            return Ok(());
-        };
-        match transport.request(PROC_CONNECT_CLOSE, Vec::new()).await {
-            Ok(_) | Err(ApiError::Io(_)) => Ok(()),
-            Err(error) => Err(error),
-        }
-    }
-
-    pub(crate) async fn capabilities(&self) -> Result<String, ApiError> {
-        let payload = self
-            .request(PROC_CONNECT_GET_CAPABILITIES, Vec::new())
-            .await?;
-        let mut reader = Reader::new(&payload);
-        let capabilities = reader.string()?;
-        reader.finish()?;
-        Ok(capabilities)
     }
 }
 
@@ -370,17 +382,11 @@ async fn open(path: &Path, flags: u32) -> Result<Transport, ApiError> {
     Ok(transport)
 }
 
-/// Settles authentication before the connection opens. libvirtd
-/// requires the auth-list call even when the socket needs no
-/// authentication at all.
-///
-/// The first type in the advertised list that we can satisfy wins.
-/// `none` needs no exchange. `polkit` needs one more call, which is
-/// what the read-write socket of the modular daemons asks for: it
-/// authorizes the peer by its socket credentials, so membership of
-/// the `libvirt` group is what actually decides the answer and
-/// nothing is sent. A list with neither is a socket Bento cannot
-/// use, and saying so plainly beats failing later inside
+/// Settles authentication before the connection opens. libvirtd requires
+/// the auth-list call even when the socket needs no authentication. The
+/// first advertised type we can satisfy wins: `none` needs no exchange,
+/// `polkit` needs one call (the modular daemons authorize by socket
+/// credentials). Any other list is refused here rather than inside
 /// ConnectOpen.
 async fn authenticate(transport: &Transport) -> Result<(), ApiError> {
     let advertised = auth_list(transport).await?;
@@ -626,6 +632,29 @@ impl LibvirtApi for RpcApi {
         let count = reader.u32()?;
         reader.finish()?;
         Ok((domains, count))
+    }
+
+    async fn capabilities(&self) -> Result<String, ApiError> {
+        let payload = self
+            .request(PROC_CONNECT_GET_CAPABILITIES, Vec::new())
+            .await?;
+        let mut reader = Reader::new(&payload);
+        let capabilities = reader.string()?;
+        reader.finish()?;
+        Ok(capabilities)
+    }
+
+    /// A connection the daemon already closed is closed, so an I/O error
+    /// is not a failure: a runner stopping after a libvirt restart must
+    /// exit cleanly.
+    async fn close(&self) -> Result<(), ApiError> {
+        let Some(transport) = self.link.lock().await.close() else {
+            return Ok(());
+        };
+        match transport.request(PROC_CONNECT_CLOSE, Vec::new()).await {
+            Ok(_) | Err(ApiError::Io(_)) => Ok(()),
+            Err(error) => Err(error),
+        }
     }
 }
 
@@ -1092,5 +1121,56 @@ mod tests {
         api.close().await.unwrap();
         // A second close has nothing left to close.
         api.close().await.unwrap();
+    }
+
+    fn transport() -> Arc<Transport> {
+        let (stream, _peer) = UnixStream::pair().unwrap();
+        Arc::new(Transport::new(stream))
+    }
+
+    #[tokio::test]
+    async fn link_hands_out_a_connected_socket_until_it_is_poisoned() {
+        let first = transport();
+        let mut link = Link::Disconnected;
+        assert!(link.usable().is_none());
+
+        link.opened(Arc::clone(&first));
+        assert!(Arc::ptr_eq(&link.usable().unwrap(), &first));
+
+        // A dropped call leaves the transport out of step.
+        first.poisoned.store(true, Ordering::SeqCst);
+        assert!(link.usable().is_none());
+        assert!(matches!(link, Link::Poisoned));
+    }
+
+    #[tokio::test]
+    async fn link_poisons_only_the_socket_that_failed() {
+        let (old, new) = (transport(), transport());
+        let mut link = Link::Disconnected;
+        link.opened(Arc::clone(&new));
+
+        // A late failure on the old socket must not drop the new one.
+        link.finished(&old, true);
+        assert!(Arc::ptr_eq(&link.usable().unwrap(), &new));
+
+        link.finished(&new, false);
+        assert!(matches!(link, Link::Connected(_)));
+        link.finished(&new, true);
+        assert!(matches!(link, Link::Poisoned));
+    }
+
+    #[tokio::test]
+    async fn link_reopens_from_poisoned_and_closes_to_disconnected() {
+        let (first, second) = (transport(), transport());
+        let mut link = Link::Poisoned;
+        assert!(link.close().is_none());
+        assert!(matches!(link, Link::Disconnected));
+
+        link.opened(Arc::clone(&first));
+        link.finished(&first, true);
+        link.opened(Arc::clone(&second));
+        assert!(Arc::ptr_eq(&link.close().unwrap(), &second));
+        assert!(matches!(link, Link::Disconnected));
+        assert!(link.usable().is_none());
     }
 }

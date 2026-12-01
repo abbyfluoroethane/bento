@@ -6,7 +6,7 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use bento_types::{Image, ImageVersion};
+use bento_types::{Arch, Checksum, Image, ImageVersion};
 use reqwest::{Request, Response, StatusCode};
 use sha2::{Digest, Sha256};
 use tracing::field::{Field, Visit};
@@ -15,23 +15,33 @@ use tracing::{Event, Metadata, Subscriber};
 
 use crate::{DB, Doer, DynError, RunError, Runner};
 
-pub(crate) fn sha256_hex(content: &str) -> String {
-    hex::encode(Sha256::digest(content.as_bytes()))
+pub(crate) fn checksum_of(content: &str) -> Checksum {
+    Checksum::from_digest(&Sha256::digest(content.as_bytes()).into())
 }
 
+pub(crate) fn version(image_name: &str, arch: Arch, checksum: Checksum) -> ImageVersion {
+    ImageVersion {
+        checksum,
+        image_name: image_name.into(),
+        arch,
+        size: 1,
+        virtual_size: None,
+        fetched_at: time::OffsetDateTime::UNIX_EPOCH,
+    }
+}
+
+/// An in-memory database for one machine.
 #[derive(Clone, Default)]
 pub(crate) struct FakeDb(Arc<Mutex<FakeDbState>>);
 
 #[derive(Default)]
 struct FakeDbState {
     images: Vec<Image>,
-    versions: HashMap<String, ImageVersion>,
-    in_use: HashMap<String, bool>,
-    inserted: Vec<ImageVersion>,
-    deleted: Vec<String>,
-    source_versions: HashMap<(String, String), String>,
-    fail_set_current: bool,
-    fail_record_source: bool,
+    held: HashMap<Checksum, (ImageVersion, bool)>,
+    in_use: Vec<Checksum>,
+    recorded: Vec<(ImageVersion, bool)>,
+    released: Vec<Checksum>,
+    fail_record: bool,
 }
 
 impl FakeDb {
@@ -43,186 +53,105 @@ impl FakeDb {
         self.0.lock().expect("db").images = images;
     }
 
-    pub(crate) fn images_snapshot(&self) -> Vec<Image> {
-        self.0.lock().expect("db").images.clone()
-    }
-
-    pub(crate) fn add_version(&self, version: ImageVersion) {
+    /// The machine already holds `version`.
+    pub(crate) fn hold(&self, version: ImageVersion, current: bool) {
         self.0
             .lock()
             .expect("db")
-            .versions
-            .insert(version.checksum.clone(), version);
+            .held
+            .insert(version.checksum.clone(), (version, current));
     }
 
-    pub(crate) fn set_in_use(&self, checksum: &str, in_use: bool) {
-        self.0
-            .lock()
-            .expect("db")
-            .in_use
-            .insert(checksum.to_owned(), in_use);
+    /// An instance on this machine is backed by `checksum`.
+    pub(crate) fn set_in_use(&self, checksum: &Checksum) {
+        self.0.lock().expect("db").in_use.push(checksum.clone());
     }
 
-    pub(crate) fn inserted(&self) -> Vec<ImageVersion> {
-        self.0.lock().expect("db").inserted.clone()
+    pub(crate) fn recorded(&self) -> Vec<(ImageVersion, bool)> {
+        self.0.lock().expect("db").recorded.clone()
     }
 
-    pub(crate) fn deleted(&self) -> Vec<String> {
-        self.0.lock().expect("db").deleted.clone()
+    pub(crate) fn released(&self) -> Vec<Checksum> {
+        self.0.lock().expect("db").released.clone()
     }
 
-    /// Makes `set_current_checksum` fail, as a database error after the
-    /// version row was already written.
-    pub(crate) fn fail_set_current(&self) {
-        self.0.lock().expect("db").fail_set_current = true;
+    pub(crate) fn current_checksum(&self, image_name: &str) -> Option<Checksum> {
+        let state = self.0.lock().expect("db");
+        state
+            .held
+            .values()
+            .find(|(version, current)| *current && version.image_name == image_name)
+            .map(|(version, _)| version.checksum.clone())
     }
 
-    /// Makes `record_image_source` fail.
-    pub(crate) fn fail_record_source(&self) {
-        self.0.lock().expect("db").fail_record_source = true;
-    }
-
-    pub(crate) fn has_version(&self, checksum: &str) -> bool {
-        self.0.lock().expect("db").versions.contains_key(checksum)
+    pub(crate) fn fail_record(&self, fail: bool) {
+        self.0.lock().expect("db").fail_record = fail;
     }
 }
 
 #[async_trait]
 impl DB for FakeDb {
-    async fn insert_image(&self, image: Image) -> std::result::Result<bool, DynError> {
-        let mut state = self.0.lock().expect("db");
-        if state.images.iter().any(|row| row.name == image.name) {
-            return Ok(false);
-        }
-        state.images.push(image);
-        Ok(true)
-    }
-
-    async fn delete_unbuilt_image(&self, name: &str) -> std::result::Result<bool, DynError> {
-        let mut state = self.0.lock().expect("db");
-        let can_delete = state
-            .images
-            .iter()
-            .find(|image| image.name == name)
-            .is_some_and(|image| image.current_checksum.is_none())
-            && !state
-                .versions
-                .values()
-                .any(|version| version.image_name == name);
-        if can_delete {
-            state.images.retain(|image| image.name != name);
-        }
-        Ok(can_delete)
-    }
-
-    async fn upsert_image(&self, image: Image) -> std::result::Result<(), DynError> {
-        let mut state = self.0.lock().expect("db");
-        if let Some(existing) = state.images.iter_mut().find(|row| row.name == image.name) {
-            let current = existing.current_checksum.clone();
-            *existing = image;
-            existing.current_checksum = current;
-        } else {
-            state.images.push(image);
-        }
-        Ok(())
-    }
     async fn images(&self) -> std::result::Result<Vec<Image>, DynError> {
-        Ok(self.images_snapshot())
+        Ok(self.0.lock().expect("db").images.clone())
     }
 
-    async fn has_image_version(&self, checksum: &str) -> std::result::Result<bool, DynError> {
-        Ok(self.has_version(checksum))
-    }
-
-    async fn insert_image_version(
-        &self,
-        version: ImageVersion,
-    ) -> std::result::Result<(), DynError> {
-        let mut state = self.0.lock().expect("db");
-        if state.versions.contains_key(&version.checksum) {
-            return Err(io::Error::other(format!("duplicate version {}", version.checksum)).into());
-        }
-        state
-            .versions
-            .insert(version.checksum.clone(), version.clone());
-        state.inserted.push(version);
-        Ok(())
-    }
-
-    async fn set_current_checksum(
+    async fn current(
         &self,
         image_name: &str,
-        checksum: &str,
-    ) -> std::result::Result<(), DynError> {
-        let mut state = self.0.lock().expect("db");
-        if state.fail_set_current {
-            return Err(io::Error::other("injected set_current_checksum failure").into());
-        }
-        let image = state
-            .images
-            .iter_mut()
-            .find(|image| image.name == image_name)
-            .ok_or_else(|| io::Error::other(format!("no image {image_name}")))?;
-        image.current_checksum = Some(checksum.to_owned());
-        Ok(())
-    }
-
-    async fn image_versions(&self) -> std::result::Result<Vec<ImageVersion>, DynError> {
+    ) -> std::result::Result<Option<ImageVersion>, DynError> {
         Ok(self
             .0
             .lock()
             .expect("db")
-            .versions
+            .held
             .values()
-            .cloned()
+            .find(|(version, current)| *current && version.image_name == image_name)
+            .map(|(version, _)| version.clone()))
+    }
+
+    async fn record(
+        &self,
+        version: ImageVersion,
+        current: bool,
+    ) -> std::result::Result<(), DynError> {
+        let mut state = self.0.lock().expect("db");
+        if state.fail_record {
+            return Err(io::Error::other("injected record failure").into());
+        }
+        if current {
+            for (held, held_current) in state.held.values_mut() {
+                if held.image_name == version.image_name {
+                    *held_current = false;
+                }
+            }
+        }
+        let was_current = state
+            .held
+            .get(&version.checksum)
+            .is_some_and(|(_, held_current)| *held_current);
+        state.held.insert(
+            version.checksum.clone(),
+            (version.clone(), current || was_current),
+        );
+        state.recorded.push((version, current));
+        Ok(())
+    }
+
+    async fn unused(&self) -> std::result::Result<Vec<ImageVersion>, DynError> {
+        let state = self.0.lock().expect("db");
+        Ok(state
+            .held
+            .values()
+            .filter(|(version, current)| !current && !state.in_use.contains(&version.checksum))
+            .map(|(version, _)| version.clone())
             .collect())
     }
 
-    async fn image_version_for_source(
-        &self,
-        image_name: &str,
-        source_digest: &str,
-    ) -> std::result::Result<Option<ImageVersion>, DynError> {
-        let state = self.0.lock().expect("db");
-        Ok(state
-            .source_versions
-            .get(&(image_name.to_owned(), source_digest.to_owned()))
-            .and_then(|checksum| state.versions.get(checksum))
-            .cloned())
-    }
-
-    async fn record_image_source(
-        &self,
-        image_name: &str,
-        source_digest: &str,
-        checksum: &str,
-    ) -> std::result::Result<(), DynError> {
+    async fn release(&self, checksum: &Checksum) -> std::result::Result<(), DynError> {
         let mut state = self.0.lock().expect("db");
-        if state.fail_record_source {
-            return Err(io::Error::other("injected record_image_source failure").into());
-        }
-        state.source_versions.insert(
-            (image_name.to_owned(), source_digest.to_owned()),
-            checksum.to_owned(),
-        );
+        state.held.remove(checksum);
+        state.released.push(checksum.clone());
         Ok(())
-    }
-
-    async fn delete_image_version(&self, checksum: &str) -> std::result::Result<(), DynError> {
-        let mut state = self.0.lock().expect("db");
-        state.versions.remove(checksum);
-        state.deleted.push(checksum.to_owned());
-        Ok(())
-    }
-
-    async fn checksum_in_use(&self, checksum: &str) -> std::result::Result<bool, DynError> {
-        Ok(*self
-            .0
-            .lock()
-            .expect("db")
-            .in_use
-            .get(checksum)
-            .unwrap_or(&false))
     }
 }
 
@@ -313,13 +242,22 @@ pub(crate) struct FakeRunner(Arc<Mutex<FakeRunnerState>>);
 struct FakeRunnerState {
     calls: Vec<Vec<String>>,
     failure: Option<(usize, RunError)>,
+    output: Vec<u8>,
 }
 
 impl FakeRunner {
+    /// A runner that answers every command with `output`.
+    pub(crate) fn with_output(output: &[u8]) -> Self {
+        Self(Arc::new(Mutex::new(FakeRunnerState {
+            output: output.to_vec(),
+            ..FakeRunnerState::default()
+        })))
+    }
+
     pub(crate) fn failing(index: usize, error: RunError) -> Self {
         Self(Arc::new(Mutex::new(FakeRunnerState {
-            calls: Vec::new(),
             failure: Some((index, error)),
+            ..FakeRunnerState::default()
         })))
     }
 
@@ -343,7 +281,7 @@ impl Runner for FakeRunner {
         {
             return Err(state.failure.take().expect("failure checked").1);
         }
-        Ok(Vec::new())
+        Ok(state.output.clone())
     }
 }
 

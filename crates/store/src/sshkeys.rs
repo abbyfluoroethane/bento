@@ -1,4 +1,4 @@
-use bento_types::SshKey;
+use bento_types::{SshKey, UserId};
 use rusqlite::{OptionalExtension, params};
 
 use crate::{Error, Result, Store, format_time, parse_time};
@@ -7,7 +7,7 @@ impl Store {
     /// Registers a public key for a user and returns its id.
     pub async fn add_ssh_key(
         &self,
-        user_id: i64,
+        user_id: UserId,
         public_key: impl Into<String>,
         fingerprint: impl Into<String>,
         comment: impl Into<String>,
@@ -15,17 +15,24 @@ impl Store {
         let public_key = public_key.into();
         let fingerprint = fingerprint.into();
         let comment = comment.into();
-        let now = self.clock();
+        let clock = self.clock.clone();
         self.with_conn(move |conn| {
-            insert_ssh_key(conn, user_id, &public_key, &fingerprint, &comment, now())?;
+            insert_ssh_key(
+                conn,
+                user_id,
+                &public_key,
+                &fingerprint,
+                &comment,
+                clock.now(),
+            )?;
             Ok(conn.last_insert_rowid())
         })
         .await
     }
 
     /// Hot-path lookup run by the SSH frontend on every connection;
-    /// `idx_ssh_keys_fingerprint` backs it (SPEC 12). The index is unique
-    /// (SPEC 13), so at most one row, and one user, matches. The lookup
+    /// `idx_ssh_keys_fingerprint` backs it (SPEC 16.1). The index is unique
+    /// (SPEC 13.2), so at most one row, and one user, matches. The lookup
     /// never chooses between users.
     pub async fn ssh_key_by_fingerprint(&self, fingerprint: impl Into<String>) -> Result<SshKey> {
         let fingerprint = fingerprint.into();
@@ -43,7 +50,7 @@ impl Store {
     }
 
     /// Lists one user's keys in insertion order.
-    pub async fn ssh_keys_for_user(&self, user_id: i64) -> Result<Vec<SshKey>> {
+    pub async fn ssh_keys_for_user(&self, user_id: UserId) -> Result<Vec<SshKey>> {
         self.with_conn(move |conn| {
             let mut statement = conn.prepare(
                 "SELECT id, user_id, public_key, fingerprint, comment, created_at \
@@ -57,7 +64,7 @@ impl Store {
 
     /// Removes one key belonging to one user. The user scope prevents a
     /// caller deleting another user's key by id.
-    pub async fn delete_ssh_key(&self, user_id: i64, key_id: i64) -> Result<()> {
+    pub async fn delete_ssh_key(&self, user_id: UserId, key_id: i64) -> Result<()> {
         self.with_conn(move |conn| {
             let changed = conn.execute(
                 "DELETE FROM ssh_keys WHERE id = ? AND user_id = ?",
@@ -74,10 +81,10 @@ impl Store {
 
 /// The one insert for `ssh_keys`, shared with `link_pairing`. The unique
 /// index on `fingerprint` is the check, so two racing requests cannot
-/// both pass it (SPEC 13).
+/// both pass it (SPEC 13.2).
 pub(crate) fn insert_ssh_key(
     conn: &rusqlite::Connection,
-    user_id: i64,
+    user_id: UserId,
     public_key: &str,
     fingerprint: &str,
     comment: &str,
@@ -114,8 +121,9 @@ fn scan_ssh_key(row: &rusqlite::Row<'_>) -> rusqlite::Result<SshKey> {
 mod tests {
     use crate::Error;
     use crate::tests::{
-        FakeClock, new_test_store, new_test_store_with_clock, seed_store, test_range,
+        new_test_store, new_test_store_with_clock, seed_store, test_clock, test_range,
     };
+    use bento_types::UserId;
 
     #[tokio::test]
     async fn ssh_key_fingerprint_lookup() {
@@ -149,7 +157,7 @@ mod tests {
         ));
         assert_eq!(store.ssh_keys_for_user(user.id).await.unwrap().len(), 2);
         assert!(matches!(
-            store.delete_ssh_key(user.id + 1, id).await,
+            store.delete_ssh_key(UserId(user.id.0 + 1), id).await,
             Err(Error::NotFound)
         ));
         store.delete_ssh_key(user.id, id).await.unwrap();
@@ -183,7 +191,7 @@ mod tests {
         assert_eq!(key.user_id, alice.id);
     }
 
-    /// SPEC 13: a repeat registration by the same user is refused, not
+    /// SPEC 13.2: a repeat registration by the same user is refused, not
     /// ignored, so the caller learns the key is already there.
     #[tokio::test]
     async fn the_same_user_cannot_register_a_key_twice() {
@@ -204,7 +212,7 @@ mod tests {
 
     #[tokio::test]
     async fn linking_a_pairing_for_a_taken_key_is_refused_and_the_pairing_stays_open() {
-        let clock = FakeClock::new();
+        let clock = test_clock();
         let store = new_test_store_with_clock(clock.clone()).await;
         let (alice, _) = seed_store(&store).await;
         let bob = store

@@ -1,26 +1,11 @@
-//! Ordered schema migrations (MULTI-NODE section 16).
+//! Ordered schema migrations (SPEC 16.2).
 //!
-//! Version 1 evolved the schema with `CREATE TABLE IF NOT EXISTS` and one
-//! ad hoc column check. That is enough while every deployment runs one
-//! host and one binary. It is not enough once a controller and its
-//! runners can hold different builds, because nothing records which
-//! shape a database already has.
-//!
-//! So the schema now has a version. `schema.sql` remains the baseline
-//! that creates a new database, and every change after that baseline is
-//! one numbered migration applied in order and recorded in
-//! `schema_migrations`.
-//!
-//! Two rules keep this safe for a database that predates the table:
-//!
-//! 1. `schema.sql` still runs first and is still idempotent, so an
-//!    existing database is unchanged by it.
-//! 2. Every migration inspects before it mutates. A migration whose work
-//!    the old ad hoc path already did finds nothing to do and only
-//!    records its version.
-//!
-//! A migration never rewrites an earlier migration. To correct one, add
-//! the next number.
+//! `schema.sql` is the baseline: idempotent, it creates a new database and
+//! leaves an old one alone. Every later change is one numbered migration,
+//! applied in order and recorded in `schema_migrations`. A migration
+//! inspects before it mutates, so a database that already has its change
+//! only records the version. A shipped migration is never edited; the fix
+//! is the next number.
 
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior};
 
@@ -114,6 +99,18 @@ const MIGRATIONS: &[Migration] = &[
         run: host_network_result,
         foreign_keys_off: false,
     },
+    Migration {
+        version: 12,
+        name: "retire_oci_images",
+        run: retire_oci_images,
+        foreign_keys_off: false,
+    },
+    Migration {
+        version: 13,
+        name: "image_architectures",
+        run: image_architectures,
+        foreign_keys_off: true,
+    },
 ];
 
 /// Records which migrations a database has. Created before any of them
@@ -127,7 +124,7 @@ const MIGRATIONS_TABLE: &str = "CREATE TABLE IF NOT EXISTS schema_migrations (
 /// Applies every migration the database does not have, oldest first.
 ///
 /// Call this after `schema.sql`, on a connection no other writer holds.
-pub(crate) fn apply(conn: &mut Connection, now: crate::Clock) -> Result<()> {
+pub(crate) fn apply(conn: &mut Connection, clock: &crate::Clock) -> Result<()> {
     debug_assert!(
         MIGRATIONS
             .windows(2)
@@ -139,16 +136,16 @@ pub(crate) fn apply(conn: &mut Connection, now: crate::Clock) -> Result<()> {
         "migration versions must start at 1",
     );
 
-    apply_list(conn, MIGRATIONS, now)
+    apply_list(conn, MIGRATIONS, clock)
 }
 
 /// [`apply`] over an explicit list, so a test can give it a migration
 /// that fails.
-fn apply_list(conn: &mut Connection, list: &[Migration], now: crate::Clock) -> Result<()> {
+fn apply_list(conn: &mut Connection, list: &[Migration], clock: &crate::Clock) -> Result<()> {
     conn.execute_batch(MIGRATIONS_TABLE)?;
     let current = current_version(conn)?;
     refuse_newer(current, list)?;
-    apply_after(conn, list, current, now)
+    apply_after(conn, list, current, clock)
 }
 
 /// Runs every migration above `current`. `current` may be stale: another
@@ -160,20 +157,20 @@ fn apply_after(
     conn: &mut Connection,
     list: &[Migration],
     current: i64,
-    now: crate::Clock,
+    clock: &crate::Clock,
 ) -> Result<()> {
     for migration in list.iter().filter(|m| m.version > current) {
         if migration.foreign_keys_off {
             let was_on: bool = conn.query_row("PRAGMA foreign_keys", [], |row| row.get(0))?;
             conn.pragma_update(None, "foreign_keys", false)?;
-            let result = apply_one(conn, migration, now.clone());
+            let result = apply_one(conn, migration, clock);
             // Restore even when the migration failed: the connection
             // outlives this call.
             let restored = conn.pragma_update(None, "foreign_keys", was_on);
             result?;
             restored?;
         } else {
-            apply_one(conn, migration, now.clone())?;
+            apply_one(conn, migration, clock)?;
         }
     }
     Ok(())
@@ -181,7 +178,7 @@ fn apply_after(
 
 /// One migration in its own immediate transaction, with the row that
 /// records it.
-fn apply_one(conn: &mut Connection, migration: &Migration, now: crate::Clock) -> Result<()> {
+fn apply_one(conn: &mut Connection, migration: &Migration, clock: &crate::Clock) -> Result<()> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let recorded: bool = tx.query_row(
         "SELECT EXISTS (SELECT 1 FROM schema_migrations WHERE version = ?)",
@@ -197,7 +194,7 @@ fn apply_one(conn: &mut Connection, migration: &Migration, now: crate::Clock) ->
         rusqlite::params![
             migration.version,
             migration.name,
-            crate::format_time(now())?
+            crate::format_time(clock.now())?
         ],
     )?;
     tx.commit()?;
@@ -205,7 +202,7 @@ fn apply_one(conn: &mut Connection, migration: &Migration, now: crate::Clock) ->
 }
 
 /// Refuses a database that a later build has migrated. An older binary
-/// would run its old code against a schema it does not know (SPEC 12.1).
+/// would run its old code against a schema it does not know (SPEC 16.2).
 fn refuse_newer(recorded: i64, list: &[Migration]) -> Result<()> {
     let known = list.last().map_or(0, |m| m.version);
     if recorded > known {
@@ -216,7 +213,7 @@ fn refuse_newer(recorded: i64, list: &[Migration]) -> Result<()> {
 
 /// Checks a database file that is about to replace the live one. It reads
 /// only, and tolerates a copy that has no `schema_migrations` table (a
-/// 0.9 copy).
+/// copy that predates migrations).
 pub(crate) fn check_source(source: &Connection) -> Result<()> {
     let has_table: bool = source.query_row(
         "SELECT EXISTS (SELECT 1 FROM sqlite_master \
@@ -252,7 +249,7 @@ fn has_column(tx: &Transaction<'_>, table: &str, column: &str) -> rusqlite::Resu
     Ok(false)
 }
 
-/// Adds the version 1.1 image-source columns to databases created by 0.9.
+/// Adds the image-source columns to databases that predate migrations.
 ///
 /// This was the one ad hoc migration, and it ran on every open. A
 /// database that already took it finds all three columns present and
@@ -274,19 +271,49 @@ fn image_source_columns(tx: &Transaction<'_>) -> rusqlite::Result<()> {
              UPDATE image_versions SET kind = 'oci' WHERE source_digest IS NOT NULL;",
         )?;
     }
+    Ok(())
+}
+
+/// Ends bootc support (SPEC 19.5). OCI images no instance uses are deleted
+/// with their versions. An OCI image an instance still uses stays as a
+/// retired image, with its versions, so the overlay's backing file stays
+/// valid; the store reports it as `retired`. The `kind` columns stay in
+/// place because dropping them needs a table rebuild.
+fn retire_oci_images(tx: &Transaction<'_>) -> rusqlite::Result<()> {
+    tx.execute_batch("DROP TABLE IF EXISTS image_source_versions;")?;
+    if !has_column(tx, "images", "kind")? {
+        return Ok(());
+    }
+    let any: bool = tx.query_row(
+        "SELECT EXISTS (SELECT 1 FROM images WHERE kind = 'oci')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !any {
+        return Ok(());
+    }
     tx.execute_batch(
-        "INSERT OR IGNORE INTO image_source_versions (image_name, source_digest, checksum) \
-         SELECT image_name, source_digest, checksum FROM image_versions \
-         WHERE source_digest IS NOT NULL;",
+        "CREATE TEMP TABLE doomed_images AS \
+           SELECT name FROM images WHERE kind = 'oci' \
+             AND NOT EXISTS (SELECT 1 FROM instances i WHERE i.image_name = images.name) \
+             AND NOT EXISTS (SELECT 1 FROM instances i \
+                             JOIN image_versions v ON v.checksum = i.base_checksum \
+                             WHERE v.image_name = images.name); \
+         UPDATE images SET current_checksum = NULL \
+           WHERE name IN (SELECT name FROM doomed_images); \
+         DELETE FROM host_images WHERE image_name IN (SELECT name FROM doomed_images); \
+         DELETE FROM image_versions WHERE image_name IN (SELECT name FROM doomed_images); \
+         DELETE FROM images WHERE name IN (SELECT name FROM doomed_images); \
+         DROP TABLE doomed_images;",
     )?;
     Ok(())
 }
 
-/// Keys a host row on the machine it names (MULTI-NODE 16).
+/// Keys a host row on the machine it names (SPEC 16.1).
 ///
-/// Version 1 read the transient kernel hostname and keyed the row on that
+/// Older builds read the transient kernel hostname and keyed the row on that
 /// string, so each rename minted a row and the instances of one machine
-/// spread across rows that all described it. A version-1 deployment ran
+/// spread across rows that all described it. A single-host deployment ran
 /// one host by construction, so every row here is that machine, however
 /// many names it answered to. Keep the oldest row, move the instances of
 /// the others onto it, and let the machine claim it at the next startup.
@@ -314,15 +341,15 @@ fn host_machine_id(tx: &Transaction<'_>) -> rusqlite::Result<()> {
     Ok(())
 }
 
-/// Adds the runner and slot model (MULTI-NODE 16).
+/// Adds the runner and slot model (SPEC 9.1, 16.1).
 ///
-/// A version-1 deployment ran one host and gave each user a whole `/24`.
+/// A single-host deployment ran one host and gave each user a whole `/24`.
 /// That is exactly one slot, numbered 0, owned by that host, so the
 /// migration writes it rather than asking anybody. Existing addresses
 /// stay valid, because a `/24` slot has the same bounds the `/24` had.
 fn runners_and_slots(tx: &Transaction<'_>) -> rusqlite::Result<()> {
     // What the controller needs to reach a runner and to decide whether
-    // it may place there (MULTI-NODE 16). A version-1 host has no
+    // it may place there (SPEC 16.1). A single-host row has no
     // endpoint: the controller talks to its own libvirt socket.
     if !has_column(tx, "hosts", "endpoint")? {
         tx.execute_batch("ALTER TABLE hosts ADD COLUMN endpoint TEXT;")?;
@@ -337,7 +364,7 @@ fn runners_and_slots(tx: &Transaction<'_>) -> rusqlite::Result<()> {
         )?;
     }
 
-    // The slot that supplied the address of an instance (MULTI-NODE 16).
+    // The slot that supplied the address of an instance (SPEC 9.1).
     if !has_column(tx, "instances", "slot")? {
         tx.execute_batch(
             "ALTER TABLE instances ADD COLUMN slot INTEGER REFERENCES runner_slots(slot);",
@@ -356,7 +383,7 @@ fn runners_and_slots(tx: &Transaction<'_>) -> rusqlite::Result<()> {
     }
 
     // An instance may only hold an address from a slot its own host owns
-    // (MULTI-NODE 16). The controller checks this in the transaction that
+    // (SPEC 9.1). The controller checks this in the transaction that
     // claims the address; the triggers are what make the rule true of the
     // table itself, whatever writes to it.
     for (name, event) in [
@@ -378,7 +405,7 @@ fn runners_and_slots(tx: &Transaction<'_>) -> rusqlite::Result<()> {
     Ok(())
 }
 
-/// Adds the table that records what a runner last said (MULTI-NODE 16).
+/// Adds the table that records what a runner last said (SPEC 15.7).
 ///
 /// `schema.sql` creates it for a new database. This migration exists so
 /// an upgraded database gets it too, and so the version is recorded.
@@ -402,7 +429,7 @@ fn host_observations(tx: &Transaction<'_>) -> rusqlite::Result<()> {
 }
 
 /// Adds the table that records which image versions each machine holds
-/// (MULTI-NODE 13.2).
+/// (SPEC 7.4).
 fn host_images(tx: &Transaction<'_>) -> rusqlite::Result<()> {
     tx.execute_batch(
         "CREATE TABLE IF NOT EXISTS host_images (
@@ -416,7 +443,7 @@ fn host_images(tx: &Transaction<'_>) -> rusqlite::Result<()> {
 }
 
 /// Adds the next hop other machines use to reach a machine's guest slots
-/// (MULTI-NODE 8.5).
+/// (SPEC 9.5).
 ///
 /// It is separate from `endpoint` because management traffic and guest
 /// data need not share a path: a deployment can keep management on the
@@ -431,7 +458,7 @@ fn host_underlay(tx: &Transaction<'_>) -> rusqlite::Result<()> {
 }
 
 /// Adds the per-object generation the controller dispatches at
-/// (MULTI-NODE 11.3).
+/// (SPEC 15.5).
 ///
 /// A runner refuses two orders that claim one generation but want
 /// different things, because it cannot tell which is right. The
@@ -451,7 +478,7 @@ fn dispatch_generations(tx: &Transaction<'_>) -> rusqlite::Result<()> {
     )
 }
 
-/// Makes an SSH key fingerprint unique (SPEC 13, SPEC 12).
+/// Makes an SSH key fingerprint unique (SPEC 13.2, 16.1).
 ///
 /// Until now nothing stopped two rows sharing a fingerprint, and the SSH
 /// lookup took the oldest. A user could register another person's public
@@ -465,7 +492,7 @@ fn dispatch_generations(tx: &Transaction<'_>) -> rusqlite::Result<()> {
 ///   all of them. The oldest row is what logins already used, but it may
 ///   be the squatter, and no data in the database says which user holds
 ///   the private key. Keeping either would hand a login to a guess. The
-///   real owner links the key again over SSH (SPEC 13), which proves
+///   real owner links the key again over SSH (SPEC 13.2), which proves
 ///   possession. The cost is one re-link for a user who did nothing
 ///   wrong; the alternative is a login to the wrong account.
 ///
@@ -516,7 +543,7 @@ fn unique_ssh_key_fingerprints(tx: &Transaction<'_>) -> rusqlite::Result<()> {
 }
 
 /// Lets `tokens.expires_at` be NULL, and stores NULL for a token that never
-/// expires (SPEC 13). Earlier versions wrote the Unix epoch for such a
+/// expires (SPEC 13.4). Earlier versions wrote the Unix epoch for such a
 /// token, because the column was NOT NULL. SQLite cannot drop NOT NULL in
 /// place, so the table is rebuilt. A database whose column is already
 /// nullable skips the rebuild; the epoch rows are still converted, which
@@ -557,7 +584,7 @@ fn nullable_token_expiry(tx: &Transaction<'_>) -> rusqlite::Result<()> {
 }
 
 /// Lets `instances.state` hold `provisioning`: a row that `create` or
-/// `copy` inserted before its domain exists (SPEC 11.2).
+/// `copy` inserted before its domain exists (SPEC 14.4).
 ///
 /// SQLite cannot change a CHECK in place, so the table is rebuilt. The
 /// new table is the old table's own SQL with the CHECK widened, so every
@@ -644,7 +671,7 @@ fn broken_references(tx: &Transaction<'_>) -> rusqlite::Result<i64> {
 }
 
 /// Adds the outcome of the last network apply to a host's observation
-/// (MULTI-NODE 14.3, 15).
+/// (SPEC 9.8, 15.7).
 ///
 /// This is not a value of `health`: `observe_host` rewrites `health` on
 /// every poll and would erase it. These columns are written only by
@@ -660,12 +687,189 @@ fn host_network_result(tx: &Transaction<'_>) -> rusqlite::Result<()> {
     Ok(())
 }
 
+/// Gives every image one source per architecture and every version, current
+/// pointer, and instance an architecture (SPEC 7.2, 8.2).
+///
+/// Older databases fetched every version for the controller's architecture,
+/// and every machine held the same checksum. A version therefore takes the
+/// architecture observed on a machine that holds it, else the architecture
+/// of the controller that runs this migration. The old
+/// `images.url` becomes the source for that architecture, and the old
+/// `current_checksum` becomes `current` on each machine that holds it (a
+/// machine that holds only other versions gets its newest). Checksums are
+/// stored as bare lowercase hex. A database that already has
+/// `image_sources` only records the version.
+fn image_architectures(tx: &Transaction<'_>) -> rusqlite::Result<()> {
+    let done: bool = tx.query_row(
+        "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'image_sources')",
+        [],
+        |row| row.get(0),
+    )?;
+    if done {
+        return Ok(());
+    }
+    let fallback = bento_types::Arch::host().unwrap_or(bento_types::Arch::X86_64);
+    let broken_before = broken_image_references(tx)?;
+    let has_current = has_column(tx, "images", "current_checksum")?;
+    let has_pin = has_column(tx, "images", "pinned_checksum")?;
+    let has_kind = has_column(tx, "images", "kind")?;
+
+    // `norm` is how every checksum column is rewritten.
+    let norm = |column: &str| {
+        format!(
+            "lower(CASE WHEN {column} LIKE 'sha256-%' OR {column} LIKE 'sha256:%' \
+             THEN substr({column}, 8) ELSE {column} END)"
+        )
+    };
+    let version_arch = format!(
+        "COALESCE((SELECT o.arch FROM host_images hi \
+              JOIN host_observations o ON o.host_id = hi.host_id \
+              WHERE ({hi}) = ({v}) AND o.arch IN ('x86_64', 'aarch64') \
+              ORDER BY hi.verified_at DESC LIMIT 1), '{fallback}')",
+        hi = norm("hi.checksum"),
+        v = norm("v.checksum"),
+    );
+    tx.execute_batch(&format!(
+        "CREATE TABLE images_new (name TEXT PRIMARY KEY);
+         INSERT INTO images_new (name) SELECT name FROM images;
+
+         CREATE TABLE image_versions_new (
+             checksum     TEXT PRIMARY KEY,
+             image_name   TEXT NOT NULL REFERENCES images(name),
+             arch         TEXT NOT NULL CHECK (arch IN ('x86_64', 'aarch64')),
+             size         INTEGER NOT NULL,
+             virtual_size INTEGER,
+             fetched_at   TEXT NOT NULL
+         );
+         INSERT OR IGNORE INTO image_versions_new
+             (checksum, image_name, arch, size, fetched_at)
+             SELECT {checksum}, v.image_name, {version_arch}, v.size, v.fetched_at
+             FROM image_versions v ORDER BY v.fetched_at;
+
+         CREATE TABLE host_images_new (
+             host_id     INTEGER NOT NULL REFERENCES hosts(id) ON DELETE CASCADE,
+             image_name  TEXT    NOT NULL,
+             checksum    TEXT    NOT NULL REFERENCES image_versions(checksum),
+             verified_at TEXT    NOT NULL,
+             current     INTEGER NOT NULL DEFAULT 0,
+             PRIMARY KEY (host_id, checksum)
+         );
+         INSERT OR IGNORE INTO host_images_new (host_id, image_name, checksum, verified_at)
+             SELECT hi.host_id, v.image_name, v.checksum, hi.verified_at
+             FROM host_images hi JOIN image_versions_new v ON v.checksum = ({hi})
+             ORDER BY hi.verified_at DESC;",
+        checksum = norm("v.checksum"),
+        hi = norm("hi.checksum"),
+    ))?;
+    if has_current {
+        tx.execute_batch(&format!(
+            "UPDATE host_images_new SET current = 1 WHERE checksum IN \
+               (SELECT {c} FROM images WHERE current_checksum IS NOT NULL);",
+            c = norm("current_checksum"),
+        ))?;
+    }
+    tx.execute_batch(
+        "UPDATE host_images_new SET current = 1 WHERE rowid IN (
+             SELECT h.rowid FROM host_images_new h
+             WHERE NOT EXISTS (SELECT 1 FROM host_images_new c
+                               WHERE c.host_id = h.host_id AND c.image_name = h.image_name
+                                 AND c.current = 1)
+               AND h.rowid = (SELECT m.rowid FROM host_images_new m
+                              WHERE m.host_id = h.host_id AND m.image_name = h.image_name
+                              ORDER BY m.verified_at DESC, m.checksum LIMIT 1));",
+    )?;
+
+    let live = if has_kind { "kind <> 'oci' AND " } else { "" };
+    let pin = if has_pin {
+        format!(
+            "CASE WHEN pinned_checksum IS NULL OR pinned_checksum = '' THEN NULL ELSE {} END",
+            norm("pinned_checksum")
+        )
+    } else {
+        "NULL".to_owned()
+    };
+    tx.execute_batch(&format!(
+        "CREATE TABLE image_sources (
+             image_name      TEXT NOT NULL REFERENCES images(name) ON DELETE CASCADE,
+             arch            TEXT NOT NULL CHECK (arch IN ('x86_64', 'aarch64')),
+             url             TEXT NOT NULL,
+             pinned_checksum TEXT,
+             PRIMARY KEY (image_name, arch)
+         );
+         INSERT INTO image_sources (image_name, arch, url, pinned_checksum)
+             SELECT name,
+                    COALESCE((SELECT arch FROM image_versions_new v
+                              WHERE v.image_name = images.name \
+                              ORDER BY v.fetched_at DESC LIMIT 1), '{fallback}'),
+                    url, {pin}
+             FROM images WHERE {live}url <> '';
+
+         DROP TABLE host_images;
+         DROP TABLE image_versions;
+         DROP TABLE images;
+         ALTER TABLE images_new RENAME TO images;
+         ALTER TABLE image_versions_new RENAME TO image_versions;
+         ALTER TABLE host_images_new RENAME TO host_images;
+         CREATE UNIQUE INDEX idx_host_images_current
+             ON host_images(host_id, image_name) WHERE current = 1;",
+    ))?;
+
+    // Instances keep their table: the new column takes the architecture of
+    // the base version.
+    if !has_column(tx, "instances", "arch")? {
+        tx.execute_batch(&format!(
+            "ALTER TABLE instances ADD COLUMN arch TEXT NOT NULL DEFAULT '{fallback}' \
+             CHECK (arch IN ('x86_64', 'aarch64'));"
+        ))?;
+        if has_column(tx, "instances", "base_checksum")? {
+            tx.execute_batch(&format!(
+                "UPDATE instances SET base_checksum = {b};
+                 UPDATE instances SET arch = COALESCE(
+                     (SELECT arch FROM image_versions v WHERE v.checksum = instances.base_checksum),
+                     arch);",
+                b = norm("base_checksum"),
+            ))?;
+        }
+    }
+
+    // Foreign keys were off, so nothing checked the copy.
+    let broken = broken_image_references(tx)?.saturating_sub(broken_before);
+    if broken > 0 {
+        return Err(rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CONSTRAINT_FOREIGNKEY),
+            Some(format!(
+                "rebuilding the image tables left {broken} rows that break a foreign key"
+            )),
+        ));
+    }
+    Ok(())
+}
+
+fn broken_image_references(tx: &Transaction<'_>) -> rusqlite::Result<i64> {
+    let mut total = 0;
+    for table in ["images", "image_versions", "host_images", "instances"] {
+        let exists: bool = tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?)",
+            [table],
+            |row| row.get(0),
+        )?;
+        if exists {
+            total += tx.query_row(
+                &format!("SELECT COUNT(*) FROM pragma_foreign_key_check('{table}')"),
+                [],
+                |row| row.get::<_, i64>(0),
+            )?;
+        }
+    }
+    Ok(total)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn clock() -> crate::Clock {
-        std::sync::Arc::new(|| time::OffsetDateTime::UNIX_EPOCH)
+        crate::Clock::manual(time::OffsetDateTime::UNIX_EPOCH)
     }
 
     fn baseline() -> Connection {
@@ -677,12 +881,12 @@ mod tests {
     #[test]
     fn applies_every_migration_once() {
         let mut conn = baseline();
-        apply(&mut conn, clock()).unwrap();
+        apply(&mut conn, &clock()).unwrap();
         let after_first = current_version(&conn).unwrap();
         assert_eq!(after_first, MIGRATIONS.last().unwrap().version);
 
         // A second open must be a no-op, not a second application.
-        apply(&mut conn, clock()).unwrap();
+        apply(&mut conn, &clock()).unwrap();
         assert_eq!(current_version(&conn).unwrap(), after_first);
         let rows: i64 = conn
             .query_row("SELECT COUNT(*) FROM schema_migrations", [], |row| {
@@ -694,7 +898,7 @@ mod tests {
 
     #[test]
     fn adopts_a_database_that_predates_the_table() {
-        // A 0.9 database: no `kind`, no `source_digest`, and no record of
+        // An old database: no `kind`, no `source_digest`, and no record of
         // any migration. The columns must appear exactly once.
         let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(
@@ -742,12 +946,11 @@ mod tests {
         // existing database alone, then the migrations carry it forward
         // (`open_connection`).
         conn.execute_batch(crate::SCHEMA_SQL).unwrap();
-        apply(&mut conn, clock()).unwrap();
+        apply(&mut conn, &clock()).unwrap();
 
         let tx = conn.transaction().unwrap();
-        assert!(has_column(&tx, "images", "kind").unwrap());
-        assert!(has_column(&tx, "image_versions", "source_digest").unwrap());
-        assert!(has_column(&tx, "image_versions", "kind").unwrap());
+        assert!(has_column(&tx, "image_versions", "arch").unwrap());
+        assert!(has_column(&tx, "instances", "arch").unwrap());
         assert!(has_column(&tx, "hosts", "machine_id").unwrap());
         drop(tx);
         assert_eq!(
@@ -772,8 +975,8 @@ mod tests {
             .unwrap();
         assert_eq!(stranded, 0);
 
-        // A version-1 deployment is one host holding a whole /24, which
-        // is slot 0 (MULTI-NODE 16). Every instance moves onto it.
+        // A single-host deployment is one host holding a whole /24, which
+        // is slot 0 (SPEC 9.1). Every instance moves onto it.
         let (slot, owner): (i64, i64) = conn
             .query_row("SELECT slot, owner_host_id FROM runner_slots", [], |r| {
                 Ok((r.get(0)?, r.get(1)?))
@@ -799,19 +1002,19 @@ mod tests {
     fn an_instance_cannot_hold_an_address_from_a_slot_its_host_does_not_own() {
         // The controller checks this in the transaction that claims the
         // address. The trigger is what makes it true of the table
-        // (MULTI-NODE 16).
+        // (SPEC 9.1).
         let mut conn = baseline();
-        apply(&mut conn, clock()).unwrap();
+        apply(&mut conn, &clock()).unwrap();
         conn.execute_batch(
             "INSERT INTO hosts (id, machine_id, name, libvirt_uri, created_at) VALUES
-                 (1, 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 'konata', 'qemu:///system', 'x'),
-                 (2, 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb', 'tsukasa', 'qemu:///system', 'x');
+                 (1, 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 'alpha', 'qemu:///system', 'x'),
+                 (2, 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb', 'bravo', 'qemu:///system', 'x');
              INSERT INTO runner_slots (slot, owner_host_id) VALUES (0, 1), (1, 2);
              INSERT INTO users (id, name, email, subnet, created_at) VALUES
                  (1, 'alice', 'alice@example.org', '10.100.0.0/24', 'x');
-             INSERT INTO images (name, url) VALUES ('debian-13', 'https://example.org/d.qcow2');
-             INSERT INTO image_versions (checksum, image_name, path, size, fetched_at) VALUES
-                 ('sha256-a', 'debian-13', '/img/a', 1, 'x');",
+             INSERT INTO images (name) VALUES ('debian-13');
+             INSERT INTO image_versions (checksum, image_name, arch, size, fetched_at) VALUES
+                 ('aa', 'debian-13', 'x86_64', 1, 'x');",
         )
         .unwrap();
 
@@ -819,14 +1022,14 @@ mod tests {
             conn.execute(
                 "INSERT INTO instances (uuid, name, owner_id, host_id, image_name, \
                  base_checksum, address, mac, vcpu, memory, disk, created_at, slot) \
-                 VALUES (?, ?, 1, ?, 'debian-13', 'sha256-a', ?, ?, 1, 512, 10, 'x', ?)",
+                 VALUES (?, ?, 1, ?, 'debian-13', 'aa', ?, ?, 1, 512, 10, 'x', ?)",
                 rusqlite::params![uuid, uuid, host_id, address, mac, slot],
             )
         };
 
-        // konata owns slot 0, so this is allowed.
+        // alpha owns slot 0, so this is allowed.
         insert(1, 0, "web", "10.100.0.2", "52:54:00:00:00:01").unwrap();
-        // konata does not own slot 1.
+        // alpha does not own slot 1.
         let error = insert(1, 1, "db", "10.100.0.66", "52:54:00:00:00:02").unwrap_err();
         assert!(
             error.to_string().contains("does not own its slot"),
@@ -856,7 +1059,7 @@ mod tests {
             foreign_keys_off: false,
         }];
         let mut conn = baseline();
-        assert!(apply_list(&mut conn, &list, clock()).is_err());
+        assert!(apply_list(&mut conn, &list, &clock()).is_err());
         assert_eq!(current_version(&conn).unwrap(), 0);
         let table: bool = conn
             .query_row(
@@ -888,9 +1091,9 @@ mod tests {
         // Both processes read version 0, then the first one finishes.
         let stale = current_version(&second).unwrap();
         assert_eq!(stale, 0);
-        apply_list(&mut first, &list, clock()).unwrap();
+        apply_list(&mut first, &list, &clock()).unwrap();
 
-        apply_after(&mut second, &list, stale, clock()).unwrap();
+        apply_after(&mut second, &list, stale, &clock()).unwrap();
 
         let rows: i64 = first
             .query_row("SELECT COUNT(*) FROM schema_migrations", [], |row| {
@@ -907,13 +1110,13 @@ mod tests {
     #[test]
     fn a_database_newer_than_the_binary_is_refused() {
         let mut conn = baseline();
-        apply(&mut conn, clock()).unwrap();
+        apply(&mut conn, &clock()).unwrap();
         conn.execute(
             "INSERT INTO schema_migrations (version, name, applied_at) VALUES (999, 'later', 'x')",
             [],
         )
         .unwrap();
-        let error = apply(&mut conn, clock()).unwrap_err();
+        let error = apply(&mut conn, &clock()).unwrap_err();
         assert!(
             matches!(error, crate::Error::SchemaTooNew { recorded: 999, .. }),
             "{error}"
@@ -947,7 +1150,7 @@ mod tests {
             )
             .unwrap();
         }
-        apply(&mut conn, clock()).unwrap();
+        apply(&mut conn, &clock()).unwrap();
         conn
     }
 
@@ -997,7 +1200,7 @@ mod tests {
                  VALUES (1, 1, 'key', 'SHA256:x', 'x');",
         )
         .unwrap();
-        apply(&mut conn, clock()).unwrap();
+        apply(&mut conn, &clock()).unwrap();
         assert_eq!(key_ids(&conn), vec![1]);
         assert_eq!(
             current_version(&conn).unwrap(),
@@ -1024,7 +1227,7 @@ mod tests {
                  (2, 1, 'later', '2030-01-01T00:00:00Z');",
         )
         .unwrap();
-        apply(&mut conn, clock()).unwrap();
+        apply(&mut conn, &clock()).unwrap();
         let expiry = |hash: &str| -> Option<String> {
             conn.query_row(
                 "SELECT expires_at FROM tokens WHERE hash = ?",
@@ -1047,23 +1250,23 @@ mod tests {
     fn at_version_9() -> Connection {
         let mut conn = baseline();
         conn.pragma_update(None, "foreign_keys", true).unwrap();
-        apply_list(&mut conn, &MIGRATIONS[..9], clock()).unwrap();
+        apply_list(&mut conn, &MIGRATIONS[..9], &clock()).unwrap();
         conn.execute_batch(
             "INSERT INTO hosts (id, machine_id, name, libvirt_uri, created_at) VALUES
-                 (1, 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 'konata', 'qemu:///system', 'x'),
-                 (2, 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb', 'tsukasa', 'qemu:///system', 'x');
+                 (1, 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 'alpha', 'qemu:///system', 'x'),
+                 (2, 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb', 'bravo', 'qemu:///system', 'x');
              INSERT INTO runner_slots (slot, owner_host_id) VALUES (0, 1), (1, 2);
              INSERT INTO users (id, name, email, subnet, created_at) VALUES
                  (1, 'alice', 'alice@example.org', '10.100.0.0/24', 'x'),
                  (2, 'bob', 'bob@example.org', '10.100.1.0/24', 'x');
              INSERT INTO images (name, url) VALUES ('debian-13', 'https://example.org/d.qcow2');
              INSERT INTO image_versions (checksum, image_name, path, size, fetched_at) VALUES
-                 ('sha256-a', 'debian-13', '/img/a', 1, 'x');
+                 ('aa', 'debian-13', '/img/a', 1, 'x');
              INSERT INTO instances (uuid, name, owner_id, host_id, image_name, base_checksum,
                  state, address, mac, vcpu, memory, disk, created_at, slot) VALUES
-                 ('web', 'web', 1, 1, 'debian-13', 'sha256-a', 'running',
+                 ('web', 'web', 1, 1, 'debian-13', 'aa', 'running',
                   '10.100.0.2', '52:54:00:00:00:01', 1, 512, 10, 'x', 0),
-                 ('db', 'db', 1, 2, 'debian-13', 'sha256-a', 'stopped',
+                 ('db', 'db', 1, 2, 'debian-13', 'aa', 'stopped',
                   '10.100.0.66', '52:54:00:00:00:02', 2, 1024, 20, 'x', 1);
              INSERT INTO shares (instance_uuid, user_id, created_at) VALUES ('web', 2, 'x');",
         )
@@ -1075,7 +1278,7 @@ mod tests {
         conn.execute(
             "INSERT INTO instances (uuid, name, owner_id, host_id, image_name, base_checksum, \
              state, address, mac, vcpu, memory, disk, created_at, slot) \
-             VALUES ('new', 'new', 1, 1, 'debian-13', 'sha256-a', ?, '10.100.0.3', \
+             VALUES ('new', 'new', 1, 1, 'debian-13', 'aa', ?, '10.100.0.3', \
              '52:54:00:00:00:03', 1, 512, 10, 'x', 0)",
             [state],
         )
@@ -1115,7 +1318,7 @@ mod tests {
         let mut conn = at_version_9();
         assert!(insert_instance(&conn, "provisioning").is_err());
 
-        apply(&mut conn, clock()).unwrap();
+        apply(&mut conn, &clock()).unwrap();
         insert_instance(&conn, "provisioning").unwrap();
         assert!(insert_instance(&conn, "bogus").is_err());
     }
@@ -1134,7 +1337,7 @@ mod tests {
                 .collect::<Vec<_>>()
         };
 
-        apply(&mut conn, clock()).unwrap();
+        apply(&mut conn, &clock()).unwrap();
 
         assert_eq!(instance_rows(&conn), rows_before);
         assert_eq!(dependents(&conn, "instances"), dependents_before);
@@ -1145,7 +1348,9 @@ mod tests {
                 .map(|r| r.unwrap())
                 .collect::<Vec<_>>()
         };
-        assert_eq!(columns_after, columns_before);
+        let mut expected = columns_before;
+        expected.push("arch".to_owned());
+        assert_eq!(columns_after, expected, "migration 13 adds the arch column");
         // The cascade did not run: the share survived the drop.
         let shares: i64 = conn
             .query_row("SELECT COUNT(*) FROM shares", [], |r| r.get(0))
@@ -1176,9 +1381,9 @@ mod tests {
     #[test]
     fn the_rebuilt_instances_table_keeps_refusing_what_it_refused() {
         let mut conn = at_version_9();
-        apply(&mut conn, clock()).unwrap();
+        apply(&mut conn, &clock()).unwrap();
 
-        // Slot-owner triggers (MULTI-NODE 16): host 1 does not own slot 1.
+        // Slot-owner triggers (SPEC 9.1): host 1 does not own slot 1.
         let error = conn
             .execute("UPDATE instances SET slot = 1 WHERE uuid = 'web'", [])
             .unwrap_err();
@@ -1192,7 +1397,7 @@ mod tests {
             .execute(
                 "INSERT INTO instances (uuid, name, owner_id, host_id, image_name, \
                  base_checksum, address, mac, vcpu, memory, disk, created_at, slot) \
-                 VALUES ('x', 'x', 1, 1, 'debian-13', 'sha256-a', '10.100.0.9', \
+                 VALUES ('x', 'x', 1, 1, 'debian-13', 'aa', '10.100.0.9', \
                  '52:54:00:00:00:09', 1, 512, 10, 'x', 1)",
                 [],
             )
@@ -1230,7 +1435,7 @@ mod tests {
     #[test]
     fn the_instances_rebuild_runs_once_and_skips_a_table_that_already_accepts_it() {
         let mut conn = at_version_9();
-        apply(&mut conn, clock()).unwrap();
+        apply(&mut conn, &clock()).unwrap();
         let sql_after_first: String = conn
             .query_row(
                 "SELECT sql FROM sqlite_master WHERE name = 'instances'",
@@ -1238,7 +1443,7 @@ mod tests {
                 |r| r.get(0),
             )
             .unwrap();
-        apply(&mut conn, clock()).unwrap();
+        apply(&mut conn, &clock()).unwrap();
         let sql_after_second: String = conn
             .query_row(
                 "SELECT sql FROM sqlite_master WHERE name = 'instances'",
@@ -1247,7 +1452,10 @@ mod tests {
             )
             .unwrap();
         assert_eq!(sql_after_first, sql_after_second);
-        assert_eq!(current_version(&conn).unwrap(), 11);
+        assert_eq!(
+            current_version(&conn).unwrap(),
+            MIGRATIONS.last().unwrap().version
+        );
 
         // A database that has the new CHECK but no record of version 10
         // only records it: the rows keep their rowid order and the
@@ -1256,8 +1464,11 @@ mod tests {
             .unwrap();
         let marker = "CREATE TRIGGER marker AFTER DELETE ON instances BEGIN SELECT 1; END;";
         conn.execute_batch(marker).unwrap();
-        apply(&mut conn, clock()).unwrap();
-        assert_eq!(current_version(&conn).unwrap(), 11);
+        apply(&mut conn, &clock()).unwrap();
+        assert_eq!(
+            current_version(&conn).unwrap(),
+            MIGRATIONS.last().unwrap().version
+        );
         // A rebuild would have kept the trigger too, so check the table
         // SQL is byte for byte the same as before.
         let sql_after_third: String = conn
@@ -1286,7 +1497,7 @@ mod tests {
         }];
         let mut conn = baseline();
         conn.pragma_update(None, "foreign_keys", true).unwrap();
-        assert!(apply_list(&mut conn, &list, clock()).is_err());
+        assert!(apply_list(&mut conn, &list, &clock()).is_err());
         let on: bool = conn
             .query_row("PRAGMA foreign_keys", [], |r| r.get(0))
             .unwrap();
@@ -1301,14 +1512,14 @@ mod tests {
         conn.execute("UPDATE instances SET owner_id = 99 WHERE uuid = 'db'", [])
             .unwrap();
         conn.pragma_update(None, "foreign_keys", true).unwrap();
-        apply(&mut conn, clock()).unwrap();
+        apply(&mut conn, &clock()).unwrap();
         assert_eq!(instance_rows(&conn).len(), 2);
     }
 
     #[test]
     fn network_result_columns_are_added_once_and_a_present_column_only_records() {
         let mut conn = at_version_9();
-        apply(&mut conn, clock()).unwrap();
+        apply(&mut conn, &clock()).unwrap();
         let tx = conn.transaction().unwrap();
         assert!(has_column(&tx, "host_observations", "network_error").unwrap());
         assert!(has_column(&tx, "host_observations", "network_checked_at").unwrap());
@@ -1317,7 +1528,186 @@ mod tests {
         // The column exists but the version is not recorded.
         conn.execute("DELETE FROM schema_migrations WHERE version = 11", [])
             .unwrap();
-        apply(&mut conn, clock()).unwrap();
-        assert_eq!(current_version(&conn).unwrap(), 11);
+        apply(&mut conn, &clock()).unwrap();
+        assert_eq!(
+            current_version(&conn).unwrap(),
+            MIGRATIONS.last().unwrap().version
+        );
+    }
+
+    fn at_version(version: i64) -> Connection {
+        let mut conn = baseline();
+        let known = MIGRATIONS
+            .iter()
+            .take_while(|m| m.version <= version)
+            .count();
+        apply_list(&mut conn, &MIGRATIONS[..known], &clock()).unwrap();
+        conn
+    }
+
+    const OLD: &str = "11111111111111111111111111111111111111111111111111111111111111aa";
+    const NEW: &str = "22222222222222222222222222222222222222222222222222222222222222bb";
+
+    #[test]
+    fn image_architectures_split_a_single_architecture_database() {
+        let mut conn = at_version(12);
+        // The old tables point at each other, so load them unchecked.
+        conn.pragma_update(None, "foreign_keys", false).unwrap();
+        conn.execute_batch(&format!(
+            "INSERT INTO users (id, name, email, subnet, created_at)
+                 VALUES (1, 'alice', 'alice@example.org', '10.100.1.0/24', 'x');
+             INSERT INTO hosts (id, name, libvirt_uri, created_at) VALUES
+                 (1, 'alpha', 'qemu:///system', 'x'), (2, 'bravo', 'qemu:///system', 'x');
+             INSERT INTO host_observations (host_id, health, arch) VALUES
+                 (1, 'ok', 'aarch64'), (2, 'ok', NULL);
+             INSERT INTO images (name, url, pinned_checksum, current_checksum) VALUES
+                 ('debian-13', 'https://images.example.org/d13.qcow2', 'sha256:{NEW_UPPER}', 'sha256-{NEW}'),
+                 ('gone', '', NULL, NULL);
+             INSERT INTO image_versions (checksum, image_name, path, size, fetched_at) VALUES
+                 ('{OLD}', 'debian-13', '/i/old', 1, '2026-01-01T00:00:00Z'),
+                 ('sha256-{NEW}', 'debian-13', '/i/new', 2, '2026-02-01T00:00:00Z');
+             INSERT INTO host_images (host_id, image_name, checksum, verified_at) VALUES
+                 (1, 'debian-13', '{NEW}', '2026-02-02T00:00:00Z'),
+                 (2, 'debian-13', '{OLD}', '2026-01-03T00:00:00Z');
+             INSERT INTO instances (uuid, name, owner_id, host_id, image_name, base_checksum,
+                                    address, mac, vcpu, memory, disk, created_at) VALUES
+                 ('a', 'web', 1, 1, 'debian-13', '{OLD}', '10.100.1.2', 'm1', 1, 512, 10, 'x'),
+                 ('b', 'db', 1, 1, 'debian-13', 'sha256-{NEW}', '10.100.1.3', 'm2', 1, 512, 10, 'x');",
+            NEW_UPPER = NEW.to_uppercase()
+        ))
+        .unwrap();
+
+        apply(&mut conn, &clock()).unwrap();
+
+        let host_arch = bento_types::Arch::host().unwrap_or(bento_types::Arch::X86_64);
+        let versions: Vec<(String, String)> = conn
+            .prepare("SELECT checksum, arch FROM image_versions ORDER BY fetched_at")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        // OLD is held only by a machine of unknown architecture; NEW is held
+        // by one observed as aarch64.
+        assert_eq!(
+            versions,
+            vec![
+                (OLD.to_owned(), host_arch.to_string()),
+                (NEW.to_owned(), "aarch64".to_owned())
+            ]
+        );
+        let sources: Vec<(String, String, String, Option<String>)> = conn
+            .prepare("SELECT image_name, arch, url, pinned_checksum FROM image_sources")
+            .unwrap()
+            .query_map([], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(
+            sources,
+            vec![(
+                "debian-13".to_owned(),
+                "aarch64".to_owned(),
+                "https://images.example.org/d13.qcow2".to_owned(),
+                Some(NEW.to_owned())
+            )],
+            "an image with no URL has no source"
+        );
+        let current: Vec<(i64, String)> = conn
+            .prepare("SELECT host_id, checksum FROM host_images WHERE current = 1 ORDER BY host_id")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        // Konata holds the old current version; bravo holds only the old
+        // one, so its newest becomes current.
+        assert_eq!(current, vec![(1, NEW.to_owned()), (2, OLD.to_owned())]);
+        let arches: Vec<(String, String, String)> = conn
+            .prepare("SELECT uuid, base_checksum, arch FROM instances ORDER BY uuid")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(
+            arches,
+            vec![
+                ("a".to_owned(), OLD.to_owned(), host_arch.to_string()),
+                ("b".to_owned(), NEW.to_owned(), "aarch64".to_owned())
+            ]
+        );
+        let broken: i64 = conn
+            .query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(broken, 0);
+        // A host has at most one current version of an image.
+        let second_current = conn.execute(
+            "INSERT INTO host_images (host_id, image_name, checksum, verified_at, current) \
+             VALUES (1, 'debian-13', ?, 'x', 1)",
+            [OLD],
+        );
+        assert!(second_current.is_err());
+    }
+
+    #[test]
+    fn image_architectures_run_once_and_skip_a_migrated_database() {
+        let mut conn = at_version(13);
+        conn.execute_batch("INSERT INTO images (name) VALUES ('debian-13');")
+            .unwrap();
+        let tx = conn.transaction().unwrap();
+        image_architectures(&tx).unwrap();
+        tx.commit().unwrap();
+        let rows: i64 = conn
+            .query_row("SELECT COUNT(*) FROM images", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(rows, 1);
+    }
+
+    #[test]
+    fn a_retired_bootc_image_keeps_its_versions_and_has_no_source() {
+        let mut conn = at_version(11);
+        conn.pragma_update(None, "foreign_keys", false).unwrap();
+        conn.execute_batch(&format!(
+            "INSERT INTO users (id, name, email, subnet, created_at)
+                 VALUES (1, 'alice', 'alice@example.org', '10.100.1.0/24', 'x');
+             INSERT INTO hosts (id, name, libvirt_uri, created_at)
+                 VALUES (1, 'alpha', 'qemu:///system', 'x');
+             INSERT INTO images (name, url, kind, current_checksum) VALUES
+                 ('used', 'quay.io/example/used:1', 'oci', '{OLD}'),
+                 ('unused', 'quay.io/example/unused:1', 'oci', '{NEW}');
+             INSERT INTO image_versions (checksum, image_name, path, size, kind, fetched_at) VALUES
+                 ('{OLD}', 'used', '/i/used', 1, 'oci', '2026-01-01T00:00:00Z'),
+                 ('{NEW}', 'unused', '/i/unused', 1, 'oci', '2026-01-01T00:00:00Z');
+             INSERT INTO host_images (host_id, image_name, checksum, verified_at) VALUES
+                 (1, 'used', '{OLD}', 'x'), (1, 'unused', '{NEW}', 'x');
+             INSERT INTO instances (uuid, name, owner_id, host_id, image_name, base_checksum,
+                                    address, mac, vcpu, memory, disk, created_at)
+                 VALUES ('a', 'web', 1, 1, 'used', '{OLD}', '10.100.1.2', 'm1', 1, 512, 10, 'x');"
+        ))
+        .unwrap();
+
+        apply(&mut conn, &clock()).unwrap();
+
+        let images: Vec<String> = conn
+            .prepare("SELECT name FROM images")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(images, vec!["used".to_owned()]);
+        let sources: i64 = conn
+            .query_row("SELECT COUNT(*) FROM image_sources", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(sources, 0);
+        let versions: i64 = conn
+            .query_row("SELECT COUNT(*) FROM image_versions", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(versions, 1);
     }
 }

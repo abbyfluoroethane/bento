@@ -5,15 +5,15 @@ use crate::{ProxyBody, full_body};
 use bento_types::{Instance, State};
 
 // The 404 and 503 pages are static HTML with inline CSS and no JavaScript
-// (SPEC 14.5). They use the Catppuccin palette: Latte in light mode, Mocha
-// in dark mode (SPEC 14.2). The font stacks name the self-hosted dashboard
+// (SPEC 17.5). They use the Catppuccin palette: Latte in light mode, Mocha
+// in dark mode (SPEC 17.2). The font stacks name the self-hosted dashboard
 // fonts first so a browser that has them applies them, with system
 // fallbacks so the page renders when the dashboard bundle is unavailable.
 //
-// State colors follow SPEC 14.2: running green, starting yellow, stopped
+// State colors follow SPEC 17.2: running green, starting yellow, stopped
 // overlay1, error red. The color sits on a border and a dot, never alone:
 // the state text is the label, and the text keeps the normal text color so
-// Latte yellow never carries text (SPEC 14.2 contrast note).
+// Latte yellow never carries text (SPEC 17.2 contrast note).
 macro_rules! page_css {
     () => {
         r#":root {
@@ -106,7 +106,7 @@ code, .state {
 
 // Every 404 the proxy serves — a name that never existed, a name in
 // cooldown, an instance with visibility off — uses this single body, so
-// the responses are byte-identical by construction (SPEC 9.2). The page
+// the responses are byte-identical by construction (SPEC 11.4). The page
 // names nothing.
 const NOT_FOUND_PAGE: &str = concat!(
     r#"<!doctype html>
@@ -134,7 +134,7 @@ pub(crate) fn not_found() -> Response<ProxyBody> {
     response(StatusCode::NOT_FOUND, NOT_FOUND_PAGE, false)
 }
 
-/// Builds the 503 page from SPEC 9.3 and 14.5. It names the instance and
+/// Builds the 503 page from SPEC 11.5 and 17.5. It names the instance and
 /// state, never the owner. The meta refresh matches the `Retry-After`
 /// header without JavaScript.
 pub(crate) fn unavailable(instance: &Instance) -> Response<ProxyBody> {
@@ -193,7 +193,7 @@ fn response(status: StatusCode, body: impl Into<Bytes>, retry: bool) -> Response
     response
 }
 
-// Maps an observed state to its CSS class per the SPEC 14.2 state-to-color
+// Maps an observed state to its CSS class per the SPEC 17.2 state-to-color
 // table. Anything unknown renders as an error.
 fn state_class(state: State) -> &'static str {
     match state {

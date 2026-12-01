@@ -1,138 +1,108 @@
-//! How a user `/24` divides into runner slots (MULTI-NODE 7.1).
+//! How a user `/24` divides into runner slots (SPEC 9.1).
 //!
-//! A slot is a subprefix of every user `/24`, and slot ownership is
-//! deployment-wide: the runner that owns slot 1 owns slot 1 of every
-//! user. That makes the address-to-runner mapping arithmetic rather than
-//! a per-instance route directory (MULTI-NODE 7.2 and 7.3).
-//!
-//! Guests are never told about slots. A guest keeps its `/24` prefix and
-//! its `.1` gateway, so it treats the whole user network as on-link and
-//! resolves a remote address by ARP. The owning runner answers that ARP
-//! and routes the packet (MULTI-NODE 8.1). Subdivision therefore changes
-//! no guest configuration and moves no address.
+//! Slot ownership is deployment-wide: the runner owning slot 1 owns slot 1
+//! of every user, so address-to-runner is arithmetic (SPEC 9.1).
+//! Guests never learn about slots; they keep the `/24` and `.1` gateway
+//! and the owning runner answers ARP for remote addresses (SPEC 9.4).
 
 use std::net::Ipv4Addr;
+use std::ops::RangeInclusive;
 
-use crate::subnet::{addr_to_u32, masked, require_slash_24, u32_to_addr};
-use crate::{Ipv4Prefix, Result, invalid};
+use crate::subnet::{masked, require_slash_24};
+use bento_types::SlotNumber;
 
-/// The narrowest and widest slot prefix Bento supports (MULTI-NODE 17).
+use crate::{Error, Ipv4Prefix, Result};
+
+/// The narrowest and widest slot prefix supported (SPEC 9.1).
 pub const MIN_SLOT_BITS: u8 = 24;
 pub const MAX_SLOT_BITS: u8 = 27;
 
-/// The host octet of the gateway, which every runner carries on its copy
-/// of the user bridge (MULTI-NODE 7.1).
-const GATEWAY_HOST: u32 = 1;
-/// The lowest and highest host octets a `/24` can ever assign.
+/// Lowest and highest host octets a `/24` can assign; `.1` is the gateway.
 const FIRST_HOST: u32 = 2;
 const LAST_HOST: u32 = 254;
 
-/// The deployment-wide slot division. `/24` is one slot, which is what
-/// version 1 was, so a single-machine deployment keeps working unchanged.
+/// The deployment-wide slot division. `/24` is a single slot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Slots {
     bits: u8,
 }
 
 impl Slots {
-    /// Accepts `/24` through `/27`. A wider division would leave too few
-    /// addresses per slot to be useful.
     pub fn new(bits: u8) -> Result<Self> {
-        if !(MIN_SLOT_BITS..=MAX_SLOT_BITS).contains(&bits) {
-            return Err(invalid(format!(
-                "runner slot prefix /{bits} is outside /{MIN_SLOT_BITS}-/{MAX_SLOT_BITS}"
-            )));
+        if (MIN_SLOT_BITS..=MAX_SLOT_BITS).contains(&bits) {
+            Ok(Self { bits })
+        } else {
+            Err(Error::SlotPrefix(bits))
         }
-        Ok(Self { bits })
     }
 
     pub fn bits(self) -> u8 {
         self.bits
     }
 
-    /// How many slots each user `/24` divides into: 1, 2, 4, or 8.
+    /// Slots per user `/24`: 1, 2, 4, or 8.
     pub fn count(self) -> u32 {
         1 << (self.bits - MIN_SLOT_BITS)
     }
 
-    /// How far a host octet shifts right to give its slot number.
-    fn shift(self) -> u32 {
-        u32::from(8 - (self.bits - MIN_SLOT_BITS))
+    /// Addresses per slot, boundaries included.
+    fn width(self) -> u32 {
+        1 << (32 - self.bits)
     }
 
-    /// The routed prefix of one slot inside a user `/24`, for example
-    /// `10.100.1.128/25` for slot 1 of `10.100.1.0/24` at `/25`.
-    pub fn prefix(self, subnet: Ipv4Prefix, slot: u32) -> Result<Ipv4Prefix> {
+    /// The routed prefix of one slot, e.g. `10.100.1.128/25` for slot 1 at
+    /// `/25`.
+    pub fn prefix(self, subnet: Ipv4Prefix, slot: SlotNumber) -> Result<Ipv4Prefix> {
         require_slash_24(subnet)?;
-        self.check_slot(slot)?;
-        let base = addr_to_u32(masked(subnet).addr);
+        self.check(slot)?;
+        let base = u32::from(masked(subnet).addr);
         Ok(Ipv4Prefix {
-            addr: u32_to_addr(base + (slot << self.shift())),
+            addr: Ipv4Addr::from(base + slot.get() * self.width()),
             bits: self.bits,
         })
     }
 
-    /// Which slot holds an address. This is how an address allocated
-    /// before subdivision finds its slot: Bento keeps the address and
-    /// assigns its instance to the one slot whose prefix contains it
-    /// (MULTI-NODE 7.1).
-    pub fn slot_of(self, subnet: Ipv4Prefix, address: Ipv4Addr) -> Result<u32> {
+    /// The slot whose prefix holds an address. An address allocated before
+    /// subdivision keeps its value and joins this slot (SPEC 9.1).
+    pub fn slot_of(self, subnet: Ipv4Prefix, address: Ipv4Addr) -> Result<SlotNumber> {
         require_slash_24(subnet)?;
-        if !crate::subnet::contains(subnet, address) {
-            return Err(invalid(format!(
-                "address {address} is outside subnet {}",
-                crate::subnet::format_prefix(subnet)
-            )));
+        if !subnet.contains(address) {
+            return Err(Error::AddressOutsideSubnet { address, subnet });
         }
-        Ok(host_octet(address) >> self.shift())
+        Ok(SlotNumber((u32::from(address) & 0xff) / self.width()))
     }
 
-    /// The host octets a new allocation may use in one slot, as an
-    /// inclusive range.
+    /// The host octets a new allocation may use in a slot.
     ///
-    /// The allocator excludes the `/24` network address, the `.1`
-    /// gateway, the `/24` broadcast address, and every subprefix's first
-    /// and last address (MULTI-NODE 7.1). Skipping the boundary
-    /// addresses costs at most two addresses per slot and keeps routing
-    /// and diagnostics from disagreeing about whether a boundary address
-    /// is assignable.
-    ///
-    /// This bound applies only to a *new* allocation. An address that
-    /// already exists is grandfathered and keeps its value.
-    pub fn assignable(self, slot: u32) -> Result<(u32, u32)> {
-        self.check_slot(slot)?;
-        let width = 1u32 << self.shift();
-        let first = slot * width;
-        let last = first + width - 1;
-        // `first + 1` skips the subprefix network address. For slot 0 that
-        // lands on the gateway, so the floor of `FIRST_HOST` also covers it.
-        let low = (first + 1).max(FIRST_HOST).max(GATEWAY_HOST + 1);
-        // `last - 1` skips the subprefix broadcast address. For the last
-        // slot that is also the `/24` broadcast address.
+    /// Excluded: the `/24` network, the `.1` gateway, the `/24` broadcast,
+    /// and the first and last address of every subprefix (SPEC 9.1).
+    /// Existing addresses are grandfathered; this bounds new ones only.
+    pub fn assignable(self, slot: SlotNumber) -> Result<RangeInclusive<u8>> {
+        self.check(slot)?;
+        let first = slot.get() * self.width();
+        let last = first + self.width() - 1;
+        let low = (first + 1).max(FIRST_HOST);
         let high = (last - 1).min(LAST_HOST);
-        Ok((low, high))
+        // Both bounds are at most 254.
+        Ok(low as u8..=high as u8)
     }
 
     /// How many addresses a slot can assign to new instances.
-    pub fn capacity(self, slot: u32) -> Result<u32> {
-        let (low, high) = self.assignable(slot)?;
-        Ok(high + 1 - low)
+    pub fn capacity(self, slot: SlotNumber) -> Result<u32> {
+        let hosts = self.assignable(slot)?;
+        Ok(u32::from(*hosts.end()) + 1 - u32::from(*hosts.start()))
     }
 
-    fn check_slot(self, slot: u32) -> Result<()> {
-        if slot >= self.count() {
-            return Err(invalid(format!(
-                "slot {slot} does not exist at /{}, which has {} slots",
-                self.bits,
-                self.count()
-            )));
+    fn check(self, slot: SlotNumber) -> Result<()> {
+        if slot.get() < self.count() {
+            Ok(())
+        } else {
+            Err(Error::NoSuchSlot {
+                slot,
+                bits: self.bits,
+            })
         }
-        Ok(())
     }
-}
-
-fn host_octet(address: Ipv4Addr) -> u32 {
-    addr_to_u32(address) & 0xff
 }
 
 #[cfg(test)]
@@ -140,16 +110,16 @@ mod tests {
     use super::*;
 
     fn prefix(cidr: &str) -> Ipv4Prefix {
-        cidr.parse::<bento_config::Ipv4Prefix>().unwrap()
+        cidr.parse().unwrap()
     }
 
     #[test]
-    fn new_rejects_a_prefix_outside_24_to_27() {
+    fn new_accepts_only_24_to_27() {
         for bits in [0, 8, 16, 23, 28, 32] {
-            assert!(Slots::new(bits).is_err(), "/{bits} was accepted");
+            assert!(Slots::new(bits).is_err(), "/{bits}");
         }
         for bits in 24..=27 {
-            assert!(Slots::new(bits).is_ok(), "/{bits} was refused");
+            assert!(Slots::new(bits).is_ok(), "/{bits}");
         }
     }
 
@@ -161,8 +131,7 @@ mod tests {
     }
 
     #[test]
-    fn slot_prefixes_match_the_spec_table() {
-        // The four /26 slots of MULTI-NODE 7.1.
+    fn prefixes_match_the_spec_table() {
         let slots = Slots::new(26).unwrap();
         let subnet = prefix("10.100.7.0/24");
         let want = [
@@ -171,58 +140,48 @@ mod tests {
             "10.100.7.128/26",
             "10.100.7.192/26",
         ];
-        for (slot, want) in want.into_iter().enumerate() {
-            let got = slots.prefix(subnet, slot as u32).unwrap();
-            assert_eq!(crate::subnet::format_prefix(got), want, "slot {slot}");
+        for (slot, want) in (0..).map(SlotNumber).zip(want) {
+            assert_eq!(slots.prefix(subnet, slot).unwrap().to_string(), want);
         }
-        assert!(slots.prefix(subnet, 4).is_err());
+        assert!(matches!(
+            slots.prefix(subnet, SlotNumber(4)),
+            Err(Error::NoSuchSlot {
+                slot: SlotNumber(4),
+                bits: 26
+            })
+        ));
     }
 
     #[test]
-    fn a_slash_24_is_one_slot_covering_the_whole_subnet() {
+    fn a_slash_24_is_one_slot_covering_the_subnet() {
         let slots = Slots::new(24).unwrap();
-        let subnet = prefix("10.100.1.0/24");
         assert_eq!(
-            crate::subnet::format_prefix(slots.prefix(subnet, 0).unwrap()),
+            slots
+                .prefix(prefix("10.100.1.0/24"), SlotNumber(0))
+                .unwrap()
+                .to_string(),
             "10.100.1.0/24"
         );
-        assert_eq!(slots.assignable(0).unwrap(), (2, 254));
-        assert_eq!(slots.capacity(0).unwrap(), 253);
+        assert_eq!(slots.assignable(SlotNumber(0)).unwrap(), 2..=254);
+        assert_eq!(slots.capacity(SlotNumber(0)).unwrap(), 253);
     }
 
     #[test]
-    fn assignable_ranges_match_the_spec_capacities() {
-        // MULTI-NODE 7.1 states the minimum capacity per slot.
-        let cases = [(24u8, 253u32), (25, 125), (26, 61), (27, 29)];
-        for (bits, minimum) in cases {
+    fn capacities_meet_the_spec_minimums() {
+        for (bits, minimum) in [(24u8, 253u32), (25, 125), (26, 61), (27, 29)] {
             let slots = Slots::new(bits).unwrap();
-            for slot in 0..slots.count() {
+            for slot in (0..slots.count()).map(SlotNumber) {
                 let capacity = slots.capacity(slot).unwrap();
-                assert!(
-                    capacity >= minimum,
-                    "/{bits} slot {slot} holds {capacity}, below the stated {minimum}"
-                );
+                assert!(capacity >= minimum, "/{bits} slot {slot} holds {capacity}");
             }
         }
     }
 
     #[test]
-    fn assignable_excludes_every_boundary_address() {
+    fn assignable_excludes_every_boundary_at_25() {
         let slots = Slots::new(25).unwrap();
-        assert_eq!(slots.assignable(0).unwrap(), (2, 126));
-        assert_eq!(slots.assignable(1).unwrap(), (129, 254));
-
-        // .0 and .1 and .127 and .128 and .255 are all excluded from a
-        // new allocation at /25.
-        for slot in 0..slots.count() {
-            let (low, high) = slots.assignable(slot).unwrap();
-            for excluded in [0, 1, 127, 128, 255] {
-                assert!(
-                    excluded < low || excluded > high,
-                    "/25 slot {slot} would assign .{excluded}"
-                );
-            }
-        }
+        assert_eq!(slots.assignable(SlotNumber(0)).unwrap(), 2..=126);
+        assert_eq!(slots.assignable(SlotNumber(1)).unwrap(), 129..=254);
     }
 
     #[test]
@@ -231,11 +190,8 @@ mod tests {
         let cases = [
             (24u8, 5u8, 0u32),
             (24, 200, 0),
-            (25, 5, 0),
-            (25, 126, 0),
             (25, 127, 0),
             (25, 128, 1),
-            (25, 200, 1),
             (26, 63, 0),
             (26, 64, 1),
             (26, 191, 2),
@@ -245,68 +201,47 @@ mod tests {
             (27, 224, 7),
         ];
         for (bits, host, want) in cases {
-            let slots = Slots::new(bits).unwrap();
             let address = Ipv4Addr::new(10, 100, 1, host);
-            assert_eq!(
-                slots.slot_of(subnet, address).unwrap(),
-                want,
-                "/{bits} {address}"
-            );
+            let got = Slots::new(bits).unwrap().slot_of(subnet, address).unwrap();
+            assert_eq!(got, SlotNumber(want), "/{bits} {address}");
         }
     }
 
     #[test]
     fn slot_of_grandfathers_a_boundary_address() {
-        // MULTI-NODE 7.1: an address allocated before subdivision keeps
-        // its value, including .63, .64, .127, and .128. It belongs to
-        // the one slot whose prefix contains it, even though a new
-        // allocation would never choose it.
+        // SPEC 9.1: .63, .64, .127, .128 keep their value and join
+        // one slot, though a new allocation would never pick them.
         let subnet = prefix("10.100.1.0/24");
         let slots = Slots::new(26).unwrap();
         for (host, want) in [(63u8, 0u32), (64, 1), (127, 1), (128, 2)] {
-            let address = Ipv4Addr::new(10, 100, 1, host);
-            let slot = slots.slot_of(subnet, address).unwrap();
-            assert_eq!(slot, want, "{address}");
-            let (low, high) = slots.assignable(slot).unwrap();
-            let host = u32::from(host);
-            assert!(
-                host < low || host > high,
-                "{address} should not be newly assignable"
-            );
+            let slot = slots
+                .slot_of(subnet, Ipv4Addr::new(10, 100, 1, host))
+                .unwrap();
+            assert_eq!(slot, SlotNumber(want), ".{host}");
+            assert!(!slots.assignable(slot).unwrap().contains(&host), ".{host}");
         }
     }
 
     #[test]
     fn slot_of_rejects_an_address_outside_the_subnet() {
         let slots = Slots::new(25).unwrap();
-        assert!(
-            slots
-                .slot_of(prefix("10.100.1.0/24"), Ipv4Addr::new(10, 100, 2, 5))
-                .is_err()
-        );
+        let result = slots.slot_of(prefix("10.100.1.0/24"), Ipv4Addr::new(10, 100, 2, 5));
+        assert!(matches!(result, Err(Error::AddressOutsideSubnet { .. })));
     }
 
     #[test]
-    fn every_address_maps_into_exactly_one_slot_range() {
-        // No gap and no overlap: each host octet either belongs to the
-        // assignable range of the slot that holds it, or is one of the
-        // excluded boundary addresses.
-        for bits in 24..=27 {
+    fn every_host_is_assignable_or_a_reserved_boundary() {
+        for bits in MIN_SLOT_BITS..=MAX_SLOT_BITS {
             let slots = Slots::new(bits).unwrap();
             let subnet = prefix("10.100.1.0/24");
+            let width = slots.width();
             for host in 0..=255u32 {
-                let address = u32_to_addr(addr_to_u32(subnet.addr) + host);
+                let address = Ipv4Addr::new(10, 100, 1, host as u8);
                 let slot = slots.slot_of(subnet, address).unwrap();
-                let (low, high) = slots.assignable(slot).unwrap();
-                let assignable = host >= low && host <= high;
-                let width = 1u32 << slots.shift();
+                let assignable = slots.assignable(slot).unwrap().contains(&(host as u8));
                 let boundary = host % width == 0 || host % width == width - 1;
-                let reserved = host == 0 || host == GATEWAY_HOST || host == 255;
-                assert_eq!(
-                    assignable,
-                    !(boundary || reserved),
-                    "/{bits} .{host} assignable={assignable}"
-                );
+                let reserved = host == 0 || host == 1 || host == 255;
+                assert_eq!(assignable, !(boundary || reserved), "/{bits} .{host}");
             }
         }
     }

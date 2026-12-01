@@ -1,19 +1,18 @@
-use bento_types::Share;
+use bento_types::{InstanceId, Share, UserId};
 use rusqlite::{OptionalExtension, params};
 
 use crate::{Error, Result, Store, format_time, parse_time};
 
 impl Store {
     /// Grants `user_id` access to an instance. Shares key on UUID, never
-    /// name (SPEC 7.2, 12). Adding an existing share is a no-op.
-    pub async fn add_share(&self, instance_uuid: impl Into<String>, user_id: i64) -> Result<()> {
-        let instance_uuid = instance_uuid.into();
-        let now = self.clock();
+    /// name (SPEC 10.2, 16.1). Adding an existing share is a no-op.
+    pub async fn add_share(&self, instance_uuid: InstanceId, user_id: UserId) -> Result<()> {
+        let clock = self.clock.clone();
         self.with_conn(move |conn| {
             conn.execute(
                 "INSERT INTO shares (instance_uuid, user_id, created_at) VALUES (?, ?, ?) \
                  ON CONFLICT(instance_uuid, user_id) DO NOTHING",
-                params![instance_uuid, user_id, format_time(now())?],
+                params![instance_uuid, user_id, format_time(clock.now())?],
             )?;
             Ok(())
         })
@@ -22,8 +21,7 @@ impl Store {
 
     /// Revokes a share. Removing a share that does not exist returns
     /// [`Error::NotFound`].
-    pub async fn remove_share(&self, instance_uuid: impl Into<String>, user_id: i64) -> Result<()> {
-        let instance_uuid = instance_uuid.into();
+    pub async fn remove_share(&self, instance_uuid: InstanceId, user_id: UserId) -> Result<()> {
         self.with_conn(move |conn| {
             let changed = conn.execute(
                 "DELETE FROM shares WHERE instance_uuid = ? AND user_id = ?",
@@ -38,8 +36,7 @@ impl Store {
     }
 
     /// Lists the shares of one instance.
-    pub async fn shares_for(&self, instance_uuid: impl Into<String>) -> Result<Vec<Share>> {
-        let instance_uuid = instance_uuid.into();
+    pub async fn shares_for(&self, instance_uuid: InstanceId) -> Result<Vec<Share>> {
         self.with_conn(move |conn| {
             let mut statement = conn.prepare(
                 "SELECT instance_uuid, user_id, created_at FROM shares \
@@ -52,19 +49,21 @@ impl Store {
     }
 
     /// Lists the instances shared with one user, oldest first.
-    pub async fn instances_shared_with(&self, user_id: i64) -> Result<Vec<bento_types::Instance>> {
+    pub async fn instances_shared_with(
+        &self,
+        user_id: UserId,
+    ) -> Result<Vec<bento_types::Instance>> {
         self.list_instances(
             "WHERE uuid IN (SELECT instance_uuid FROM shares WHERE user_id = ?) \
              ORDER BY created_at, uuid",
-            vec![rusqlite::types::Value::Integer(user_id)],
+            vec![rusqlite::types::Value::Integer(user_id.0)],
         )
         .await
     }
 
     /// Reports whether `user_id` owns the instance or holds a share on it.
-    /// Authorization runs this check on every request (SPEC 13).
-    pub async fn has_access(&self, instance_uuid: impl Into<String>, user_id: i64) -> Result<bool> {
-        let instance_uuid = instance_uuid.into();
+    /// Authorization runs this check on every request (SPEC 13.1).
+    pub async fn has_access(&self, instance_uuid: InstanceId, user_id: UserId) -> Result<bool> {
         self.with_conn(move |conn| {
             let found = conn
                 .query_row(
@@ -114,15 +113,15 @@ mod tests {
             .create_instance(instance.clone(), Duration::ZERO, Capacity::unbounded())
             .await
             .unwrap();
-        store.add_share(&instance.uuid, friend.id).await.unwrap();
-        store.add_share(&instance.uuid, friend.id).await.unwrap();
+        store.add_share(instance.uuid, friend.id).await.unwrap();
+        store.add_share(instance.uuid, friend.id).await.unwrap();
         for (label, user_id, expected) in [
             ("owner", owner.id, true),
             ("shared user", friend.id, true),
             ("stranger", stranger.id, false),
         ] {
             assert_eq!(
-                store.has_access(&instance.uuid, user_id).await.unwrap(),
+                store.has_access(instance.uuid, user_id).await.unwrap(),
                 expected,
                 "{label}"
             );
@@ -130,9 +129,9 @@ mod tests {
         let shared = store.instances_shared_with(friend.id).await.unwrap();
         assert_eq!(shared.len(), 1);
         assert_eq!(shared[0].uuid, instance.uuid);
-        store.remove_share(&instance.uuid, friend.id).await.unwrap();
+        store.remove_share(instance.uuid, friend.id).await.unwrap();
         assert!(matches!(
-            store.remove_share(&instance.uuid, friend.id).await,
+            store.remove_share(instance.uuid, friend.id).await,
             Err(Error::NotFound)
         ));
     }

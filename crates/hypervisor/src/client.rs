@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use bento_types::State;
+use bento_types::{InstanceId, State};
 
 use crate::DEFAULT_SOCKET_PATH;
 use crate::error::{
@@ -13,9 +13,9 @@ use crate::rpc::RpcApi;
 
 const DEFAULT_STOP_TIMEOUT: Duration = Duration::from_secs(60);
 const DEFAULT_POLL_INTERVAL: Duration = Duration::from_millis(500);
-// Every domain boots UEFI through OVMF (SPEC 5), so it owns an NVRAM
+// Every domain boots UEFI through OVMF (SPEC 6.1), so it owns an NVRAM
 // file. Removing that file with the definition is part of the four-step
-// removal in SPEC 11.1.
+// removal in SPEC 14.2.
 const DOMAIN_UNDEFINE_NVRAM: u32 = 4;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -66,6 +66,8 @@ pub(crate) trait LibvirtApi: Send + Sync {
         need_results: i32,
         flags: u32,
     ) -> Result<(Vec<Domain>, u32), ApiError>;
+    async fn capabilities(&self) -> Result<String, ApiError>;
+    async fn close(&self) -> Result<(), ApiError>;
 }
 
 #[async_trait]
@@ -77,22 +79,7 @@ pub(crate) trait NetworkApi: Send + Sync {
     async fn network_set_autostart(&self, network: &Network, value: i32) -> Result<(), ApiError>;
 }
 
-#[async_trait]
-trait Sleeper: Send + Sync {
-    async fn sleep(&self, duration: Duration);
-}
-
-#[derive(Debug)]
-struct TokioSleeper;
-
-#[async_trait]
-impl Sleeper for TokioSleeper {
-    async fn sleep(&self, duration: Duration) {
-        tokio::time::sleep(duration).await;
-    }
-}
-
-/// Reports which path a stop took (SPEC 11.1).
+/// Reports which path a stop took (SPEC 14.2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StopResult {
     /// The guest honored the ACPI shutdown request.
@@ -107,12 +94,12 @@ pub enum StopResult {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DomainInfo {
     pub name: String,
-    pub uuid: String,
+    pub uuid: InstanceId,
     pub state: State,
 }
 
 /// The consumer-facing libvirt surface. Every method maps to the action
-/// table in SPEC 11.1.
+/// table in SPEC 14.2.
 #[async_trait]
 pub trait Hypervisor: Send + Sync {
     /// Defines a domain, clears libvirt autostart, and starts it.
@@ -132,7 +119,7 @@ pub trait Hypervisor: Send + Sync {
 }
 
 /// One reading of what a domain is using, for the dashboard charts
-/// (SPEC 14.4).
+/// (SPEC 17.7).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct DomainSample {
     /// Cumulative processor time since the domain started, in
@@ -149,7 +136,7 @@ pub struct DomainSample {
     pub rss_kib: Option<u64>,
 }
 
-/// Optional capability for reading what a domain is using (SPEC 14.4).
+/// Optional capability for reading what a domain is using (SPEC 17.7).
 #[async_trait]
 pub trait DomainSampler: Send + Sync {
     /// Reads one domain. A domain that is not running has no sample.
@@ -163,34 +150,31 @@ pub trait Definer: Send + Sync {
 }
 
 /// Optional capability for making the control plane the only reboot
-/// restorer (SPEC 11.2).
+/// restorer (SPEC 14.5).
 #[async_trait]
 pub trait AutostartClearer: Send + Sync {
     async fn clear_autostart(&self, name: &str) -> Result<(), Error>;
 }
 
-/// Optional capability for per-user libvirt networks (SPEC 6.2).
+/// Optional capability for per-user libvirt networks (SPEC 9.1).
 #[async_trait]
 pub trait NetworkManager: Send + Sync {
     async fn ensure_network(&self, name: &str, xml: &str) -> Result<(), Error>;
 }
 
 /// A client for the libvirt XDR RPC protocol on a local Unix socket
-/// (SPEC 4.1).
+/// (SPEC 5).
 pub struct Client {
     api: Arc<dyn LibvirtApi>,
-    network_api: Option<Arc<dyn NetworkApi>>,
-    rpc: Option<Arc<RpcApi>>,
+    network_api: Arc<dyn NetworkApi>,
     stop_timeout: Duration,
     poll_interval: Duration,
-    sleeper: Arc<dyn Sleeper>,
 }
 
 impl std::fmt::Debug for Client {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("Client")
-            .field("has_network_api", &self.network_api.is_some())
             .field("stop_timeout", &self.stop_timeout)
             .field("poll_interval", &self.poll_interval)
             .finish_non_exhaustive()
@@ -198,67 +182,36 @@ impl std::fmt::Debug for Client {
 }
 
 impl Client {
-    /// Connects to `qemu:///system`. An empty path uses
-    /// [`DEFAULT_SOCKET_PATH`].
-    pub async fn connect(socket_path: impl AsRef<Path>) -> Result<Self, Error> {
-        let supplied = socket_path.as_ref();
-        let path = if supplied.as_os_str().is_empty() {
-            Path::new(DEFAULT_SOCKET_PATH)
-        } else {
-            supplied
-        };
+    /// Connects to `qemu:///system`; `None` selects [`DEFAULT_SOCKET_PATH`].
+    pub async fn connect(socket_path: Option<&Path>) -> Result<Self, Error> {
+        let path = socket_path.unwrap_or(Path::new(DEFAULT_SOCKET_PATH));
         let rpc = Arc::new(RpcApi::connect(path, 0).await.map_err(|error| {
             operation_error(format!("connect to libvirtd at {}", path.display()), error)
         })?);
-        let api: Arc<dyn LibvirtApi> = rpc.clone();
-        let network_api: Arc<dyn NetworkApi> = rpc.clone();
-        Ok(Self {
-            api,
-            network_api: Some(network_api),
-            rpc: Some(rpc),
-            stop_timeout: DEFAULT_STOP_TIMEOUT,
-            poll_interval: DEFAULT_POLL_INTERVAL,
-            sleeper: Arc::new(TokioSleeper),
-        })
+        Ok(Self::with_apis(rpc.clone(), rpc))
     }
 
-    #[cfg(test)]
-    fn new(api: Arc<dyn LibvirtApi>) -> Self {
+    fn with_apis(api: Arc<dyn LibvirtApi>, network_api: Arc<dyn NetworkApi>) -> Self {
         Self {
             api,
-            network_api: None,
-            rpc: None,
+            network_api,
             stop_timeout: DEFAULT_STOP_TIMEOUT,
             poll_interval: DEFAULT_POLL_INTERVAL,
-            sleeper: Arc::new(TokioSleeper),
         }
     }
 
-    #[cfg(test)]
-    fn new_with_network(api: Arc<dyn LibvirtApi>, network_api: Arc<dyn NetworkApi>) -> Self {
-        Self {
-            network_api: Some(network_api),
-            ..Self::new(api)
-        }
-    }
-
-    /// Sends `ConnectClose` to libvirt. Clients built over a test API have
-    /// no socket and close as a no-op.
+    /// Sends `ConnectClose` to libvirt.
     pub async fn close(&self) -> Result<(), Error> {
-        if let Some(rpc) = &self.rpc {
-            rpc.close()
-                .await
-                .map_err(|error| operation_error("close libvirt connection", error))?;
-        }
-        Ok(())
+        self.api
+            .close()
+            .await
+            .map_err(|error| operation_error("close libvirt connection", error))
     }
 
     /// Returns libvirt's host capabilities XML.
     pub async fn capabilities(&self) -> Result<String, Error> {
-        let rpc = self.rpc.as_ref().ok_or_else(|| {
-            Error::Operation("hypervisor: this client has no libvirt connection".to_string())
-        })?;
-        rpc.capabilities()
+        self.api
+            .capabilities()
             .await
             .map_err(|error| operation_error("get libvirt capabilities", error))
     }
@@ -273,9 +226,8 @@ impl Client {
         }
     }
 
-    /// Destroys a domain. A domain that stopped on its own since the last
-    /// state read answers `VIR_ERR_OPERATION_INVALID`; the goal state
-    /// holds then, so that answer is success.
+    /// Destroys a domain. `VIR_ERR_OPERATION_INVALID` from a domain that
+    /// stopped on its own is success: the goal state holds.
     async fn destroy(&self, domain: &Domain, operation: String) -> Result<(), Error> {
         match self.api.domain_destroy(domain).await {
             Ok(()) => Ok(()),
@@ -305,7 +257,7 @@ impl Client {
 impl Hypervisor for Client {
     /// A failed start undefines the new definition so a retry cannot hit a
     /// stale domain. Autostart is cleared first because Bento restores the
-    /// desired state after a host reboot (SPEC 11.2).
+    /// desired state after a host reboot (SPEC 14.5).
     async fn create(&self, xml: &str) -> Result<(), Error> {
         let domain = self
             .api
@@ -323,10 +275,9 @@ impl Hypervisor for Client {
             ));
         }
         if let Err(error) = self.api.domain_create(&domain).await {
-            // A lost reply (an I/O error) does not mean the start failed:
-            // libvirt can already have spawned QEMU. Undefining an active
-            // domain only makes it transient and leaves it running, and the
-            // caller then deletes its disks. Stop it first (SPEC 11.1).
+            // A lost reply does not mean the start failed: QEMU may be
+            // running, and undefining an active domain leaves it running
+            // while the caller deletes its disks. Destroy it first (SPEC 14.2).
             let mut cleanup = Vec::new();
             if matches!(error, ApiError::Io(_)) {
                 match self.domain_state(&domain).await {
@@ -351,10 +302,10 @@ impl Hypervisor for Client {
                 return Err(start_error);
             }
             // The caller must know the domain can still exist.
-            return Err(Error::Operation(format!(
-                "{start_error}; cleanup failed ({})",
-                cleanup.join("; ")
-            )));
+            return Err(Error::StartCleanupFailed {
+                start: Box::new(start_error),
+                cleanup,
+            });
         }
         Ok(())
     }
@@ -375,7 +326,6 @@ impl Hypervisor for Client {
         match self.api.domain_shutdown(&domain).await {
             Ok(()) => {}
             // The guest powered off between the state read and the call.
-            // The goal state holds, so this is not a failure.
             Err(ApiError::Libvirt(error))
                 if error.code == ERR_OPERATION_INVALID
                     && self.domain_state(&domain).await? == State::Stopped =>
@@ -395,7 +345,7 @@ impl Hypervisor for Client {
             if elapsed >= self.stop_timeout {
                 break;
             }
-            self.sleeper.sleep(self.poll_interval).await;
+            tokio::time::sleep(self.poll_interval).await;
             elapsed += self.poll_interval;
         }
         self.destroy(
@@ -437,13 +387,13 @@ impl Hypervisor for Client {
             let state = match self.domain_state(&domain).await {
                 Ok(state) => state,
                 // The domain was removed after the list call. One vanished
-                // entry must not fail the whole poll (SPEC 12).
+                // entry must not fail the whole poll (SPEC 14.6).
                 Err(error) if error.is_libvirt_code(ERR_NO_DOMAIN) => continue,
                 Err(error) => return Err(error),
             };
             infos.push(DomainInfo {
                 name: domain.name.clone(),
-                uuid: format_uuid(domain.uuid),
+                uuid: InstanceId::from_bytes(domain.uuid),
                 state,
             });
         }
@@ -470,15 +420,13 @@ impl DomainSampler for Client {
             .domain_get_info(&domain)
             .await
             .map_err(|error| operation_error("read domain info", error))?;
-        // Libvirt state 1 is running. Anything else has no processor
-        // time worth a reading, and asking a stopped domain for memory
-        // statistics is an error rather than an empty answer.
+        // State 1 is running. A stopped domain has no reading, and its
+        // memory statistics are an error rather than an empty answer.
         if info.state != 1 {
             return Ok(None);
         }
-        // A domain that answers no memory statistics is not a failure.
-        // It means the guest driver has not reported, so the chart shows
-        // processor time alone.
+        // No memory statistics means the guest driver has not reported;
+        // the chart then shows processor time alone.
         let rss_kib = match self
             .api
             .domain_memory_stats(&domain, MEMORY_STAT_MAX, 0)
@@ -523,9 +471,7 @@ impl AutostartClearer for Client {
 #[async_trait]
 impl NetworkManager for Client {
     async fn ensure_network(&self, name: &str, xml: &str) -> Result<(), Error> {
-        let api = self.network_api.as_ref().ok_or_else(|| {
-            Error::Operation("hypervisor: this connection cannot manage networks".to_string())
-        })?;
+        let api = &self.network_api;
         let network = match api.network_lookup_by_name(name).await {
             Ok(network) => network,
             Err(ApiError::Libvirt(error)) if error.code == ERR_NO_NETWORK => api
@@ -555,38 +501,19 @@ impl NetworkManager for Client {
 fn state_from_libvirt(state: i32) -> State {
     match state {
         // running, blocked, paused, shutdown, and pmsuspended all have a
-        // live QEMU process. Only its absence counts as stopped (SPEC 11.1).
+        // live QEMU process. Only its absence counts as stopped (SPEC 14.2).
         1 | 2 | 3 | 4 | 7 => State::Running,
         // nostate, shutoff, and crashed.
         0 | 5 | 6 => State::Stopped,
-        // A number this build does not know is a newer libvirt state.
-        // Assume a live process: `remove` and `stop` then still destroy
-        // the domain, where a wrong Stopped would undefine a running one.
+        // An unknown number is a newer libvirt state. Assume a live process
+        // so `remove` still destroys it instead of undefining it running.
         _ => State::Running,
     }
-}
-
-fn format_uuid(uuid: [u8; 16]) -> String {
-    let hex = |bytes: &[u8]| {
-        bytes
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect::<String>()
-    };
-    format!(
-        "{}-{}-{}-{}-{}",
-        hex(&uuid[0..4]),
-        hex(&uuid[4..6]),
-        hex(&uuid[6..8]),
-        hex(&uuid[8..10]),
-        hex(&uuid[10..16])
-    )
 }
 
 #[cfg(test)]
 mod tests {
     use std::collections::{HashMap, HashSet};
-    use std::future::pending;
     use std::sync::{Mutex, MutexGuard};
 
     use super::*;
@@ -944,6 +871,14 @@ mod tests {
             let count = domains.len() as u32;
             Ok((domains, count))
         }
+
+        async fn capabilities(&self) -> Result<String, ApiError> {
+            Ok("<capabilities/>".to_string())
+        }
+
+        async fn close(&self) -> Result<(), ApiError> {
+            Ok(())
+        }
     }
 
     #[async_trait]
@@ -1014,32 +949,30 @@ mod tests {
         }
     }
 
-    #[derive(Debug, Default)]
-    struct ImmediateSleeper {
-        durations: Mutex<Vec<Duration>>,
-    }
+    /// A connection with no network support, for tests of domain calls.
+    struct NoNetworks;
 
     #[async_trait]
-    impl Sleeper for ImmediateSleeper {
-        async fn sleep(&self, duration: Duration) {
-            self.durations.lock().unwrap().push(duration);
+    impl NetworkApi for NoNetworks {
+        async fn network_lookup_by_name(&self, _: &str) -> Result<Network, ApiError> {
+            Err(ApiError::Protocol("networks are not supported".to_string()))
+        }
+        async fn network_define_xml(&self, _: &str) -> Result<Network, ApiError> {
+            Err(ApiError::Protocol("networks are not supported".to_string()))
+        }
+        async fn network_create(&self, _: &Network) -> Result<(), ApiError> {
+            Err(ApiError::Protocol("networks are not supported".to_string()))
+        }
+        async fn network_is_active(&self, _: &Network) -> Result<i32, ApiError> {
+            Err(ApiError::Protocol("networks are not supported".to_string()))
+        }
+        async fn network_set_autostart(&self, _: &Network, _: i32) -> Result<(), ApiError> {
+            Err(ApiError::Protocol("networks are not supported".to_string()))
         }
     }
 
-    struct PendingSleeper;
-
-    #[async_trait]
-    impl Sleeper for PendingSleeper {
-        async fn sleep(&self, _duration: Duration) {
-            pending::<()>().await;
-        }
-    }
-
-    fn test_client(api: Arc<FakeApi>) -> (Client, Arc<ImmediateSleeper>) {
-        let sleeper = Arc::new(ImmediateSleeper::default());
-        let mut client = Client::new(api);
-        client.sleeper = sleeper.clone();
-        (client, sleeper)
+    fn test_client(api: Arc<FakeApi>) -> Client {
+        Client::with_apis(api, Arc::new(NoNetworks))
     }
 
     #[tokio::test]
@@ -1048,7 +981,7 @@ mod tests {
         api.add("web", DOMAIN_RUNNING);
         api.lock().cpu_time_ns = 42_000_000_000;
         api.lock().rss_kib = Some(180_464);
-        let (client, _) = test_client(api.clone());
+        let client = test_client(api.clone());
 
         let sample = client.sample("web").await.unwrap().expect("a sample");
         assert_eq!(sample.cpu_time_ns, 42_000_000_000);
@@ -1061,7 +994,7 @@ mod tests {
     async fn sampler_skips_a_domain_that_is_not_running() {
         let api = Arc::new(FakeApi::default());
         api.add("web", DOMAIN_SHUTOFF);
-        let (client, _) = test_client(api.clone());
+        let client = test_client(api.clone());
         assert_eq!(client.sample("web").await.unwrap(), None);
         // A stopped domain is never asked for memory statistics.
         assert!(!api.lock().calls.iter().any(|call| call == "memstats"));
@@ -1071,11 +1004,11 @@ mod tests {
     async fn a_guest_that_reports_no_memory_still_yields_processor_time() {
         // The balloon driver is absent or has never pushed statistics.
         // Processor time comes from the host either way, so the sample
-        // is still worth having (SPEC 14.4).
+        // is still worth having (SPEC 17.7).
         let api = Arc::new(FakeApi::default());
         api.add("web", DOMAIN_RUNNING);
         api.lock().rss_kib = None;
-        let (client, _) = test_client(api.clone());
+        let client = test_client(api.clone());
         let sample = client.sample("web").await.unwrap().expect("a sample");
         assert_eq!(sample.rss_kib, None);
         assert!(sample.cpu_time_ns > 0);
@@ -1086,7 +1019,7 @@ mod tests {
         let api = Arc::new(FakeApi::default());
         api.add("web", DOMAIN_RUNNING);
         api.fail("memstats", "not supported");
-        let (client, _) = test_client(api.clone());
+        let client = test_client(api.clone());
         let sample = client.sample("web").await.unwrap().expect("a sample");
         assert_eq!(sample.rss_kib, None);
     }
@@ -1094,7 +1027,7 @@ mod tests {
     #[tokio::test]
     async fn client_create_clears_autostart() {
         let api = Arc::new(FakeApi::default());
-        let (client, _) = test_client(api.clone());
+        let client = test_client(api.clone());
         client.create("<domain/>").await.unwrap();
         let inner = api.lock();
         let domain = inner.domains.get("defined").unwrap();
@@ -1107,42 +1040,39 @@ mod tests {
     async fn client_create_undefines_on_start_failure() {
         let api = Arc::new(FakeApi::default());
         api.fail("create", "no memory");
-        let (client, _) = test_client(api.clone());
+        let client = test_client(api.clone());
         assert!(client.create("<domain/>").await.is_err());
         assert!(!api.lock().domains.contains_key("defined"));
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn client_stop_gracefully() {
         let api = Arc::new(FakeApi::default());
         api.add("web", DOMAIN_RUNNING);
         api.lock().shutdown_after_polls = 3;
-        let (client, sleeper) = test_client(api.clone());
+        let client = test_client(api.clone());
+        let started = tokio::time::Instant::now();
         assert_eq!(client.stop("web").await.unwrap(), StopResult::Graceful);
         assert!(!api.lock().calls.iter().any(|call| call == "destroy"));
-        assert_eq!(sleeper.durations.lock().unwrap().len(), 3);
+        assert_eq!(started.elapsed(), 3 * DEFAULT_POLL_INTERVAL);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn client_stop_forces_after_sixty_seconds() {
         let api = Arc::new(FakeApi::default());
         api.add("web", DOMAIN_RUNNING);
-        let (client, sleeper) = test_client(api.clone());
+        let client = test_client(api.clone());
+        let started = tokio::time::Instant::now();
         assert_eq!(client.stop("web").await.unwrap(), StopResult::Forced);
         assert_eq!(api.lock().domains["web"].state, DOMAIN_SHUTOFF);
-        let durations = sleeper.durations.lock().unwrap();
-        assert_eq!(
-            durations.len(),
-            (DEFAULT_STOP_TIMEOUT.as_millis() / DEFAULT_POLL_INTERVAL.as_millis()) as usize
-        );
-        assert_eq!(durations.iter().sum::<Duration>(), DEFAULT_STOP_TIMEOUT);
+        assert_eq!(started.elapsed(), DEFAULT_STOP_TIMEOUT);
     }
 
     #[tokio::test]
     async fn client_stop_of_stopped_domain_is_a_noop() {
         let api = Arc::new(FakeApi::default());
         api.add("web", DOMAIN_SHUTOFF);
-        let (client, _) = test_client(api.clone());
+        let client = test_client(api.clone());
         assert_eq!(
             client.stop("web").await.unwrap(),
             StopResult::AlreadyStopped
@@ -1155,12 +1085,11 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn client_stop_is_cancel_safe_while_sleeping() {
         let api = Arc::new(FakeApi::default());
         api.add("web", DOMAIN_RUNNING);
-        let mut client = Client::new(api);
-        client.sleeper = Arc::new(PendingSleeper);
+        let client = test_client(api);
         assert!(
             tokio::time::timeout(Duration::from_millis(10), client.stop("web"))
                 .await
@@ -1173,7 +1102,7 @@ mod tests {
         for (state, should_destroy) in [(DOMAIN_RUNNING, true), (DOMAIN_SHUTOFF, false)] {
             let api = Arc::new(FakeApi::default());
             api.add("web", state);
-            let (client, _) = test_client(api.clone());
+            let client = test_client(api.clone());
             client.remove("web").await.unwrap();
             let inner = api.lock();
             assert!(!inner.domains.contains_key("web"));
@@ -1188,13 +1117,13 @@ mod tests {
     async fn every_undefine_carries_the_nvram_flag() {
         let api = Arc::new(FakeApi::default());
         api.add("web", DOMAIN_RUNNING);
-        let (client, _) = test_client(api.clone());
+        let client = test_client(api.clone());
         client.remove("web").await.unwrap();
         assert_eq!(api.lock().undefine_flags, [DOMAIN_UNDEFINE_NVRAM]);
 
         let api = Arc::new(FakeApi::default());
         api.fail("create", "no memory");
-        let (client, _) = test_client(api.clone());
+        let client = test_client(api.clone());
         assert!(client.create("<domain/>").await.is_err());
         assert_eq!(api.lock().undefine_flags, [DOMAIN_UNDEFINE_NVRAM]);
     }
@@ -1204,15 +1133,12 @@ mod tests {
         let api = Arc::new(FakeApi::default());
         api.add("running-vm", DOMAIN_RUNNING);
         api.add("stopped-vm", DOMAIN_SHUTOFF);
-        let (client, _) = test_client(api);
+        let client = test_client(api);
         let domains = client.list().await.unwrap();
         assert_eq!(domains.len(), 2);
         let by_name: HashMap<_, _> = domains
             .into_iter()
-            .map(|domain| {
-                assert!(!domain.uuid.is_empty());
-                (domain.name, domain.state)
-            })
+            .map(|domain| (domain.name, domain.state))
             .collect();
         assert_eq!(by_name["running-vm"], State::Running);
         assert_eq!(by_name["stopped-vm"], State::Stopped);
@@ -1235,19 +1161,10 @@ mod tests {
         }
     }
 
-    #[test]
-    fn uuid_uses_the_canonical_form() {
-        let uuid = [
-            0x6d, 0x1e, 0x0f, 0x1c, 0x9a, 0x3b, 0x4f, 0x6e, 0x8a, 0x2d, 0x3c, 0x5b, 0x7e, 0x9f,
-            0x1a, 0x2b,
-        ];
-        assert_eq!(format_uuid(uuid), "6d1e0f1c-9a3b-4f6e-8a2d-3c5b7e9f1a2b");
-    }
-
     #[tokio::test]
     async fn client_define() {
         let api = Arc::new(FakeApi::default());
-        let client = Client::new(api.clone());
+        let client = test_client(api.clone());
         client.define("<domain/>").await.unwrap();
         assert_eq!(api.lock().domains["defined"].xml, "<domain/>");
         api.fail("define", "boom");
@@ -1258,7 +1175,7 @@ mod tests {
     async fn client_clear_autostart() {
         let api = Arc::new(FakeApi::default());
         api.add("web", DOMAIN_SHUTOFF);
-        let client = Client::new(api.clone());
+        let client = test_client(api.clone());
         client.clear_autostart("web").await.unwrap();
         assert_eq!(api.lock().domains["web"].autostart, 0);
     }
@@ -1308,7 +1225,7 @@ mod tests {
             };
             let domain_api: Arc<dyn LibvirtApi> = api.clone();
             let network_api: Arc<dyn NetworkApi> = api.clone();
-            let client = Client::new_with_network(domain_api, network_api);
+            let client = Client::with_apis(domain_api, network_api);
             let result = client.ensure_network("bento-user-1", "<network/>").await;
             assert_eq!(
                 result.is_err(),
@@ -1322,7 +1239,7 @@ mod tests {
 
     #[tokio::test]
     async fn client_without_network_api_cannot_manage_networks() {
-        let client = Client::new(Arc::new(FakeApi::default()));
+        let client = test_client(Arc::new(FakeApi::default()));
         assert!(client.ensure_network("n", "<network/>").await.is_err());
     }
 
@@ -1336,7 +1253,7 @@ mod tests {
                 message: "no domain".to_string(),
             }),
         );
-        let client = Client::new(api);
+        let client = test_client(api);
         assert!(matches!(
             client.state("ghost").await,
             Err(Error::DomainNotFound(_))
@@ -1358,7 +1275,7 @@ mod tests {
             inner.err_on.insert("create".to_string(), InjectedError::Io);
             inner.fail_after_effect.insert("create".to_string());
         }
-        let (client, _) = test_client(api.clone());
+        let client = test_client(api.clone());
         assert!(client.create("<domain/>").await.is_err());
         let inner = api.lock();
         assert!(
@@ -1376,7 +1293,7 @@ mod tests {
     async fn a_start_that_failed_cleanly_is_not_destroyed() {
         let api = Arc::new(FakeApi::default());
         api.fail("create", "no memory");
-        let (client, _) = test_client(api.clone());
+        let client = test_client(api.clone());
         assert!(client.create("<domain/>").await.is_err());
         assert!(!api.lock().calls.iter().any(|call| call == "destroy"));
     }
@@ -1392,7 +1309,7 @@ mod tests {
         api.lock()
             .err_on
             .insert("destroy".to_string(), InjectedError::Io);
-        let (client, _) = test_client(api.clone());
+        let client = test_client(api.clone());
         let error = client.create("<domain/>").await.unwrap_err();
         assert!(error.to_string().contains("cleanup failed"), "{error}");
     }
@@ -1408,7 +1325,7 @@ mod tests {
                 .insert("shutdown".to_string(), invalid("domain is not running"));
             inner.fail_after_effect.insert("shutdown".to_string());
         }
-        let (client, _) = test_client(api);
+        let client = test_client(api);
         assert_eq!(
             client.stop("web").await.unwrap(),
             StopResult::AlreadyStopped
@@ -1422,7 +1339,7 @@ mod tests {
         api.lock()
             .err_on
             .insert("shutdown".to_string(), invalid("busy"));
-        let (client, _) = test_client(api);
+        let client = test_client(api);
         assert!(client.stop("web").await.is_err());
     }
 
@@ -1437,7 +1354,7 @@ mod tests {
                 .insert("destroy".to_string(), invalid("domain is not running"));
             inner.fail_after_effect.insert("destroy".to_string());
         }
-        let (client, _) = test_client(api.clone());
+        let client = test_client(api.clone());
         client.remove("web").await.unwrap();
         assert!(api.lock().domains.is_empty());
     }
@@ -1448,7 +1365,7 @@ mod tests {
         api.add("kept", DOMAIN_RUNNING);
         api.add("gone", DOMAIN_RUNNING);
         api.lock().vanished.insert("gone".to_string());
-        let (client, _) = test_client(api);
+        let client = test_client(api);
         let domains = client.list().await.unwrap();
         assert_eq!(domains.len(), 1);
         assert_eq!(domains[0].name, "kept");

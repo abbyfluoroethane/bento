@@ -1,11 +1,9 @@
-//! `bentod check`: the deployment preflight (SPEC 4.2, DEPLOYING.md
-//! sections 1, 2, and 6). It reads the host and prints every requirement
-//! with its fix. It changes no host setting; the directory write probe
-//! makes and deletes one file in each checked directory.
+//! `bentod check`: the deployment preflight (SPEC 4.2, DEPLOYING.md sections
+//! 1, 2, and 6). It prints every requirement with its fix and changes no host
+//! setting; the directory probe makes and deletes one file per directory.
 //!
-//! The result is the truth for this process. The units run as root, so
-//! run `bentod check` as root for the full result: without root, the
-//! root-privileges warning shows, and the nftables, port, and directory
+//! The result is the truth for this process. The units run as root, so run it
+//! as root for the full result: otherwise the nftables, port, and directory
 //! checks fail for this user only.
 
 use std::ffi::OsString;
@@ -20,32 +18,33 @@ struct Flags {
     online: bool,
 }
 
-fn parse_flags(args: &[OsString]) -> Result<Flags, String> {
+#[derive(Debug, thiserror::Error)]
+#[error("flag provided but not defined: {0}")]
+struct UnknownFlag(String);
+
+fn parse_flags(args: &[OsString]) -> Result<Flags, UnknownFlag> {
     let mut flags = Flags::default();
     for arg in args {
         match arg.to_string_lossy().as_ref() {
             "-json" | "--json" => flags.json = true,
             "-online" | "--online" => flags.online = true,
-            other => return Err(format!("check: flag provided but not defined: {other}")),
+            other => return Err(UnknownFlag(other.to_string())),
         }
     }
     Ok(flags)
 }
 
-/// Returns the exit status: 0 when no fatal requirement is unmet, 1 when
-/// one is, 2 for a usage error. A configuration that does not load is a
-/// requirement of the report, not an early exit, so the operator sees
-/// the host requirements too.
+/// Returns the exit status: 0 when no fatal requirement is unmet, 1 when one
+/// is, 2 for a usage error. A configuration that fails to load is a line of
+/// the report, not an early exit, so the host requirements still show.
 pub(crate) async fn run_check(config_path: &Path, args: &[OsString]) -> i32 {
     let config_path = config_path.to_path_buf();
     let args = args.to_vec();
-    // The running binary, so that a fix command runs this bentod and not
-    // the first one on the PATH of whoever copies it.
+    // Fix commands run this binary, not the first bentod on PATH.
     let bentod = std::env::current_exe()
         .map(|path| path.display().to_string())
         .unwrap_or_else(|_| "bentod".to_string());
-    // Binds, a /proc scan, and a child process: blocking work that stays
-    // off the async workers.
+    // Binds, a /proc scan, and a child process: keep them off the async workers.
     let status = tokio::task::spawn_blocking(move || {
         run_check_with(
             &config_path,
@@ -74,7 +73,9 @@ fn run_check_with(
     let flags = match parse_flags(args) {
         Ok(flags) => flags,
         Err(error) => {
-            eprintln!("bentod {error}\nUsage: bentod [-config path] check [-json] [-online]");
+            eprintln!(
+                "bentod check: {error}\nUsage: bentod [--config PATH] check [--json] [--online]"
+            );
             return 2;
         }
     };
@@ -86,15 +87,14 @@ fn run_check_with(
         config: config.as_ref(),
         config_error,
         config_path: fix_config_path(config_path),
-        role: bento_preflight::detect_role(config.as_ref()),
+        role: bento_preflight::detect_role(
+            config.as_ref(),
+            probe.unit_installed(bento_preflight::SERVE_UNIT),
+        ),
         online: flags.online,
-        // The instances that request nested virtualization live in the
-        // database. Opening it can migrate it, so the nested check stays
-        // out.
+        // Nested instances are in the database, and opening it can migrate it.
         nested_wanted: false,
-        // The truth for this process. An operator who runs the check
-        // without root sees what this user can do; the root-privileges
-        // line says to run it as root for the full result.
+        // What this user can do; the root-privileges line says so.
         privilege: Privilege::Actual,
         binds: true,
     };
@@ -118,10 +118,9 @@ fn run_check_with(
     if report.ok() { 0 } else { 1 }
 }
 
-/// The `-config` value for fix commands. The default path is what
-/// `bentod` reads with no flag, so a fix command that omits it runs
-/// against the same file. A relative path is made absolute: the operator
-/// can run the fix from a different directory, or under sudo.
+/// The config path for fix commands; `None` for the default, which
+/// `bentod` reads with no flag. A relative path is made absolute, since the
+/// operator may run the fix elsewhere or under sudo.
 fn fix_config_path(config_path: &Path) -> Option<PathBuf> {
     if config_path == Path::new(crate::DEFAULT_CONFIG_PATH) {
         return None;
@@ -136,9 +135,8 @@ fn fix_config_path(config_path: &Path) -> Option<PathBuf> {
     )
 }
 
-/// Replaces the bare program name `bentod` in each fix command. Under
-/// sudo, a bare name is looked up in the `secure_path` of sudo, which can
-/// hold a different bentod or none.
+/// Replaces the bare program name `bentod` in each fix command; under sudo a
+/// bare name is looked up in `secure_path`.
 fn name_binary(report: &mut Report, bentod: &str) {
     for requirement in &mut report.requirements {
         if let Some(fix) = &mut requirement.fix {
@@ -187,8 +185,8 @@ fn shell_word(word: &str) -> String {
     }
 }
 
-/// The human report: one section for each group, one line for each
-/// requirement, a fix under each failure, and a count line.
+/// The human report: a section per group, a line per requirement, a fix under
+/// each failure, and a count line.
 fn render(report: &Report) -> String {
     let mut out = format!("Bento preflight for a {} machine\n", report.role);
     let mut current = None;
@@ -253,7 +251,10 @@ mod tests {
                 online: true
             }
         );
-        assert!(parse_flags(&args(&["-fix"])).is_err());
+        assert_eq!(
+            parse_flags(&args(&["-fix"])).unwrap_err().to_string(),
+            "flag provided but not defined: -fix"
+        );
     }
 
     #[test]
@@ -340,7 +341,7 @@ mod tests {
         let config = directory.path().join("bento.toml");
         std::fs::write(
             &config,
-            "base_domain = \"example.org\"\n",
+            "base_domain = \"example.org\"\n\n[[images]]\nname = \"debian-13\"\n\n[[images.sources]]\narch = \"x86_64\"\nurl = \"https://cloud.example.org/debian-13-amd64.qcow2\"\n",
         )
         .unwrap();
         // No image file yet, so images-fetched offers fetch-images.
@@ -367,7 +368,7 @@ mod tests {
             fetch["fix"]["commands"][0],
             serde_json::json!([
                 "/opt/bento/bentod",
-                "-config",
+                "--config",
                 config.display().to_string(),
                 "fetch-images"
             ])

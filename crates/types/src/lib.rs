@@ -1,14 +1,33 @@
 //! Core domain types shared across the Bento crates.
 //!
-//! The definitions follow SPEC.md sections 11 and 12. This crate holds
-//! types only, no behavior beyond parsing and rendering the string enums
-//! that reach SQLite, the JSON API, and the command line interface.
+//! The definitions follow SPEC.md sections 14 and 16. This crate holds
+//! types only, no behavior beyond parsing and rendering the identifiers and
+//! string enums that reach SQLite, the JSON API, and the command line
+//! interface.
 
 use std::fmt;
+use std::net::Ipv4Addr;
 use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
+
+mod clock;
+mod ids;
+mod net;
+mod wire;
+
+pub use clock::{Clock, SystemClock};
+
+pub use ids::{HostId, InstanceId, SlotNumber, UserId};
+pub use net::{Ipv4Prefix, MacAddr, PrefixError};
+pub use wire::ParseError;
+
+#[cfg(feature = "sqlite")]
+#[doc(hidden)]
+pub use rusqlite;
+#[doc(hidden)]
+pub use serde;
 
 /// Renders an error and its whole `source()` chain as one line, joined
 /// with ": ". An error's own text names only its layer, so a message
@@ -29,160 +48,111 @@ pub fn error_chain(error: &(dyn std::error::Error + 'static)) -> String {
     text
 }
 
-/// A value that did not name any variant of a string enum.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[error("types: {value:?} is not a valid {kind}")]
-pub struct ParseError {
-    /// The name of the enum that rejected the value.
-    pub kind: &'static str,
-    /// The value that was rejected.
-    pub value: String,
+wire_enum! {
+    /// The observed state of an instance. libvirt is authoritative for this
+    /// value (SPEC 14.1).
+    pub enum State("state") {
+        Running = "running",
+        Stopped = "stopped",
+        Starting = "starting",
+        /// The row exists but the domain does not yet. A `create` or `copy`
+        /// owns the row until it finishes; the poll must not overwrite this
+        /// value and restore must not start the row (SPEC 14.5).
+        Provisioning = "provisioning",
+    }
 }
 
-/// Parses a string enum through its serde form, so the `rename_all`
-/// attribute is the one source of the wire names. Each `as_str` must agree
-/// with it; a test checks that.
-fn parse_wire<T: serde::de::DeserializeOwned>(
-    kind: &'static str,
-    value: &str,
-) -> Result<T, ParseError> {
-    use serde::de::IntoDeserializer;
-    T::deserialize(IntoDeserializer::<serde::de::value::Error>::into_deserializer(value))
-        .map_err(|_| ParseError::new(kind, value))
+wire_enum! {
+    /// The state the last user action asked for. Bento is authoritative for
+    /// this value (SPEC 14.1). It never holds `starting`.
+    pub enum DesiredState("desired state") {
+        Running = "running",
+        Stopped = "stopped",
+    }
 }
 
-impl ParseError {
-    fn new(kind: &'static str, value: &str) -> Self {
-        Self {
-            kind,
-            value: value.to_string(),
+wire_enum! {
+    /// How the HTTP proxy treats requests for an instance name (SPEC 11.4).
+    #[derive(Default)]
+    pub enum Visibility("visibility") {
+        #[default]
+        Off = "off",
+        Private = "private",
+        Public = "public",
+    }
+}
+
+wire_enum! {
+    /// A CPU architecture, spelled as libvirt and `std::env::consts::ARCH`
+    /// spell it. Bento runs KVM guests only, so a guest has the architecture
+    /// of the runner that hosts it (SPEC 6.2).
+    #[derive(PartialOrd, Ord)]
+    pub enum Arch("architecture") {
+        X86_64 = "x86_64",
+        Aarch64 = "aarch64",
+    }
+}
+
+impl Arch {
+    /// The architecture this binary runs on, or `None` on one Bento does
+    /// not support.
+    pub fn host() -> Option<Self> {
+        std::env::consts::ARCH.parse().ok()
+    }
+}
+
+#[cfg(test)]
+mod arch_tests {
+    use super::*;
+
+    #[test]
+    fn arch_round_trips_through_text_and_json() {
+        for (arch, text) in [(Arch::X86_64, "x86_64"), (Arch::Aarch64, "aarch64")] {
+            assert_eq!(arch.to_string(), text);
+            assert_eq!(text.parse::<Arch>().unwrap(), arch);
+            assert_eq!(serde_json::to_string(&arch).unwrap(), format!("\"{text}\""));
+            assert_eq!(
+                serde_json::from_str::<Arch>(&format!("\"{text}\"")).unwrap(),
+                arch
+            );
         }
     }
-}
 
-/// The observed state of an instance. libvirt is authoritative for this
-/// value (SPEC 11.1).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum State {
-    Running,
-    Stopped,
-    Starting,
-    /// The row exists but the domain does not yet. A `create` or `copy`
-    /// owns the row until it finishes; the poll must not overwrite this
-    /// value and restore must not start the row (SPEC 11.2).
-    Provisioning,
-}
-
-impl State {
-    /// The wire form, as stored in `instances.state`.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            State::Running => "running",
-            State::Stopped => "stopped",
-            State::Starting => "starting",
-            State::Provisioning => "provisioning",
+    #[test]
+    fn arch_rejects_other_spellings() {
+        for text in ["", "amd64", "arm64", "X86_64", "riscv64"] {
+            let error = text.parse::<Arch>().unwrap_err();
+            assert_eq!(error.kind, "architecture");
         }
     }
-}
 
-impl fmt::Display for State {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-impl FromStr for State {
-    type Err = ParseError;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        parse_wire("state", s)
-    }
-}
-
-/// The state the last user action asked for. Bento is authoritative for
-/// this value (SPEC 11.1). It never holds `starting`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum DesiredState {
-    Running,
-    Stopped,
-}
-
-impl DesiredState {
-    /// The wire form, as stored in `instances.desired_state`.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            DesiredState::Running => "running",
-            DesiredState::Stopped => "stopped",
-        }
-    }
-}
-
-impl fmt::Display for DesiredState {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-impl FromStr for DesiredState {
-    type Err = ParseError;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        parse_wire("desired state", s)
-    }
-}
-
-/// How the HTTP proxy treats requests for an instance name (SPEC 9.2).
-/// The default is [`Visibility::Off`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Visibility {
-    #[default]
-    Off,
-    Private,
-    Public,
-}
-
-impl Visibility {
-    /// The wire form, as stored in `instances.visibility`.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Visibility::Off => "off",
-            Visibility::Private => "private",
-            Visibility::Public => "public",
-        }
-    }
-}
-
-impl fmt::Display for Visibility {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-impl FromStr for Visibility {
-    type Err = ParseError;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        parse_wire("visibility", s)
+    #[test]
+    fn host_arch_matches_the_build_target() {
+        let expected = match std::env::consts::ARCH {
+            "x86_64" => Some(Arch::X86_64),
+            "aarch64" => Some(Arch::Aarch64),
+            _ => None,
+        };
+        assert_eq!(Arch::host(), expected);
     }
 }
 
 /// One virtual machine. One instance is one libvirt domain. The UUID is
-/// the identifier; the name is a label that can change (SPEC 7.2).
+/// the identifier; the name is a label that can change (SPEC 10.2).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Instance {
-    pub uuid: String,
+    pub uuid: InstanceId,
     pub name: String,
-    pub owner_id: i64,
-    pub host_id: i64,
+    pub owner_id: UserId,
+    pub host_id: HostId,
     pub image_name: String,
-    pub base_checksum: String,
+    pub base_checksum: Checksum,
+    /// The architecture the guest runs, fixed at creation (SPEC 6.2).
+    pub arch: Arch,
     pub state: State,
     pub desired_state: DesiredState,
-    pub address: String,
-    pub mac: String,
+    pub address: Ipv4Addr,
+    pub mac: MacAddr,
     pub vcpu: u32,
     pub memory_mib: u64,
     pub disk_gib: u64,
@@ -193,15 +163,15 @@ pub struct Instance {
     #[serde(with = "time::serde::rfc3339")]
     pub created_at: OffsetDateTime,
     /// The last SSH connection or HTTP request. Bento never acts on this
-    /// column; it only helps a user find a forgotten instance (SPEC 12).
+    /// column; it only helps a user find a forgotten instance (SPEC 16.1).
     #[serde(with = "time::serde::rfc3339::option")]
     pub last_seen_at: Option<OffsetDateTime>,
-    /// The runner slot that supplied `address` (MULTI-NODE 16). `None`
-    /// until slot-aware allocation places it (MULTI-NODE 22 step 6).
-    pub slot: Option<u64>,
+    /// The runner slot that supplied `address` (SPEC 11.3). `None` until
+    /// `bentod reconcile` places an instance from an older database.
+    pub slot: Option<SlotNumber>,
 }
 
-/// The guest port that receives HTTP when an instance sets none (SPEC 9.1).
+/// The guest port that receives HTTP when an instance sets none (SPEC 11.3).
 pub const DEFAULT_HTTP_PORT: u16 = 80;
 
 impl Instance {
@@ -216,22 +186,22 @@ impl Instance {
     }
 }
 
-/// A person with a Bento account (SPEC 12).
+/// A person with a Bento account (SPEC 16.1).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct User {
-    pub id: i64,
+    pub id: UserId,
     pub name: String,
     pub email: String,
     /// Set by the operator by hand; until then the user has no dashboard
     /// login (SPEC 13).
     pub oidc_subject: Option<String>,
-    /// The `/24` of the user (SPEC 6.2).
-    pub subnet: String,
+    /// The `/24` of the user (SPEC 9.2).
+    pub subnet: Ipv4Prefix,
     #[serde(with = "time::serde::rfc3339")]
     pub created_at: OffsetDateTime,
 }
 
-/// One resource ceiling of a host (SPEC 6.1). `Limit(0)` means no room at
+/// One resource ceiling of a host (SPEC 8.1). `Limit(0)` means no room at
 /// all. Only `Unbounded` skips a check, and no number reads as it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Ceiling {
@@ -261,7 +231,7 @@ impl std::fmt::Display for Ceiling {
     }
 }
 
-/// What the host can hold (SPEC 6.1). Bento has no per-user limit, so
+/// What the host can hold (SPEC 8.1). Bento has no per-user limit, so
 /// these two ceilings are the only bound on a create or a resize. The
 /// binary reads them from the host once at startup. There is no default:
 /// a caller names each ceiling, or names [`Capacity::unbounded`].
@@ -270,7 +240,7 @@ impl std::fmt::Display for Ceiling {
 /// virtual processors than it has cores.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Capacity {
-    /// Host memory times the operator's overcommit ratio (SPEC 5.3).
+    /// Host memory times the operator's overcommit ratio (SPEC 6.4).
     pub memory_mib: Ceiling,
     /// The size of the storage volume, against virtual disk size.
     pub disk_gib: Ceiling,
@@ -278,7 +248,7 @@ pub struct Capacity {
 
 impl Capacity {
     /// Applies the deployment's memory allowance to one host's physical
-    /// figures, shared by placement and the final capacity check (SPEC 6.1).
+    /// figures, shared by placement and the final capacity check (SPEC 8.1).
     pub fn from_host(memory_mib: u64, disk_gib: u64, overcommit_ratio: f64) -> Self {
         Self::limited(
             overcommitted_memory_mib(memory_mib, overcommit_ratio),
@@ -304,7 +274,7 @@ impl Capacity {
     }
 }
 
-/// Host memory times the operator's overcommit ratio (SPEC 5.3).
+/// Host memory times the operator's overcommit ratio (SPEC 6.4).
 pub fn overcommitted_memory_mib(memory_mib: u64, overcommit_ratio: f64) -> u64 {
     // A float scale has no exact integer form; `as` saturates, so a
     // negative or NaN ratio gives 0 and an overflow gives `u64::MAX`.
@@ -332,11 +302,11 @@ pub fn mib_from_gib(gib: f64) -> u64 {
 }
 
 /// One public key registered by a user. The SSH frontend looks keys up by
-/// fingerprint on every connection (SPEC 12).
+/// fingerprint on every connection (SPEC 13.2).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SshKey {
     pub id: i64,
-    pub user_id: i64,
+    pub user_id: UserId,
     pub public_key: String,
     pub fingerprint: String,
     pub comment: String,
@@ -344,23 +314,23 @@ pub struct SshKey {
     pub created_at: OffsetDateTime,
 }
 
-/// A machine that runs libvirtd and holds instances. Version 1 supports
-/// one host (SPEC 12).
+/// A machine that runs libvirtd and holds instances (SPEC 16.1).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Host {
-    pub id: i64,
+    pub id: HostId,
     /// The durable identity of the machine, from `/etc/machine-id`. This
-    /// is the key; `name` is a label (MULTI-NODE 16). It is `None` only
-    /// for a row a version-1 database carried and no machine has claimed.
+    /// is the key; `name` is a label (SPEC 16.1). It is `None` only
+    /// for a row carried over from an older database that no machine has
+    /// claimed.
     pub machine_id: Option<String>,
     pub name: String,
     pub libvirt_uri: String,
     /// Where the controller reaches this host's runner service
-    /// (MULTI-NODE 11.2). `None` for a version-1 host, which the controller
+    /// (SPEC 15.2). `None` for the controller machine, which the controller
     /// drives through its own libvirt socket.
     pub endpoint: Option<String>,
     /// The next hop other machines use to reach this machine's guest
-    /// slots (MULTI-NODE 8.5).
+    /// slots (SPEC 9.5).
     ///
     /// It is separate from `endpoint` because management traffic and
     /// guest data need not share a path: a deployment can keep management
@@ -375,90 +345,132 @@ pub struct Host {
     pub created_at: OffsetDateTime,
 }
 
-/// Whether a host takes new instances (MULTI-NODE 18).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Placement {
-    #[default]
-    Active,
-    /// Keeps its guests, takes nothing new, and waits to be emptied.
-    Draining,
-    /// Emptied and retired. The row stays for the audit trail.
-    Removed,
-}
-
-impl Placement {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Placement::Active => "active",
-            Placement::Draining => "draining",
-            Placement::Removed => "removed",
-        }
+wire_enum! {
+    /// Whether a host takes new instances (SPEC 21.5).
+    #[derive(Default)]
+    pub enum Placement("placement") {
+        #[default]
+        Active = "active",
+        /// Keeps its guests, takes nothing new, and waits to be emptied.
+        Draining = "draining",
+        /// Emptied and retired. The row stays for the audit trail.
+        Removed = "removed",
     }
 }
 
-impl FromStr for Placement {
-    type Err = ParseError;
+wire_enum! {
+    /// How a host looked when the controller last called it.
+    #[derive(Default)]
+    pub enum HostHealth("host health") {
+        /// Never called.
+        #[default]
+        Unknown = "unknown",
+        Ok = "ok",
+        Unreachable = "unreachable",
+        /// The endpoint answered as a different machine than the one this row
+        /// records. Bento places nothing there until an operator fixes it.
+        Mismatched = "mismatched",
+    }
+}
 
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        parse_wire("placement", s)
+impl HostHealth {
+    /// Whether the controller may place a new instance here. Only a host
+    /// that answered as itself qualifies.
+    pub fn placeable(self) -> bool {
+        matches!(self, HostHealth::Ok)
     }
 }
 
 /// What a new instance needs from a machine, so placement can weigh
-/// every machine against it (MULTI-NODE 12).
+/// every machine against it (SPEC 8.2).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Placing {
     pub vcpu: u32,
     pub memory_mib: u64,
     pub disk_gib: u64,
-    /// The architecture of the image the instance boots. A machine of
-    /// another architecture cannot run it.
-    pub arch: Option<String>,
+    pub image_name: String,
+    /// The architecture the user asked for, if any.
+    pub arch: Option<Arch>,
 }
 
-/// One runner slot: the same subprefix of every user `/24` (MULTI-NODE 7.2).
+/// One runner slot: the same subprefix of every user `/24` (SPEC 11.3).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Slot {
-    pub slot: u64,
-    pub state: SlotState,
-    pub owner_host_id: i64,
+    pub number: SlotNumber,
+    pub owner_host_id: HostId,
     /// Increases every time the slot changes hands. A runner refuses an
-    /// ownership claim older than the one it holds (MULTI-NODE 11.3).
+    /// ownership claim older than the one it holds (SPEC 15.4).
     pub ownership_epoch: i64,
-    pub source_host_id: Option<i64>,
-    pub destination_host_id: Option<i64>,
-    pub operation_id: Option<String>,
+    pub state: SlotState,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
+/// Where a slot stands. Only `Moving` carries a handover, so a stored
+/// `moving` row without one cannot be built.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SlotState {
-    #[default]
     Active,
+    /// Still routed to its owner, which is being emptied.
     Draining,
-    Moving,
+    /// Has no single owner, so no machine gets a route to it (SPEC 11.3).
+    Moving(Handover),
+}
+
+/// The parties and operation of a slot that is moving between machines.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Handover {
+    pub source: HostId,
+    pub destination: HostId,
+    pub operation_id: String,
 }
 
 impl SlotState {
-    pub fn as_str(self) -> &'static str {
+    /// The name stored in the `state` column and shown to operators.
+    pub fn name(&self) -> &'static str {
         match self {
-            SlotState::Active => "active",
-            SlotState::Draining => "draining",
-            SlotState::Moving => "moving",
+            Self::Active => "active",
+            Self::Draining => "draining",
+            Self::Moving(_) => "moving",
+        }
+    }
+
+    pub fn is_active(&self) -> bool {
+        matches!(self, Self::Active)
+    }
+
+    pub fn is_moving(&self) -> bool {
+        matches!(self, Self::Moving(_))
+    }
+}
+
+impl Slot {
+    /// A slot nobody has held before.
+    pub fn new(number: SlotNumber, owner_host_id: HostId) -> Self {
+        Self {
+            number,
+            owner_host_id,
+            ownership_epoch: 0,
+            state: SlotState::Active,
+        }
+    }
+
+    /// The slot after `host` claims it. The current owner keeps it as it
+    /// is; any other host takes it active, with a higher epoch and no
+    /// handover.
+    #[must_use]
+    pub fn given_to(&self, host: HostId) -> Self {
+        if self.owner_host_id == host {
+            return self.clone();
+        }
+        Self {
+            number: self.number,
+            owner_host_id: host,
+            ownership_epoch: self.ownership_epoch + 1,
+            state: SlotState::Active,
         }
     }
 }
 
-impl FromStr for SlotState {
-    type Err = ParseError;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        parse_wire("slot state", s)
-    }
-}
-
-/// The controller lease (MULTI-NODE 11.3). Only its holder may dispatch.
+/// The controller lease (SPEC 15.4). Only its holder may dispatch.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Lease {
     /// Random, one for each controller process.
@@ -469,7 +481,7 @@ pub struct Lease {
     pub expires_at: OffsetDateTime,
 }
 
-/// Settings that belong to the deployment (MULTI-NODE 19).
+/// Settings that belong to the deployment (SPEC 4.3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Deployment {
     /// 24, 25, 26, or 27.
@@ -478,84 +490,207 @@ pub struct Deployment {
 
 impl Deployment {
     /// How many slots the prefix divides a user `/24` into: 1, 2, 4, or 8.
-    pub fn slot_count(&self) -> u64 {
+    pub fn slot_count(&self) -> u32 {
         1 << (self.runner_prefix.saturating_sub(24)).min(3)
     }
-}
 
-/// A named entry in the operator allowlist (SPEC 5.1).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum ImageKind {
-    #[default]
-    Qcow2,
-    Oci,
-}
-
-impl ImageKind {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Qcow2 => "qcow2",
-            Self::Oci => "oci",
-        }
+    /// The slot whose subprefix holds `address`, from its host octet.
+    pub fn slot_of(&self, address: Ipv4Addr) -> SlotNumber {
+        let shift = 8 - self.runner_prefix.saturating_sub(24).min(3);
+        SlotNumber(u32::from(address.octets()[3]) >> shift)
     }
 }
 
-impl std::str::FromStr for ImageKind {
-    type Err = String;
-
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
-        parse_wire("image kind", value).map_err(|_| format!("unknown image kind {value:?}"))
-    }
-}
-
+/// A named entry in the operator allowlist: one source for each
+/// architecture the image is offered for (SPEC 7).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Image {
     pub name: String,
-    /// Download URL for qcow2 entries, or an OCI image reference for bootc.
-    pub url: String,
-    #[serde(default)]
-    pub kind: ImageKind,
-    /// When set, a download whose checksum differs is rejected. `None`
-    /// means trust on first use.
-    pub pinned_checksum: Option<String>,
-    pub current_checksum: Option<String>,
+    pub sources: Vec<ImageSource>,
 }
 
-/// One downloaded file for an image, identified by its checksum and
-/// stored at a content-addressed path (SPEC 5.1).
+impl Image {
+    /// An image with no source is retired: it is never fetched and cannot
+    /// back a new instance, but instances built on it keep working.
+    pub fn is_retired(&self) -> bool {
+        self.sources.is_empty()
+    }
+
+    pub fn source(&self, arch: Arch) -> Option<&ImageSource> {
+        self.sources.iter().find(|source| source.arch == arch)
+    }
+}
+
+/// Where one architecture's build of an image comes from.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImageSource {
+    pub arch: Arch,
+    /// qcow2 download URL.
+    pub url: String,
+    /// When set, a download whose checksum differs is rejected. `None`
+    /// means trust on first use.
+    pub pinned: Option<Checksum>,
+}
+
+/// One downloaded file for an image, identified by its checksum. Each
+/// machine derives the path from its own image directory (SPEC 7).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ImageVersion {
-    pub checksum: String,
+    pub checksum: Checksum,
     pub image_name: String,
-    pub path: String,
+    pub arch: Arch,
     pub size: u64,
-    /// How this immutable disk version was produced.
-    #[serde(default)]
-    pub kind: ImageKind,
-    /// Digest of the OCI image used to build this disk, when applicable.
-    #[serde(default)]
-    pub source_digest: Option<String>,
+    /// The disk size the guest sees, from `qemu-img info`.
+    pub virtual_size: Option<u64>,
     #[serde(with = "time::serde::rfc3339")]
     pub fetched_at: OffsetDateTime,
 }
 
+/// What the `images` views show for one allowlist entry: each
+/// architecture's source, who holds which current version, and how many
+/// instances run an older one (SPEC 7.1). No arches means retired.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImageStatus {
+    pub name: String,
+    pub arches: Vec<ArchStatus>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArchStatus {
+    pub arch: Arch,
+    pub url: String,
+    pub pinned: Option<Checksum>,
+    /// Each machine of this architecture and its current version.
+    pub holders: Vec<ImageHolder>,
+    /// Instances of this image and architecture whose base is not their
+    /// machine's current version.
+    pub older_instances: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImageHolder {
+    pub host: String,
+    pub checksum: Checksum,
+}
+
+/// A SHA-256 content address. The canonical text is `sha256-<64 lowercase
+/// hex>`; parsing also takes the bare hex and the `sha256:` prefix that old
+/// rows and protocol messages carry.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Checksum(String);
+
+impl Checksum {
+    /// Builds the checksum of a finished SHA-256 digest.
+    pub fn from_digest(digest: &[u8; 32]) -> Self {
+        Self(digest.iter().map(|byte| format!("{byte:02x}")).collect())
+    }
+
+    /// A checksum of 32 copies of one byte, for fixtures.
+    pub fn filled(byte: u8) -> Self {
+        Self::from_digest(&[byte; 32])
+    }
+
+    /// The 64 hex digits, without the prefix.
+    pub fn hex(&self) -> &str {
+        &self.0
+    }
+
+    /// The name of the file that holds this content in an image directory.
+    pub fn file_name(&self) -> String {
+        format!("{self}.qcow2")
+    }
+}
+
+impl fmt::Display for Checksum {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "sha256-{}", self.0)
+    }
+}
+
+impl FromStr for Checksum {
+    type Err = ParseError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let lower = s.trim().to_ascii_lowercase();
+        let hex = lower
+            .strip_prefix("sha256-")
+            .or_else(|| lower.strip_prefix("sha256:"))
+            .unwrap_or(&lower);
+        if hex.len() == 64 && hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            Ok(Self(hex.to_owned()))
+        } else {
+            Err(ParseError::new("checksum", s))
+        }
+    }
+}
+
+impl Serialize for Checksum {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(self)
+    }
+}
+
+impl<'de> Deserialize<'de> for Checksum {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let text = String::deserialize(deserializer)?;
+        text.parse().map_err(serde::de::Error::custom)
+    }
+}
+
+#[cfg(test)]
+mod checksum_tests {
+    use super::*;
+
+    #[test]
+    fn every_spelling_normalises_to_the_canonical_form() {
+        let hex = "ab".repeat(32);
+        for text in [
+            hex.clone(),
+            hex.to_uppercase(),
+            format!("sha256:{hex}"),
+            format!("sha256-{hex}"),
+            format!(" sha256-{} ", hex.to_uppercase()),
+        ] {
+            let checksum: Checksum = text.parse().unwrap();
+            assert_eq!(checksum.to_string(), format!("sha256-{hex}"));
+            assert_eq!(checksum.file_name(), format!("sha256-{hex}.qcow2"));
+        }
+    }
+
+    #[test]
+    fn malformed_checksums_are_refused() {
+        for text in ["", "ab", "zz".repeat(32).as_str(), "../../etc/passwd"] {
+            assert_eq!(text.parse::<Checksum>().unwrap_err().kind, "checksum");
+        }
+    }
+
+    #[test]
+    fn json_uses_the_canonical_form_and_reads_the_bare_one() {
+        let hex = "0f".repeat(32);
+        let checksum: Checksum = serde_json::from_str(&format!("\"{hex}\"")).unwrap();
+        assert_eq!(
+            serde_json::to_string(&checksum).unwrap(),
+            format!("\"sha256-{hex}\"")
+        );
+    }
+}
+
 /// Grants a second user access to an instance. Shares key on the instance
-/// UUID, never on the name (SPEC 7.2, 12).
+/// UUID, never on the name (SPEC 10.2, 16.1).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Share {
-    pub instance_uuid: String,
-    pub user_id: i64,
+    pub instance_uuid: InstanceId,
+    pub user_id: UserId,
     #[serde(with = "time::serde::rfc3339")]
     pub created_at: OffsetDateTime,
 }
 
-/// A name released by a delete or a rename, for the cooldown in SPEC 7.2.
+/// A name released by a delete or a rename, for the cooldown in SPEC 10.2.
 /// Rows are kept after the cooldown expires.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReleasedName {
     pub name: String,
-    pub previous_owner_id: i64,
+    pub previous_owner_id: UserId,
     #[serde(with = "time::serde::rfc3339")]
     pub released_at: OffsetDateTime,
 }
@@ -579,21 +714,21 @@ pub struct Pairing {
     #[serde(with = "time::serde::rfc3339")]
     pub expires_at: OffsetDateTime,
     /// Set once the key has been linked. A pairing is single-use.
-    pub linked_user_id: Option<i64>,
+    pub linked_user_id: Option<UserId>,
 }
 
 /// Programmatic access. Only the hash of the token is stored (SPEC 13).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Token {
     pub id: i64,
-    pub user_id: i64,
+    pub user_id: UserId,
     pub hash: String,
     /// `None` for a token that never expires.
     #[serde(with = "time::serde::rfc3339::option")]
     pub expires_at: Option<OffsetDateTime>,
 }
 
-/// The shape rule for an instance name (SPEC 7.2).
+/// The shape rule for an instance name (SPEC 10.2).
 ///
 /// A name is one DNS label: lower-case letters, digits, and inner hyphens,
 /// 1 to 63 characters. The name becomes a host name and an SSH user name,
@@ -609,7 +744,7 @@ pub fn valid_name(name: &str) -> bool {
 }
 
 /// Whether `name` is reserved and so cannot become an instance name
-/// (SPEC 7.4). Both a create and a rename consult this.
+/// (SPEC 10.4). Both a create and a rename consult this.
 pub fn is_reserved(name: &str, reserved: &[String]) -> bool {
     reserved.iter().any(|entry| entry == name)
 }
@@ -617,7 +752,7 @@ pub fn is_reserved(name: &str, reserved: &[String]) -> bool {
 /// The refusal text for a name that breaks the shape rule.
 pub const BAD_NAME: &str = "instance name must be a DNS label: lower-case letters, digits, and hyphens, up to 63 characters";
 
-/// The refusal text for a reserved name (SPEC 7.4).
+/// The refusal text for a reserved name (SPEC 10.4).
 pub fn reserved_name_message(name: &str) -> String {
     format!("the name {name:?} is reserved")
 }
@@ -653,6 +788,9 @@ mod tests {
         ] {
             assert_eq!(s.as_str().parse::<State>().unwrap(), s);
         }
+        for h in HostHealth::ALL {
+            assert_eq!(h.as_str().parse::<HostHealth>().unwrap(), *h);
+        }
         for s in [DesiredState::Running, DesiredState::Stopped] {
             assert_eq!(s.as_str().parse::<DesiredState>().unwrap(), s);
         }
@@ -664,16 +802,17 @@ mod tests {
     #[test]
     fn zero_http_port_means_the_default() {
         let mut instance = Instance {
-            uuid: "u".into(),
+            uuid: InstanceId::from_u128(1),
             name: "n".into(),
-            owner_id: 1,
-            host_id: 1,
+            owner_id: UserId(1),
+            host_id: HostId(1),
             image_name: "i".into(),
-            base_checksum: String::new(),
+            base_checksum: Checksum::filled(1),
+            arch: Arch::X86_64,
             state: State::Stopped,
             desired_state: DesiredState::Stopped,
-            address: "10.0.0.2".into(),
-            mac: String::new(),
+            address: Ipv4Addr::new(10, 0, 0, 2),
+            mac: MacAddr::from_octets([0; 6]),
             vcpu: 1,
             memory_mib: 512,
             disk_gib: 1,
@@ -713,20 +852,48 @@ mod tests {
             check(&v, v.as_str());
             assert_eq!(v.as_str().parse::<Placement>().unwrap(), v);
         }
-        for v in [SlotState::Active, SlotState::Draining, SlotState::Moving] {
-            check(&v, v.as_str());
-            assert_eq!(v.as_str().parse::<SlotState>().unwrap(), v);
-        }
-        for v in [ImageKind::Qcow2, ImageKind::Oci] {
-            check(&v, v.as_str());
-            assert_eq!(v.as_str().parse::<ImageKind>().unwrap(), v);
-        }
+    }
+
+    #[test]
+    fn the_host_octet_names_the_slot() {
+        let at = |prefix, octet| {
+            Deployment {
+                runner_prefix: prefix,
+            }
+            .slot_of(Ipv4Addr::new(10, 1, 2, octet))
+        };
+        assert_eq!(at(24, 200), SlotNumber(0));
+        assert_eq!(at(25, 127), SlotNumber(0));
+        assert_eq!(at(25, 128), SlotNumber(1));
+        assert_eq!(at(26, 200), SlotNumber(3));
+        assert_eq!(at(27, 255), SlotNumber(7));
+    }
+
+    #[test]
+    fn claiming_a_slot_by_its_owner_changes_nothing() {
+        let slot = Slot::new(SlotNumber(1), HostId(7));
+        assert_eq!(slot.given_to(HostId(7)), slot);
+    }
+
+    #[test]
+    fn claiming_a_slot_for_another_host_raises_the_epoch_and_ends_a_handover() {
+        let mut slot = Slot::new(SlotNumber(1), HostId(7));
+        slot.state = SlotState::Moving(Handover {
+            source: HostId(7),
+            destination: HostId(8),
+            operation_id: "op".into(),
+        });
+        let next = slot.given_to(HostId(9));
+        assert_eq!(next.owner_host_id, HostId(9));
+        assert_eq!(next.ownership_epoch, 1);
+        assert_eq!(next.state, SlotState::Active);
+        assert_eq!(next.number, SlotNumber(1));
     }
 
     #[test]
     fn desired_state_rejects_starting() {
         // The desired state comes from a user action and never holds the
-        // transitional value (SPEC 11.1).
+        // transitional value (SPEC 14.1).
         assert!("starting".parse::<DesiredState>().is_err());
     }
 

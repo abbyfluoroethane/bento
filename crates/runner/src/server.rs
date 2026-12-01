@@ -1,4 +1,4 @@
-//! The runner's one HTTP endpoint (MULTI-NODE 11.2).
+//! The runner's one HTTP endpoint (SPEC 15.2).
 
 use std::sync::Arc;
 
@@ -18,10 +18,8 @@ struct RunnerState {
     host: Arc<dyn Host>,
 }
 
-/// Builds the runner transport.
-///
-/// The protocol uses one typed enum. Separate paths would create a second
-/// protocol surface with no extra type safety (MULTI-NODE 11.2).
+/// Builds the runner transport: one path, because the operation is the
+/// enum in the body.
 pub fn router(fence: Arc<Fence>, host: Arc<dyn Host>) -> Router {
     Router::new()
         .route("/rpc", post(rpc))
@@ -37,15 +35,14 @@ async fn rpc(
         Err(_) => return StatusCode::BAD_REQUEST.into_response(),
     };
 
-    // The work runs in its own task. The controller drops a request on a
-    // timeout, and axum then drops this future; a change cut off between
-    // the host act and its record would leak files or run again on the
-    // retry (MULTI-NODE 11.3, 14.2).
+    // Its own task: the controller drops a request on a timeout, and a
+    // change cut off between the host act and its record would leak files
+    // or run again on the retry (SPEC 15.5).
     let task =
         tokio::spawn(async move { serve_one(&state.fence, state.host.as_ref(), envelope).await });
     let served = match task.await {
         Ok(served) => served,
-        Err(error) => Err(HostError::new(format!("the request task failed: {error}"))),
+        Err(error) => Err(HostError::Task(error)),
     };
     match served {
         Ok(Outcome::Done(reply)) => (StatusCode::OK, Json(reply)).into_response(),
@@ -57,7 +54,7 @@ async fn rpc(
         Ok(Outcome::Refused(refusal)) => (StatusCode::CONFLICT, Json(refusal)).into_response(),
         Err(error) => (
             StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "error": error.to_string() })),
+            Json(serde_json::json!({ "error": bento_types::error_chain(&error) })),
         )
             .into_response(),
     }
@@ -91,13 +88,13 @@ mod tests {
                 machine_id: "167eeb6836c44115aa084e7780e4328c".into(),
                 hostname: "runner-a.example.org".into(),
                 accepted_epoch: 0,
-                boot_id: "boot-1".into(),
+                boot_id: Some("boot-1".into()),
             })
         }
 
         async fn capabilities(&self) -> Result<Capabilities, HostError> {
             Ok(Capabilities {
-                arch: "aarch64".into(),
+                arch: bento_types::Arch::Aarch64,
                 cpu_count: 8,
                 memory_total_mib: 8192,
                 storage_total_gib: 160,
@@ -123,7 +120,9 @@ mod tests {
         async fn ensure_image(&self, _: &crate::ImageRequest) -> Result<crate::Reply, HostError> {
             Ok(crate::Reply::ImageReady {
                 name: "debian-13".into(),
-                checksum: "sha256-00".into(),
+                arch: bento_types::Arch::Aarch64,
+                checksum: bento_types::Checksum::filled(0),
+                virtual_size: None,
                 already_present: true,
                 size: 0,
             })
@@ -159,6 +158,12 @@ mod tests {
         async fn redefine(&self, _: &RedefineRequest) -> Result<bento_types::State, HostError> {
             Ok(bento_types::State::Stopped)
         }
+        async fn remove_seed(&self, _: &RedefineRequest) -> Result<bento_types::State, HostError> {
+            Ok(bento_types::State::Stopped)
+        }
+        async fn release_image(&self, _: &bento_types::Checksum) -> Result<bool, HostError> {
+            Ok(false)
+        }
         async fn resize_disk(
             &self,
             _: &InstanceRef,
@@ -173,8 +178,14 @@ mod tests {
 
     fn app() -> Router {
         let at = OffsetDateTime::UNIX_EPOCH + Duration::from_secs(1_000);
-        let fence =
-            Fence::new(MACHINE, Box::new(SqliteFence::in_memory().unwrap())).with_clock(move || at);
+        let fence = Fence::new(
+            MACHINE,
+            Box::new(SqliteFence::in_memory().unwrap()),
+            crate::FenceConfig {
+                max_skew: Duration::from_secs(60),
+                clock: Arc::new(crate::fence::FixedClock(at)),
+            },
+        );
         router(Arc::new(fence), Arc::new(FakeHost))
     }
 
@@ -285,6 +296,12 @@ mod tests {
         async fn redefine(&self, r: &RedefineRequest) -> Result<bento_types::State, HostError> {
             FakeHost.redefine(r).await
         }
+        async fn remove_seed(&self, r: &RedefineRequest) -> Result<bento_types::State, HostError> {
+            FakeHost.remove_seed(r).await
+        }
+        async fn release_image(&self, c: &bento_types::Checksum) -> Result<bool, HostError> {
+            FakeHost.release_image(c).await
+        }
         async fn resize_disk(
             &self,
             i: &InstanceRef,
@@ -300,11 +317,16 @@ mod tests {
     #[tokio::test]
     async fn a_change_finishes_and_is_recorded_when_the_controller_goes_away() {
         // The controller drops a request on a timeout. The host act and
-        // its record must not stop half-way (MULTI-NODE 11.3).
+        // its record must not stop half-way (SPEC 15.5).
         let at = OffsetDateTime::UNIX_EPOCH + Duration::from_secs(1_000);
-        let fence = Arc::new(
-            Fence::new(MACHINE, Box::new(SqliteFence::in_memory().unwrap())).with_clock(move || at),
-        );
+        let fence = Arc::new(Fence::new(
+            MACHINE,
+            Box::new(SqliteFence::in_memory().unwrap()),
+            crate::FenceConfig {
+                max_skew: Duration::from_secs(60),
+                clock: Arc::new(crate::fence::FixedClock(at)),
+            },
+        ));
         let host = Arc::new(Gated {
             gate: tokio::sync::Notify::new(),
             finished: std::sync::atomic::AtomicBool::new(false),
@@ -320,7 +342,7 @@ mod tests {
         });
         change.op = Operation::StartInstance {
             instance: InstanceRef {
-                uuid: "uuid-web".into(),
+                uuid: bento_types::InstanceId::from_u128(1),
                 name: "web".into(),
             },
         };

@@ -1,77 +1,139 @@
-//! The controller view of runner health (MULTI-NODE 11.2, 20).
+//! The controller's view of the runners: health polls, image sync, network
+//! sync, restore, and first-boot cleanup (SPEC 15, 17.7).
 
 use std::collections::{HashMap, HashSet};
-use std::fmt::Write as _;
 use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Result;
 use async_trait::async_trait;
-use bento_runner::{Envelope, ImageRequest, ObjectFence, Operation, PROTOCOL_VERSION, Reply};
-use bento_store::{HostHealth, HostSeen, Store};
-use bento_types::{Host, Image, Lease};
+use bento_runner::{
+    ClientError, Envelope, ImageRequest, ObjectFence, Operation, PROTOCOL_VERSION, Reply,
+};
+use bento_store::{HostSeen, Store};
+use bento_types::{Checksum, Host, HostHealth, HostId, Image, ImageVersion, InstanceId, Lease};
 use sha2::{Digest, Sha256};
 use tokio::sync::{Mutex, watch};
 use tokio::task::JoinSet;
+use tokio::time::Instant;
 
-/// How often the controller checks each configured runner (MULTI-NODE 20).
+mod local;
+mod phases;
+
+use phases::{HostNet, RestoreState};
+
+/// How often the controller checks each configured runner (SPEC 15.7).
 pub(crate) const INTERVAL: Duration = Duration::from_secs(30);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
-
-/// How long an acknowledged network apply counts as current. Kernel state
-/// can change with no restart: a flushed ruleset, a deleted route, a
-/// destroyed bridge. Applying is idempotent, so after this bound the
-/// controller sends again even when the digest is the same, as it does
-/// for its own machine on every tick (MULTI-NODE 8.2).
-const NETWORK_RESEND_AFTER: Duration = Duration::from_secs(5 * 60);
 pub(crate) const IMAGE_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+
+/// Why one runner call failed.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum CallError {
+    #[error(transparent)]
+    Client(#[from] ClientError),
+    #[error("runner request timed out after {} seconds", .0.as_secs())]
+    TimedOut(Duration),
+}
+
+/// What can go wrong sending work to one machine, before or after the call.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum RunnerError {
+    #[error("machine {0} has no endpoint")]
+    NoEndpoint(String),
+    #[error("machine {0} has not reported its machine identity")]
+    NoIdentity(String),
+    #[error("machine {0} has not reported its architecture")]
+    NoArch(String),
+    #[error("no controller holds the lease, so nothing may change another machine")]
+    NoLease,
+    #[error("machine answered {got} to a {asked} request")]
+    WrongReply { asked: &'static str, got: String },
+    #[error("machine answered {name:?} for {got_arch}, expected {expected:?} for {expected_arch}")]
+    ImageMismatch {
+        name: String,
+        got_arch: bento_types::Arch,
+        expected: String,
+        expected_arch: bento_types::Arch,
+    },
+    #[error("{0:?} is not an instance change")]
+    NotInstanceChange(Operation),
+    #[error(transparent)]
+    Call(#[from] CallError),
+}
+
+fn wrong_reply(asked: &'static str, got: Reply) -> RunnerError {
+    RunnerError::WrongReply {
+        asked,
+        got: format!("{got:?}"),
+    }
+}
+
+fn endpoint_of(host: &Host) -> Result<&str, RunnerError> {
+    host.endpoint
+        .as_deref()
+        .ok_or_else(|| RunnerError::NoEndpoint(host.name.clone()))
+}
 
 /// The network seam for one runner call. Tests use an in-memory fake.
 #[async_trait]
 trait Client: Send + Sync {
-    async fn call(&self, endpoint: &str, envelope: Envelope) -> Result<Reply, String>;
+    async fn call(&self, endpoint: &str, envelope: Envelope) -> Result<Reply, ClientError>;
 }
 
 struct HttpClient;
 
 #[async_trait]
 impl Client for HttpClient {
-    async fn call(&self, endpoint: &str, envelope: Envelope) -> Result<Reply, String> {
+    async fn call(&self, endpoint: &str, envelope: Envelope) -> Result<Reply, ClientError> {
         bento_runner::client::RunnerClient::new(endpoint)
             .call(envelope)
             .await
-            .map_err(|error| error.to_string())
+    }
+}
+
+/// Where a process gets the lease it speaks under (SPEC 15.4). Only the
+/// controller holds it. Another process of the deployment, such as the SSH
+/// frontend or `bentod sync-images` beside a running `serve`, names the
+/// lease the controller holds rather than taking a second one; the runner
+/// orders their work by epoch and object generation either way.
+#[derive(Clone)]
+pub(crate) enum LeaseSource {
+    Held(watch::Receiver<Lease>),
+    Current(Store),
+}
+
+impl LeaseSource {
+    async fn lease(&self) -> Result<Lease> {
+        match self {
+            LeaseSource::Held(receiver) => Ok(receiver.borrow().clone()),
+            LeaseSource::Current(store) => Ok(store.lease().await?.ok_or(RunnerError::NoLease)?),
+        }
     }
 }
 
 /// One image version reported by one runner.
 #[derive(Debug)]
 pub(crate) struct HostImage {
-    pub(crate) checksum: String,
+    pub(crate) checksum: Checksum,
 }
 
-/// Sends fenced image work and records the version that each runner reports.
+/// Sends fenced image work and records the version each runner reports.
 #[derive(Clone)]
 pub(crate) struct ImageSync {
     store: Store,
     client: Arc<dyn Client>,
-    lease: watch::Receiver<Lease>,
+    lease: LeaseSource,
     request_timeout: Duration,
 }
 
 impl ImageSync {
-    pub(crate) fn new(store: Store, lease: watch::Receiver<Lease>) -> Self {
-        Self {
-            store,
-            client: Arc::new(HttpClient),
-            lease,
-            request_timeout: IMAGE_TIMEOUT,
-        }
+    pub(crate) fn new(store: Store, lease: LeaseSource) -> Self {
+        Self::with_client(store, lease, Arc::new(HttpClient))
     }
 
-    #[cfg(test)]
-    fn with_client(store: Store, lease: watch::Receiver<Lease>, client: Arc<dyn Client>) -> Self {
+    fn with_client(store: Store, lease: LeaseSource, client: Arc<dyn Client>) -> Self {
         Self {
             store,
             client,
@@ -80,131 +142,192 @@ impl ImageSync {
         }
     }
 
-    /// Syncs the allowlist to one runner without changing its current version.
+    /// Syncs the allowlist to one runner, keeping the version it already
+    /// uses for each image, then collects what it no longer needs.
     async fn sync_host(&self, host: &Host) -> Result<()> {
-        let held = self.store.host_images(host.id).await?;
         for image in self.store.images().await? {
-            let have = preferred_version(&image, &held);
+            let have = self
+                .store
+                .host_current_version(host.id, &image.name)
+                .await?
+                .map(|version| version.checksum);
             if let Err(error) = self.ensure(host, &image, have).await {
                 tracing::warn!(
-                    runner_id = host.id,
+                    runner_id = host.id.0,
                     runner = %host.name,
                     image = %image.name,
-                    %error,
+                    error = %format!("{error:#}"),
                     "runner image sync failed"
                 );
             }
         }
+        if let Err(error) = self.collect(host).await {
+            tracing::warn!(runner = %host.name, error = %format!("{error:#}"), "runner image collection failed");
+        }
         Ok(())
     }
 
-    /// Makes one runner fetch or retain an image and records its answer.
+    /// Makes one runner fetch or keep an image and records its answer. The
+    /// source is the one for the runner's own architecture; an image with
+    /// none is skipped and answers `None` (SPEC 7.3).
     pub(crate) async fn ensure(
         &self,
         host: &Host,
         image: &Image,
-        have: Option<String>,
-    ) -> Result<HostImage> {
+        have: Option<Checksum>,
+    ) -> Result<Option<HostImage>> {
         if host.machine_id.is_none() {
-            anyhow::bail!("runner {} has not reported its machine identity", host.name);
+            return Err(RunnerError::NoIdentity(host.name.clone()).into());
         }
-        let held = self.store.host_images(host.id).await?;
+        let arch = self
+            .store
+            .host_observation(host.id)
+            .await?
+            .and_then(|seen| seen.arch)
+            .ok_or_else(|| RunnerError::NoArch(host.name.clone()))?;
+        let Some(source) = image.source(arch) else {
+            tracing::info!(runner = %host.name, image = %image.name, %arch, "no source for this architecture, skipped");
+            return Ok(None);
+        };
+        let held = self
+            .store
+            .host_current_version(host.id, &image.name)
+            .await?
+            .map(|version| version.checksum);
         let request = ImageRequest {
             name: image.name.clone(),
-            url: image.url.clone(),
+            arch,
+            url: source.url.clone(),
+            pinned: source.pinned.clone(),
             have,
         };
-        let current = self.lease.borrow().clone();
-        let object = self.object_fence(&request, current.epoch).await?;
-        let reply = send(
+        let digest = image_digest(&request);
+        let reply = self
+            .dispatch(
+                host,
+                request.name.clone(),
+                &digest,
+                Operation::EnsureImage { image: request },
+            )
+            .await?;
+        let Reply::ImageReady {
+            name,
+            arch: reported_arch,
+            checksum,
+            already_present: _,
+            size,
+            virtual_size,
+        } = reply
+        else {
+            return Err(wrong_reply("image", reply).into());
+        };
+        if name != image.name || reported_arch != arch {
+            return Err(RunnerError::ImageMismatch {
+                name,
+                got_arch: reported_arch,
+                expected: image.name.clone(),
+                expected_arch: arch,
+            }
+            .into());
+        }
+        let gained = held.as_ref() != Some(&checksum);
+        self.store
+            .record_host_image(
+                host.id,
+                ImageVersion {
+                    checksum: checksum.clone(),
+                    image_name: name.clone(),
+                    arch,
+                    size,
+                    virtual_size,
+                    fetched_at: time::OffsetDateTime::now_utc(),
+                },
+                true,
+            )
+            .await?;
+        if gained {
+            tracing::info!(runner_id = host.id.0, runner = %host.name, image = %name, %checksum, "runner gained image version");
+        }
+        Ok(Some(HostImage { checksum }))
+    }
+
+    /// Asks the runner to delete each version that is not current there and
+    /// is no instance's base, then forgets it (SPEC 7.5). The runner holds
+    /// its store lock while it deletes.
+    async fn collect(&self, host: &Host) -> Result<()> {
+        for version in self.store.unused_image_versions(host.id).await? {
+            let reply = self
+                .dispatch(
+                    host,
+                    format!("image:{}", version.checksum),
+                    "release",
+                    Operation::ReleaseImage {
+                        checksum: version.checksum.clone(),
+                    },
+                )
+                .await?;
+            let Reply::ImageReleased { deleted, .. } = reply else {
+                return Err(wrong_reply("image release", reply).into());
+            };
+            self.store
+                .release_host_image(host.id, &version.checksum)
+                .await?;
+            tracing::info!(runner = %host.name, checksum = %version.checksum, deleted, "runner image version released");
+        }
+        Ok(())
+    }
+
+    async fn dispatch(
+        &self,
+        host: &Host,
+        object_id: String,
+        digest: &str,
+        op: Operation,
+    ) -> Result<Reply> {
+        let endpoint = endpoint_of(host)?;
+        let current = self.lease.lease().await?;
+        let generation = self
+            .store
+            .next_dispatch_generation(object_id.clone(), current.epoch)
+            .await?;
+        let object = ObjectFence {
+            object_id,
+            generation,
+            digest: digest.to_owned(),
+        };
+        Ok(send(
             self.client.as_ref(),
-            host.endpoint
-                .as_deref()
-                .ok_or_else(|| anyhow::anyhow!("runner {} has no endpoint", host.name))?,
+            endpoint,
             host,
             &current,
-            Operation::EnsureImage { image: request },
+            op,
             Some(object),
             self.request_timeout,
         )
-        .await
-        .map_err(anyhow::Error::msg)?;
-        let Reply::ImageReady {
-            name,
-            checksum,
-            already_present: _,
-            size: _,
-        } = reply
-        else {
-            anyhow::bail!("runner answered {reply:?} to an image request");
-        };
-        if name != image.name {
-            anyhow::bail!(
-                "runner answered with image {name:?} to a request for {:?}",
-                image.name
-            );
-        }
-        let gained = !held
-            .iter()
-            .any(|(held_name, held_checksum)| held_name == &name && held_checksum == &checksum);
-        self.store
-            .record_host_image(host.id, name.clone(), checksum.clone())
-            .await?;
-        if gained {
-            tracing::info!(
-                runner_id = host.id,
-                runner = %host.name,
-                image = %name,
-                %checksum,
-                "runner gained image version"
-            );
-        }
-        Ok(HostImage { checksum })
+        .await?)
     }
+}
 
-    async fn object_fence(&self, request: &ImageRequest, epoch: i64) -> Result<ObjectFence> {
-        let mut hasher = Sha256::new();
-        digest_field(&mut hasher, &request.name);
-        digest_field(&mut hasher, &request.url);
-        match &request.have {
-            Some(have) => {
+fn image_digest(request: &ImageRequest) -> String {
+    let mut hasher = Sha256::new();
+    digest_field(&mut hasher, &request.name);
+    digest_field(&mut hasher, request.arch.as_str());
+    digest_field(&mut hasher, &request.url);
+    for checksum in [&request.pinned, &request.have] {
+        match checksum {
+            Some(checksum) => {
                 hasher.update([1]);
-                digest_field(&mut hasher, have);
+                digest_field(&mut hasher, &checksum.to_string());
             }
             None => hasher.update([0]),
         }
-        let mut digest = String::from("sha256-");
-        for byte in hasher.finalize() {
-            write!(&mut digest, "{byte:02x}").expect("writing to a string cannot fail");
-        }
-        let generation = self
-            .store
-            .next_dispatch_generation(request.name.clone(), epoch)
-            .await?;
-        Ok(ObjectFence {
-            object_id: request.name.clone(),
-            generation,
-            digest,
-        })
     }
+    Checksum::from_digest(&hasher.finalize().into()).to_string()
 }
 
 fn digest_field(hasher: &mut Sha256, value: &str) {
     hasher.update(value.len().to_be_bytes());
     hasher.update(value.as_bytes());
-}
-
-fn preferred_version(image: &Image, held: &[(String, String)]) -> Option<String> {
-    if let Some(current) = &image.current_checksum
-        && held
-            .iter()
-            .any(|(name, checksum)| name == &image.name && checksum == current)
-    {
-        return Some(current.clone());
-    }
-    held.iter()
-        .find(|(name, _)| name == &image.name)
-        .map(|(_, checksum)| checksum.clone())
 }
 
 /// What `NetworkSync` did for one machine.
@@ -216,19 +339,16 @@ pub(crate) enum Applied {
     Unchanged,
 }
 
-/// Restores the instances of one runner after a restart (MULTI-NODE 14.3).
+/// Restores the instances of one runner after a restart (SPEC 14.5).
 /// Tests use a recording fake.
 #[async_trait]
 pub(crate) trait HostRestore: Send + Sync {
-    async fn restore_host(&self, host_id: i64) -> Result<()>;
+    async fn restore_host(&self, host_id: HostId) -> Result<()>;
 }
 
-/// Sends each machine the network it should have (MULTI-NODE 8).
-///
-/// The state is a full description, not a set of increments, and applying
-/// it twice changes nothing the second time. A machine therefore converges
-/// by being told the whole answer again, which is what lets one that was
-/// unreachable catch up without replaying what it missed.
+/// Sends each machine the network it should have (SPEC 9.8). The state is a
+/// full description and applying it twice changes nothing, so a machine
+/// converges by being told the whole answer again.
 #[derive(Clone)]
 pub(crate) struct NetworkSync {
     store: Store,
@@ -236,17 +356,15 @@ pub(crate) struct NetworkSync {
     lease: watch::Receiver<Lease>,
     plan: bento_network::Plan,
     high_ports: bento_network::PortRange,
-    /// The machine running the frontends. Every other machine permits it
-    /// to reach a guest's published ports (MULTI-NODE 8.4).
-    controller_host_id: i64,
-    /// The last state each machine acknowledged, by digest, and when. It
-    /// saves a call and a log line when nothing changed; it is not
-    /// correctness, because applying the same state again is harmless.
-    /// An entry older than [`NETWORK_RESEND_AFTER`] is not trusted.
-    applied: Arc<Mutex<HashMap<i64, (String, std::time::Instant)>>>,
-    clock: Arc<dyn Fn() -> std::time::Instant + Send + Sync>,
-    /// The last kernel boot ID each machine reported (MULTI-NODE 8.2).
-    boots: Arc<Mutex<HashMap<i64, String>>>,
+    /// The machine running the frontends and `serve`. Every other machine
+    /// permits it to reach a guest's published ports (SPEC 9.7, rule R7).
+    controller_host_id: HostId,
+    /// What each machine last acknowledged. Saves a call when nothing
+    /// changed; correctness does not depend on it.
+    hosts: Arc<Mutex<HashMap<HostId, HostNet>>>,
+    /// Routes and proxy ARP of the controller's own machine (SPEC 3.4).
+    routes: Arc<dyn bento_network::RouteApplier>,
+    local_routed: Arc<std::sync::atomic::AtomicBool>,
     request_timeout: Duration,
 }
 
@@ -256,7 +374,7 @@ impl NetworkSync {
         lease: watch::Receiver<Lease>,
         plan: bento_network::Plan,
         high_ports: bento_network::PortRange,
-        controller_host_id: i64,
+        controller_host_id: HostId,
     ) -> Self {
         Self {
             store,
@@ -265,39 +383,11 @@ impl NetworkSync {
             plan,
             high_ports,
             controller_host_id,
-            applied: Arc::new(Mutex::new(HashMap::new())),
-            clock: Arc::new(std::time::Instant::now),
-            boots: Arc::new(Mutex::new(HashMap::new())),
+            hosts: Arc::default(),
+            routes: Arc::new(bento_network::IpRouteApplier::new(plan.range())),
+            local_routed: Arc::default(),
             request_timeout: REQUEST_TIMEOUT,
         }
-    }
-
-    /// Records the boot ID a machine just reported, and forgets what was
-    /// sent it when the ID changed.
-    ///
-    /// A reboot erases the routes, proxy ARP, and masquerade that the last
-    /// `ApplyNetwork` installed, while the database still describes the
-    /// same state. The digest cache would then skip every later send. A
-    /// new boot ID is the evidence of the restart, so it drops the cached
-    /// digest and the next sync resends (MULTI-NODE 8.2). An empty ID
-    /// means the runner does not report one, so nothing is inferred.
-    ///
-    /// Returns true when the ID differs from the last known one. The
-    /// caller then restores the runner's instances (MULTI-NODE 14.3).
-    pub(crate) async fn note_boot(&self, host_id: i64, boot_id: &str) -> bool {
-        if boot_id.is_empty() {
-            return false;
-        }
-        let previous = self.boots.lock().await.insert(host_id, boot_id.to_owned());
-        let changed = previous.is_some_and(|previous| previous != boot_id);
-        if changed {
-            self.applied.lock().await.remove(&host_id);
-            tracing::info!(
-                runner_id = host_id,
-                "runner rebooted, so its network is resent"
-            );
-        }
-        changed
     }
 
     #[cfg(test)]
@@ -307,67 +397,69 @@ impl NetworkSync {
     }
 
     #[cfg(test)]
-    fn with_clock(
-        mut self,
-        clock: impl Fn() -> std::time::Instant + Send + Sync + 'static,
-    ) -> Self {
-        self.clock = Arc::new(clock);
+    fn with_routes(mut self, routes: Arc<dyn bento_network::RouteApplier>) -> Self {
+        self.routes = routes;
         self
     }
 
-    /// Brings one machine's network to what the database says it is, and
-    /// records whether that worked (MULTI-NODE 15).
-    ///
-    /// Returns true when the machine's network is converged: the apply
-    /// worked, or it was skipped because the last apply of the same state
-    /// worked. A skipped send writes no result, so it never clears an
-    /// error. A failed apply writes the error, and it also drops the
-    /// cached digest, so the next tick sends again.
+    /// Notes the boot ID a machine reported. Returns true when it changed:
+    /// the machine rebooted, so its network is resent and the caller
+    /// restores its instances (SPEC 9.8, 14.5).
+    pub(crate) async fn note_boot(&self, host_id: HostId, boot_id: Option<&str>) -> bool {
+        let changed = self
+            .hosts
+            .lock()
+            .await
+            .entry(host_id)
+            .or_default()
+            .note_boot(boot_id);
+        if changed {
+            tracing::info!(
+                runner_id = host_id.0,
+                "runner rebooted, so its network is resent"
+            );
+        }
+        changed
+    }
+
+    /// Brings one machine's network to what the database says and records
+    /// whether that worked (SPEC 15.7). Returns true when converged: the
+    /// apply worked, or was skipped because the same state was acknowledged
+    /// recently. A skip writes nothing, so it never clears an error.
     pub(crate) async fn converge(&self, host: &Host) -> bool {
         match self.sync_host(host).await {
             Ok(Applied::Unchanged) => true,
             Ok(Applied::Sent) => {
-                self.record(host, Ok(())).await;
+                self.record_result(host.id, None).await;
                 true
             }
             Err(error) => {
-                tracing::warn!(
-                    runner_id = host.id,
-                    runner = %host.name,
-                    %error,
-                    "runner network sync failed"
-                );
-                self.record(host, Err(format!("{error:#}"))).await;
+                tracing::warn!(runner_id = host.id.0, runner = %host.name, error = %format!("{error:#}"), "runner network sync failed");
+                self.record_result(host.id, Some(format!("{error:#}")))
+                    .await;
                 false
             }
         }
     }
 
-    /// A failure to write the result is logged and nothing more: the poll
-    /// must go on.
-    async fn record(&self, host: &Host, result: std::result::Result<(), String>) {
-        if let Err(error) = self.store.record_network_result(host.id, result).await {
-            tracing::warn!(
-                runner_id = host.id,
-                runner = %host.name,
-                %error,
-                "could not record the network result"
-            );
+    /// A failure to write the result is logged: the poll must go on.
+    async fn record_result(&self, host_id: HostId, failure: Option<String>) {
+        if let Err(error) = self.store.record_network_result(host_id, failure).await {
+            tracing::warn!(runner_id = host_id.0, %error, "could not record the network result");
         }
     }
 
     async fn sync_host(&self, host: &Host) -> Result<Applied> {
         let result = self.apply(host).await;
         if result.is_err() {
-            // The digest of a failed send must not count as sent.
-            self.applied.lock().await.remove(&host.id);
+            self.hosts.lock().await.entry(host.id).or_default().failed();
         }
         result
     }
 
     async fn apply(&self, host: &Host) -> Result<Applied> {
         if host.machine_id.is_none() {
-            anyhow::bail!("runner {} has not reported its machine identity", host.name);
+            return Err(RunnerError::NoIdentity(host.name.clone()).into());
         }
         let network = crate::netstate::machine_network(
             &self.store,
@@ -377,40 +469,44 @@ impl NetworkSync {
             self.controller_host_id,
         )
         .await?;
-        // Refused here rather than on the machine, so a plan that would
-        // black-hole traffic never leaves the controller (MULTI-NODE 8.3).
+        // Refused here, so a plan that would black-hole traffic never
+        // leaves the controller (SPEC 9.4).
         network.check()?;
 
-        let body = serde_json::to_string(&network)?;
-        let digest = digest_of(&body);
-        let now = (self.clock)();
+        let digest = digest_of(&serde_json::to_string(&network)?);
         if self
-            .applied
+            .hosts
             .lock()
             .await
-            .get(&host.id)
-            .is_some_and(|(applied, at)| {
-                *applied == digest && now.saturating_duration_since(*at) < NETWORK_RESEND_AFTER
-            })
+            .entry(host.id)
+            .or_default()
+            .is_current(&digest, Instant::now())
         {
             return Ok(Applied::Unchanged);
         }
 
+        let endpoint = endpoint_of(host)?;
         let current = self.lease.borrow().clone();
-        let object = self.object_fence(host.id, &digest, current.epoch).await?;
+        let object_id = format!("network:{}", host.id);
+        let generation = self
+            .store
+            .next_dispatch_generation(object_id.clone(), current.epoch)
+            .await?;
+        let object = ObjectFence {
+            object_id,
+            generation,
+            digest: digest.clone(),
+        };
         let reply = send(
             self.client.as_ref(),
-            host.endpoint
-                .as_deref()
-                .ok_or_else(|| anyhow::anyhow!("runner {} has no endpoint", host.name))?,
+            endpoint,
             host,
             &current,
             Operation::ApplyNetwork { network },
             Some(object),
             self.request_timeout,
         )
-        .await
-        .map_err(anyhow::Error::msg)?;
+        .await?;
         let Reply::NetworkApplied {
             bridges,
             routes_added,
@@ -418,15 +514,17 @@ impl NetworkSync {
             routes_unchanged,
         } = reply
         else {
-            anyhow::bail!("runner answered {reply:?} to a network request");
+            return Err(wrong_reply("network", reply).into());
         };
-        self.applied
+        self.hosts
             .lock()
             .await
-            .insert(host.id, (digest, (self.clock)()));
+            .entry(host.id)
+            .or_default()
+            .acked(digest, Instant::now());
         if routes_added + routes_removed > 0 {
             tracing::info!(
-                runner_id = host.id,
+                runner_id = host.id.0,
                 runner = %host.name,
                 bridges,
                 added = routes_added,
@@ -437,19 +535,6 @@ impl NetworkSync {
         }
         Ok(Applied::Sent)
     }
-
-    async fn object_fence(&self, host_id: i64, digest: &str, epoch: i64) -> Result<ObjectFence> {
-        let object_id = format!("network:{host_id}");
-        let generation = self
-            .store
-            .next_dispatch_generation(object_id.clone(), epoch)
-            .await?;
-        Ok(ObjectFence {
-            object_id,
-            generation,
-            digest: digest.to_owned(),
-        })
-    }
 }
 
 #[cfg(test)]
@@ -459,53 +544,18 @@ mod network_sync_tests;
 fn digest_of(body: &str) -> String {
     let mut hasher = Sha256::new();
     hasher.update(body.as_bytes());
-    let mut digest = String::from("sha256-");
-    for byte in hasher.finalize() {
-        write!(&mut digest, "{byte:02x}").expect("writing to a string cannot fail");
-    }
-    digest
+    Checksum::from_digest(&hasher.finalize().into()).to_string()
 }
 
-/// Sends instance work to the machine that will run it
-/// (MULTI-NODE 13.1).
-///
-/// Provisioning is fenced like every other change: it names the object it
-/// changes and the generation it belongs to, so a request that arrives
-/// late cannot build an instance the controller has since given up on
-/// (MULTI-NODE 11.3).
-/// Where a process gets the lease it speaks under (MULTI-NODE 11.3).
-///
-/// One deployment has one controller, and it is the only process that
-/// holds the lease. The SSH frontend is not that process, but it still
-/// creates instances, so it names the lease the controller holds rather
-/// than taking a second one. The runner orders their work by epoch and
-/// object generation either way.
-#[derive(Clone)]
-enum LeaseSource {
-    Held(watch::Receiver<Lease>),
-    Current(Store),
-}
-
-impl LeaseSource {
-    async fn lease(&self) -> Result<Lease> {
-        match self {
-            LeaseSource::Held(receiver) => Ok(receiver.borrow().clone()),
-            LeaseSource::Current(store) => store.lease().await?.ok_or_else(|| {
-                anyhow::anyhow!(
-                    "no controller holds the lease, so nothing may change another machine"
-                )
-            }),
-        }
-    }
-}
-
+/// Sends instance work to the machine that runs it. Every change names its
+/// object and generation, so a request that arrives late cannot build an
+/// instance the controller has since given up on (SPEC 15.5).
 #[derive(Clone)]
 pub(crate) struct InstanceSync {
     client: Arc<dyn Client>,
     lease: LeaseSource,
-    /// Where the per-object generation comes from. It is the database,
-    /// not a counter in this process, because more than one process
-    /// dispatches (MULTI-NODE 11.3).
+    /// The generation comes from the database, not a counter in this
+    /// process, because more than one process dispatches (SPEC 15.5).
     store: Store,
     request_timeout: Duration,
 }
@@ -513,23 +563,26 @@ pub(crate) struct InstanceSync {
 impl InstanceSync {
     /// For the controller, which holds and renews the lease.
     pub(crate) fn new(store: Store, lease: watch::Receiver<Lease>) -> Self {
-        Self::with_source(store, LeaseSource::Held(lease))
+        Self::with_source(store, LeaseSource::Held(lease), Arc::new(HttpClient))
     }
 
-    /// For a process of the same deployment that is not the controller,
-    /// such as the SSH frontend. It reads the lease rather than holding
-    /// one.
+    /// For another process of the deployment, such as the SSH frontend. It
+    /// reads the lease rather than holding one.
     pub(crate) fn following(store: Store) -> Self {
-        Self::with_source(store.clone(), LeaseSource::Current(store))
+        Self::with_source(
+            store.clone(),
+            LeaseSource::Current(store),
+            Arc::new(HttpClient),
+        )
     }
 
-    fn with_source(store: Store, lease: LeaseSource) -> Self {
+    fn with_source(store: Store, lease: LeaseSource, client: Arc<dyn Client>) -> Self {
         Self {
-            client: Arc::new(HttpClient),
+            client,
             lease,
             store,
-            // Building an instance copies no image, but it does create a
-            // qcow2 overlay and resize it, which is slower than a poll.
+            // A create makes and resizes a qcow2 overlay, which is slower
+            // than a poll.
             request_timeout: Duration::from_secs(5 * 60),
         }
     }
@@ -540,92 +593,67 @@ impl InstanceSync {
         host: &Host,
         spec: &bento_lifecycle::ProvisionSpec,
     ) -> Result<bento_types::State> {
-        let endpoint = host
-            .endpoint
-            .as_deref()
-            .ok_or_else(|| anyhow::anyhow!("machine {} has no endpoint", host.name))?;
         if host.machine_id.is_none() {
-            anyhow::bail!("machine {} has not reported its identity", host.name);
+            return Err(RunnerError::NoIdentity(host.name.clone()).into());
         }
         let request = bento_runner::ProvisionRequest {
             instance: bento_runner::InstanceRef {
-                uuid: spec.instance.uuid.clone(),
+                uuid: spec.instance.uuid,
                 name: spec.instance.name.clone(),
             },
             base_checksum: spec.instance.base_checksum.clone(),
+            arch: spec.instance.arch,
             disk_gib: spec.instance.disk_gib,
             vcpu: spec.instance.vcpu,
             memory_mib: spec.instance.memory_mib,
             nested: spec.instance.nested,
             ksm: spec.instance.ksm,
             network: spec.network.clone(),
-            mac: spec.instance.mac.clone(),
+            mac: spec.instance.mac,
             seed: spec.seed.clone(),
-            with_seed_iso: spec.with_seed_iso,
             start: spec.start,
         };
-        let current = self.lease.lease().await?;
-        let body = serde_json::to_string(&request)?;
-        let object = self
-            .object_fence(&spec.instance.uuid, &digest_of(&body), current.epoch)
-            .await?;
-        let reply = send(
-            self.client.as_ref(),
-            endpoint,
+        self.change(
             host,
-            &current,
             Operation::ProvisionInstance {
                 provision: Box::new(request),
             },
-            Some(object),
-            self.request_timeout,
         )
         .await
-        .map_err(anyhow::Error::msg)?;
-        match reply {
-            Reply::Provisioned { state } => Ok(state),
-            other => anyhow::bail!("machine answered {other:?} to a provision request"),
-        }
     }
 
-    /// Defines an existing instance again on its own machine and keeps
-    /// its files (MULTI-NODE 11.5). A rename and a resize go here, never
-    /// to `RemoveInstance`, which deletes the disk.
+    /// Defines an existing instance again on its own machine and keeps its
+    /// files. A rename and a resize go here, never to `RemoveInstance`.
     pub(crate) async fn redefine(
         &self,
         host: &Host,
         request: bento_runner::RedefineRequest,
     ) -> Result<bento_types::State> {
-        let endpoint = host
-            .endpoint
-            .as_deref()
-            .ok_or_else(|| anyhow::anyhow!("machine {} has no endpoint", host.name))?;
-        let current = self.lease.lease().await?;
-        let body = serde_json::to_string(&request)?;
-        let object = self
-            .object_fence(&request.instance.uuid, &digest_of(&body), current.epoch)
-            .await?;
-        let reply = send(
-            self.client.as_ref(),
-            endpoint,
+        self.change(
             host,
-            &current,
             Operation::RedefineInstance {
                 redefine: Box::new(request),
             },
-            Some(object),
-            self.request_timeout,
         )
         .await
-        .map_err(anyhow::Error::msg)?;
-        match reply {
-            Reply::Changed { state } => Ok(state),
-            other => anyhow::bail!("machine answered {other:?} to a redefine request"),
-        }
     }
 
-    /// Grows the overlay of an instance on its own machine (SPEC 11.1,
-    /// MULTI-NODE 11.5).
+    /// Detaches and deletes the seed of an instance that finished first
+    /// boot (SPEC 14.7).
+    pub(crate) async fn remove_seed(
+        &self,
+        host: &Host,
+        request: bento_runner::RedefineRequest,
+    ) -> Result<bento_types::State> {
+        self.change(
+            host,
+            Operation::RemoveSeed {
+                redefine: Box::new(request),
+            },
+        )
+        .await
+    }
+
     pub(crate) async fn resize_disk(
         &self,
         host: &Host,
@@ -636,14 +664,11 @@ impl InstanceSync {
             .await
     }
 
-    /// Sends a read, which needs no object and records no generation.
+    /// Sends a read, which names no object and records no generation.
     pub(crate) async fn read(&self, host: &Host, op: Operation) -> Result<Reply> {
-        let endpoint = host
-            .endpoint
-            .as_deref()
-            .ok_or_else(|| anyhow::anyhow!("machine {} has no endpoint", host.name))?;
+        let endpoint = endpoint_of(host)?;
         let current = self.lease.lease().await?;
-        send(
+        Ok(send(
             self.client.as_ref(),
             endpoint,
             host,
@@ -652,27 +677,37 @@ impl InstanceSync {
             None,
             Duration::from_secs(10),
         )
-        .await
-        .map_err(anyhow::Error::msg)
+        .await?)
     }
 
-    /// Sends a change and returns the state the machine observed after it.
+    /// Sends a change to one instance and returns the state the machine
+    /// observed after it.
     pub(crate) async fn change(&self, host: &Host, op: Operation) -> Result<bento_types::State> {
-        let endpoint = host
-            .endpoint
-            .as_deref()
-            .ok_or_else(|| anyhow::anyhow!("machine {} has no endpoint", host.name))?;
+        let endpoint = endpoint_of(host)?;
         let uuid = match &op {
             Operation::StartInstance { instance }
             | Operation::StopInstance { instance }
             | Operation::RebootInstance { instance }
             | Operation::RemoveInstance { instance }
-            | Operation::ResizeDisk { instance, .. } => instance.uuid.clone(),
-            other => anyhow::bail!("{other:?} is not an instance change"),
+            | Operation::ResizeDisk { instance, .. } => instance.uuid,
+            Operation::ProvisionInstance { provision } => provision.instance.uuid,
+            Operation::RedefineInstance { redefine } | Operation::RemoveSeed { redefine } => {
+                redefine.instance.uuid
+            }
+            other => return Err(RunnerError::NotInstanceChange(other.clone()).into()),
         };
         let current = self.lease.lease().await?;
         let digest = digest_of(&serde_json::to_string(&op)?);
-        let object = self.object_fence(&uuid, &digest, current.epoch).await?;
+        // The UUID is the object; the name is a label (SPEC 10.2).
+        let generation = self
+            .store
+            .next_dispatch_generation(uuid.to_string(), current.epoch)
+            .await?;
+        let object = ObjectFence {
+            object_id: uuid.to_string(),
+            generation,
+            digest,
+        };
         let reply = send(
             self.client.as_ref(),
             endpoint,
@@ -682,32 +717,16 @@ impl InstanceSync {
             Some(object),
             self.request_timeout,
         )
-        .await
-        .map_err(anyhow::Error::msg)?;
+        .await?;
         match reply {
-            Reply::Changed { state } => Ok(state),
-            other => anyhow::bail!("machine answered {other:?} to an instance change"),
+            Reply::Changed { state } | Reply::Provisioned { state } => Ok(state),
+            other => Err(wrong_reply("instance change", other).into()),
         }
-    }
-
-    async fn object_fence(&self, uuid: &str, digest: &str, epoch: i64) -> Result<ObjectFence> {
-        // The UUID is the identifier of an instance; the name is a label
-        // (SPEC 7.2).
-        let generation = self.store.next_dispatch_generation(uuid, epoch).await?;
-        Ok(ObjectFence {
-            object_id: uuid.to_owned(),
-            generation,
-            digest: digest.to_owned(),
-        })
     }
 }
 
-/// Reads what another machine and its guests are using, for the
-/// dashboard charts (SPEC 14.4, MULTI-NODE 20).
-///
-/// It is a read, so it takes no object generation and records nothing on
-/// the runner. It exists so the sampler in `metrics` needs to know
-/// nothing about the runner protocol.
+/// Reads what another machine and its guests use, for the dashboard charts
+/// (SPEC 17.7). A read: no generation, nothing recorded on the runner.
 pub(crate) struct RunnerSampler {
     sync: InstanceSync,
 }
@@ -720,22 +739,16 @@ impl RunnerSampler {
 
 #[async_trait]
 impl crate::metrics::RemoteSampler for RunnerSampler {
-    async fn sample(&self, host: &Host) -> Result<bento_runner::Samples, String> {
-        match self.sync.read(host, Operation::Sample).await {
-            Ok(Reply::Samples(samples)) => Ok(samples),
-            Ok(other) => Err(format!("machine answered {other:?} to a sample request")),
-            Err(error) => Err(error.to_string()),
+    async fn sample(&self, host: &Host) -> anyhow::Result<bento_runner::Samples> {
+        match self.sync.read(host, Operation::Sample).await? {
+            Reply::Samples(samples) => Ok(samples),
+            other => Err(wrong_reply("sample", other).into()),
         }
     }
 }
 
-/// One machine's hypervisor, reached through its runner
-/// (MULTI-NODE 13.1).
-///
-/// Starting, stopping, rebooting, and removing an instance all act on
-/// the domain, and the domain is on the machine that runs it. This makes
-/// that machine look like a local libvirt connection, so the lifecycle
-/// code above it does not branch on where an instance lives.
+/// One machine's hypervisor, reached through its runner. The lifecycle code
+/// above it does not branch on where an instance lives (SPEC 15.6).
 pub(crate) struct RunnerHypervisor {
     sync: InstanceSync,
     host: Host,
@@ -752,21 +765,19 @@ impl RunnerHypervisor {
         name: &str,
         removing: bool,
     ) -> std::result::Result<bento_types::State, bento_hypervisor::Error> {
-        // A missing domain is `DomainNotFound`, as from a local libvirt.
-        // The lifecycle relies on that to remove a row whose domain is
-        // already gone (SPEC 11.1).
+        // A missing domain is `DomainNotFound`, as from a local libvirt; the
+        // lifecycle removes a row whose domain is gone on that (SPEC 14.2).
         let listed = bento_hypervisor::Hypervisor::list(self)
             .await?
             .into_iter()
             .find(|domain| domain.name == name)
             .map(|domain| domain.uuid);
+        let not_found = || bento_hypervisor::Error::DomainNotFound(name.to_owned());
         let uuid = match listed {
             Some(uuid) => uuid,
-            // A remove whose domain is gone may still have files to
-            // delete: an earlier attempt can stop between the undefine
-            // and the unlink. The row names the instance, so the request
-            // still goes out and the machine removes what is left
-            // (MULTI-NODE 14.2). With no row there is nothing to name.
+            // A remove whose domain is gone may still have files to delete,
+            // because an earlier attempt can stop between undefine and
+            // unlink. The row names the instance, so the request goes out.
             None if removing => self
                 .sync
                 .store
@@ -775,8 +786,8 @@ impl RunnerHypervisor {
                 .ok()
                 .filter(|row| row.host_id == self.host.id)
                 .map(|row| row.uuid)
-                .ok_or_else(|| bento_hypervisor::Error::DomainNotFound(name.to_owned()))?,
-            None => return Err(bento_hypervisor::Error::DomainNotFound(name.to_owned())),
+                .ok_or_else(not_found)?,
+            None => return Err(not_found()),
         };
         let instance = bento_runner::InstanceRef {
             uuid,
@@ -785,17 +796,16 @@ impl RunnerHypervisor {
         self.sync
             .change(&self.host, op(instance))
             .await
-            .map_err(|error| bento_hypervisor::Error::Operation(error.to_string()))
+            .map_err(|error| bento_hypervisor::Error::Remote(format!("{error:#}")))
     }
 }
 
 #[async_trait]
 impl bento_hypervisor::Hypervisor for RunnerHypervisor {
     async fn create(&self, _xml: &str) -> std::result::Result<(), bento_hypervisor::Error> {
-        // Building an instance on another machine sends facts, not XML:
-        // the machine renders its own paths (MULTI-NODE 11.2). That is
-        // `Fleet::provision`, and nothing reaches this.
-        Err(bento_hypervisor::Error::Operation(
+        // A domain on another machine is built by `Fleet::provision` from
+        // facts, not from XML.
+        Err(bento_hypervisor::Error::Remote(
             "a domain on another machine is defined by provisioning it, not by XML".into(),
         ))
     }
@@ -814,9 +824,8 @@ impl bento_hypervisor::Hypervisor for RunnerHypervisor {
         &self,
         name: &str,
     ) -> std::result::Result<bento_hypervisor::StopResult, bento_hypervisor::Error> {
-        // The machine reports the state it observed, not the manner of
-        // the stop. The controller stores observed state (SPEC 11.2), so
-        // a graceful answer is the honest one to give here.
+        // The machine reports the observed state, not how the stop went
+        // (SPEC 14.1).
         self.act(|instance| Operation::StopInstance { instance }, name, false)
             .await
             .map(|_| bento_hypervisor::StopResult::Graceful)
@@ -849,7 +858,7 @@ impl bento_hypervisor::Hypervisor for RunnerHypervisor {
             .sync
             .read(&self.host, Operation::Inventory)
             .await
-            .map_err(|error| bento_hypervisor::Error::Operation(error.to_string()))?;
+            .map_err(|error| bento_hypervisor::Error::Remote(format!("{error:#}")))?;
         match reply {
             Reply::Inventory(inventory) => Ok(inventory
                 .domains
@@ -860,9 +869,9 @@ impl bento_hypervisor::Hypervisor for RunnerHypervisor {
                     state: domain.state,
                 })
                 .collect()),
-            other => Err(bento_hypervisor::Error::Operation(format!(
-                "machine answered {other:?} to an inventory request"
-            ))),
+            other => Err(bento_hypervisor::Error::Remote(
+                wrong_reply("inventory", other).to_string(),
+            )),
         }
     }
 
@@ -880,39 +889,37 @@ impl bento_hypervisor::Hypervisor for RunnerHypervisor {
 }
 
 /// Polls all runner endpoints and records their last known state.
+#[derive(Clone)]
 pub(crate) struct PollTask {
     store: Store,
     client: Arc<dyn Client>,
     lease: watch::Receiver<Lease>,
     request_timeout: Duration,
-    /// Present when the controller also converges runner networks. Tests
-    /// that only exercise health polling leave it out.
+    /// Absent in tests that only exercise health polling.
     network: Option<NetworkSync>,
-    /// This machine. Its instances are observed by the lifecycle poller
-    /// against local libvirt, so the runner poll leaves them alone.
-    local_host_id: Option<i64>,
-    /// Starts the instances of a runner that restarted (MULTI-NODE 14.3).
+    /// This machine. The lifecycle poller observes its instances against
+    /// local libvirt, so the runner poll leaves them alone.
+    local_host_id: Option<HostId>,
+    /// Starts the instances of a runner that restarted (SPEC 14.5).
     restore: Option<Arc<dyn HostRestore>>,
-    /// Hosts with a restore task now. `observe_instances` keeps a
-    /// `starting` row for a shut-off domain of these hosts.
-    restoring: Arc<std::sync::Mutex<HashSet<i64>>>,
+    /// Shared with the poll tasks, which keep a `starting` row while a
+    /// restore runs for its machine.
+    restores: Arc<std::sync::Mutex<RestoreState>>,
+    /// The first-boot settle state of the instances of each machine.
+    seeds: Arc<std::sync::Mutex<HashMap<HostId, bento_runner::seed::SeedTracker>>>,
+    instances: InstanceSync,
 }
 
 /// What `PollTask::run` keeps between sweeps.
 #[derive(Default)]
 struct Sweep {
-    image_tasks: JoinSet<(i64, Result<()>)>,
-    syncing: HashSet<i64>,
-    /// Which host each image task works for, so a task that panics
-    /// still frees its host (MULTI-NODE 20).
-    running: HashMap<tokio::task::Id, i64>,
-    restore_tasks: JoinSet<(i64, Result<()>)>,
-    restore_running: HashMap<tokio::task::Id, i64>,
-    /// Hosts that still need a restore: a new boot ID or a first healthy
-    /// sight, and no restore has finished since.
-    pending_restore: HashSet<i64>,
-    /// Hosts seen healthy since the controller started.
-    known: HashSet<i64>,
+    image_tasks: JoinSet<(HostId, Result<()>)>,
+    syncing: HashSet<HostId>,
+    /// Which host each image task works for, so a task that panics still
+    /// frees its host.
+    running: HashMap<tokio::task::Id, HostId>,
+    restore_tasks: JoinSet<(HostId, Result<()>)>,
+    restore_running: HashMap<tokio::task::Id, HostId>,
 }
 
 impl PollTask {
@@ -920,24 +927,23 @@ impl PollTask {
         store: Store,
         lease: watch::Receiver<Lease>,
         network: NetworkSync,
-        local_host_id: i64,
+        local_host_id: HostId,
         restore: Arc<dyn HostRestore>,
     ) -> Self {
-        Self {
-            store,
-            client: Arc::new(HttpClient),
-            lease,
-            request_timeout: REQUEST_TIMEOUT,
-            network: Some(network),
-            local_host_id: Some(local_host_id),
-            restore: Some(restore),
-            restoring: Arc::default(),
-        }
+        let mut task = Self::with_client(store, lease, Arc::new(HttpClient));
+        task.network = Some(network);
+        task.local_host_id = Some(local_host_id);
+        task.restore = Some(restore);
+        task
     }
 
-    #[cfg(test)]
     fn with_client(store: Store, lease: watch::Receiver<Lease>, client: Arc<dyn Client>) -> Self {
         Self {
+            instances: InstanceSync::with_source(
+                store.clone(),
+                LeaseSource::Held(lease.clone()),
+                client.clone(),
+            ),
             store,
             client,
             lease,
@@ -945,7 +951,8 @@ impl PollTask {
             network: None,
             local_host_id: None,
             restore: None,
-            restoring: Arc::default(),
+            restores: Arc::default(),
+            seeds: Arc::default(),
         }
     }
 
@@ -956,15 +963,13 @@ impl PollTask {
     {
         tokio::pin!(shutdown);
         let mut ticker = tokio::time::interval(INTERVAL);
-        let image_sync = ImageSync {
-            store: self.store.clone(),
-            client: Arc::clone(&self.client),
-            lease: self.lease.clone(),
-            request_timeout: IMAGE_TIMEOUT,
-        };
+        let image_sync = ImageSync::with_client(
+            self.store.clone(),
+            LeaseSource::Held(self.lease.clone()),
+            Arc::clone(&self.client),
+        );
         let mut sweep = Sweep::default();
-        // A late sweep must not cause a burst of calls to every runner.
-        // Such a burst adds load but gives no new state (MULTI-NODE 20).
+        // A late sweep must not burst calls at every runner (SPEC 15.7).
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tokio::select! {
@@ -981,6 +986,9 @@ impl PollTask {
                     self.finish_restore(result, &mut sweep);
                 }
                 _ = ticker.tick() => {
+                    if let Some(network) = &self.network {
+                        network.converge_local().await;
+                    }
                     match self.tick().await {
                         Ok(hosts) => self.sweep(hosts, &image_sync, &mut sweep).await,
                         Err(error) => tracing::warn!(%error, "runner poll failed"),
@@ -990,40 +998,36 @@ impl PollTask {
         }
     }
 
+    fn restores(&self) -> std::sync::MutexGuard<'_, RestoreState> {
+        self.restores.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     /// Acts on the runners that answered healthy in this tick.
-    async fn sweep(&self, hosts: Vec<(Host, String)>, image_sync: &ImageSync, sweep: &mut Sweep) {
+    async fn sweep(
+        &self,
+        hosts: Vec<(Host, Option<String>)>,
+        image_sync: &ImageSync,
+        sweep: &mut Sweep,
+    ) {
         for (host, boot_id) in hosts {
-            // A restore is wanted after a reboot and after a controller
-            // start. The local machine has its own restore at start-up.
+            // The local machine restores at start-up on its own.
             let remote = self.local_host_id != Some(host.id);
-            if remote && sweep.known.insert(host.id) {
-                sweep.pending_restore.insert(host.id);
+            if remote {
+                self.restores().saw_healthy(host.id);
             }
-            // The network is converged before the image sync is started,
-            // because a slow image fetch must not hold back a route an
-            // existing guest needs (MULTI-NODE 8.2).
+            // The network converges before the image sync starts, because a
+            // slow fetch must not hold back a route a guest needs.
             let mut converged = true;
             if let Some(network) = &self.network {
-                // A new boot ID drops the cached send so a rebooted
-                // runner gets its routes back (MULTI-NODE 8.2).
-                if network.note_boot(host.id, &boot_id).await && remote {
-                    sweep.pending_restore.insert(host.id);
+                if network.note_boot(host.id, boot_id.as_deref()).await && remote {
+                    self.restores().rebooted(host.id);
                 }
                 converged = network.converge(&host).await;
             }
-            // The runner is healthy (it is in this list) and its network
-            // is converged, so instances may start (MULTI-NODE 14.3). A
-            // failed apply keeps the restore pending for a later tick.
-            if converged
-                && sweep.pending_restore.contains(&host.id)
-                && !sweep.restore_running.values().any(|id| *id == host.id)
-                && let Some(restore) = &self.restore
+            // Healthy and converged: instances may start (SPEC 14.5).
+            if let Some(restore) = &self.restore
+                && self.restores().try_start(host.id, converged)
             {
-                sweep.pending_restore.remove(&host.id);
-                self.restoring
-                    .lock()
-                    .expect("restoring set")
-                    .insert(host.id);
                 let restore = Arc::clone(restore);
                 let host_id = host.id;
                 let task = sweep
@@ -1043,112 +1047,41 @@ impl PollTask {
     }
 
     /// Frees the host of a finished restore task, also when it panicked.
-    /// A failed restore stays pending, so a later tick tries again.
     fn finish_restore(
         &self,
-        result: std::result::Result<(tokio::task::Id, (i64, Result<()>)), tokio::task::JoinError>,
+        result: std::result::Result<
+            (tokio::task::Id, (HostId, Result<()>)),
+            tokio::task::JoinError,
+        >,
         sweep: &mut Sweep,
     ) {
-        let (host_id, failed) = match result {
+        let (host_id, succeeded) = match result {
             Ok((id, (host_id, outcome))) => {
                 sweep.restore_running.remove(&id);
-                match outcome {
-                    Ok(()) => (host_id, false),
-                    Err(error) => {
-                        tracing::warn!(runner_id = host_id, %error, "runner restore failed");
-                        (host_id, true)
-                    }
+                if let Err(error) = &outcome {
+                    tracing::warn!(runner_id = host_id.0, error = %format!("{error:#}"), "runner restore failed");
                 }
+                (host_id, outcome.is_ok())
             }
             Err(error) => {
                 tracing::warn!(%error, "runner restore task failed");
                 match sweep.restore_running.remove(&error.id()) {
-                    Some(host_id) => (host_id, true),
+                    Some(host_id) => (host_id, false),
                     None => return,
                 }
             }
         };
-        self.restoring
-            .lock()
-            .expect("restoring set")
-            .remove(&host_id);
-        if failed {
-            sweep.pending_restore.insert(host_id);
-        }
+        self.restores().finished(host_id, succeeded);
     }
 
-    async fn tick(&self) -> Result<Vec<(Host, String)>> {
+    async fn tick(&self) -> Result<Vec<(Host, Option<String>)>> {
         let mut polls = JoinSet::new();
         for host in self.store.hosts().await? {
-            let Some(endpoint) = host.endpoint.clone() else {
-                continue;
-            };
-            let store = self.store.clone();
-            let client = Arc::clone(&self.client);
-            let lease = self.lease.clone();
-            let request_timeout = self.request_timeout;
-            let local = self.local_host_id == Some(host.id);
-            let restoring = Arc::clone(&self.restoring);
-            polls.spawn(async move {
-                let before = store
-                    .host_observation(host.id)
-                    .await?
-                    .map_or(HostHealth::Unknown, |seen| seen.health);
-                let PolledHost { seen, boot_id } =
-                    poll_host(client.as_ref(), &endpoint, &host, &lease, request_timeout).await;
-                let healthy = seen.error.is_none();
-                let after = store.observe_host(host.id, seen).await?;
-                if before != after {
-                    // A stable poll stays quiet. Operators need only state
-                    // changes in the normal log stream (MULTI-NODE 20).
-                    tracing::info!(
-                        runner_id = host.id,
-                        runner = %host.name,
-                        old_health = before.as_str(),
-                        health = after.as_str(),
-                        "runner health changed"
-                    );
-                }
-                // A guest on another machine is not in this machine's
-                // libvirt, so the local poller never sees it. Without
-                // this its row would keep whatever state it was created
-                // with, and a guest that had stopped would read as
-                // running for ever (MULTI-NODE 20).
-                if healthy && !local {
-                    let restoring = restoring.lock().expect("restoring set").contains(&host.id);
-                    match observe_instances(
-                        client.as_ref(),
-                        &endpoint,
-                        &host,
-                        &lease,
-                        request_timeout,
-                        &store,
-                        restoring,
-                    )
-                    .await
-                    {
-                        Ok(0) => {}
-                        Ok(count) => tracing::debug!(
-                            runner = %host.name,
-                            instances = count,
-                            "observed instance states on another machine"
-                        ),
-                        Err(error) => tracing::warn!(
-                            runner_id = host.id,
-                            runner = %host.name,
-                            %error,
-                            "could not observe instance states"
-                        ),
-                    }
-                }
-                if healthy {
-                    Ok::<_, bento_store::Error>(Some((store.host(host.id).await?, boot_id)))
-                } else {
-                    Ok(None)
-                }
-            });
+            if host.endpoint.is_some() {
+                let task = self.clone();
+                polls.spawn(async move { task.poll_one(host).await });
+            }
         }
-
         let mut healthy = Vec::new();
         while let Some(result) = polls.join_next().await {
             match result {
@@ -1160,153 +1093,235 @@ impl PollTask {
         }
         Ok(healthy)
     }
-}
 
-/// Records the observed state of the instances one machine runs.
-///
-/// It updates only the rows that machine holds. A row for another
-/// machine is left alone, because this answer says nothing about it.
-async fn observe_instances(
-    client: &dyn Client,
-    endpoint: &str,
-    host: &Host,
-    lease: &watch::Receiver<Lease>,
-    request_timeout: Duration,
-    store: &Store,
-    restoring: bool,
-) -> Result<usize> {
-    // A machine that holds no instance has nothing to say about one, so
-    // it is not asked. A new machine is polled for health long before it
-    // is given anything to run.
-    let rows = store.instances_on_host(host.id).await?;
-    if rows.is_empty() {
-        return Ok(0);
+    /// Polls one machine. Returns the refreshed row and boot ID when it
+    /// answered healthy.
+    async fn poll_one(
+        &self,
+        host: Host,
+    ) -> std::result::Result<Option<(Host, Option<String>)>, bento_store::Error> {
+        let before = self
+            .store
+            .host_observation(host.id)
+            .await?
+            .map_or(HostHealth::Unknown, |seen| seen.health);
+        let PolledHost { seen, boot_id } = self.poll_health(&host).await;
+        let healthy = seen.error.is_none();
+        let after = self.store.observe_host(host.id, seen).await?;
+        // First contact can fold this entry's row into the controller's own
+        // row (SPEC 3.4); the next poll finds that row.
+        match self.store.host(host.id).await {
+            Ok(_) => {}
+            Err(bento_store::Error::NotFound) => return Ok(None),
+            Err(error) => return Err(error),
+        }
+        if before != after {
+            // A stable poll stays quiet (SPEC 15.7).
+            tracing::info!(
+                runner_id = host.id.0,
+                runner = %host.name,
+                old_health = before.as_str(),
+                health = after.as_str(),
+                "runner health changed"
+            );
+        }
+        if !healthy {
+            return Ok(None);
+        }
+        // A guest on another machine is not in this machine's libvirt, so
+        // only this poll can keep its row true (SPEC 14.6).
+        if self.local_host_id != Some(host.id) {
+            match self.observe_instances(&host).await {
+                Ok(0) => {}
+                Ok(count) => {
+                    tracing::debug!(runner = %host.name, instances = count, "observed instance states on another machine")
+                }
+                Err(error) => {
+                    tracing::warn!(runner_id = host.id.0, runner = %host.name, error = %format!("{error:#}"), "could not observe instance states")
+                }
+            }
+        }
+        Ok(Some((self.store.host(host.id).await?, boot_id)))
     }
 
-    let current = lease.borrow().clone();
-    let reply = send(
-        client,
-        endpoint,
-        host,
-        &current,
-        Operation::Inventory,
-        None,
-        request_timeout,
-    )
-    .await
-    .map_err(anyhow::Error::msg)?;
-    let Reply::Inventory(inventory) = reply else {
-        anyhow::bail!("runner answered {reply:?} to an inventory request");
-    };
-    let seen: HashMap<String, bento_types::State> = inventory
-        .domains
-        .into_iter()
-        .map(|domain| (domain.uuid, domain.state))
-        .collect();
-
-    // A row this machine holds with no domain has stopped, or was never
-    // built. Either way it is not running, and saying so is what lets the
-    // dashboard show the truth.
-    let mut states = HashMap::new();
-    for instance in rows {
-        let observed = seen.get(&instance.uuid).copied();
-        let state = observed.unwrap_or(bento_types::State::Stopped);
-        // `restore_host` writes `starting` before each start. A shut-off
-        // domain is the state before the start, so while a restore runs
-        // for this machine the row keeps `starting`, as the local poll
-        // does (MULTI-NODE 14.3). A row with no domain is still fixed.
-        if restoring
-            && instance.state == bento_types::State::Starting
-            && observed == Some(bento_types::State::Stopped)
-        {
-            continue;
-        }
-        if state != instance.state {
-            states.insert(instance.uuid, state);
+    /// Health, then capabilities; either failing makes the poll a failure.
+    async fn poll_health(&self, host: &Host) -> PolledHost {
+        let endpoint = match endpoint_of(host) {
+            Ok(endpoint) => endpoint,
+            Err(error) => return PolledHost::failed(error),
+        };
+        let ask = |op| async {
+            let current = self.lease.borrow().clone();
+            send(
+                self.client.as_ref(),
+                endpoint,
+                host,
+                &current,
+                op,
+                None,
+                self.request_timeout,
+            )
+            .await
+        };
+        let health = match ask(Operation::Health).await {
+            Ok(Reply::Health(health)) => health,
+            Ok(reply) => return PolledHost::failed(wrong_reply("health", reply)),
+            Err(error) => return PolledHost::failed(error),
+        };
+        let capabilities = match ask(Operation::Capabilities).await {
+            Ok(Reply::Capabilities(capabilities)) => capabilities,
+            Ok(reply) => return PolledHost::failed(wrong_reply("capabilities", reply)),
+            Err(error) => return PolledHost::failed(error),
+        };
+        PolledHost {
+            seen: HostSeen {
+                machine_id: Some(health.machine_id),
+                accepted_epoch: health.accepted_epoch,
+                arch: Some(capabilities.arch),
+                cpu_count: Some(capabilities.cpu_count),
+                memory_total_mib: Some(capabilities.memory_total_mib),
+                storage_total_gib: Some(capabilities.storage_total_gib),
+                storage_available_gib: Some(capabilities.storage_available_gib),
+                hypervisor_version: Some(capabilities.hypervisor_version),
+                error: None,
+            },
+            boot_id: health.boot_id,
         }
     }
-    let changed = states.len();
-    store.update_observed_states(states).await?;
-    Ok(changed)
+
+    /// Records the observed state of the instances one machine runs, and
+    /// finishes their first boot. It touches only the rows that machine
+    /// holds. A machine that holds none is not asked (SPEC 14.6).
+    async fn observe_instances(&self, host: &Host) -> Result<usize> {
+        let rows = self.store.instances_on_host(host.id).await?;
+        if rows.is_empty() {
+            return Ok(0);
+        }
+        let reply = self.instances.read(host, Operation::Inventory).await;
+        let inventory = match reply {
+            Ok(Reply::Inventory(inventory)) => inventory,
+            Ok(other) => return Err(wrong_reply("inventory", other).into()),
+            Err(error) => {
+                // The settle clock restarts after a failed poll (SPEC 14.7).
+                self.seeds
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&host.id);
+                return Err(error);
+            }
+        };
+        let seen: HashMap<InstanceId, (bento_types::State, bool)> = inventory
+            .domains
+            .into_iter()
+            .map(|domain| (domain.uuid, (domain.state, domain.seed_present)))
+            .collect();
+        let restoring = self.restores().is_running(host.id);
+
+        // A row with no domain has stopped or was never built; saying so
+        // shows the dashboard the truth.
+        let mut states = HashMap::new();
+        for instance in &rows {
+            let observed = seen.get(&instance.uuid).map(|(state, _)| *state);
+            let state = observed.unwrap_or(bento_types::State::Stopped);
+            // `restore_host` writes `starting` before each start, and a
+            // shut-off domain is the state before it. The row keeps
+            // `starting` while a restore runs, as the local poll does.
+            if restoring
+                && instance.state == bento_types::State::Starting
+                && observed == Some(bento_types::State::Stopped)
+            {
+                continue;
+            }
+            if state != instance.state {
+                states.insert(instance.uuid, state);
+            }
+        }
+        let changed = states.len();
+        self.store.update_observed_states(states).await?;
+        self.finish_first_boots(host, &rows, &seen).await;
+        Ok(changed)
+    }
+
+    /// Removes the seed of each instance that has run for the settle time
+    /// (SPEC 14.7). A failure is retried on the next poll.
+    async fn finish_first_boots(
+        &self,
+        host: &Host,
+        rows: &[bento_types::Instance],
+        seen: &HashMap<InstanceId, (bento_types::State, bool)>,
+    ) {
+        let polled = rows
+            .iter()
+            .filter(|row| row.state != bento_types::State::Provisioning)
+            .map(|row| {
+                let (state, seed) = seen
+                    .get(&row.uuid)
+                    .copied()
+                    .unwrap_or((bento_types::State::Stopped, false));
+                (row.uuid, state == bento_types::State::Running, seed)
+            });
+        let due = self
+            .seeds
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(host.id)
+            .or_default()
+            .observe(polled, std::time::Instant::now());
+        for uuid in due {
+            if let Err(error) = self.remove_seed(host, uuid).await {
+                tracing::warn!(runner = %host.name, instance = %uuid, error = %format!("{error:#}"), "first boot cleanup failed; retry next poll");
+            }
+        }
+    }
+
+    async fn remove_seed(&self, host: &Host, uuid: InstanceId) -> Result<()> {
+        let Some(network) = &self.network else {
+            return Ok(());
+        };
+        // Read the row again: a resize since the poll must not be undone.
+        let instance = self.store.instance(uuid).await?;
+        if instance.state == bento_types::State::Provisioning {
+            return Ok(());
+        }
+        let owner = self.store.user_by_id(instance.owner_id).await?;
+        let request = bento_runner::RedefineRequest {
+            instance: bento_runner::InstanceRef {
+                uuid,
+                name: instance.name.clone(),
+            },
+            previous_name: None,
+            vcpu: instance.vcpu,
+            memory_mib: instance.memory_mib,
+            nested: instance.nested,
+            ksm: instance.ksm,
+            network: crate::adapters::user_network(network.plan, owner.subnet)?.name,
+            mac: instance.mac,
+            arch: instance.arch,
+        };
+        self.instances.remove_seed(host, request).await?;
+        tracing::info!(runner = %host.name, instance = %instance.name, "first boot complete: seed removed");
+        Ok(())
+    }
 }
 
 /// What one health and capability poll of a machine found.
 struct PolledHost {
     seen: HostSeen,
-    /// Empty when the runner did not answer or reports none.
-    boot_id: String,
+    /// `None` when the runner did not answer or reports none.
+    boot_id: Option<String>,
 }
 
 impl PolledHost {
+    /// Empty figures keep the last good report in the store; the error
+    /// changes only reachability (SPEC 15.7).
     fn failed(error: impl std::fmt::Display) -> Self {
         Self {
-            seen: failed(error.to_string()),
-            boot_id: String::new(),
+            seen: HostSeen {
+                error: Some(error.to_string()),
+                ..HostSeen::default()
+            },
+            boot_id: None,
         }
-    }
-}
-
-async fn poll_host(
-    client: &dyn Client,
-    endpoint: &str,
-    host: &Host,
-    lease: &watch::Receiver<Lease>,
-    request_timeout: Duration,
-) -> PolledHost {
-    let current = lease.borrow().clone();
-    let health = match send(
-        client,
-        endpoint,
-        host,
-        &current,
-        Operation::Health,
-        None,
-        request_timeout,
-    )
-    .await
-    {
-        Ok(Reply::Health(health)) => health,
-        Ok(reply) => {
-            return PolledHost::failed(format!("runner answered {reply:?} to a health request"));
-        }
-        Err(error) => return PolledHost::failed(error),
-    };
-
-    let current = lease.borrow().clone();
-    let capabilities = match send(
-        client,
-        endpoint,
-        host,
-        &current,
-        Operation::Capabilities,
-        None,
-        request_timeout,
-    )
-    .await
-    {
-        Ok(Reply::Capabilities(capabilities)) => capabilities,
-        Ok(reply) => {
-            return PolledHost::failed(format!(
-                "runner answered {reply:?} to a capabilities request"
-            ));
-        }
-        Err(error) => return PolledHost::failed(error),
-    };
-
-    let seen = HostSeen {
-        machine_id: Some(health.machine_id),
-        accepted_epoch: health.accepted_epoch,
-        arch: Some(capabilities.arch),
-        cpu_count: Some(capabilities.cpu_count),
-        memory_total_mib: Some(capabilities.memory_total_mib),
-        storage_total_gib: Some(capabilities.storage_total_gib),
-        storage_available_gib: Some(capabilities.storage_available_gib),
-        hypervisor_version: Some(capabilities.hypervisor_version),
-        error: None,
-    };
-    PolledHost {
-        seen,
-        boot_id: health.boot_id,
     }
 }
 
@@ -1318,7 +1333,7 @@ async fn send(
     op: Operation,
     object: Option<ObjectFence>,
     request_timeout: Duration,
-) -> Result<Reply, String> {
+) -> Result<Reply, CallError> {
     let envelope = Envelope {
         protocol_version: PROTOCOL_VERSION,
         target_machine_id: host.machine_id.clone(),
@@ -1326,42 +1341,29 @@ async fn send(
         holder_id: lease.holder_id.clone(),
         lease_expires_at: lease.expires_at,
         sent_at: time::OffsetDateTime::now_utc(),
-        request_id: bento_lifecycle::random_uuid(),
+        request_id: bento_types::InstanceId::random().to_string(),
         object,
         op,
     };
     match tokio::time::timeout(request_timeout, client.call(endpoint, envelope)).await {
-        Ok(result) => result,
-        Err(_) => Err(format!(
-            "runner request timed out after {} seconds",
-            request_timeout.as_secs()
-        )),
+        Ok(result) => Ok(result?),
+        Err(_) => Err(CallError::TimedOut(request_timeout)),
     }
 }
 
-fn failed(error: String) -> HostSeen {
-    // Empty figures preserve the last good report in the store. The error
-    // changes only reachability (MULTI-NODE 20).
-    HostSeen {
-        error: Some(error),
-        ..HostSeen::default()
-    }
-}
-
-/// Frees the host of a finished image task, also when the task panicked
-/// or was cancelled. A host left in `syncing` would never get an image
-/// sync again before a restart (MULTI-NODE 20).
+/// Frees the host of a finished image task, also when the task panicked or
+/// was cancelled. A host left in `syncing` would never sync again.
 fn finish_image_task(
-    result: std::result::Result<(tokio::task::Id, (i64, Result<()>)), tokio::task::JoinError>,
-    running: &mut HashMap<tokio::task::Id, i64>,
-    syncing: &mut HashSet<i64>,
+    result: std::result::Result<(tokio::task::Id, (HostId, Result<()>)), tokio::task::JoinError>,
+    running: &mut HashMap<tokio::task::Id, HostId>,
+    syncing: &mut HashSet<HostId>,
 ) {
     match result {
         Ok((id, (host_id, outcome))) => {
             running.remove(&id);
             syncing.remove(&host_id);
             if let Err(error) = outcome {
-                tracing::warn!(runner_id = host_id, %error, "runner image sync stopped");
+                tracing::warn!(runner_id = host_id.0, error = %format!("{error:#}"), "runner image sync stopped");
             }
         }
         Err(error) => {
@@ -1377,6 +1379,7 @@ fn finish_image_task(
 mod tests {
     use super::*;
     use bento_runner::{Capabilities, Health};
+    use bento_types::UserId;
     use std::collections::VecDeque;
     use std::sync::Mutex;
     use time::OffsetDateTime;
@@ -1386,12 +1389,12 @@ mod tests {
     const UNDERLAY: &str = "10.0.0.97";
 
     struct FakeClient {
-        replies: Mutex<VecDeque<Result<Reply, String>>>,
+        replies: Mutex<VecDeque<Result<Reply, ClientError>>>,
         calls: Mutex<Vec<(String, Envelope)>>,
     }
 
     impl FakeClient {
-        fn new(replies: Vec<Result<Reply, String>>) -> Self {
+        fn new(replies: Vec<Result<Reply, ClientError>>) -> Self {
             Self {
                 replies: Mutex::new(replies.into()),
                 calls: Mutex::new(Vec::new()),
@@ -1401,7 +1404,7 @@ mod tests {
 
     #[async_trait]
     impl Client for FakeClient {
-        async fn call(&self, endpoint: &str, envelope: Envelope) -> Result<Reply, String> {
+        async fn call(&self, endpoint: &str, envelope: Envelope) -> Result<Reply, ClientError> {
             self.calls
                 .lock()
                 .expect("fake calls")
@@ -1414,19 +1417,26 @@ mod tests {
         }
     }
 
+    fn down() -> ClientError {
+        ClientError::UnexpectedStatus {
+            status: reqwest::StatusCode::BAD_GATEWAY,
+            body: "connection refused".into(),
+        }
+    }
+
     fn health() -> Reply {
         Reply::Health(Health {
             protocol_version: PROTOCOL_VERSION,
             machine_id: MACHINE_ID.into(),
             hostname: "runner-a.example.org".into(),
             accepted_epoch: 6,
-            boot_id: "boot-1".into(),
+            boot_id: Some("boot-1".into()),
         })
     }
 
     fn capabilities() -> Reply {
         Reply::Capabilities(Capabilities {
-            arch: "aarch64".into(),
+            arch: bento_types::Arch::Aarch64,
             cpu_count: 8,
             memory_total_mib: 7549,
             storage_total_gib: 164,
@@ -1456,7 +1466,7 @@ mod tests {
     async fn an_action_on_a_missing_remote_domain_is_domain_not_found() {
         // `rm` of a row whose domain is already gone must succeed on a
         // runner as it does locally. It failed with a plain operation
-        // error, so such a row could not be removed (SPEC 11.1).
+        // error, so such a row could not be removed (SPEC 14.2).
         let (_directory, store) = store().await;
         let host = store
             .register_runner("runner-a.example.org", ENDPOINT, UNDERLAY)
@@ -1501,48 +1511,28 @@ mod tests {
     }
 
     /// A row for `web` on `host_id`, with the rows it needs.
-    async fn seed_instance(store: &Store, host_id: i64) {
-        use bento_types::{DesiredState, Image, ImageVersion, Instance, State, Visibility};
+    async fn seed_instance(store: &Store, host_id: HostId) {
+        use bento_types::{DesiredState, Instance, State, Visibility};
         let plan = bento_network::Plan::new("10.100.0.0/16").unwrap();
         let user = store
             .register_user("amber", "amber@example.org", None, plan.range())
             .await
             .unwrap();
-        store
-            .upsert_image(Image {
-                name: "debian-13".into(),
-                url: "https://example.org/image".into(),
-                kind: Default::default(),
-                pinned_checksum: None,
-                current_checksum: None,
-            })
-            .await
-            .unwrap();
-        store
-            .add_image_version(ImageVersion {
-                checksum: "aa11".into(),
-                image_name: "debian-13".into(),
-                path: "/images/aa11".into(),
-                size: 1,
-                kind: Default::default(),
-                source_digest: None,
-                fetched_at: OffsetDateTime::now_utc(),
-            })
-            .await
-            .unwrap();
+        crate::test_fixtures::seed_image(store, host_id).await;
         store
             .create_instance(
                 Instance {
-                    uuid: "uuid-web".into(),
+                    uuid: crate::test_fixtures::test_uuid("web"),
                     name: "web".into(),
                     owner_id: user.id,
                     host_id,
                     image_name: "debian-13".into(),
-                    base_checksum: "aa11".into(),
+                    base_checksum: crate::test_fixtures::seeded_checksum(),
+                    arch: crate::test_fixtures::host_arch(),
                     state: State::Stopped,
                     desired_state: DesiredState::Stopped,
-                    address: "10.100.0.2".into(),
-                    mac: "52:54:00:00:00:01".into(),
+                    address: "10.100.0.2".parse().unwrap(),
+                    mac: "52:54:00:00:00:01".parse().unwrap(),
                     vcpu: 2,
                     memory_mib: 2048,
                     disk_gib: 20,
@@ -1565,7 +1555,7 @@ mod tests {
     async fn a_remove_with_no_domain_still_reaches_the_runner_to_delete_files() {
         // An earlier remove may have undefined the domain and stopped
         // before the unlink. The row is still there, so the retry must
-        // reach the runner (MULTI-NODE 14.2).
+        // reach the runner (SPEC 14.2).
         let (_directory, store) = store().await;
         let host = store
             .register_runner("runner-a.example.org", ENDPOINT, UNDERLAY)
@@ -1596,7 +1586,7 @@ mod tests {
         assert_eq!(calls.len(), 2, "the remove went out after the inventory");
         assert!(matches!(
             &calls[1].1.op,
-            Operation::RemoveInstance { instance } if instance.uuid == "uuid-web"
+            Operation::RemoveInstance { instance } if instance.uuid == crate::test_fixtures::test_uuid("web")
         ));
     }
 
@@ -1611,38 +1601,41 @@ mod tests {
             .unwrap();
         seed_instance(&store, host.id).await;
         store
-            .set_observed_state("uuid-web", bento_types::State::Starting)
+            .set_observed_state(
+                crate::test_fixtures::test_uuid("web"),
+                bento_types::State::Starting,
+            )
             .await
             .unwrap();
-        let client = FakeClient::new(vec![Ok(Reply::Inventory(bento_runner::Inventory {
-            domains,
-        }))]);
-        observe_instances(
-            &client,
-            ENDPOINT,
-            &host,
-            &lease(),
-            REQUEST_TIMEOUT,
-            &store,
-            restoring,
-        )
-        .await
-        .unwrap();
-        store.instance("uuid-web").await.unwrap().state
+        let client = Arc::new(FakeClient::new(vec![Ok(Reply::Inventory(
+            bento_runner::Inventory { domains },
+        ))]));
+        let task = PollTask::with_client(store.clone(), lease(), client);
+        if restoring {
+            task.restores().saw_healthy(host.id);
+            assert!(task.restores().try_start(host.id, true));
+        }
+        task.observe_instances(&host).await.unwrap();
+        store
+            .instance(crate::test_fixtures::test_uuid("web"))
+            .await
+            .unwrap()
+            .state
     }
 
     fn web_domain(state: bento_types::State) -> bento_runner::protocol::Domain {
         bento_runner::protocol::Domain {
-            uuid: "uuid-web".into(),
+            uuid: crate::test_fixtures::test_uuid("web"),
             name: "web".into(),
             state,
+            seed_present: false,
         }
     }
 
     #[tokio::test]
     async fn a_restore_keeps_starting_for_a_shut_off_domain() {
         // `restore_host` writes `starting` before each start. The poll
-        // must not turn it back into `stopped` (MULTI-NODE 14.3).
+        // must not turn it back into `stopped` (SPEC 14.5).
         let state = observe_with_domain(true, vec![web_domain(bento_types::State::Stopped)]).await;
         assert_eq!(state, bento_types::State::Starting);
     }
@@ -1674,7 +1667,7 @@ mod tests {
         let observed = store.host_observation(host.id).await.unwrap().unwrap();
         assert_eq!(observed.health, HostHealth::Ok);
         assert_eq!(observed.accepted_epoch, 6);
-        assert_eq!(observed.arch.as_deref(), Some("aarch64"));
+        assert_eq!(observed.arch, Some(bento_types::Arch::Aarch64));
         assert_eq!(observed.cpu_count, Some(8));
         assert_eq!(observed.memory_total_mib, Some(7549));
         assert_eq!(observed.storage_total_gib, Some(164));
@@ -1712,20 +1705,21 @@ mod tests {
         assert_eq!(calls[1].1.op, Operation::Capabilities);
     }
 
-    fn provision_spec(host_id: i64) -> bento_lifecycle::ProvisionSpec {
+    fn provision_spec(host_id: HostId) -> bento_lifecycle::ProvisionSpec {
         bento_lifecycle::ProvisionSpec {
             host_id,
             instance: bento_types::Instance {
-                uuid: "11111111-2222-4333-8444-555555555555".into(),
+                uuid: "11111111-2222-4333-8444-555555555555".parse().unwrap(),
                 name: "web".into(),
-                owner_id: 1,
+                owner_id: UserId(1),
                 host_id,
                 image_name: "debian-13".into(),
-                base_checksum: "aa11".into(),
+                base_checksum: crate::test_fixtures::seeded_checksum(),
+                arch: crate::test_fixtures::host_arch(),
                 state: bento_types::State::Stopped,
                 desired_state: bento_types::DesiredState::Running,
-                address: "10.100.0.129".into(),
-                mac: "52:54:00:00:00:01".into(),
+                address: "10.100.0.129".parse().unwrap(),
+                mac: "52:54:00:00:00:01".parse().unwrap(),
                 vcpu: 2,
                 memory_mib: 2048,
                 disk_gib: 20,
@@ -1735,21 +1729,19 @@ mod tests {
                 visibility: bento_types::Visibility::Off,
                 created_at: time::OffsetDateTime::UNIX_EPOCH,
                 last_seen_at: None,
-                slot: Some(1),
+                slot: Some(bento_types::SlotNumber(1)),
             },
             network: "bento-user-0".into(),
             seed: bento_cloudinit::Seed {
-                instance_id: "11111111-2222-4333-8444-555555555555".into(),
+                instance_id: "11111111-2222-4333-8444-555555555555".parse().unwrap(),
                 hostname: "web".into(),
                 user_name: "bento".into(),
                 authorized_keys: vec!["ssh-ed25519 AAAA owner@example.org".into()],
-                mac: "52:54:00:00:00:01".into(),
-                address_cidr: "10.100.0.129/24".into(),
-                gateway: "10.100.0.1".into(),
-                dns: "1.1.1.1".into(),
-                install_guest_agent: true,
+                mac: "52:54:00:00:00:01".parse().unwrap(),
+                address_cidr: "10.100.0.129/24".parse().unwrap(),
+                gateway: "10.100.0.1".parse().unwrap(),
+                dns: "1.1.1.1".parse().unwrap(),
             },
-            with_seed_iso: true,
             start: true,
         }
     }
@@ -1757,7 +1749,7 @@ mod tests {
     #[tokio::test]
     async fn a_provision_carries_facts_and_never_a_path() {
         // The machine renders its own paths from its own configuration
-        // (MULTI-NODE 11.2). What travels is the identity, the image
+        // (SPEC 15.2). What travels is the identity, the image
         // version, the size, the network, and the seed.
         let (_directory, store) = store().await;
         let host = store
@@ -1807,10 +1799,13 @@ mod tests {
             panic!("wrong operation: {:?}", envelope.op);
         };
         assert_eq!(provision.instance.name, "web");
-        assert_eq!(provision.base_checksum, "aa11");
+        assert_eq!(
+            provision.base_checksum,
+            crate::test_fixtures::seeded_checksum()
+        );
         assert_eq!(provision.disk_gib, 20);
         assert_eq!(provision.network, "bento-user-0");
-        assert_eq!(provision.seed.address_cidr, "10.100.0.129/24");
+        assert_eq!(provision.seed.address_cidr.to_string(), "10.100.0.129/24");
         assert!(provision.start);
 
         // Nothing in the request names a path on the far machine.
@@ -1826,7 +1821,7 @@ mod tests {
         // `serve` and the SSH frontend both change instances, under the
         // one lease the controller holds. A runner refuses two orders
         // that claim one generation but want different things, because it
-        // cannot tell which is right (MULTI-NODE 11.3). Counting in
+        // cannot tell which is right (SPEC 15.5). Counting in
         // memory would make both processes start at one and collide on
         // their first order for the same instance.
         let (_directory, store) = store().await;
@@ -1874,7 +1869,7 @@ mod tests {
         };
 
         let instance = bento_runner::InstanceRef {
-            uuid: "11111111-2222-4333-8444-555555555555".into(),
+            uuid: "11111111-2222-4333-8444-555555555555".parse().unwrap(),
             name: "web".into(),
         };
         // A stop from the dashboard, then a start from the SSH frontend.
@@ -1918,7 +1913,7 @@ mod tests {
     #[tokio::test]
     async fn a_provision_to_a_machine_that_has_not_reported_its_identity_is_refused() {
         // Addressing a change to a machine the controller cannot name
-        // would let it act on the wrong one (MULTI-NODE 11.2).
+        // would let it act on the wrong one (SPEC 15.2).
         let (_directory, store) = store().await;
         let host = store
             .register_runner("runner-a.example.org", ENDPOINT, UNDERLAY)
@@ -1953,17 +1948,8 @@ mod tests {
             .unwrap();
         let client = Arc::new(FakeClient::new(vec![]));
 
-        let changed = observe_instances(
-            client.as_ref(),
-            ENDPOINT,
-            &host,
-            &lease(),
-            REQUEST_TIMEOUT,
-            &store,
-            false,
-        )
-        .await
-        .unwrap();
+        let task = PollTask::with_client(store.clone(), lease(), client.clone());
+        let changed = task.observe_instances(&host).await.unwrap();
 
         assert_eq!(changed, 0);
         assert!(
@@ -1982,7 +1968,7 @@ mod tests {
         let client = Arc::new(FakeClient::new(vec![
             Ok(health()),
             Ok(capabilities()),
-            Err("runner transport: connection refused".into()),
+            Err(down()),
         ]));
         let task = PollTask::with_client(store.clone(), lease(), client);
         task.tick().await.unwrap();
@@ -2001,13 +1987,12 @@ mod tests {
         assert_eq!(failed.last_contact_at, well.last_contact_at);
         assert_eq!(
             failed.last_error.as_deref(),
-            Some("runner transport: connection refused")
+            Some("runner answered HTTP 502 Bad Gateway: connection refused")
         );
     }
 
-    #[tokio::test]
-    async fn image_sync_records_the_version_the_runner_reports() {
-        let (_directory, store) = store().await;
+    /// A runner of `arch` that has reported its identity.
+    async fn observed_runner(store: &Store, arch: bento_types::Arch) -> Host {
         let pending = store
             .register_runner("runner-a.example.org", ENDPOINT, UNDERLAY)
             .await
@@ -2017,40 +2002,70 @@ mod tests {
                 pending.id,
                 HostSeen {
                     machine_id: Some(MACHINE_ID.into()),
+                    arch: Some(arch),
                     ..HostSeen::default()
                 },
             )
             .await
             .unwrap();
+        store.host(pending.id).await.unwrap()
+    }
+
+    fn debian(sources: &[(bento_types::Arch, &str)]) -> Image {
+        Image {
+            name: "debian-13".into(),
+            sources: sources
+                .iter()
+                .map(|(arch, url)| bento_types::ImageSource {
+                    arch: *arch,
+                    url: (*url).into(),
+                    pinned: None,
+                })
+                .collect(),
+        }
+    }
+
+    #[tokio::test]
+    async fn image_sync_asks_for_the_runners_own_architecture_and_records_the_answer() {
+        use bento_types::Arch;
+        let (_directory, store) = store().await;
+        let host = observed_runner(&store, Arch::Aarch64).await;
         store
-            .upsert_image(Image {
-                name: "debian-13".into(),
-                url: "https://images.example.org/debian-13.qcow2".into(),
-                kind: bento_types::ImageKind::Qcow2,
-                pinned_checksum: None,
-                current_checksum: None,
-            })
+            .sync_allowlist(vec![debian(&[
+                (
+                    Arch::X86_64,
+                    "https://images.example.org/debian-13-amd64.qcow2",
+                ),
+                (
+                    Arch::Aarch64,
+                    "https://images.example.org/debian-13-arm64.qcow2",
+                ),
+            ])])
             .await
             .unwrap();
-        let host = store.host(pending.id).await.unwrap();
+        let checksum = bento_types::Checksum::filled(0xf5);
         let client = Arc::new(FakeClient::new(vec![Ok(Reply::ImageReady {
             name: "debian-13".into(),
-            checksum: "sha256-f580e185".into(),
+            arch: Arch::Aarch64,
+            checksum: checksum.clone(),
             already_present: false,
             size: 734_003_200,
+            virtual_size: Some(3 << 30),
         })]));
-        let sync = ImageSync::with_client(store.clone(), lease(), client.clone());
+        let sync =
+            ImageSync::with_client(store.clone(), LeaseSource::Held(lease()), client.clone());
         let image = store.image("debian-13").await.unwrap();
 
-        let reported = sync.ensure(&host, &image, None).await.unwrap();
+        let reported = sync.ensure(&host, &image, None).await.unwrap().unwrap();
 
-        assert_eq!(reported.checksum, "sha256-f580e185");
-        assert_eq!(
-            store.host_images(host.id).await.unwrap(),
-            // The protocol reports a checksum prefixed; the store keeps
-            // it bare, so one version stays one row (MULTI-NODE 13.2).
-            vec![("debian-13".into(), "f580e185".into())]
-        );
+        assert_eq!(reported.checksum, checksum);
+        let current = store
+            .host_current_version(host.id, "debian-13")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!((current.checksum, current.arch), (checksum, Arch::Aarch64));
+        assert_eq!(current.virtual_size, Some(3 << 30));
         let calls = client.calls.lock().unwrap();
         assert_eq!(calls.len(), 1);
         let envelope = &calls[0].1;
@@ -2062,18 +2077,42 @@ mod tests {
         assert!(matches!(
             &envelope.op,
             Operation::EnsureImage { image }
-                if image.name == "debian-13" && image.have.is_none()
+                if image.name == "debian-13"
+                    && image.arch == Arch::Aarch64
+                    && image.url.ends_with("arm64.qcow2")
+                    && image.have.is_none()
         ));
     }
 
     #[tokio::test]
+    async fn image_sync_skips_an_image_with_no_source_for_the_runners_architecture() {
+        use bento_types::Arch;
+        let (_directory, store) = store().await;
+        let host = observed_runner(&store, Arch::Aarch64).await;
+        store
+            .sync_allowlist(vec![debian(&[(
+                Arch::X86_64,
+                "https://images.example.org/debian-13-amd64.qcow2",
+            )])])
+            .await
+            .unwrap();
+        let client = Arc::new(FakeClient::new(Vec::new()));
+        let sync =
+            ImageSync::with_client(store.clone(), LeaseSource::Held(lease()), client.clone());
+        let image = store.image("debian-13").await.unwrap();
+
+        assert!(sync.ensure(&host, &image, None).await.unwrap().is_none());
+        assert!(client.calls.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
     async fn a_panicked_image_task_frees_its_host() {
-        let mut tasks: JoinSet<(i64, Result<()>)> = JoinSet::new();
+        let mut tasks: JoinSet<(HostId, Result<()>)> = JoinSet::new();
         let mut running = HashMap::new();
         let mut syncing = HashSet::new();
-        syncing.insert(7);
+        syncing.insert(HostId(7));
         let task = tasks.spawn(async { panic!("image sync broke") });
-        running.insert(task.id(), 7);
+        running.insert(task.id(), HostId(7));
 
         let result = tasks.join_next_with_id().await.unwrap();
         assert!(result.is_err());
@@ -2081,5 +2120,177 @@ mod tests {
 
         assert!(syncing.is_empty(), "the host must be free again");
         assert!(running.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_settled_first_boot_sends_remove_seed_and_a_fresh_one_does_not() {
+        use bento_runner::seed::{FirstBoot, SETTLE};
+        let (_directory, store) = store().await;
+        let host = store
+            .register_runner("runner-a.example.org", ENDPOINT, UNDERLAY)
+            .await
+            .unwrap();
+        seed_instance(&store, host.id).await;
+        let uuid = crate::test_fixtures::test_uuid("web");
+        store
+            .set_observed_state(uuid, bento_types::State::Running)
+            .await
+            .unwrap();
+        let domain = |seed_present| bento_runner::Domain {
+            uuid,
+            name: "web".into(),
+            state: bento_types::State::Running,
+            seed_present,
+        };
+        let inventory = |seed_present| {
+            Ok(Reply::Inventory(bento_runner::Inventory {
+                domains: vec![domain(seed_present)],
+            }))
+        };
+        let client = Arc::new(FakeClient::new(vec![
+            inventory(true),
+            Ok(Reply::Changed {
+                state: bento_types::State::Running,
+            }),
+            inventory(false),
+        ]));
+        let mut task = PollTask::with_client(store.clone(), lease(), client.clone());
+        task.network = Some(NetworkSync::new(
+            store.clone(),
+            lease(),
+            bento_network::Plan::new("10.100.0.0/16").unwrap(),
+            bento_network::PortRange {
+                from: 3000,
+                to: 9999,
+            },
+            host.id,
+        ));
+        let settled = std::time::Instant::now().checked_sub(SETTLE).unwrap();
+        task.seeds
+            .lock()
+            .unwrap()
+            .entry(host.id)
+            .or_default()
+            .insert(uuid, FirstBoot::Waiting { since: settled });
+
+        task.observe_instances(&host).await.unwrap();
+
+        {
+            let calls = client.calls.lock().unwrap();
+            assert_eq!(calls.len(), 2, "inventory, then the cleanup");
+            let Operation::RemoveSeed { redefine } = &calls[1].1.op else {
+                panic!("wrong operation: {:?}", calls[1].1.op);
+            };
+            assert_eq!(redefine.instance.uuid, uuid);
+            assert_eq!(redefine.network, "bento-user-0");
+        }
+
+        // Once the seed is gone the next poll sends nothing.
+        task.observe_instances(&host).await.unwrap();
+        assert_eq!(client.calls.lock().unwrap().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn collection_asks_the_runner_to_delete_a_version_that_is_no_longer_current() {
+        let (_directory, store) = store().await;
+        let host = observed_runner(&store, bento_types::Arch::Aarch64).await;
+        store
+            .sync_allowlist(vec![debian(&[(
+                bento_types::Arch::Aarch64,
+                "https://images.example.org/a.qcow2",
+            )])])
+            .await
+            .unwrap();
+        let old = Checksum::filled(0xaa);
+        let new = Checksum::filled(0xbb);
+        for (checksum, current) in [(&old, false), (&new, true)] {
+            store
+                .record_host_image(
+                    host.id,
+                    ImageVersion {
+                        checksum: checksum.clone(),
+                        image_name: "debian-13".into(),
+                        arch: bento_types::Arch::Aarch64,
+                        size: 1,
+                        virtual_size: None,
+                        fetched_at: OffsetDateTime::now_utc(),
+                    },
+                    current,
+                )
+                .await
+                .unwrap();
+        }
+        let client = Arc::new(FakeClient::new(vec![Ok(Reply::ImageReleased {
+            checksum: old.clone(),
+            deleted: true,
+        })]));
+        let sync =
+            ImageSync::with_client(store.clone(), LeaseSource::Held(lease()), client.clone());
+
+        sync.collect(&host).await.unwrap();
+
+        {
+            let calls = client.calls.lock().unwrap();
+            assert_eq!(calls.len(), 1);
+            assert!(
+                matches!(&calls[0].1.op, Operation::ReleaseImage { checksum } if *checksum == old)
+            );
+        }
+        assert!(
+            store
+                .unused_image_versions(host.id)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            store
+                .host_current_version(host.id, "debian-13")
+                .await
+                .unwrap()
+                .is_some(),
+            "the current version stays"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_image_sync_speaks_under_a_lease_that_serve_holds() {
+        use bento_types::Arch;
+        let (_directory, store) = store().await;
+        let host = observed_runner(&store, Arch::Aarch64).await;
+        store
+            .sync_allowlist(vec![debian(&[(
+                Arch::Aarch64,
+                "https://images.example.org/a.qcow2",
+            )])])
+            .await
+            .unwrap();
+        let held = store
+            .acquire_lease("the-controller", Duration::from_secs(60))
+            .await
+            .unwrap();
+        let client = Arc::new(FakeClient::new(vec![Ok(Reply::ImageReady {
+            name: "debian-13".into(),
+            arch: Arch::Aarch64,
+            checksum: Checksum::filled(1),
+            already_present: false,
+            size: 1,
+            virtual_size: None,
+        })]));
+        let sync = ImageSync::with_client(
+            store.clone(),
+            LeaseSource::Current(store.clone()),
+            client.clone(),
+        );
+        let image = store.images().await.unwrap().remove(0);
+
+        sync.ensure(&host, &image, None).await.unwrap();
+
+        let calls = client.calls.lock().unwrap();
+        assert_eq!(
+            calls[0].1.epoch, held.epoch,
+            "the epoch of the running controller"
+        );
+        assert_eq!(calls[0].1.holder_id, "the-controller");
     }
 }

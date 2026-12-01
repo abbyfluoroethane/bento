@@ -1,7 +1,6 @@
 use std::future::Future;
 use std::io;
-use std::net::SocketAddr;
-use std::pin::Pin;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -35,24 +34,22 @@ pub trait Listener: Send + Sync + 'static {
     async fn accept(&self) -> io::Result<(BoxIo, SocketAddr)>;
 }
 
-/// Future returned by [`ListenFunc`].
-pub type ListenFuture = Pin<Box<dyn Future<Output = io::Result<Box<dyn Listener>>> + Send>>;
+/// Binds one TCP address. [`TcpBinder`] is the production implementation;
+/// tests pass one that opens no socket.
+#[async_trait]
+pub trait Binder: Send + Sync {
+    async fn bind(&self, address: String) -> io::Result<Box<dyn Listener>>;
+}
 
-/// Binds one address. Pass `None` to [`Proxy::serve`] for the production
-/// TCP implementation, or inject a function in tests so no socket opens.
-pub type ListenFunc = Arc<dyn Fn(String, String) -> ListenFuture + Send + Sync>;
+/// Binds real TCP sockets.
+pub struct TcpBinder;
 
-/// Boxes an async binding function as a [`ListenFunc`].
-pub fn listen_fn<F, Fut, L>(listen: F) -> ListenFunc
-where
-    F: Fn(String, String) -> Fut + Send + Sync + 'static,
-    Fut: Future<Output = io::Result<L>> + Send + 'static,
-    L: Listener,
-{
-    Arc::new(move |network, address| {
-        let future = listen(network, address);
-        Box::pin(async move { Ok(Box::new(future.await?) as Box<dyn Listener>) })
-    })
+#[async_trait]
+impl Binder for TcpBinder {
+    async fn bind(&self, address: String) -> io::Result<Box<dyn Listener>> {
+        let listener = TcpListener::bind(address).await?;
+        Ok(Box::new(TcpListenerAdapter(listener)))
+    }
 }
 
 struct TcpListenerAdapter(TcpListener);
@@ -65,40 +62,23 @@ impl Listener for TcpListenerAdapter {
     }
 }
 
-fn default_listen() -> ListenFunc {
-    listen_fn(|network, address| async move {
-        if network != "tcp" {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("unsupported network {network:?}"),
-            ));
-        }
-        TcpListener::bind(address).await.map(TcpListenerAdapter)
-    })
-}
-
 impl Proxy {
-    /// Binds every proxy port on `bind_host` and serves plain HTTP on all
+    /// Binds every proxy port on `bind_host` (`None`: every interface) and serves plain HTTP on all
     /// of them. A TLS terminator in front of Bento owns the certificate
-    /// (SPEC 8). Binding is all-or-nothing. The method returns after `shutdown`
+    /// (SPEC 11.1). Binding is all-or-nothing. The method returns after `shutdown`
     /// resolves or a listener fails, allowing active connections up to five
     /// seconds to finish gracefully. An intentional shutdown returns
     /// [`Error::Shutdown`].
     pub async fn serve<F>(
         self: Arc<Self>,
-        bind_host: &str,
-        listen: Option<ListenFunc>,
+        bind_host: Option<IpAddr>,
+        binder: Arc<dyn Binder>,
         shutdown: F,
     ) -> Result<(), Error>
     where
         F: Future<Output = ()> + Send,
     {
-        let listeners = listen_all(
-            bind_host,
-            &self.ports(),
-            listen.unwrap_or_else(default_listen),
-        )
-        .await?;
+        let listeners = listen_all(bind_host, &self.ports(), binder.as_ref()).await?;
         let cancel = CancellationToken::new();
         let (accepted_tx, mut accepted_rx) = mpsc::channel::<Accepted>(256);
         let (error_tx, mut error_rx) = mpsc::channel::<(u16, io::Error)>(1);
@@ -166,14 +146,14 @@ struct Accepted {
 }
 
 pub(crate) async fn listen_all(
-    bind_host: &str,
+    bind_host: Option<IpAddr>,
     ports: &[u16],
-    listen: ListenFunc,
+    binder: &dyn Binder,
 ) -> Result<Vec<(u16, Box<dyn Listener>)>, Error> {
     let mut listeners = Vec::with_capacity(ports.len());
     for &port in ports {
         let address = format_address(bind_host, port);
-        match listen("tcp".to_owned(), address).await {
+        match binder.bind(address).await {
             Ok(listener) => listeners.push((port, listener)),
             Err(source) => {
                 // Dropping the vector closes every successfully bound
@@ -186,11 +166,11 @@ pub(crate) async fn listen_all(
     Ok(listeners)
 }
 
-fn format_address(bind_host: &str, port: u16) -> String {
-    if bind_host.contains(':') && !bind_host.starts_with('[') {
-        format!("[{bind_host}]:{port}")
-    } else {
-        format!("{bind_host}:{port}")
+fn format_address(bind_host: Option<IpAddr>, port: u16) -> String {
+    match bind_host {
+        None => format!(":{port}"),
+        Some(IpAddr::V6(host)) => format!("[{host}]:{port}"),
+        Some(host) => format!("{host}:{port}"),
     }
 }
 
@@ -205,11 +185,11 @@ async fn serve_connection(proxy: Arc<Proxy>, accepted: Accepted, cancel: Cancell
                 body.map_err(|error| -> BoxError { Box::new(error) })
                     .boxed()
             });
-            // Upgraded tunnels end with the listener (SPEC 9).
+            // Upgraded tunnels end with the listener (SPEC 11.2).
             request.extensions_mut().insert(crate::Shutdown(tunnels));
             Ok::<_, std::convert::Infallible>(
                 // The listener is plain HTTP, so the hop from the front
-                // proxy is never TLS (SPEC 8).
+                // proxy is never TLS (SPEC 11.1).
                 proxy.handle_connection(request, port, peer, false).await,
             )
         }

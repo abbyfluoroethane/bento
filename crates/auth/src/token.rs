@@ -1,10 +1,10 @@
-use bento_types::Token;
+use bento_types::{Token, UserId};
 use http::HeaderMap;
 use http::header::AUTHORIZATION;
 use sha2::{Digest, Sha256};
 use time::Duration;
 
-use crate::{Error, Result, Service, random_token, store_error};
+use crate::{Error, Result, Service, random_token};
 
 /// Every Bento API token starts with this prefix. It makes a leaked token
 /// recognizable in logs and secret scanners.
@@ -41,14 +41,14 @@ impl Service {
     /// once. Only the hash reaches the store; the plaintext cannot be
     /// recovered later. A TTL of zero or less mints a token that does not
     /// expire.
-    pub async fn mint_token(&self, user_id: i64, ttl: Duration) -> Result<(String, Token)> {
+    pub async fn mint_token(&self, user_id: UserId, ttl: Duration) -> Result<(String, Token)> {
         let plaintext = format!("{TOKEN_PREFIX}{}", random_token());
-        let expires_at = ttl.is_positive().then(|| (self.now)() + ttl);
+        let expires_at = ttl.is_positive().then(|| self.clock.now() + ttl);
         let token = self
             .tokens
             .create_token(user_id, &hash_token(&plaintext), expires_at)
             .await
-            .map_err(|error| store_error("store token", error))?;
+            .map_err(Error::StoreToken)?;
         Ok((plaintext, token))
     }
 
@@ -64,12 +64,12 @@ impl Service {
             .tokens
             .token_by_hash(&hash_token(plaintext))
             .await
-            .map_err(|error| store_error("token lookup", error))?;
+            .map_err(Error::LookupToken)?;
         let token = match lookup {
             TokenLookup::Found(token) => token,
             TokenLookup::NotFound => return Err(Error::Unauthenticated),
         };
-        if token.expires_at.is_some_and(|at| at <= (self.now)()) {
+        if token.expires_at.is_some_and(|at| at <= self.clock.now()) {
             return Err(Error::TokenExpired);
         }
         Ok(token)
@@ -80,7 +80,7 @@ impl Service {
         self.tokens
             .delete_token(id)
             .await
-            .map_err(|error| store_error("delete token", error))
+            .map_err(Error::DeleteToken)
     }
 }
 
@@ -97,9 +97,9 @@ mod tests {
     async fn mint_token_stores_only_the_hash() {
         let clock = FakeClock::new(TEST_EPOCH);
         let (service, _, _, tokens) = new_test_service(&clock);
-        let (plaintext, token) = service.mint_token(7, Duration::HOUR).await.unwrap();
+        let (plaintext, token) = service.mint_token(UserId(7), Duration::HOUR).await.unwrap();
         assert!(plaintext.starts_with(TOKEN_PREFIX));
-        assert_eq!(token.user_id, 7);
+        assert_eq!(token.user_id, UserId(7));
         assert_eq!(token.expires_at, Some(TEST_EPOCH + Duration::HOUR));
         let created = tokens.created();
         assert_eq!(created.len(), 1);
@@ -114,7 +114,7 @@ mod tests {
         let (service, _, _, _) = new_test_service(&clock);
         let mut seen = HashSet::new();
         for _ in 0..50 {
-            let (plaintext, _) = service.mint_token(1, Duration::ZERO).await.unwrap();
+            let (plaintext, _) = service.mint_token(UserId(1), Duration::ZERO).await.unwrap();
             assert!(seen.insert(plaintext));
         }
     }
@@ -123,12 +123,12 @@ mod tests {
     async fn authenticate_token() {
         let clock = FakeClock::new(TEST_EPOCH);
         let (service, _, _, _) = new_test_service(&clock);
-        let (expiring, _) = service.mint_token(7, Duration::HOUR).await.unwrap();
-        let (forever, _) = service.mint_token(8, Duration::ZERO).await.unwrap();
+        let (expiring, _) = service.mint_token(UserId(7), Duration::HOUR).await.unwrap();
+        let (forever, _) = service.mint_token(UserId(8), Duration::ZERO).await.unwrap();
 
         assert_eq!(
             service.authenticate_token(&expiring).await.unwrap().user_id,
-            7
+            UserId(7)
         );
         assert!(matches!(
             service.authenticate_token("bento_forged").await,
@@ -147,7 +147,7 @@ mod tests {
         clock.advance(Duration::hours(1000));
         assert_eq!(
             service.authenticate_token(&forever).await.unwrap().user_id,
-            8
+            UserId(8)
         );
     }
 
@@ -155,7 +155,7 @@ mod tests {
     async fn a_token_without_expiry_has_none_and_stays_valid() {
         let clock = FakeClock::new(TEST_EPOCH);
         let (service, _, _, _) = new_test_service(&clock);
-        let (plaintext, token) = service.mint_token(7, Duration::ZERO).await.unwrap();
+        let (plaintext, token) = service.mint_token(UserId(7), Duration::ZERO).await.unwrap();
         assert_eq!(token.expires_at, None);
         clock.advance(Duration::hours(100_000));
         assert_eq!(service.authenticate_token(&plaintext).await.unwrap(), token);
@@ -165,7 +165,7 @@ mod tests {
     async fn a_token_is_rejected_from_its_expiry_instant() {
         let clock = FakeClock::new(TEST_EPOCH);
         let (service, _, _, _) = new_test_service(&clock);
-        let (plaintext, _) = service.mint_token(7, Duration::HOUR).await.unwrap();
+        let (plaintext, _) = service.mint_token(UserId(7), Duration::HOUR).await.unwrap();
         clock.advance(Duration::HOUR - Duration::SECOND);
         assert!(service.authenticate_token(&plaintext).await.is_ok());
         clock.advance(Duration::SECOND);
@@ -179,7 +179,7 @@ mod tests {
     async fn revoke_token() {
         let clock = FakeClock::new(TEST_EPOCH);
         let (service, _, _, _) = new_test_service(&clock);
-        let (plaintext, token) = service.mint_token(7, Duration::HOUR).await.unwrap();
+        let (plaintext, token) = service.mint_token(UserId(7), Duration::HOUR).await.unwrap();
         service.revoke_token(token.id).await.unwrap();
         assert!(matches!(
             service.authenticate_token(&plaintext).await,

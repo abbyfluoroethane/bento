@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use bento_store::Error as StoreError;
-use bento_types::{Instance, SshKey, User};
+use bento_types::{Instance, InstanceId, SshKey, User, UserId};
 use russh::keys::{HashAlg, PrivateKey, PrivateKeyWithHashAlg, PublicKey};
 use russh::server::{self, Auth, Msg, Session};
 use russh::{Channel, ChannelId, ChannelOpenFailure};
@@ -15,19 +15,25 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{TcpListener, TcpStream, ToSocketAddrs};
 
 use crate::session::{Authenticated, process_channel};
-use crate::{DEFAULT_DIAL_INTERVAL, DEFAULT_GUEST_USER, DEFAULT_START_TIMEOUT};
 
-/// Most session channels one known user may hold open on one connection.
-/// This is the OpenSSH `MaxSessions` default, so normal multiplexing works.
+/// Most session channels one known user may hold open on one connection (the
+/// OpenSSH `MaxSessions` default).
 const MAX_SESSION_CHANNELS: usize = 10;
 
-/// How often a silent client is asked to prove that it is there. With the
-/// russh default of three missed replies, a client that vanished without a
-/// FIN is dropped after about two minutes, and its guest sessions with it.
+/// How often a silent client is probed. With russh's default of three missed
+/// replies, a vanished client is dropped after about two minutes (SPEC 12).
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(30);
 
-/// An error returned by a consumer-side operation.
-pub type BoxError = Box<dyn std::error::Error + Send + Sync>;
+/// The sshd wait needs a nonzero timeout and interval.
+#[derive(Debug, thiserror::Error)]
+#[error("start timeout and dial interval must be above zero")]
+pub struct ZeroDialTiming;
+
+/// Why [`Starter::start_instance`] failed; the message reaches the user's
+/// terminal as it is.
+#[derive(Debug, thiserror::Error)]
+#[error(transparent)]
+pub struct StartError(pub Box<dyn std::error::Error + Send + Sync>);
 
 /// A bidirectional byte stream returned by [`Dialer`].
 pub type BoxedIo = Pin<Box<dyn AsyncReadWrite + Send>>;
@@ -38,11 +44,11 @@ pub trait AsyncReadWrite: AsyncRead + AsyncWrite + Unpin {}
 impl<T> AsyncReadWrite for T where T: AsyncRead + AsyncWrite + Unpin {}
 
 /// Resolves a presented public key to a user. The SSH frontend looks keys up
-/// by fingerprint on every connection (SPEC 12).
+/// by fingerprint on every connection (SPEC 13.2).
 #[async_trait]
 pub trait KeyStore: Send + Sync {
     async fn ssh_key_by_fingerprint(&self, fingerprint: &str) -> bento_store::Result<SshKey>;
-    async fn user_by_id(&self, id: i64) -> bento_store::Result<User>;
+    async fn user_by_id(&self, id: UserId) -> bento_store::Result<User>;
 }
 
 #[async_trait]
@@ -51,19 +57,23 @@ impl KeyStore for bento_store::Store {
         self.ssh_key_by_fingerprint(fingerprint).await
     }
 
-    async fn user_by_id(&self, id: i64) -> bento_store::Result<User> {
+    async fn user_by_id(&self, id: UserId) -> bento_store::Result<User> {
         self.user_by_id(id).await
     }
 }
 
 /// Resolves names and authorization. This interface deliberately has no way
-/// to change desired state: SPEC 10 step 7 starts an instance without
+/// to change desired state: SPEC 12 step 7 starts an instance without
 /// recording a user intent.
 #[async_trait]
 pub trait InstanceStore: Send + Sync {
     async fn instance_by_name(&self, name: &str) -> bento_store::Result<Instance>;
-    async fn has_access(&self, instance_uuid: &str, user_id: i64) -> bento_store::Result<bool>;
-    async fn touch_last_seen(&self, uuid: &str) -> bento_store::Result<()>;
+    async fn has_access(
+        &self,
+        instance_uuid: InstanceId,
+        user_id: UserId,
+    ) -> bento_store::Result<bool>;
+    async fn touch_last_seen(&self, uuid: InstanceId) -> bento_store::Result<()>;
 }
 
 #[async_trait]
@@ -72,25 +82,29 @@ impl InstanceStore for bento_store::Store {
         self.instance_by_name(name).await
     }
 
-    async fn has_access(&self, instance_uuid: &str, user_id: i64) -> bento_store::Result<bool> {
+    async fn has_access(
+        &self,
+        instance_uuid: InstanceId,
+        user_id: UserId,
+    ) -> bento_store::Result<bool> {
         self.has_access(instance_uuid, user_id).await
     }
 
-    async fn touch_last_seen(&self, uuid: &str) -> bento_store::Result<()> {
+    async fn touch_last_seen(&self, uuid: InstanceId) -> bento_store::Result<()> {
         self.touch_last_seen(uuid).await
     }
 }
 
 /// Starts a stopped instance on behalf of an SSH connection.
 ///
-/// Implementations must not change desired state (SPEC 10 step 7, 11.2): a
+/// Implementations must not change desired state (SPEC 12 step 7, 14.2): a
 /// later host reboot returns the instance to what the user last asked for.
 #[async_trait]
 pub trait Starter: Send + Sync {
-    async fn start_instance(&self, instance: Instance) -> Result<(), BoxError>;
+    async fn start_instance(&self, instance: Instance) -> Result<(), StartError>;
 }
 
-/// Runs one command line session (SPEC 15). The three streams are owned for
+/// Runs one command line session (SPEC 18.1). The three streams are owned for
 /// the duration of the call and correspond to stdin, stdout, and stderr.
 #[async_trait]
 pub trait CliRunner: Send + Sync {
@@ -125,20 +139,16 @@ pub struct PendingLink {
     pub valid_for: Duration,
 }
 
-/// Mints and watches the short-lived links that attach an unknown key to
-/// an account (SPEC 13).
-///
-/// An unknown key creates one of these links and nothing else: no user
-/// row, no subnet, no network. That is what lets the frontend answer the
-/// public internet — whoever connects gets an offer to sign in, not an
-/// account.
+/// Mints and watches the short-lived links that attach an unknown key to an
+/// account (SPEC 13). An unknown key creates a link and nothing else: no
+/// user row, subnet, or network.
 #[async_trait]
 pub trait KeyLinker: Send + Sync {
     /// Records the key and returns the link to hand to the user.
-    async fn begin(&self, request: PairingRequest) -> Result<PendingLink, BoxError>;
+    async fn begin(&self, request: PairingRequest) -> Result<PendingLink, StoreError>;
 
     /// The user who confirmed the link, or `None` while it is pending.
-    async fn linked_user(&self, id: i64) -> Result<Option<User>, BoxError>;
+    async fn linked_user(&self, id: i64) -> Result<Option<User>, StoreError>;
 }
 
 /// Dials the internal address of an instance. Tests inject a fake; production
@@ -148,8 +158,9 @@ pub trait Dialer: Send + Sync {
     async fn dial(&self, address: &str) -> io::Result<BoxedIo>;
 }
 
+/// Dials with a plain TCP connection.
 #[derive(Debug)]
-struct TcpDialer;
+pub struct TcpDialer;
 
 #[async_trait]
 impl Dialer for TcpDialer {
@@ -161,51 +172,65 @@ impl Dialer for TcpDialer {
     }
 }
 
-/// The SSH frontend. Construct it with [`Server::new`], adjust the public
-/// runtime seams if needed, then call [`Server::listen_and_serve`] or
-/// [`Server::serve`].
-#[derive(Clone)]
-pub struct Server {
+/// Everything a [`Server`] needs; [`Server::new`] validates it.
+pub struct ServerConfig {
     pub keys: Arc<dyn KeyStore>,
     pub instances: Arc<dyn InstanceStore>,
     pub starter: Arc<dyn Starter>,
     pub cli: Arc<dyn CliRunner>,
     /// `None` rejects unknown keys outright, with no link offered.
     pub linker: Option<Arc<dyn KeyLinker>>,
-
-    /// The one host key every frontend connection sees (SPEC 10).
+    /// The one host key every frontend connection sees (SPEC 12).
     pub host_key: Arc<PrivateKey>,
-    /// The frontend key installed in every guest by cloud-init (SPEC 10 step 9).
+    /// The frontend key installed in every guest by cloud-init (SPEC 12 step 9).
     pub guest_key: Arc<PrivateKey>,
     pub guest_user: String,
-
     pub dialer: Arc<dyn Dialer>,
-    /// Always above zero; [`Server::with_dial_timing`] is the only way to
-    /// change it from outside the crate.
+    /// How long the sshd wait lasts ([`crate::DEFAULT_START_TIMEOUT`]); above zero.
+    pub start_timeout: Duration,
+    /// The pause between attempts ([`crate::DEFAULT_DIAL_INTERVAL`]); above zero.
+    pub dial_interval: Duration,
+}
+
+/// The SSH frontend. Build it with [`Server::new`], then call
+/// [`Server::listen_and_serve`] or [`Server::serve`].
+#[derive(Clone)]
+pub struct Server {
+    pub(crate) keys: Arc<dyn KeyStore>,
+    pub(crate) instances: Arc<dyn InstanceStore>,
+    pub(crate) starter: Arc<dyn Starter>,
+    pub(crate) cli: Arc<dyn CliRunner>,
+    pub(crate) linker: Option<Arc<dyn KeyLinker>>,
+    pub(crate) host_key: Arc<PrivateKey>,
+    pub(crate) guest_key: Arc<PrivateKey>,
+    pub(crate) guest_user: String,
+    pub(crate) dialer: Arc<dyn Dialer>,
     pub(crate) start_timeout: Duration,
-    /// Always above zero, for the same reason.
     pub(crate) dial_interval: Duration,
 }
 
 impl Server {
-    /// Sets how long the sshd wait lasts and how long it pauses between
-    /// attempts. Zero means nothing for either, so it is refused instead of
-    /// replaced with a default.
-    pub fn with_dial_timing(
-        mut self,
-        start_timeout: Duration,
-        dial_interval: Duration,
-    ) -> Result<Self, String> {
-        if start_timeout.is_zero() || dial_interval.is_zero() {
-            return Err("start timeout and dial interval must be above zero".to_owned());
+    pub fn new(config: ServerConfig) -> Result<Self, ZeroDialTiming> {
+        if config.start_timeout.is_zero() || config.dial_interval.is_zero() {
+            return Err(ZeroDialTiming);
         }
-        self.start_timeout = start_timeout;
-        self.dial_interval = dial_interval;
-        Ok(self)
+        Ok(Self {
+            keys: config.keys,
+            instances: config.instances,
+            starter: config.starter,
+            cli: config.cli,
+            linker: config.linker,
+            host_key: config.host_key,
+            guest_key: config.guest_key,
+            guest_user: config.guest_user,
+            dialer: config.dialer,
+            start_timeout: config.start_timeout,
+            dial_interval: config.dial_interval,
+        })
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub fn new(
+    #[cfg(test)]
+    pub(crate) fn for_test(
         keys: Arc<dyn KeyStore>,
         instances: Arc<dyn InstanceStore>,
         starter: Arc<dyn Starter>,
@@ -213,7 +238,7 @@ impl Server {
         host_key: Arc<PrivateKey>,
         guest_key: Arc<PrivateKey>,
     ) -> Self {
-        Self {
+        Self::new(ServerConfig {
             keys,
             instances,
             starter,
@@ -221,17 +246,17 @@ impl Server {
             linker: None,
             host_key,
             guest_key,
-            guest_user: DEFAULT_GUEST_USER.to_owned(),
+            guest_user: crate::DEFAULT_GUEST_USER.to_owned(),
             dialer: Arc::new(TcpDialer),
-            start_timeout: DEFAULT_START_TIMEOUT,
-            dial_interval: DEFAULT_DIAL_INTERVAL,
-        }
+            start_timeout: crate::DEFAULT_START_TIMEOUT,
+            dial_interval: crate::DEFAULT_DIAL_INTERVAL,
+        })
+        .unwrap()
     }
 
     fn ssh_config(&self) -> Arc<server::Config> {
-        // One host key is presented for every instance, so a rename or a name
-        // reuse produces no known_hosts warning. That is a consequence of the
-        // design, not a defect: the authorization check protects the instance.
+        // One host key for every instance: renames and name reuse raise no
+        // known_hosts warning; authorization protects the instance (SPEC 12).
         Arc::new(server::Config {
             keys: vec![self.host_key.as_ref().clone()],
             keepalive_interval: Some(KEEPALIVE_INTERVAL),
@@ -256,7 +281,7 @@ impl Server {
         factory.run_on_socket(self.ssh_config(), &listener).await
     }
 
-    /// Implements SPEC 10 steps 1-3 and the authentication half of SPEC 13.
+    /// Implements SPEC 12 steps 1-3 and the authentication half of SPEC 13.
     async fn authenticate_key(&self, public_key: &PublicKey) -> Option<Authenticated> {
         let fingerprint = public_key.fingerprint(HashAlg::Sha256).to_string();
         match self.keys.ssh_key_by_fingerprint(&fingerprint).await {
@@ -267,9 +292,8 @@ impl Server {
                 .ok()
                 .map(Authenticated::User),
             Err(StoreError::NotFound) if self.linker.is_some() => {
-                // A serialized public key is an authorized_keys line. It must
-                // be stored without its trailing newline because the
-                // cloud-init seed rejects a control character (SPEC 4.2).
+                // Stored without the trailing newline: the cloud-init seed
+                // rejects control characters (SPEC 4.2).
                 let public_key = public_key.to_openssh().ok()?.trim().to_owned();
                 let comment = public_key
                     .split_whitespace()
@@ -282,8 +306,7 @@ impl Server {
                     comment,
                 }))
             }
-            // A data-layer failure is not an unknown key. Reject; never fall
-            // through to the linking flow.
+            // A store failure is not an unknown key: reject, never offer a link.
             Err(_) => None,
         }
     }
@@ -313,11 +336,90 @@ impl server::Server for Server {
     fn new_client(&mut self, _peer_addr: Option<std::net::SocketAddr>) -> Self::Handler {
         ConnectionHandler {
             server: self.clone(),
-            authenticated: None,
-            user_name: String::new(),
+            state: ConnectionState::Anonymous,
             started: HashSet::new(),
-            link_offered: false,
-            open_sessions: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+}
+
+/// Where a connection stands after public-key authentication.
+enum ConnectionState {
+    /// No key accepted yet; channels are dropped unanswered.
+    Anonymous,
+    /// A known key. The count caps its open session channels.
+    Known {
+        user_name: String,
+        user: User,
+        open_sessions: Arc<AtomicUsize>,
+    },
+    /// An unknown key. It gets one link offer per connection (SPEC 13); each
+    /// offer is a `pairings` row and a polling task.
+    Unlinked {
+        user_name: String,
+        request: PairingRequest,
+        offered: bool,
+    },
+}
+
+/// The verdict on a new session channel.
+enum Admission {
+    /// No accepted key; do not answer the open.
+    Unauthenticated,
+    /// Over a limit; refuse the open.
+    Refused,
+    Open {
+        authenticated: Authenticated,
+        user_name: String,
+        /// Held by known users only; released when the channel task ends.
+        slot: Option<SessionSlot>,
+    },
+}
+
+impl ConnectionState {
+    fn authenticated(user_name: &str, authenticated: Authenticated) -> Self {
+        let user_name = user_name.to_owned();
+        match authenticated {
+            Authenticated::User(user) => Self::Known {
+                user_name,
+                user,
+                open_sessions: Arc::new(AtomicUsize::new(0)),
+            },
+            Authenticated::Unlinked(request) => Self::Unlinked {
+                user_name,
+                request,
+                offered: false,
+            },
+        }
+    }
+
+    fn admit_channel(&mut self) -> Admission {
+        match self {
+            Self::Anonymous => Admission::Unauthenticated,
+            Self::Known {
+                user_name,
+                user,
+                open_sessions,
+            } => match SessionSlot::take(open_sessions) {
+                Some(slot) => Admission::Open {
+                    authenticated: Authenticated::User(user.clone()),
+                    user_name: user_name.clone(),
+                    slot: Some(slot),
+                },
+                None => Admission::Refused,
+            },
+            Self::Unlinked { offered: true, .. } => Admission::Refused,
+            Self::Unlinked {
+                user_name,
+                request,
+                offered,
+            } => {
+                *offered = true;
+                Admission::Open {
+                    authenticated: Authenticated::Unlinked(request.clone()),
+                    user_name: user_name.clone(),
+                    slot: None,
+                }
+            }
         }
     }
 }
@@ -325,15 +427,10 @@ impl server::Server for Server {
 #[doc(hidden)]
 pub struct ConnectionHandler {
     server: Server,
-    authenticated: Option<Authenticated>,
-    user_name: String,
-    /// Channels that already got a shell or a command. A second request on
-    /// one of them is refused.
+    state: ConnectionState,
+    /// Channels that already got a shell or a command; a second request is
+    /// refused.
     started: HashSet<ChannelId>,
-    /// An unknown key gets one link offer per connection (SPEC 13). Each
-    /// offer is a `pairings` row and a polling task.
-    link_offered: bool,
-    open_sessions: Arc<AtomicUsize>,
 }
 
 /// One counted session channel of a known user. The count falls when the
@@ -373,8 +470,7 @@ impl server::Handler for ConnectionHandler {
         public_key: &PublicKey,
     ) -> Result<Auth, Self::Error> {
         if let Some(authenticated) = self.server.authenticate_key(public_key).await {
-            self.authenticated = Some(authenticated);
-            self.user_name = user.to_owned();
+            self.state = ConnectionState::authenticated(user, authenticated);
             Ok(Auth::Accept)
         } else {
             Ok(Auth::reject())
@@ -387,29 +483,22 @@ impl server::Handler for ConnectionHandler {
         reply: server::ChannelOpenHandle,
         session: &mut Session,
     ) -> Result<(), Self::Error> {
-        let Some(authenticated) = self.authenticated.clone() else {
-            drop(reply);
-            return Ok(());
-        };
-        let slot = match &authenticated {
-            Authenticated::Unlinked(_) if self.link_offered => {
+        let (authenticated, user_name, slot) = match self.state.admit_channel() {
+            Admission::Unauthenticated => {
+                drop(reply);
+                return Ok(());
+            }
+            Admission::Refused => {
                 reply.reject(ChannelOpenFailure::ResourceShortage).await;
                 return Ok(());
             }
-            Authenticated::Unlinked(_) => {
-                self.link_offered = true;
-                None
-            }
-            Authenticated::User(_) => {
-                let Some(slot) = SessionSlot::take(&self.open_sessions) else {
-                    reply.reject(ChannelOpenFailure::ResourceShortage).await;
-                    return Ok(());
-                };
-                Some(slot)
-            }
+            Admission::Open {
+                authenticated,
+                user_name,
+                slot,
+            } => (authenticated, user_name, slot),
         };
         let server = self.server.clone();
-        let user_name = self.user_name.clone();
         let handle = session.handle();
         reply.accept().await;
         tokio::spawn(async move {
@@ -499,15 +588,17 @@ impl russh::client::Handler for GuestClient {
         &mut self,
         _server_public_key: &PublicKey,
     ) -> Result<bool, Self::Error> {
-        // The frontend reached this guest over the Bento-managed bridge at a
-        // Bento-assigned address. Guest host keys are generated on first boot
-        // and are not recorded, so checking one would add no authentication.
+        // Guest host keys are generated on first boot and not recorded; the
+        // frontend reached the guest at a Bento-assigned address (SPEC 12).
         Ok(true)
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::{Admission, ConnectionState, MAX_SESSION_CHANNELS};
+    use crate::session::Authenticated;
+    use crate::{DEFAULT_GUEST_USER, ServerConfig, StartError, TcpDialer};
     use std::collections::HashMap;
     use std::io;
     use std::pin::Pin;
@@ -516,7 +607,9 @@ mod tests {
 
     use async_trait::async_trait;
     use bento_store::Error as StoreError;
-    use bento_types::{DesiredState, Instance, SshKey, State, User, Visibility};
+    use bento_types::{
+        DesiredState, HostId, Instance, InstanceId, SshKey, State, User, UserId, Visibility,
+    };
     use bytes::Bytes;
     use russh::client;
     use russh::keys::{Algorithm, HashAlg, PrivateKey, PrivateKeyWithHashAlg, PublicKey};
@@ -527,13 +620,13 @@ mod tests {
     use tokio::net::{TcpListener, TcpStream};
 
     use super::{
-        BoxError, BoxedIo, CliRunner, Dialer, InstanceStore, KeyLinker, KeyStore, PairingRequest,
+        BoxedIo, CliRunner, Dialer, InstanceStore, KeyLinker, KeyStore, PairingRequest,
         PendingLink, Server, Starter,
     };
 
     struct FakeKeys {
         by_fingerprint: Mutex<HashMap<String, SshKey>>,
-        users: Mutex<HashMap<i64, User>>,
+        users: Mutex<HashMap<UserId, User>>,
         fail: Mutex<bool>,
     }
 
@@ -551,7 +644,7 @@ mod tests {
                 .ok_or(StoreError::NotFound)
         }
 
-        async fn user_by_id(&self, id: i64) -> bento_store::Result<User> {
+        async fn user_by_id(&self, id: UserId) -> bento_store::Result<User> {
             self.users
                 .lock()
                 .unwrap()
@@ -564,8 +657,8 @@ mod tests {
     #[derive(Default)]
     struct FakeInstances {
         by_name: Mutex<HashMap<String, Instance>>,
-        access: Mutex<HashMap<String, Vec<i64>>>,
-        touched: Mutex<Vec<String>>,
+        access: Mutex<HashMap<InstanceId, Vec<UserId>>>,
+        touched: Mutex<Vec<InstanceId>>,
     }
 
     #[async_trait]
@@ -579,17 +672,21 @@ mod tests {
                 .ok_or(StoreError::NotFound)
         }
 
-        async fn has_access(&self, instance_uuid: &str, user_id: i64) -> bento_store::Result<bool> {
+        async fn has_access(
+            &self,
+            instance_uuid: InstanceId,
+            user_id: UserId,
+        ) -> bento_store::Result<bool> {
             Ok(self
                 .access
                 .lock()
                 .unwrap()
-                .get(instance_uuid)
+                .get(&instance_uuid)
                 .is_some_and(|users| users.contains(&user_id)))
         }
 
-        async fn touch_last_seen(&self, uuid: &str) -> bento_store::Result<()> {
-            self.touched.lock().unwrap().push(uuid.to_owned());
+        async fn touch_last_seen(&self, uuid: InstanceId) -> bento_store::Result<()> {
+            self.touched.lock().unwrap().push(uuid);
             Ok(())
         }
     }
@@ -599,7 +696,7 @@ mod tests {
 
     #[async_trait]
     impl Starter for FakeStarter {
-        async fn start_instance(&self, _instance: Instance) -> Result<(), BoxError> {
+        async fn start_instance(&self, _instance: Instance) -> Result<(), StartError> {
             Ok(())
         }
     }
@@ -631,11 +728,11 @@ mod tests {
 
     #[async_trait]
     impl KeyLinker for FakeLinker {
-        async fn begin(&self, _request: PairingRequest) -> Result<PendingLink, BoxError> {
+        async fn begin(&self, _request: PairingRequest) -> Result<PendingLink, StoreError> {
             unreachable!()
         }
 
-        async fn linked_user(&self, _id: i64) -> Result<Option<User>, BoxError> {
+        async fn linked_user(&self, _id: i64) -> Result<Option<User>, StoreError> {
             unreachable!()
         }
     }
@@ -655,16 +752,16 @@ mod tests {
 
     fn user() -> User {
         User {
-            id: 1,
+            id: UserId(1),
             name: "frank".to_owned(),
             email: "frank@example.com".to_owned(),
             oidc_subject: None,
-            subnet: "10.100.0.0/24".to_owned(),
+            subnet: "10.100.0.0/24".parse().unwrap(),
             created_at: OffsetDateTime::UNIX_EPOCH,
         }
     }
 
-    fn ssh_key(user_id: i64, fingerprint: &str) -> SshKey {
+    fn ssh_key(user_id: UserId, fingerprint: &str) -> SshKey {
         SshKey {
             id: 1,
             user_id,
@@ -677,16 +774,17 @@ mod tests {
 
     fn instance() -> Instance {
         Instance {
-            uuid: "uuid-web".to_owned(),
+            uuid: InstanceId::from_u128(1),
             name: "web".to_owned(),
-            owner_id: 1,
-            host_id: 1,
+            owner_id: UserId(1),
+            host_id: HostId(1),
             image_name: "debian".to_owned(),
-            base_checksum: "abc".to_owned(),
+            base_checksum: bento_types::Checksum::filled(1),
+            arch: bento_types::Arch::X86_64,
             state: State::Running,
             desired_state: DesiredState::Running,
-            address: "10.100.0.2".to_owned(),
-            mac: "52:54:00:00:00:02".to_owned(),
+            address: "10.100.0.2".parse().unwrap(),
+            mac: "52:54:00:00:00:02".parse().unwrap(),
             vcpu: 2,
             memory_mib: 2048,
             disk_gib: 20,
@@ -705,9 +803,9 @@ mod tests {
         Arc::new(FakeKeys {
             by_fingerprint: Mutex::new(HashMap::from([(
                 fingerprint.clone(),
-                ssh_key(1, &fingerprint),
+                ssh_key(UserId(1), &fingerprint),
             )])),
-            users: Mutex::new(HashMap::from([(1, user())])),
+            users: Mutex::new(HashMap::from([(UserId(1), user())])),
             fail: Mutex::new(false),
         })
     }
@@ -719,7 +817,7 @@ mod tests {
         instances: Arc<FakeInstances>,
         cli: Arc<FakeCli>,
     ) -> Server {
-        Server::new(
+        Server::for_test(
             keys_for(client_key),
             instances,
             Arc::new(FakeStarter),
@@ -736,7 +834,7 @@ mod tests {
         let host = private_key();
         let guest = private_key();
         let keys = keys_for(&known);
-        let mut server = Server::new(
+        let mut server = Server::for_test(
             keys.clone(),
             Arc::new(FakeInstances::default()),
             Arc::new(FakeStarter),
@@ -982,7 +1080,7 @@ mod tests {
             .access
             .lock()
             .unwrap()
-            .insert("uuid-web".to_owned(), vec![1]);
+            .insert(InstanceId::from_u128(1), vec![UserId(1)]);
         let mut frontend = frontend(
             &client_key,
             frontend_key.clone(),
@@ -1004,7 +1102,10 @@ mod tests {
         let (output, status) = run_command(&client, "uname -a").await;
         assert_eq!(status, 7);
         assert_eq!(output, b"guest ran: uname -a\n");
-        assert_eq!(instances.touched.lock().unwrap().as_slice(), &["uuid-web"]);
+        assert_eq!(
+            instances.touched.lock().unwrap().as_slice(),
+            &[InstanceId::from_u128(1)]
+        );
 
         frontend_task.abort();
         guest_task.abort();
@@ -1145,7 +1246,7 @@ mod tests {
             .access
             .lock()
             .unwrap()
-            .insert("uuid-web".to_owned(), vec![1]);
+            .insert(InstanceId::from_u128(1), vec![UserId(1)]);
         let mut frontend = frontend(
             &client_key,
             frontend_key.clone(),
@@ -1296,8 +1397,12 @@ mod tests {
             .lock()
             .unwrap()
             .insert("web".to_owned(), instance());
-        let mut frontend =
-            Server::for_guests(instances.clone(), Arc::new(FakeStarter), private_key());
+        let mut frontend = Server::for_guests(
+            instances.clone(),
+            Arc::new(FakeStarter),
+            private_key(),
+            DEFAULT_GUEST_USER.to_owned(),
+        );
         frontend.dialer = Arc::new(RewriteDialer(guest_address));
 
         let (terminal, resizes, _keyboard, mut screen) = web_terminal(false);
@@ -1323,8 +1428,11 @@ mod tests {
                 "window:132x43"
             ]
         );
-        // SPEC 14.6: the web terminal counts as a use, as SSH does.
-        assert_eq!(instances.touched.lock().unwrap().as_slice(), ["uuid-web"]);
+        // SPEC 17.6: the web terminal counts as a use, as SSH does.
+        assert_eq!(
+            instances.touched.lock().unwrap().as_slice(),
+            [InstanceId::from_u128(1)]
+        );
         guest_task.abort();
     }
 
@@ -1334,6 +1442,7 @@ mod tests {
             Arc::new(FakeInstances::default()),
             Arc::new(FakeStarter),
             private_key(),
+            DEFAULT_GUEST_USER.to_owned(),
         );
         let mut stopped = instance();
         stopped.state = State::Stopped;
@@ -1346,25 +1455,23 @@ mod tests {
 
     #[test]
     fn dial_timing_refuses_zero() {
-        let new = || {
-            Server::for_guests(
-                Arc::new(FakeInstances::default()),
-                Arc::new(FakeStarter),
-                private_key(),
-            )
+        let config = |start_timeout, dial_interval| ServerConfig {
+            keys: keys_for(&private_key()),
+            instances: Arc::new(FakeInstances::default()),
+            starter: Arc::new(FakeStarter),
+            cli: Arc::new(FakeCli::default()),
+            linker: None,
+            host_key: private_key(),
+            guest_key: private_key(),
+            guest_user: DEFAULT_GUEST_USER.to_owned(),
+            dialer: Arc::new(TcpDialer),
+            start_timeout,
+            dial_interval,
         };
         let one = std::time::Duration::from_secs(1);
-        assert!(
-            new()
-                .with_dial_timing(std::time::Duration::ZERO, one)
-                .is_err()
-        );
-        assert!(
-            new()
-                .with_dial_timing(one, std::time::Duration::ZERO)
-                .is_err()
-        );
-        assert_eq!(new().with_dial_timing(one, one).unwrap().start_timeout, one);
+        assert!(Server::new(config(std::time::Duration::ZERO, one)).is_err());
+        assert!(Server::new(config(one, std::time::Duration::ZERO)).is_err());
+        assert_eq!(Server::new(config(one, one)).unwrap().start_timeout, one);
     }
 
     #[tokio::test]
@@ -1379,6 +1486,7 @@ mod tests {
             Arc::new(FakeInstances::default()),
             Arc::new(FakeStarter),
             private_key(),
+            DEFAULT_GUEST_USER.to_owned(),
         );
         frontend.dialer = Arc::new(RewriteDialer(address));
         frontend.start_timeout = std::time::Duration::from_millis(50);
@@ -1487,8 +1595,8 @@ mod tests {
         }
     }
 
-    /// Dropping the client must close the guest side too. A guest command
-    /// that never ends used to keep its guest connection for ever.
+    /// Dropping the client closes the guest side too, even when the guest
+    /// command never ends.
     #[tokio::test]
     async fn end_to_end_a_vanished_client_closes_the_guest_session() {
         let client_key = private_key();
@@ -1506,7 +1614,7 @@ mod tests {
             .access
             .lock()
             .unwrap()
-            .insert("uuid-web".to_owned(), vec![1]);
+            .insert(InstanceId::from_u128(1), vec![UserId(1)]);
         let mut frontend = frontend(
             &client_key,
             frontend_key,
@@ -1553,7 +1661,7 @@ mod tests {
 
     #[async_trait]
     impl KeyLinker for CountingLinker {
-        async fn begin(&self, _request: PairingRequest) -> Result<PendingLink, BoxError> {
+        async fn begin(&self, _request: PairingRequest) -> Result<PendingLink, StoreError> {
             self.begins
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             Ok(PendingLink {
@@ -1563,7 +1671,7 @@ mod tests {
             })
         }
 
-        async fn linked_user(&self, _id: i64) -> Result<Option<User>, BoxError> {
+        async fn linked_user(&self, _id: i64) -> Result<Option<User>, StoreError> {
             Ok(None)
         }
     }
@@ -1670,5 +1778,37 @@ mod tests {
         }
         expect_close(&mut channel, "the close").await;
         task.abort();
+    }
+
+    #[test]
+    fn channel_admission_follows_the_connection_state() {
+        let mut state = ConnectionState::Anonymous;
+        assert!(matches!(state.admit_channel(), Admission::Unauthenticated));
+
+        let mut known = ConnectionState::authenticated("riley", Authenticated::User(user()));
+        let slots: Vec<_> = (0..MAX_SESSION_CHANNELS)
+            .map(|_| match known.admit_channel() {
+                Admission::Open {
+                    slot, user_name, ..
+                } => {
+                    assert_eq!(user_name, "riley");
+                    slot.expect("a known user holds a slot")
+                }
+                _ => panic!("expected an open channel"),
+            })
+            .collect();
+        assert!(matches!(known.admit_channel(), Admission::Refused));
+        drop(slots);
+        assert!(matches!(known.admit_channel(), Admission::Open { .. }));
+
+        let mut unlinked = ConnectionState::authenticated(
+            "anyone",
+            Authenticated::Unlinked(PairingRequest::default()),
+        );
+        assert!(matches!(
+            unlinked.admit_channel(),
+            Admission::Open { slot: None, .. }
+        ));
+        assert!(matches!(unlinked.admit_channel(), Admission::Refused));
     }
 }

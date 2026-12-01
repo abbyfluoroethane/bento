@@ -6,7 +6,10 @@ use std::time::Duration;
 use async_trait::async_trait;
 use bento_hypervisor::StopResult;
 use bento_store::Error as StoreError;
-use bento_types::{DesiredState, Image, Instance, Share, SshKey, State, User, Visibility};
+use bento_types::{
+    Arch, ArchStatus, Checksum, DesiredState, HostId, ImageHolder, ImageStatus, Instance,
+    InstanceId, MacAddr, Share, SshKey, State, User, UserId, Visibility,
+};
 use russh::keys::ssh_key::{HashAlg, PublicKey};
 use time::OffsetDateTime;
 
@@ -14,15 +17,15 @@ use super::*;
 
 #[derive(Default)]
 struct StoreData {
-    users: HashMap<i64, User>,
+    users: HashMap<UserId, User>,
     instances: Vec<Instance>,
     shared: Vec<Instance>,
-    access: HashMap<String, Vec<i64>>,
-    shares: HashMap<String, Vec<Share>>,
+    access: HashMap<InstanceId, Vec<UserId>>,
+    shares: HashMap<InstanceId, Vec<Share>>,
     keys: Vec<SshKey>,
-    images: Vec<Image>,
-    added_shares: Vec<(String, i64)>,
-    removed_shares: Vec<(String, i64)>,
+    images: Vec<ImageStatus>,
+    added_shares: Vec<(InstanceId, UserId)>,
+    removed_shares: Vec<(InstanceId, UserId)>,
     added_keys: Vec<SshKey>,
     deleted_keys: Vec<i64>,
 }
@@ -30,23 +33,17 @@ struct StoreData {
 #[derive(Default)]
 struct FakeStore(Mutex<StoreData>);
 
-#[derive(Default)]
-struct FakeImageAdmin(Mutex<Vec<(String, String)>>);
-
-#[async_trait]
-impl ImageAdmin for FakeImageAdmin {
-    async fn add_oci_image(&self, name: &str, reference: &str) -> Result<(), BoxError> {
-        self.0
-            .lock()
-            .unwrap()
-            .push((name.to_owned(), reference.to_owned()));
-        Ok(())
-    }
+/// A stable instance id derived from a short name.
+fn test_uuid(name: &str) -> InstanceId {
+    InstanceId::from_u128(
+        name.bytes()
+            .fold(1u128, |id, byte| id * 257 + u128::from(byte)),
+    )
 }
 
 #[async_trait]
 impl Store for FakeStore {
-    async fn user_by_id(&self, id: i64) -> Result<User, BoxError> {
+    async fn user_by_id(&self, id: UserId) -> Result<User, BackendError> {
         self.0
             .lock()
             .unwrap()
@@ -56,7 +53,7 @@ impl Store for FakeStore {
             .ok_or_else(not_found)
     }
 
-    async fn user_by_name(&self, name: &str) -> Result<User, BoxError> {
+    async fn user_by_name(&self, name: &str) -> Result<User, BackendError> {
         self.0
             .lock()
             .unwrap()
@@ -67,7 +64,7 @@ impl Store for FakeStore {
             .ok_or_else(not_found)
     }
 
-    async fn instance_by_name(&self, name: &str) -> Result<Instance, BoxError> {
+    async fn instance_by_name(&self, name: &str) -> Result<Instance, BackendError> {
         self.0
             .lock()
             .unwrap()
@@ -78,7 +75,7 @@ impl Store for FakeStore {
             .ok_or_else(not_found)
     }
 
-    async fn instances_by_owner(&self, owner_id: i64) -> Result<Vec<Instance>, BoxError> {
+    async fn instances_by_owner(&self, owner_id: UserId) -> Result<Vec<Instance>, BackendError> {
         Ok(self
             .0
             .lock()
@@ -90,15 +87,15 @@ impl Store for FakeStore {
             .collect())
     }
 
-    async fn instances_shared_with(&self, _user_id: i64) -> Result<Vec<Instance>, BoxError> {
+    async fn instances_shared_with(&self, _user_id: UserId) -> Result<Vec<Instance>, BackendError> {
         Ok(self.0.lock().unwrap().shared.clone())
     }
 
-    async fn instances(&self) -> Result<Vec<Instance>, BoxError> {
+    async fn instances(&self) -> Result<Vec<Instance>, BackendError> {
         Ok(self.0.lock().unwrap().instances.clone())
     }
 
-    async fn has_access(&self, uuid: &str, user_id: i64) -> Result<bool, BoxError> {
+    async fn has_access(&self, uuid: InstanceId, user_id: UserId) -> Result<bool, BackendError> {
         let data = self.0.lock().unwrap();
         Ok(data
             .instances
@@ -106,51 +103,47 @@ impl Store for FakeStore {
             .any(|instance| instance.uuid == uuid && instance.owner_id == user_id)
             || data
                 .access
-                .get(uuid)
+                .get(&uuid)
                 .is_some_and(|ids| ids.contains(&user_id)))
     }
 
-    async fn add_share(&self, uuid: &str, user_id: i64) -> Result<(), BoxError> {
-        self.0
-            .lock()
-            .unwrap()
-            .added_shares
-            .push((uuid.into(), user_id));
+    async fn add_share(&self, uuid: InstanceId, user_id: UserId) -> Result<(), BackendError> {
+        self.0.lock().unwrap().added_shares.push((uuid, user_id));
         Ok(())
     }
 
-    async fn remove_share(&self, uuid: &str, user_id: i64) -> Result<(), BoxError> {
+    async fn remove_share(&self, uuid: InstanceId, user_id: UserId) -> Result<(), BackendError> {
         let mut data = self.0.lock().unwrap();
         if data
             .shares
-            .get(uuid)
+            .get(&uuid)
             .is_some_and(|shares| shares.iter().any(|share| share.user_id == user_id))
         {
-            data.removed_shares.push((uuid.into(), user_id));
+            data.removed_shares.push((uuid, user_id));
             Ok(())
         } else {
             Err(not_found())
         }
     }
 
-    async fn shares_for(&self, uuid: &str) -> Result<Vec<Share>, BoxError> {
+    async fn shares_for(&self, uuid: InstanceId) -> Result<Vec<Share>, BackendError> {
         Ok(self
             .0
             .lock()
             .unwrap()
             .shares
-            .get(uuid)
+            .get(&uuid)
             .cloned()
             .unwrap_or_default())
     }
 
     async fn add_ssh_key(
         &self,
-        user_id: i64,
+        user_id: UserId,
         public_key: &str,
         fingerprint: &str,
         comment: &str,
-    ) -> Result<i64, BoxError> {
+    ) -> Result<i64, BackendError> {
         let mut data = self.0.lock().unwrap();
         // Like the store: a fingerprint is registered once (SPEC 13).
         if data
@@ -158,7 +151,7 @@ impl Store for FakeStore {
             .iter()
             .any(|key| key.fingerprint == fingerprint)
         {
-            return Err(Box::new(StoreError::SshKeyTaken));
+            return Err(BackendError::from(StoreError::SshKeyTaken));
         }
         data.added_keys.push(SshKey {
             id: 0,
@@ -171,11 +164,11 @@ impl Store for FakeStore {
         Ok(data.added_keys.len() as i64)
     }
 
-    async fn ssh_keys_for_user(&self, _user_id: i64) -> Result<Vec<SshKey>, BoxError> {
+    async fn ssh_keys_for_user(&self, _user_id: UserId) -> Result<Vec<SshKey>, BackendError> {
         Ok(self.0.lock().unwrap().keys.clone())
     }
 
-    async fn delete_ssh_key(&self, _user_id: i64, key_id: i64) -> Result<(), BoxError> {
+    async fn delete_ssh_key(&self, _user_id: UserId, key_id: i64) -> Result<(), BackendError> {
         let mut data = self.0.lock().unwrap();
         if data.keys.iter().any(|key| key.id == key_id) {
             data.deleted_keys.push(key_id);
@@ -185,7 +178,7 @@ impl Store for FakeStore {
         }
     }
 
-    async fn images(&self) -> Result<Vec<Image>, BoxError> {
+    async fn image_status(&self) -> Result<Vec<ImageStatus>, BackendError> {
         Ok(self.0.lock().unwrap().images.clone())
     }
 }
@@ -209,15 +202,15 @@ struct LifecycleData {
     copied: Vec<CreateRequest>,
     resized: Vec<ResizeRequest>,
     consoled: Vec<String>,
-    set_port: Option<(String, u16)>,
-    set_visibility: Option<(String, Visibility)>,
+    set_port: Option<(InstanceId, u16)>,
+    set_visibility: Option<(InstanceId, Visibility)>,
 }
 
 #[derive(Default)]
 struct FakeLifecycle(Mutex<LifecycleData>);
 
 impl FakeLifecycle {
-    fn failure(&self) -> Option<BoxError> {
+    fn failure(&self) -> Option<BackendError> {
         self.0
             .lock()
             .unwrap()
@@ -225,9 +218,9 @@ impl FakeLifecycle {
             .clone()
             .map(|failure| match failure {
                 Failure::Cooldown { name, remaining } => {
-                    Box::new(StoreError::NameCooldown { name, remaining }) as BoxError
+                    BackendError::from(StoreError::NameCooldown { name, remaining })
                 }
-                Failure::Capacity => Box::new(StoreError::Capacity {
+                Failure::Capacity => BackendError::from(StoreError::Capacity {
                     resource: "memory",
                     used: 6144,
                     requested: 4096,
@@ -239,13 +232,13 @@ impl FakeLifecycle {
 
 #[async_trait]
 impl Lifecycle for FakeLifecycle {
-    async fn create(&self, request: CreateRequest) -> Result<Instance, BoxError> {
+    async fn create(&self, request: CreateRequest) -> Result<Instance, BackendError> {
         if let Some(error) = self.failure() {
             return Err(error);
         }
         self.0.lock().unwrap().created.push(request.clone());
         Ok(instance(
-            &format!("uuid-{}", request.name),
+            test_uuid(&request.name),
             &request.name,
             request.owner_id,
             State::Starting,
@@ -257,7 +250,7 @@ impl Lifecycle for FakeLifecycle {
         ))
     }
 
-    async fn start(&self, instance: Instance) -> Result<(), BoxError> {
+    async fn start(&self, instance: Instance) -> Result<(), BackendError> {
         self.0.lock().unwrap().started.push(instance.name);
         if let Some(error) = self.failure() {
             Err(error)
@@ -266,7 +259,7 @@ impl Lifecycle for FakeLifecycle {
         }
     }
 
-    async fn stop(&self, instance: Instance) -> Result<StopResult, BoxError> {
+    async fn stop(&self, instance: Instance) -> Result<StopResult, BackendError> {
         if let Some(error) = self.failure() {
             return Err(error);
         }
@@ -275,7 +268,7 @@ impl Lifecycle for FakeLifecycle {
         Ok(data.stop_result.unwrap_or(StopResult::Graceful))
     }
 
-    async fn restart(&self, instance: Instance) -> Result<(), BoxError> {
+    async fn restart(&self, instance: Instance) -> Result<(), BackendError> {
         self.0.lock().unwrap().restarted.push(instance.name);
         if let Some(error) = self.failure() {
             Err(error)
@@ -284,7 +277,7 @@ impl Lifecycle for FakeLifecycle {
         }
     }
 
-    async fn remove(&self, instance: Instance) -> Result<(), BoxError> {
+    async fn remove(&self, instance: Instance) -> Result<(), BackendError> {
         if let Some(error) = self.failure() {
             return Err(error);
         }
@@ -292,7 +285,7 @@ impl Lifecycle for FakeLifecycle {
         Ok(())
     }
 
-    async fn rename(&self, instance: Instance, new_name: &str) -> Result<(), BoxError> {
+    async fn rename(&self, instance: Instance, new_name: &str) -> Result<(), BackendError> {
         if let Some(error) = self.failure() {
             return Err(error);
         }
@@ -304,13 +297,17 @@ impl Lifecycle for FakeLifecycle {
         Ok(())
     }
 
-    async fn copy(&self, _source: Instance, request: CreateRequest) -> Result<Instance, BoxError> {
+    async fn copy(
+        &self,
+        _source: Instance,
+        request: CreateRequest,
+    ) -> Result<Instance, BackendError> {
         if let Some(error) = self.failure() {
             return Err(error);
         }
         self.0.lock().unwrap().copied.push(request.clone());
         Ok(instance(
-            "uuid-copy",
+            test_uuid("copy"),
             &request.name,
             request.owner_id,
             State::Stopped,
@@ -322,7 +319,11 @@ impl Lifecycle for FakeLifecycle {
         ))
     }
 
-    async fn resize(&self, _instance: Instance, request: ResizeRequest) -> Result<(), BoxError> {
+    async fn resize(
+        &self,
+        _instance: Instance,
+        request: ResizeRequest,
+    ) -> Result<(), BackendError> {
         if let Some(error) = self.failure() {
             return Err(error);
         }
@@ -330,7 +331,11 @@ impl Lifecycle for FakeLifecycle {
         Ok(())
     }
 
-    async fn console(&self, instance: Instance, _rw: &mut dyn ReadWrite) -> Result<(), BoxError> {
+    async fn console(
+        &self,
+        instance: Instance,
+        _rw: &mut dyn ReadWrite,
+    ) -> Result<(), BackendError> {
         self.0.lock().unwrap().consoled.push(instance.name);
         if let Some(error) = self.failure() {
             Err(error)
@@ -339,7 +344,7 @@ impl Lifecycle for FakeLifecycle {
         }
     }
 
-    async fn set_http_port(&self, instance: Instance, port: u16) -> Result<(), BoxError> {
+    async fn set_http_port(&self, instance: Instance, port: u16) -> Result<(), BackendError> {
         if let Some(error) = self.failure() {
             return Err(error);
         }
@@ -351,7 +356,7 @@ impl Lifecycle for FakeLifecycle {
         &self,
         instance: Instance,
         visibility: Visibility,
-    ) -> Result<(), BoxError> {
+    ) -> Result<(), BackendError> {
         if let Some(error) = self.failure() {
             return Err(error);
         }
@@ -360,30 +365,38 @@ impl Lifecycle for FakeLifecycle {
     }
 }
 
-fn not_found() -> BoxError {
-    Box::new(StoreError::NotFound)
+fn not_found() -> BackendError {
+    BackendError::from(StoreError::NotFound)
 }
 
 fn test_time() -> OffsetDateTime {
     time::macros::datetime!(2026-08-10 12:00 UTC)
 }
 
+struct FixedClock;
+
+impl bento_types::Clock for FixedClock {
+    fn now(&self) -> OffsetDateTime {
+        test_time()
+    }
+}
+
 fn user(id: i64, name: &str) -> User {
     User {
-        id,
+        id: UserId(id),
         name: name.into(),
         email: format!("{name}@example.com"),
         oidc_subject: None,
-        subnet: format!("10.100.{}.0/24", id - 1),
+        subnet: format!("10.100.{}.0/24", id - 1).parse().unwrap(),
         created_at: test_time(),
     }
 }
 
 #[allow(clippy::too_many_arguments)]
 fn instance(
-    uuid: &str,
+    uuid: InstanceId,
     name: &str,
-    owner_id: i64,
+    owner_id: UserId,
     state: State,
     address: &str,
     vcpu: u32,
@@ -392,20 +405,21 @@ fn instance(
     visibility: Visibility,
 ) -> Instance {
     Instance {
-        uuid: uuid.into(),
+        uuid,
         name: name.into(),
         owner_id,
-        host_id: 1,
+        host_id: HostId(1),
         image_name: "debian-13".into(),
-        base_checksum: "aaa".into(),
+        arch: Arch::X86_64,
+        base_checksum: Checksum::filled(0xaa),
         state,
         desired_state: if state == State::Stopped {
             DesiredState::Stopped
         } else {
             DesiredState::Running
         },
-        address: address.into(),
-        mac: String::new(),
+        address: address.parse().unwrap(),
+        mac: MacAddr::from_octets([0; 6]),
         vcpu,
         memory_mib,
         disk_gib,
@@ -423,9 +437,9 @@ fn fixture() -> (Arc<FakeStore>, Arc<FakeLifecycle>, Cli) {
     let alice = user(1, "alice");
     let bob = user(2, "bob");
     let mut web = instance(
-        "uuid-web",
+        test_uuid("web"),
         "web",
-        1,
+        UserId(1),
         State::Running,
         "10.100.0.2",
         2,
@@ -435,9 +449,9 @@ fn fixture() -> (Arc<FakeStore>, Arc<FakeLifecycle>, Cli) {
     );
     web.last_seen_at = Some(test_time() - time::Duration::hours(3));
     let mut db = instance(
-        "uuid-db",
+        test_uuid("db"),
         "db",
-        1,
+        UserId(1),
         State::Stopped,
         "10.100.0.3",
         4,
@@ -445,11 +459,12 @@ fn fixture() -> (Arc<FakeStore>, Arc<FakeLifecycle>, Cli) {
         40,
         Visibility::Public,
     );
-    db.base_checksum = "bbb".into();
+    db.base_checksum = Checksum::filled(0xbb);
+    db.arch = Arch::Aarch64;
     let theirs = instance(
-        "uuid-theirs",
+        test_uuid("theirs"),
         "theirs",
-        2,
+        UserId(2),
         State::Stopped,
         "10.100.1.2",
         1,
@@ -458,9 +473,9 @@ fn fixture() -> (Arc<FakeStore>, Arc<FakeLifecycle>, Cli) {
         Visibility::Off,
     );
     let store = Arc::new(FakeStore(Mutex::new(StoreData {
-        users: HashMap::from([(1, alice), (2, bob)]),
+        users: HashMap::from([(UserId(1), alice), (UserId(2), bob)]),
         instances: vec![web, db, theirs],
-        access: HashMap::from([("uuid-theirs".into(), vec![1])]),
+        access: HashMap::from([(test_uuid("theirs"), vec![UserId(1)])]),
         ..StoreData::default()
     })));
     let lifecycle = Arc::new(FakeLifecycle::default());
@@ -468,11 +483,11 @@ fn fixture() -> (Arc<FakeStore>, Arc<FakeLifecycle>, Cli) {
         store.clone(),
         lifecycle.clone(),
         Options {
-            domain: "bento.example.org".into(),
+            domain: Some("bento.example.org".into()),
             instance_domain: "example.org".into(),
             reserved_names: vec!["www".into(), "bento".into()],
             default_image: Some("debian-13".into()),
-            now: Arc::new(test_time),
+            clock: Arc::new(FixedClock),
             ..Options::default()
         },
     );
@@ -500,9 +515,10 @@ async fn new_flags_and_defaults() {
         (
             vec!["new", "box"],
             CreateRequest {
-                owner_id: 1,
+                owner_id: UserId(1),
                 name: "box".into(),
                 image: "debian-13".into(),
+                arch: None,
                 vcpu: 2,
                 memory_mib: 2048,
                 disk_gib: 20,
@@ -515,6 +531,8 @@ async fn new_flags_and_defaults() {
                 "new",
                 "--image",
                 "ubuntu-lts",
+                "--arch",
+                "aarch64",
                 "--memory",
                 "4G",
                 "--cpu",
@@ -526,9 +544,10 @@ async fn new_flags_and_defaults() {
                 "box",
             ],
             CreateRequest {
-                owner_id: 1,
+                owner_id: UserId(1),
                 name: "box".into(),
                 image: "ubuntu-lts".into(),
+                arch: Some(Arch::Aarch64),
                 vcpu: 8,
                 memory_mib: 4096,
                 disk_gib: 50,
@@ -553,6 +572,11 @@ async fn new_rejects_bad_input() {
         (vec!["new", "bento"], 1, "reserved"),
         (vec!["new", "--memory", "lots", "box"], 1, "memory"),
         (vec!["new", "--cpu", "0", "box"], 1, "--cpu"),
+        (
+            vec!["new", "--arch", "arm", "box"],
+            2,
+            "--arch must be x86_64 or aarch64",
+        ),
     ] {
         let (_, lifecycle, cli) = fixture();
         let (code, _, error) = run(&cli, user(1, "alice"), "", &args).await;
@@ -726,6 +750,7 @@ async fn copy_requires_stopped_source() {
     assert_eq!(code, 0, "{error}");
     let copied = lifecycle.0.lock().unwrap().copied.clone();
     assert_eq!(copied[0].name, "db2");
+    assert_eq!(copied[0].arch, Some(Arch::Aarch64));
     assert_eq!(
         (copied[0].vcpu, copied[0].memory_mib, copied[0].disk_gib),
         (4, 4096, 40)
@@ -789,9 +814,9 @@ async fn resize() {
 async fn ls_output() {
     let (store, _, cli) = fixture();
     store.0.lock().unwrap().shared = vec![instance(
-        "uuid-theirs",
+        test_uuid("theirs"),
         "theirs",
-        2,
+        UserId(2),
         State::Stopped,
         "10.100.1.2",
         0,
@@ -803,9 +828,9 @@ async fn ls_output() {
     assert_eq!(code, 0, "{error}");
     assert_eq!(
         output,
-        "NAME  STATE    ADDRESS     IMAGE      VISIBILITY  LAST USE\n\
-db    stopped  10.100.0.3  debian-13  public      never\n\
-web   running  10.100.0.2  debian-13  off         3h ago\n\
+        "NAME  STATE    ADDRESS     IMAGE      ARCH     VISIBILITY  LAST USE\n\
+db    stopped  10.100.0.3  debian-13  aarch64  public      never\n\
+web   running  10.100.0.2  debian-13  x86_64   off         3h ago\n\
 \nshared with you:\n\
 NAME    STATE    ADDRESS     OWNER  LAST USE\n\
 theirs  stopped  10.100.1.2  bob    never\n"
@@ -816,66 +841,48 @@ theirs  stopped  10.100.1.2  bob    never\n"
 async fn images_output() {
     let (store, _, cli) = fixture();
     store.0.lock().unwrap().images = vec![
-        Image {
+        ImageStatus {
             name: "ubuntu-lts".into(),
-            url: "https://example.org/u".into(),
-            kind: Default::default(),
-            pinned_checksum: None,
-            current_checksum: Some("ccc".into()),
+            arches: Vec::new(),
         },
-        Image {
+        ImageStatus {
             name: "debian-13".into(),
-            url: "https://example.org/d".into(),
-            kind: Default::default(),
-            pinned_checksum: None,
-            current_checksum: Some("aaa".into()),
+            arches: vec![
+                ArchStatus {
+                    arch: Arch::X86_64,
+                    url: "https://example.org/d-amd64".into(),
+                    pinned: None,
+                    holders: vec![
+                        ImageHolder {
+                            host: "alpha".into(),
+                            checksum: Checksum::filled(0xaa),
+                        },
+                        ImageHolder {
+                            host: "beta".into(),
+                            checksum: Checksum::filled(0xaa),
+                        },
+                    ],
+                    older_instances: 1,
+                },
+                ArchStatus {
+                    arch: Arch::Aarch64,
+                    url: "https://example.org/d-arm64".into(),
+                    pinned: Some(Checksum::filled(0xcc)),
+                    holders: Vec::new(),
+                    older_instances: 0,
+                },
+            ],
         },
     ];
     let (code, output, error) = run(&cli, user(1, "alice"), "", &["images"]).await;
     assert_eq!(code, 0, "{error}");
     assert_eq!(
         output,
-        "NAME        KIND   SOURCE                 CURRENT CHECKSUM  ON OLDER VERSIONS\n\
-debian-13   qcow2  https://example.org/d  aaa               1\n\
-ubuntu-lts  qcow2  https://example.org/u  ccc               0\n"
+        "IMAGE       ARCH     SOURCE                       PIN             HOLDERS                                    OLDER\n\
+debian-13   x86_64   https://example.org/d-amd64  no              alpha sha256-aaaaaaa, beta sha256-aaaaaaa  1\n\
+debian-13   aarch64  https://example.org/d-arm64  sha256-ccccccc  none                                       0\n\
+ubuntu-lts  -        retired                      -               -                                          -\n"
     );
-}
-
-#[tokio::test]
-async fn only_operators_can_append_oci_images() {
-    let (store, lifecycle, _) = fixture();
-    let admin = Arc::new(FakeImageAdmin::default());
-    let cli = Cli::new(
-        store,
-        lifecycle,
-        Options {
-            is_operator: Some(Arc::new(|user| user.id == 1)),
-            ..Options::default()
-        },
-    )
-    .with_image_admin(admin.clone());
-    let args = [
-        "images",
-        "add",
-        "fedora-bootc",
-        "quay.io/fedora/fedora-bootc:latest",
-    ];
-
-    let (code, output, error) = run(&cli, user(1, "alice"), "", &args).await;
-    assert_eq!(code, 0, "{error}");
-    assert!(output.contains("images: added fedora-bootc"));
-    assert_eq!(
-        *admin.0.lock().unwrap(),
-        vec![(
-            "fedora-bootc".to_owned(),
-            "quay.io/fedora/fedora-bootc:latest".to_owned()
-        )]
-    );
-
-    let (code, _, error) = run(&cli, user(2, "bob"), "", &args).await;
-    assert_eq!(code, 1);
-    assert!(error.contains("operator only"));
-    assert_eq!(admin.0.lock().unwrap().len(), 1);
 }
 
 #[tokio::test]
@@ -885,7 +892,7 @@ async fn port() {
     assert_eq!(code, 0);
     assert_eq!(
         lifecycle.0.lock().unwrap().set_port,
-        Some(("uuid-web".into(), 3456))
+        Some((test_uuid("web"), 3456))
     );
     assert!(output.contains("now 3456"));
     for bad in ["0", "65536", "-1", "http"] {
@@ -902,7 +909,7 @@ async fn visibility() {
     assert_eq!(code, 0);
     assert_eq!(
         lifecycle.0.lock().unwrap().set_visibility,
-        Some(("uuid-web".into(), Visibility::Public))
+        Some((test_uuid("web"), Visibility::Public))
     );
     assert!(output.contains("anyone can reach https://web.example.org/"));
     assert_eq!(
@@ -920,16 +927,16 @@ async fn share() {
     assert_eq!(code, 0, "{error}");
     assert_eq!(
         store.0.lock().unwrap().added_shares,
-        [("uuid-web".into(), 2)]
+        [(test_uuid("web"), UserId(2))]
     );
     assert!(output.contains("bob can now use web"));
 
     let (store, _, cli) = fixture();
     store.0.lock().unwrap().shares.insert(
-        "uuid-web".into(),
+        test_uuid("web"),
         vec![Share {
-            instance_uuid: "uuid-web".into(),
-            user_id: 2,
+            instance_uuid: test_uuid("web"),
+            user_id: UserId(2),
             created_at: test_time(),
         }],
     );
@@ -982,7 +989,7 @@ async fn ssh_key_add_list_remove() {
                 data.added_keys[0].comment.as_str(),
                 data.added_keys[0].user_id
             ),
-            (expected.as_str(), "laptop", 1)
+            (expected.as_str(), "laptop", UserId(1))
         );
     }
     assert!(output.contains(&expected));
@@ -1012,7 +1019,7 @@ async fn ssh_key_add_list_remove() {
 
     store.0.lock().unwrap().keys = vec![SshKey {
         id: 7,
-        user_id: 1,
+        user_id: UserId(1),
         public_key: line.into(),
         fingerprint: expected.clone(),
         comment: "laptop".into(),
@@ -1041,7 +1048,7 @@ async fn whoami() {
     for expected in ["alice", "alice@example.com", "10.100.0.0/24"] {
         assert!(output.contains(expected), "{output}");
     }
-    // No per-user limit is reported anywhere (SPEC 6.1, 15).
+    // No per-user limit is reported anywhere (SPEC 8.1).
     assert!(!output.contains("quota"), "{output}");
 }
 
@@ -1070,12 +1077,8 @@ async fn help_on_no_args() {
     assert!(output.contains("ssh bento.example.org <command>"));
 }
 
-/// The help screen used to be one preformatted string built with `\`
-/// line continuations, which silently ate the indent of every line: it
-/// compiled to text flush against the left margin, with the descriptions of
-/// the three long entries stranded on their own unindented lines. Only the
-/// header was asserted, so nothing caught it. This rebuilds the expected
-/// layout from the table and compares it, so any drift shows up as a diff.
+/// Rebuilds the expected help layout from the command table and compares it,
+/// so a lost indent or a stranded description shows up as a diff.
 #[tokio::test]
 async fn help_lines_up_in_one_column() {
     let (_, _, cli) = fixture();
@@ -1084,7 +1087,7 @@ async fn help_lines_up_in_one_column() {
     let indent = super::HELP_INDENT;
     let width = super::HELP_USAGE_WIDTH;
     let mut expected = String::new();
-    for (usage, description) in super::HELP_COMMANDS {
+    for (usage, description) in super::Command::ALL.map(super::Command::help) {
         if usage.len() <= width {
             expected.push_str(&format!("{indent}{usage:<width$}{description}\n"));
         } else {
@@ -1104,7 +1107,8 @@ async fn help_lines_up_in_one_column() {
         let Some(description) = line.get(column..).filter(|rest| !rest.is_empty()) else {
             continue;
         };
-        if line[..column].trim().len() <= width {
+        // A usage wider than the column sits alone on its line and has no gap.
+        if line[..column].trim().len() <= width && line.trim_start().contains("  ") {
             assert!(
                 !description.starts_with(' '),
                 "description is not flush at column {column}: {line:?}"
@@ -1115,7 +1119,7 @@ async fn help_lines_up_in_one_column() {
 }
 
 /// The published URL follows the instance domain while the SSH host stays on
-/// the control plane (SPEC 7.1).
+/// the control plane (SPEC 10.1).
 #[tokio::test]
 async fn visibility_message_uses_the_instance_domain() {
     let (_, _, cli) = fixture();
@@ -1128,4 +1132,62 @@ async fn visibility_message_uses_the_instance_domain() {
     let (code, out, error) = run(&cli, user(1, "alice"), "", &["ls"]).await;
     assert_eq!(code, 0, "{error}");
     let _ = out;
+}
+
+#[test]
+fn every_command_parses_from_its_own_name_and_has_a_help_line() {
+    for command in Command::ALL {
+        assert_eq!(Command::parse(command.name()), Some(command));
+        assert!(command.help().0.starts_with(command.name()), "{command:?}");
+    }
+    assert_eq!(Command::parse("help"), None);
+    assert_eq!(Command::parse("LS"), None);
+}
+
+#[test]
+fn fail_words_each_backend_error() {
+    let cases: Vec<(BackendError, &str)> = vec![
+        (
+            StoreError::NameCooldown {
+                name: "web".into(),
+                remaining: std::time::Duration::from_secs(3 * 3600),
+            }
+            .into(),
+            "bento: the name \"web\" was released by another user and is in cooldown; try again in 3h\n",
+        ),
+        (
+            StoreError::Capacity {
+                resource: "memory",
+                used: 1,
+                requested: 2,
+                limit: 2,
+            }
+            .into(),
+            "bento: the host has no room: the memory limit is 2, 1 provisioned, 2 requested\n",
+        ),
+        (
+            StoreError::SshKeyTaken.into(),
+            "bento: that SSH key is already registered\n",
+        ),
+        (
+            StoreError::NameTaken.into(),
+            "bento: that name is taken by an existing instance\n",
+        ),
+        (StoreError::NotFound.into(), "bento: not found\n"),
+        (BackendError::other("disk on fire"), "bento: disk on fire\n"),
+    ];
+    for (error, expected) in cases {
+        let mut input: &[u8] = b"";
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let mut env = Env {
+            user: user(1, "amber"),
+            args: &[],
+            input: &mut input,
+            out: &mut out,
+            err: &mut err,
+        };
+        assert_eq!(env.fail(error), 1);
+        assert_eq!(String::from_utf8(err).unwrap(), expected);
+    }
 }
