@@ -1,8 +1,17 @@
 //! Shared fixtures for tests that need an image the host already holds.
 
 use bento_store::Store;
-use bento_types::{Arch, Checksum, Image, ImageSource, ImageVersion};
+use bento_types::{Arch, Checksum, HostId, Image, ImageSource, ImageVersion, InstanceId};
 use time::OffsetDateTime;
+
+/// A stable instance id derived from a short name, so a test can write the
+/// name where a UUID is due.
+pub(crate) fn test_uuid(name: &str) -> InstanceId {
+    InstanceId::from_u128(
+        name.bytes()
+            .fold(1u128, |id, byte| id * 257 + u128::from(byte)),
+    )
+}
 
 /// The architecture of the machine running the tests.
 pub(crate) fn host_arch() -> Arch {
@@ -16,7 +25,7 @@ pub(crate) fn seeded_checksum() -> Checksum {
 
 /// Allows `debian-13` for this machine's architecture and makes host
 /// `host_id` hold a current version of it.
-pub(crate) async fn seed_image(store: &Store, host_id: i64) {
+pub(crate) async fn seed_image(store: &Store, host_id: HostId) {
     store
         .sync_allowlist(vec![Image {
             name: "debian-13".into(),

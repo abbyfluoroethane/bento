@@ -42,16 +42,16 @@ impl Manager {
                     error = bento_types::error_chain(&*error)
                 ))
             })?;
-        let row_ids: HashSet<_> = rows.iter().map(|row| row.uuid.clone()).collect();
-        let domain_ids: HashSet<_> = domains.iter().map(|domain| domain.uuid.clone()).collect();
+        let row_ids: HashSet<_> = rows.iter().map(|row| row.uuid).collect();
+        let domain_ids: HashSet<_> = domains.iter().map(|domain| domain.uuid).collect();
         Ok(ReconcileReport {
             domains_without_rows: domains
                 .into_iter()
-                .filter(|domain| !row_ids.contains(domain.uuid.as_str()))
+                .filter(|domain| !row_ids.contains(&domain.uuid))
                 .collect(),
             rows_without_domains: rows
                 .into_iter()
-                .filter(|row| !domain_ids.contains(row.uuid.as_str()))
+                .filter(|row| !domain_ids.contains(&row.uuid))
                 .collect(),
         })
     }

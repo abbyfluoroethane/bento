@@ -322,7 +322,7 @@ mod tests {
         });
         change.op = Operation::StartInstance {
             instance: InstanceRef {
-                uuid: "uuid-web".into(),
+                uuid: bento_types::InstanceId::from_u128(1),
                 name: "web".into(),
             },
         };

@@ -1,4 +1,4 @@
-use bento_types::Token;
+use bento_types::{Token, UserId};
 use rusqlite::{OptionalExtension, params};
 use time::OffsetDateTime;
 
@@ -11,7 +11,7 @@ impl Store {
     /// secret and hands out the plaintext once.
     pub async fn create_token(
         &self,
-        user_id: i64,
+        user_id: UserId,
         hash: impl Into<String>,
         expires_at: Option<OffsetDateTime>,
     ) -> Result<i64> {
@@ -44,7 +44,7 @@ impl Store {
     }
 
     /// Revokes one token belonging to one user.
-    pub async fn delete_token(&self, user_id: i64, token_id: i64) -> Result<()> {
+    pub async fn delete_token(&self, user_id: UserId, token_id: i64) -> Result<()> {
         self.with_conn(move |conn| {
             let changed = conn.execute(
                 "DELETE FROM tokens WHERE id = ? AND user_id = ?",

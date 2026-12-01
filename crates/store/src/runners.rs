@@ -13,7 +13,7 @@
 
 use std::time::Duration;
 
-use bento_types::{Arch, Deployment, Host, ImageVersion, Lease, Placing, Slot};
+use bento_types::{Arch, Deployment, Host, HostHealth, HostId, ImageVersion, Lease, Placing, Slot};
 use rusqlite::{OptionalExtension, Transaction, params};
 
 use crate::{Error, Result, Store, format_time, get_opt_u64, get_u64, parse_time, to_sql_int};
@@ -316,7 +316,7 @@ impl Store {
     /// This is the plain assignment, used by setup and by an operator
     /// adding a runner to an empty slot. Moving a slot that already holds
     /// instances is the fenced workflow of section 17, not this.
-    pub async fn claim_slot(&self, slot: u64, host_id: i64) -> Result<Slot> {
+    pub async fn claim_slot(&self, slot: u64, host_id: HostId) -> Result<Slot> {
         self.with_tx(move |tx| {
             let prefix: u8 = tx.query_row(
                 "SELECT runner_prefix FROM deployment WHERE id = 1",
@@ -343,7 +343,7 @@ impl Store {
                 tx.prepare("SELECT address, host_id FROM instances WHERE slot IS NOT NULL")?;
             let occupied = statement
                 .query_map([], |row| {
-                    Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+                    Ok((row.get::<_, String>(0)?, row.get::<_, HostId>(1)?))
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?
                 .into_iter()
@@ -394,7 +394,7 @@ impl Store {
     /// at another machine, which is an operator mistake and not a
     /// migration. That host is marked `mismatched` and keeps its old
     /// identity, so nothing is placed on the wrong machine.
-    pub async fn observe_host(&self, host_id: i64, seen: HostSeen) -> Result<HostHealth> {
+    pub async fn observe_host(&self, host_id: HostId, seen: HostSeen) -> Result<HostHealth> {
         let now = self.clock();
         self.with_tx(move |tx| {
             let known: Option<String> = tx.query_row(
@@ -512,7 +512,7 @@ impl Store {
     /// reachable does not hide a failed apply.
     pub async fn record_network_result(
         &self,
-        host_id: i64,
+        host_id: HostId,
         result: std::result::Result<(), String>,
     ) -> Result<()> {
         let now = self.clock();
@@ -534,7 +534,7 @@ impl Store {
     /// was recorded. It is separate from [`Store::host_observation`]
     /// because `observe_host` and `record_network_result` write different
     /// columns.
-    pub async fn host_network(&self, host_id: i64) -> Result<Option<NetworkResult>> {
+    pub async fn host_network(&self, host_id: HostId) -> Result<Option<NetworkResult>> {
         self.with_conn(move |conn| {
             Ok(conn
                 .query_row(
@@ -555,7 +555,7 @@ impl Store {
     }
 
     /// What the controller last saw of one host, if it has ever called it.
-    pub async fn host_observation(&self, host_id: i64) -> Result<Option<Observation>> {
+    pub async fn host_observation(&self, host_id: HostId) -> Result<Option<Observation>> {
         self.with_conn(move |conn| {
             Ok(conn
                 .query_row(
@@ -587,36 +587,6 @@ pub struct HostSeen {
     pub error: Option<String>,
 }
 
-/// How a host looked when the controller last called it.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum HostHealth {
-    /// Never called.
-    #[default]
-    Unknown,
-    Ok,
-    Unreachable,
-    /// The endpoint answered as a different machine than the one this row
-    /// records. Bento places nothing there until an operator fixes it.
-    Mismatched,
-}
-
-impl HostHealth {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            HostHealth::Unknown => "unknown",
-            HostHealth::Ok => "ok",
-            HostHealth::Unreachable => "unreachable",
-            HostHealth::Mismatched => "mismatched",
-        }
-    }
-
-    /// Whether the controller may place a new instance here. Only a host
-    /// that answered as itself qualifies.
-    pub fn placeable(self) -> bool {
-        matches!(self, HostHealth::Ok)
-    }
-}
-
 /// The outcome of the last network apply to a host. `error` is `None`
 /// when it worked.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -643,12 +613,7 @@ fn scan_observation(row: &rusqlite::Row<'_>) -> rusqlite::Result<Observation> {
     let health: String = row.get(0)?;
     let contact: Option<String> = row.get(1)?;
     Ok(Observation {
-        health: match health.as_str() {
-            "ok" => HostHealth::Ok,
-            "unreachable" => HostHealth::Unreachable,
-            "mismatched" => HostHealth::Mismatched,
-            _ => HostHealth::Unknown,
-        },
+        health: health.parse().unwrap_or_default(),
         last_contact_at: contact.as_deref().map(|t| parse_time(1, t)).transpose()?,
         accepted_epoch: row.get(2)?,
         // A spelling this build does not know reads as unreported.
@@ -667,7 +632,7 @@ fn scan_observation(row: &rusqlite::Row<'_>) -> rusqlite::Result<Observation> {
 /// The slot whose prefix holds an address, from its host octet
 /// (MULTI-NODE 7.1). `shift` is how far the octet moves right.
 fn slot_of_address(address: &str, shift: u32) -> Option<u64> {
-    let octet: u8 = address.rsplit('.').next()?.parse().ok()?;
+    let octet = address.parse::<std::net::Ipv4Addr>().ok()?.octets()[3];
     Some(u64::from(u32::from(octet) >> shift))
 }
 
@@ -969,7 +934,7 @@ mod tests {
 
         // Host octet 200 is in the upper half of the /24.
         let mut instance = crate::tests::test_instance(1, "web", &owner, &konata);
-        instance.address = "10.100.0.200".into();
+        instance.address = "10.100.0.200".parse().unwrap();
         instance.slot = Some(0);
         store
             .create_instance(instance, Duration::ZERO, bento_types::Capacity::unbounded())
@@ -1029,7 +994,7 @@ mod tests {
         store.claim_slot(0, konata.id).await.unwrap();
         store.set_runner_prefix(25).await.unwrap();
         let mut instance = crate::tests::test_instance(1, "web", &owner, &konata);
-        instance.address = "10.100.0.200".into();
+        instance.address = "10.100.0.200".parse().unwrap();
         instance.slot = Some(0); // stale: the address is in slot 1
         store
             .create_instance(instance, Duration::ZERO, bento_types::Capacity::unbounded())
@@ -1223,7 +1188,7 @@ impl Store {
             drop(statement);
 
             let mut rejected = Vec::new();
-            let mut best: Option<(f64, f64, i64, Host, ImageVersion)> = None;
+            let mut best: Option<(f64, f64, HostId, Host, ImageVersion)> = None;
             for host in hosts {
                 match weigh_host(tx, &host, &want, overcommit_ratio)? {
                     Ok(weight) => {
@@ -1442,7 +1407,7 @@ mod placement_tests {
     }
 
     /// Allows debian-13 for aarch64 and gives each host its version.
-    async fn hold_debian(store: &crate::Store, hosts: &[i64]) {
+    async fn hold_debian(store: &crate::Store, hosts: &[bento_types::HostId]) {
         store
             .sync_allowlist(vec![Image {
                 name: "debian-13".into(),
@@ -1463,7 +1428,11 @@ mod placement_tests {
     }
 
     /// Two runners, both healthy, both owning a slot.
-    async fn two_runners() -> (crate::tests::TestStore, i64, i64) {
+    async fn two_runners() -> (
+        crate::tests::TestStore,
+        bento_types::HostId,
+        bento_types::HostId,
+    ) {
         let store = new_test_store().await;
         store.set_runner_prefix(25).await.unwrap();
         let konata = store
@@ -1635,7 +1604,10 @@ mod placement_tests {
         assert_eq!(chosen.host.id, tsukasa, "the emptier runner takes it");
     }
 
-    async fn host_row(store: &crate::tests::TestStore, id: i64) -> bento_types::Host {
+    async fn host_row(
+        store: &crate::tests::TestStore,
+        id: bento_types::HostId,
+    ) -> bento_types::Host {
         store.host(id).await.unwrap()
     }
 
@@ -1795,7 +1767,7 @@ mod placement_tests {
         );
         // The same machines still take debian-13.
         let chosen = store.choose_host(want(1024, 1), 1.0).await.unwrap();
-        assert!(chosen.host.id > 0);
+        assert!(chosen.host.id.0 > 0);
     }
 
     #[tokio::test]

@@ -1,4 +1,4 @@
-use bento_types::SshKey;
+use bento_types::{SshKey, UserId};
 use rusqlite::{OptionalExtension, params};
 
 use crate::{Error, Result, Store, format_time, parse_time};
@@ -7,7 +7,7 @@ impl Store {
     /// Registers a public key for a user and returns its id.
     pub async fn add_ssh_key(
         &self,
-        user_id: i64,
+        user_id: UserId,
         public_key: impl Into<String>,
         fingerprint: impl Into<String>,
         comment: impl Into<String>,
@@ -43,7 +43,7 @@ impl Store {
     }
 
     /// Lists one user's keys in insertion order.
-    pub async fn ssh_keys_for_user(&self, user_id: i64) -> Result<Vec<SshKey>> {
+    pub async fn ssh_keys_for_user(&self, user_id: UserId) -> Result<Vec<SshKey>> {
         self.with_conn(move |conn| {
             let mut statement = conn.prepare(
                 "SELECT id, user_id, public_key, fingerprint, comment, created_at \
@@ -57,7 +57,7 @@ impl Store {
 
     /// Removes one key belonging to one user. The user scope prevents a
     /// caller deleting another user's key by id.
-    pub async fn delete_ssh_key(&self, user_id: i64, key_id: i64) -> Result<()> {
+    pub async fn delete_ssh_key(&self, user_id: UserId, key_id: i64) -> Result<()> {
         self.with_conn(move |conn| {
             let changed = conn.execute(
                 "DELETE FROM ssh_keys WHERE id = ? AND user_id = ?",
@@ -77,7 +77,7 @@ impl Store {
 /// both pass it (SPEC 13).
 pub(crate) fn insert_ssh_key(
     conn: &rusqlite::Connection,
-    user_id: i64,
+    user_id: UserId,
     public_key: &str,
     fingerprint: &str,
     comment: &str,
@@ -116,6 +116,7 @@ mod tests {
     use crate::tests::{
         FakeClock, new_test_store, new_test_store_with_clock, seed_store, test_range,
     };
+    use bento_types::UserId;
 
     #[tokio::test]
     async fn ssh_key_fingerprint_lookup() {
@@ -149,7 +150,7 @@ mod tests {
         ));
         assert_eq!(store.ssh_keys_for_user(user.id).await.unwrap().len(), 2);
         assert!(matches!(
-            store.delete_ssh_key(user.id + 1, id).await,
+            store.delete_ssh_key(UserId(user.id.0 + 1), id).await,
             Err(Error::NotFound)
         ));
         store.delete_ssh_key(user.id, id).await.unwrap();

@@ -20,8 +20,9 @@
 use std::path::Path;
 
 use bento_config::Config;
-use bento_store::{HostHealth, Observation, Store};
+use bento_store::{Observation, Store};
 use bento_types::{Arch, Deployment, Host, Lease, Placement, Slot, SlotState};
+use bento_types::{HostHealth, HostId};
 use time::OffsetDateTime;
 
 use crate::role::Role;
@@ -156,7 +157,7 @@ async fn collect(store: &Store, machine_id: Option<&str>) -> Result<Fleet, Strin
         ));
     }
 
-    let known: Vec<i64> = hosts.iter().map(|host| host.id).collect();
+    let known: Vec<HostId> = hosts.iter().map(|host| host.id).collect();
     Ok(Fleet {
         deployment,
         lease,
@@ -173,7 +174,7 @@ async fn collect(store: &Store, machine_id: Option<&str>) -> Result<Fleet, Strin
 /// One machine, as the controller last saw it (MULTI-NODE 20).
 #[derive(Debug, Clone)]
 pub struct Runner {
-    pub id: i64,
+    pub id: HostId,
     pub name: String,
     pub machine_id: Option<String>,
     pub endpoint: Option<String>,
@@ -401,7 +402,7 @@ pub fn until(deadline: OffsetDateTime, now: OffsetDateTime) -> String {
 mod tests {
     use super::*;
     use bento_store::HostSeen;
-    use bento_types::{Checksum, Image, ImageSource, ImageVersion};
+    use bento_types::{Checksum, HostId, Image, ImageSource, ImageVersion, InstanceId, UserId};
     use time::macros::datetime;
 
     #[test]
@@ -411,7 +412,7 @@ mod tests {
 
     fn host(id: i64, name: &str, machine_id: Option<&str>) -> Host {
         Host {
-            id,
+            id: HostId(id),
             machine_id: machine_id.map(str::to_owned),
             name: name.to_string(),
             libvirt_uri: String::new(),
@@ -425,17 +426,17 @@ mod tests {
 
     fn instance(host_id: i64, state: bento_types::State) -> bento_types::Instance {
         bento_types::Instance {
-            uuid: format!("uuid-{host_id}-{}", state.as_str()),
+            uuid: InstanceId::from_u128(u128::try_from(host_id).unwrap() * 16 + state as u128),
             name: "vm".to_string(),
-            owner_id: 1,
-            host_id,
+            owner_id: UserId(1),
+            host_id: HostId(host_id),
             image_name: "debian-13".to_string(),
             base_checksum: Checksum::filled(0xaa),
             arch: Arch::X86_64,
             state,
             desired_state: bento_types::DesiredState::Running,
-            address: "10.100.1.10".to_string(),
-            mac: "52:54:00:00:00:01".to_string(),
+            address: "10.100.1.10".parse().unwrap(),
+            mac: "52:54:00:00:00:01".parse().unwrap(),
             vcpu: 2,
             memory_mib: 2048,
             disk_gib: 20,
@@ -453,7 +454,7 @@ mod tests {
         Slot {
             slot: number,
             state,
-            owner_host_id: owner,
+            owner_host_id: HostId(owner),
             ownership_epoch: 1,
             source_host_id: None,
             destination_host_id: None,

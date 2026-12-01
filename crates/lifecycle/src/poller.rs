@@ -3,7 +3,7 @@ use std::future::Future;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use bento_types::{Instance, State};
+use bento_types::{Instance, InstanceId, State};
 
 use crate::{Error, Manager, Result};
 
@@ -90,7 +90,7 @@ impl Manager {
                     continue;
                 }
             };
-            if let Err(error) = self.store.set_observed_state(&row.uuid, state).await {
+            if let Err(error) = self.store.set_observed_state(row.uuid, state).await {
                 self.log.warn(&format!(
                     "poll: state of {} not recorded: {error}",
                     row.name,
@@ -114,7 +114,7 @@ impl Manager {
             {
                 continue;
             }
-            if !self.first_boot_settled(&instance.uuid) {
+            if !self.first_boot_settled(instance.uuid) {
                 continue;
             }
             if let Err(error) = self.finish_first_boot(&instance).await {
@@ -150,7 +150,7 @@ impl Manager {
 
     /// Applies one mapped libvirt lifecycle event. Unknown domains are
     /// ignored; reconciliation reports them (SPEC 12).
-    pub async fn handle_event(&self, uuid: &str, state: State) -> Result<()> {
+    pub async fn handle_event(&self, uuid: InstanceId, state: State) -> Result<()> {
         let instance = match self.store.instance(uuid).await {
             Ok(instance) => instance,
             Err(error) => {
@@ -170,7 +170,7 @@ impl Manager {
             .await
             .map_err(crate::actions::external)?;
         if state != State::Running {
-            self.first_running_lock().remove(uuid);
+            self.first_running_lock().remove(&uuid);
             return Ok(());
         }
         if self.first_boot_settled(uuid)
@@ -186,7 +186,7 @@ impl Manager {
 
     fn first_running_lock(
         &self,
-    ) -> std::sync::MutexGuard<'_, HashMap<String, time::OffsetDateTime>> {
+    ) -> std::sync::MutexGuard<'_, HashMap<InstanceId, time::OffsetDateTime>> {
         self.first_running
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -195,9 +195,9 @@ impl Manager {
     /// Notes that the instance is `running` now, and says whether it has
     /// been so without a break for [`FIRST_BOOT_SETTLE`]. An instance
     /// with no seed ISO has no cleanup to wait for and is not tracked.
-    fn first_boot_settled(&self, uuid: &str) -> bool {
+    fn first_boot_settled(&self, uuid: InstanceId) -> bool {
         if !(self.iso_exists)(&self.seed_iso_path(uuid)) {
-            self.first_running_lock().remove(uuid);
+            self.first_running_lock().remove(&uuid);
             return false;
         }
         let now = (self.now)();
@@ -211,7 +211,7 @@ impl Manager {
     /// device remains until stop. Without the optional capability, the file is
     /// still deleted and a warning identifies the stale definition.
     pub async fn finish_first_boot(&self, snapshot: &Instance) -> Result<()> {
-        let path = self.seed_iso_path(&snapshot.uuid);
+        let path = self.seed_iso_path(snapshot.uuid);
         if !(self.iso_exists)(&path) {
             self.first_running_lock().remove(&snapshot.uuid);
             return Ok(());
@@ -219,14 +219,14 @@ impl Manager {
         // An action on this instance is running, such as a resize or a
         // create. The seed stays, and the next poll tries again, so the
         // sweep does not wait behind one slow action.
-        let Some(_guard) = self.try_lock_instance(&snapshot.uuid) else {
+        let Some(_guard) = self.try_lock_instance(snapshot.uuid) else {
             return Ok(());
         };
         // The caller's row can be older than a resize that just ended.
         // Building the XML from it would put the old size back.
         let instance = &self
             .store
-            .instance(&snapshot.uuid)
+            .instance(snapshot.uuid)
             .await
             .map_err(crate::actions::external)?;
         // A row that a crash left `provisioning` has no settled boot to

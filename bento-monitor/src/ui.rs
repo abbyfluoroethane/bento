@@ -558,7 +558,7 @@ fn note(title: &'static str, body: &str, color: Color) -> Paragraph<'static> {
 }
 
 fn health_mark(runner: &fleet::Runner) -> (&'static str, Color) {
-    use bento_store::HostHealth;
+    use bento_types::HostHealth;
     if runner.refusal().is_some() && runner.health == HostHealth::Ok {
         // Reachable, but drained or disabled by an operator.
         return ("[-]", WARN);

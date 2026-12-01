@@ -12,9 +12,11 @@ use bento_hypervisor::{
     StopResult,
 };
 use bento_network::Plan;
+use std::net::Ipv4Addr;
+
 use bento_types::{
     Arch, Capacity, Checksum, Deployment, DesiredState, Image, ImageSource, ImageVersion, Instance,
-    Placing, Slot, SlotState, State, User,
+    InstanceId, Placing, Slot, SlotState, State, User, UserId,
 };
 use tempfile::TempDir;
 use time::macros::datetime;
@@ -36,14 +38,14 @@ struct StoreData {
     /// single-machine behaviour, where placement is not consulted.
     placeable_hosts: usize,
     /// What `choose_host` answers. `None` makes it refuse.
-    chosen_host: Option<i64>,
+    chosen_host: Option<HostId>,
     /// The ceiling of one machine, when a test sets one.
-    capacities: HashMap<i64, Capacity>,
+    capacities: HashMap<HostId, Capacity>,
     instances: Vec<Instance>,
-    users: HashMap<i64, User>,
+    users: HashMap<UserId, User>,
     images: HashMap<String, Image>,
     /// The version each machine holds as current, by machine and image.
-    held: HashMap<(i64, String), ImageVersion>,
+    held: HashMap<(HostId, String), ImageVersion>,
     mutations: Vec<String>,
     released: Vec<String>,
     create_error: Option<String>,
@@ -65,7 +67,7 @@ impl Default for StoreData {
             slots: vec![Slot {
                 slot: 0,
                 state: SlotState::Active,
-                owner_host_id: 1,
+                owner_host_id: HostId(1),
                 ownership_epoch: 0,
                 source_host_id: None,
                 destination_host_id: None,
@@ -92,13 +94,13 @@ impl TestStore {
     fn data(&self) -> std::sync::MutexGuard<'_, StoreData> {
         self.0.lock().unwrap()
     }
-    fn add_user(&self, id: i64, name: &str, subnet: &str) -> User {
+    fn add_user(&self, id: UserId, name: &str, subnet: &str) -> User {
         let user = User {
             id,
             name: name.into(),
             email: format!("{name}@example.test"),
             oidc_subject: None,
-            subnet: subnet.into(),
+            subnet: subnet.parse().unwrap(),
             created_at: datetime!(2026-08-10 12:00 UTC),
         };
         self.data().users.insert(id, user.clone());
@@ -122,14 +124,14 @@ impl TestStore {
             },
         );
         if let Some(byte) = byte {
-            for host in [1, 2] {
+            for host in [HostId(1), HostId(2)] {
                 data.held
                     .insert((host, "debian-13".into()), version(byte, Arch::X86_64));
             }
         }
     }
     /// A machine holds a different version.
-    fn hold(&self, host: i64, byte: u8, arch: Arch) {
+    fn hold(&self, host: HostId, byte: u8, arch: Arch) {
         self.data()
             .held
             .insert((host, "debian-13".into()), version(byte, arch));
@@ -164,7 +166,7 @@ impl Store for TestStore {
         data.instances.push(instance);
         Ok(())
     }
-    async fn delete_instance(&self, uuid: &str) -> std::result::Result<Instance, DynError> {
+    async fn delete_instance(&self, uuid: InstanceId) -> std::result::Result<Instance, DynError> {
         let mut data = self.data();
         data.mutations.push(format!("delete {uuid}"));
         let index = data
@@ -176,7 +178,7 @@ impl Store for TestStore {
         data.released.push(instance.name.clone());
         Ok(instance)
     }
-    async fn instance(&self, uuid: &str) -> std::result::Result<Instance, DynError> {
+    async fn instance(&self, uuid: InstanceId) -> std::result::Result<Instance, DynError> {
         self.data()
             .instances
             .iter()
@@ -189,7 +191,7 @@ impl Store for TestStore {
     }
     async fn instances_on_host(
         &self,
-        host_id: i64,
+        host_id: HostId,
     ) -> std::result::Result<Vec<Instance>, DynError> {
         Ok(self
             .data()
@@ -201,7 +203,7 @@ impl Store for TestStore {
     }
     async fn instances_to_restore(
         &self,
-        host_id: i64,
+        host_id: HostId,
     ) -> std::result::Result<Vec<Instance>, DynError> {
         Ok(self
             .data()
@@ -217,7 +219,7 @@ impl Store for TestStore {
     }
     async fn finish_provisioning(
         &self,
-        uuid: &str,
+        uuid: InstanceId,
         observed: State,
     ) -> std::result::Result<bool, DynError> {
         let mut data = self.data();
@@ -237,7 +239,7 @@ impl Store for TestStore {
     }
     async fn provisioning_instances(
         &self,
-        host_id: i64,
+        host_id: HostId,
     ) -> std::result::Result<Vec<Instance>, DynError> {
         Ok(self
             .data()
@@ -256,7 +258,7 @@ impl Store for TestStore {
     }
     async fn host_current_version(
         &self,
-        host_id: i64,
+        host_id: HostId,
         image_name: &str,
     ) -> std::result::Result<Option<ImageVersion>, DynError> {
         Ok(self
@@ -265,7 +267,7 @@ impl Store for TestStore {
             .get(&(host_id, image_name.to_owned()))
             .cloned())
     }
-    async fn host_capacity(&self, host_id: i64) -> std::result::Result<Capacity, DynError> {
+    async fn host_capacity(&self, host_id: HostId) -> std::result::Result<Capacity, DynError> {
         // Every machine has the same generous ceiling unless a test says
         // otherwise, so only a test about capacity sees one.
         Ok(self
@@ -303,7 +305,7 @@ impl Store for TestStore {
         Ok(self.data().slots.clone())
     }
 
-    async fn user_by_id(&self, id: i64) -> std::result::Result<User, DynError> {
+    async fn user_by_id(&self, id: UserId) -> std::result::Result<User, DynError> {
         self.data()
             .users
             .get(&id)
@@ -312,7 +314,7 @@ impl Store for TestStore {
     }
     async fn rename_instance(
         &self,
-        uuid: &str,
+        uuid: InstanceId,
         name: &str,
         _: Duration,
     ) -> std::result::Result<(), DynError> {
@@ -332,7 +334,7 @@ impl Store for TestStore {
     }
     async fn check_resize(
         &self,
-        uuid: &str,
+        uuid: InstanceId,
         _memory: u64,
         _disk: u64,
         _capacity: Capacity,
@@ -349,7 +351,7 @@ impl Store for TestStore {
     }
     async fn resize(
         &self,
-        uuid: &str,
+        uuid: InstanceId,
         vcpu: u32,
         memory: u64,
         disk: u64,
@@ -375,7 +377,7 @@ impl Store for TestStore {
     }
     async fn set_desired_state(
         &self,
-        uuid: &str,
+        uuid: InstanceId,
         state: DesiredState,
     ) -> std::result::Result<(), DynError> {
         let mut data = self.data();
@@ -389,7 +391,7 @@ impl Store for TestStore {
     }
     async fn set_observed_state(
         &self,
-        uuid: &str,
+        uuid: InstanceId,
         state: State,
     ) -> std::result::Result<(), DynError> {
         let mut data = self.data();
@@ -403,7 +405,7 @@ impl Store for TestStore {
     }
     async fn update_observed_states(
         &self,
-        states: HashMap<String, State>,
+        states: HashMap<InstanceId, State>,
     ) -> std::result::Result<(), DynError> {
         let mut data = self.data();
         data.mutations
@@ -430,12 +432,12 @@ struct TestImages {
     calls: Mutex<Vec<String>>,
     error: Mutex<Option<String>>,
     /// The `host_id` of every provision request, in order.
-    placed_on: Mutex<Vec<i64>>,
+    placed_on: Mutex<Vec<HostId>>,
     /// The `host_id` of every hypervisor lookup, in order. An action on
     /// an instance asks for the machine that runs it.
-    acted_on: Mutex<Vec<i64>>,
+    acted_on: Mutex<Vec<HostId>>,
     /// Machines that cannot be reached, by id.
-    unreachable: Mutex<Vec<i64>>,
+    unreachable: Mutex<Vec<HostId>>,
     /// Every redefine request as `host name previous`, in order.
     redefined: Mutex<Vec<String>>,
     /// Every remote disk resize as `host uuid gib`, in order.
@@ -501,12 +503,12 @@ impl Fleet for TestImages {
         }
         tokio::fs::write(&overlay, b"overlay").await?;
         if let Err(error) = self.iso.build(&spec.seed, &seed_iso).await {
-            self.unwind(&spec.instance.uuid).await;
+            self.unwind(spec.instance.uuid).await;
             return Err(error);
         }
         let xml = bento_hypervisor::domain_xml(&bento_hypervisor::DomainSpec {
             name: spec.instance.name.clone(),
-            uuid: spec.instance.uuid.clone(),
+            uuid: spec.instance.uuid,
             vcpu: spec.instance.vcpu,
             memory_mib: spec.instance.memory_mib,
             disk_path: self
@@ -521,14 +523,14 @@ impl Fleet for TestImages {
                     .to_string(),
             ),
             network: spec.network.clone(),
-            mac: spec.instance.mac.clone(),
+            mac: spec.instance.mac,
             nested: spec.instance.nested,
             ksm: spec.instance.ksm,
             arch: spec.instance.arch,
         })
         .map_err(|error| boxed(&error.to_string()))?;
         if let Err(error) = bento_hypervisor::Hypervisor::create(self.fake.as_ref(), &xml).await {
-            self.unwind(&spec.instance.uuid).await;
+            self.unwind(spec.instance.uuid).await;
             return Err(boxed(&error.to_string()));
         }
         if *self.lose_reply.lock().unwrap() {
@@ -543,14 +545,14 @@ impl Fleet for TestImages {
 
     async fn deprovision(
         &self,
-        _host_id: i64,
+        _host_id: HostId,
         instance: &Instance,
     ) -> std::result::Result<(), DynError> {
-        self.unwind(&instance.uuid).await;
+        self.unwind(instance.uuid).await;
         Ok(())
     }
 
-    async fn hypervisor(&self, host_id: i64) -> Option<Arc<dyn bento_hypervisor::Hypervisor>> {
+    async fn hypervisor(&self, host_id: HostId) -> Option<Arc<dyn bento_hypervisor::Hypervisor>> {
         self.acted_on.lock().unwrap().push(host_id);
         if self.unreachable.lock().unwrap().contains(&host_id) {
             return None;
@@ -566,7 +568,7 @@ impl Fleet for TestImages {
 
     async fn resize_disk(
         &self,
-        host_id: i64,
+        host_id: HostId,
         instance: &Instance,
         disk_gib: u64,
     ) -> std::result::Result<(), DynError> {
@@ -715,7 +717,7 @@ impl Hypervisor for GateHyp {
 impl TestImages {
     /// A real machine removes its own partial work before it reports a
     /// failure, so this one does too.
-    async fn unwind(&self, uuid: &str) {
+    async fn unwind(&self, uuid: InstanceId) {
         let seed_iso = self.storage_dir.join(format!("{uuid}-seed.iso"));
         self.iso.seeds.lock().unwrap().remove(&seed_iso);
         let _ = tokio::fs::remove_file(&seed_iso).await;
@@ -857,7 +859,7 @@ fn fixture(with_definer: bool, with_clearer: bool) -> Fixture {
     let manager = Manager::new(Config {
         definer: with_definer.then(|| definer.clone() as Arc<dyn Definer>),
         autostart_clearer: with_clearer.then(|| clearer.clone() as Arc<dyn AutostartClearer>),
-        host_id: 1,
+        host_id: HostId(1),
         resizer: Some(resizer.clone()),
         logger: Some(log.clone()),
         nested_enabled: Some(Arc::new(|| (false, "kvm_intel nested is N".into()))),
@@ -867,7 +869,7 @@ fn fixture(with_definer: bool, with_clearer: bool) -> Fixture {
             move || {
                 let mut next = next.lock().unwrap();
                 *next += 1;
-                format!("{next:08}-1111-4111-8111-111111111111")
+                InstanceId::from_u128(u128::from(*next))
             }
         })),
         now: Some(Arc::new({
@@ -914,7 +916,7 @@ fn request(owner: User, name: &str) -> NewRequest {
     NewRequest {
         name: name.into(),
         owner,
-        host_id: 1,
+        host_id: HostId(1),
         ssh_keys: vec!["ssh-ed25519 AAAA test@key".into()],
         image_name: "debian-13".into(),
         arch: None,
@@ -928,7 +930,7 @@ fn request(owner: User, name: &str) -> NewRequest {
 }
 
 async fn setup(fixture: &Fixture) -> Instance {
-    let owner = fixture.store.add_user(1, "amber", "10.77.0.0/24");
+    let owner = fixture.store.add_user(UserId(1), "amber", "10.77.0.0/24");
     fixture.store.add_image(Some(0xaa));
     fixture.manager.create(request(owner, "web")).await.unwrap()
 }
@@ -941,22 +943,22 @@ async fn new_instance() {
         (instance.state, instance.desired_state),
         (State::Running, DesiredState::Running)
     );
-    assert_eq!(instance.address, "10.77.0.2");
+    assert_eq!(instance.address, Ipv4Addr::new(10, 77, 0, 2));
     assert_eq!(instance.base_checksum, Checksum::filled(0xaa));
     assert!(instance.ksm);
-    let seed = f.iso.seeds.lock().unwrap()[&f.manager.seed_iso_path(&instance.uuid)].clone();
+    let seed = f.iso.seeds.lock().unwrap()[&f.manager.seed_iso_path(instance.uuid)].clone();
     assert_eq!(
         (seed.hostname.as_str(), seed.user_name.as_str()),
         ("web", GUEST_USER)
     );
     assert_eq!(
-        (seed.address_cidr.as_str(), seed.gateway.as_str()),
-        ("10.77.0.2/24", "10.77.0.1")
+        (seed.address_cidr.to_string(), seed.gateway.to_string()),
+        ("10.77.0.2/24".to_string(), "10.77.0.1".to_string())
     );
     let domain = f.fake.domain("web").unwrap();
     assert_eq!(domain.state, State::Running);
     assert!(domain.xml.contains("bento-user-0"));
-    assert!(domain.xml.contains(&instance.mac));
+    assert!(domain.xml.contains(&instance.mac.to_string()));
 }
 
 #[tokio::test]
@@ -966,7 +968,7 @@ async fn a_new_instance_records_the_slot_its_address_came_from() {
     // slot and the guest still gets a /24 address.
     let f = fixture(false, false);
     let instance = setup(&f).await;
-    assert_eq!(instance.address, "10.77.0.2");
+    assert_eq!(instance.address, Ipv4Addr::new(10, 77, 0, 2));
     assert_eq!(instance.slot, Some(0));
 }
 
@@ -979,30 +981,30 @@ async fn a_new_instance_allocates_inside_its_machines_slot() {
     {
         let mut data = f.store.data();
         data.runner_prefix = 25;
-        data.slots[0].owner_host_id = 2;
+        data.slots[0].owner_host_id = HostId(2);
         data.slots.push(Slot {
             slot: 1,
             state: SlotState::Active,
-            owner_host_id: 1,
+            owner_host_id: HostId(1),
             ownership_epoch: 0,
             source_host_id: None,
             destination_host_id: None,
             operation_id: None,
         });
     }
-    let owner = f.store.add_user(1, "amber", "10.77.0.0/24");
+    let owner = f.store.add_user(UserId(1), "amber", "10.77.0.0/24");
     f.store.add_image(Some(0xaa));
 
     let instance = f.manager.create(request(owner, "web")).await.unwrap();
-    assert_eq!(instance.address, "10.77.0.129");
+    assert_eq!(instance.address, Ipv4Addr::new(10, 77, 0, 129));
     assert_eq!(instance.slot, Some(1));
 
     // The guest is still configured /24 and keeps the .1 gateway, so it
     // treats the whole user network as on-link (MULTI-NODE 8.1).
-    let seed = f.iso.seeds.lock().unwrap()[&f.manager.seed_iso_path(&instance.uuid)].clone();
+    let seed = f.iso.seeds.lock().unwrap()[&f.manager.seed_iso_path(instance.uuid)].clone();
     assert_eq!(
-        (seed.address_cidr.as_str(), seed.gateway.as_str()),
-        ("10.77.0.129/24", "10.77.0.1")
+        (seed.address_cidr.to_string(), seed.gateway.to_string()),
+        ("10.77.0.129/24".to_string(), "10.77.0.1".to_string())
     );
 }
 
@@ -1017,8 +1019,8 @@ async fn one_machine_keeps_using_itself_without_asking_placement() {
     f.store.data().chosen_host = None; // placement would refuse if asked
     let instance = setup(&f).await;
 
-    assert_eq!(instance.host_id, 1);
-    assert_eq!(f.images.placed_on.lock().unwrap().as_slice(), &[1]);
+    assert_eq!(instance.host_id, HostId(1));
+    assert_eq!(f.images.placed_on.lock().unwrap().as_slice(), &[HostId(1)]);
 }
 
 #[tokio::test]
@@ -1029,35 +1031,36 @@ async fn a_second_machine_receives_the_instance_placement_chose() {
     {
         let mut data = f.store.data();
         data.placeable_hosts = 2;
-        data.chosen_host = Some(2);
+        data.chosen_host = Some(HostId(2));
         data.runner_prefix = 25;
         data.slots.push(Slot {
             slot: 1,
             state: SlotState::Active,
-            owner_host_id: 2,
+            owner_host_id: HostId(2),
             ownership_epoch: 0,
             source_host_id: None,
             destination_host_id: None,
             operation_id: None,
         });
     }
-    let owner = f.store.add_user(1, "amber", "10.77.0.0/24");
+    let owner = f.store.add_user(UserId(1), "amber", "10.77.0.0/24");
     f.store.add_image(Some(0xaa));
 
     let instance = f.manager.create(request(owner, "web")).await.unwrap();
 
     assert_eq!(
-        instance.host_id, 2,
+        instance.host_id,
+        HostId(2),
         "the instance went to the wrong machine"
     );
     assert_eq!(
         f.images.placed_on.lock().unwrap().as_slice(),
-        &[2],
+        &[HostId(2)],
         "the work went to the wrong machine"
     );
     // The address came from the slot that machine owns, so the address
     // alone says where the instance runs (MULTI-NODE 7.2).
-    assert_eq!(instance.address, "10.77.0.129");
+    assert_eq!(instance.address, Ipv4Addr::new(10, 77, 0, 129));
     assert_eq!(instance.slot, Some(1));
 }
 
@@ -1072,13 +1075,15 @@ async fn a_full_machine_does_not_refuse_a_create_bound_for_an_empty_one() {
     {
         let mut data = f.store.data();
         data.placeable_hosts = 2;
-        data.chosen_host = Some(2);
-        data.slots[0].owner_host_id = 2;
+        data.chosen_host = Some(HostId(2));
+        data.slots[0].owner_host_id = HostId(2);
         // Host 1 is nearly full; host 2 is empty and large.
-        data.capacities.insert(1, Capacity::limited(1024, 4));
-        data.capacities.insert(2, Capacity::limited(65_536, 512));
+        data.capacities
+            .insert(HostId(1), Capacity::limited(1024, 4));
+        data.capacities
+            .insert(HostId(2), Capacity::limited(65_536, 512));
     }
-    let owner = f.store.add_user(1, "amber", "10.77.0.0/24");
+    let owner = f.store.add_user(UserId(1), "amber", "10.77.0.0/24");
     f.store.add_image(Some(0xaa));
 
     let mut request = request(owner, "web");
@@ -1086,7 +1091,7 @@ async fn a_full_machine_does_not_refuse_a_create_bound_for_an_empty_one() {
     request.disk_gib = 40;
     let instance = f.manager.create(request).await.unwrap();
 
-    assert_eq!(instance.host_id, 2);
+    assert_eq!(instance.host_id, HostId(2));
     // The ceiling that travelled to the store is the one of the machine
     // that will run it.
     assert_eq!(
@@ -1103,9 +1108,9 @@ async fn a_create_is_still_refused_when_its_own_machine_is_full() {
     f.store
         .data()
         .capacities
-        .insert(1, Capacity::limited(1024, 4));
+        .insert(HostId(1), Capacity::limited(1024, 4));
     f.store.data().create_error = Some("the host has no room".into());
-    let owner = f.store.add_user(1, "amber", "10.77.0.0/24");
+    let owner = f.store.add_user(UserId(1), "amber", "10.77.0.0/24");
     f.store.add_image(Some(0xaa));
 
     let mut request = request(owner, "web");
@@ -1130,7 +1135,7 @@ async fn a_create_that_no_machine_can_take_is_refused() {
         data.placeable_hosts = 2;
         data.chosen_host = None;
     }
-    let owner = f.store.add_user(1, "amber", "10.77.0.0/24");
+    let owner = f.store.add_user(UserId(1), "amber", "10.77.0.0/24");
     f.store.add_image(Some(0xaa));
 
     let error = f.manager.create(request(owner, "web")).await.unwrap_err();
@@ -1150,11 +1155,11 @@ async fn a_failure_on_the_far_machine_leaves_no_row_behind() {
     {
         let mut data = f.store.data();
         data.placeable_hosts = 2;
-        data.chosen_host = Some(2);
-        data.slots[0].owner_host_id = 2;
+        data.chosen_host = Some(HostId(2));
+        data.slots[0].owner_host_id = HostId(2);
     }
     *f.images.error.lock().unwrap() = Some("no room on that machine".into());
-    let owner = f.store.add_user(1, "amber", "10.77.0.0/24");
+    let owner = f.store.add_user(UserId(1), "amber", "10.77.0.0/24");
     f.store.add_image(Some(0xaa));
 
     let error = f.manager.create(request(owner, "web")).await.unwrap_err();
@@ -1179,15 +1184,15 @@ async fn an_action_goes_to_the_machine_that_runs_the_instance() {
         .data()
         .instances
         .iter_mut()
-        .for_each(|row| row.host_id = 2);
+        .for_each(|row| row.host_id = HostId(2));
 
-    f.manager.stop(&instance.uuid).await.unwrap();
-    f.manager.start(&instance.uuid).await.unwrap();
-    f.manager.restart(&instance.uuid).await.unwrap();
+    f.manager.stop(instance.uuid).await.unwrap();
+    f.manager.start(instance.uuid).await.unwrap();
+    f.manager.restart(instance.uuid).await.unwrap();
 
     assert_eq!(
         f.images.acted_on.lock().unwrap().as_slice(),
-        &[2, 2, 2],
+        &[HostId(2), HostId(2), HostId(2)],
         "an action reached the wrong machine"
     );
 }
@@ -1199,16 +1204,13 @@ async fn a_connection_starts_an_instance_on_the_machine_that_runs_it() {
     // instance runs on a runner (MULTI-NODE 11.5).
     let f = fixture(false, false);
     let instance = setup(&f).await;
-    f.manager.stop(&instance.uuid).await.unwrap();
+    f.manager.stop(instance.uuid).await.unwrap();
     move_to_runner(&f);
     f.images.acted_on.lock().unwrap().clear();
 
-    f.manager
-        .start_for_connection(&instance.uuid)
-        .await
-        .unwrap();
+    f.manager.start_for_connection(instance.uuid).await.unwrap();
 
-    assert_eq!(f.images.acted_on.lock().unwrap().as_slice(), &[2]);
+    assert_eq!(f.images.acted_on.lock().unwrap().as_slice(), &[HostId(2)]);
     assert_eq!(f.fake.domain("web").unwrap().state, State::Running);
 }
 
@@ -1218,15 +1220,12 @@ async fn a_connection_start_keeps_the_desired_state() {
     // not record that the user asked for it.
     let f = fixture(false, false);
     let instance = setup(&f).await;
-    f.manager.stop(&instance.uuid).await.unwrap();
+    f.manager.stop(instance.uuid).await.unwrap();
 
-    f.manager
-        .start_for_connection(&instance.uuid)
-        .await
-        .unwrap();
+    f.manager.start_for_connection(instance.uuid).await.unwrap();
 
     assert_eq!(f.fake.domain("web").unwrap().state, State::Running);
-    let stored = f.store.instance(&instance.uuid).await.unwrap();
+    let stored = f.store.instance(instance.uuid).await.unwrap();
     assert_eq!(stored.desired_state, DesiredState::Stopped);
 }
 
@@ -1237,8 +1236,8 @@ async fn a_local_instance_never_leaves_this_machine() {
     let f = fixture(false, false);
     let instance = setup(&f).await;
 
-    f.manager.stop(&instance.uuid).await.unwrap();
-    f.manager.start(&instance.uuid).await.unwrap();
+    f.manager.stop(instance.uuid).await.unwrap();
+    f.manager.start(instance.uuid).await.unwrap();
 
     assert!(
         f.images.acted_on.lock().unwrap().is_empty(),
@@ -1257,10 +1256,10 @@ async fn an_action_on_an_unreachable_machine_says_so() {
         .data()
         .instances
         .iter_mut()
-        .for_each(|row| row.host_id = 2);
-    f.images.unreachable.lock().unwrap().push(2);
+        .for_each(|row| row.host_id = HostId(2));
+    f.images.unreachable.lock().unwrap().push(HostId(2));
 
-    let error = f.manager.stop(&instance.uuid).await.unwrap_err();
+    let error = f.manager.stop(instance.uuid).await.unwrap_err();
 
     assert!(
         error
@@ -1290,18 +1289,18 @@ async fn a_copy_of_an_instance_on_another_machine_is_refused() {
     // (MULTI-NODE 13.3).
     let f = fixture(false, false);
     let source = setup(&f).await;
-    f.manager.stop(&source.uuid).await.unwrap();
+    f.manager.stop(source.uuid).await.unwrap();
     f.store
         .data()
         .instances
         .iter_mut()
-        .for_each(|instance| instance.host_id = 2);
+        .for_each(|instance| instance.host_id = HostId(2));
     let before = f.store.data().mutations.len();
-    let owner = f.store.user_by_id(1).await.unwrap();
+    let owner = f.store.user_by_id(UserId(1)).await.unwrap();
     let mut request = copy_request(owner, "clone");
     request.disk_gib = 30;
 
-    let error = f.manager.copy(&source.uuid, request).await.unwrap_err();
+    let error = f.manager.copy(source.uuid, request).await.unwrap_err();
 
     assert!(matches!(error, Error::CopyAcrossMachines(_)), "{error:?}");
     assert_copy_left_nothing(&f, before);
@@ -1317,13 +1316,13 @@ async fn a_remote_source_is_not_judged_by_a_local_domain_of_the_same_name() {
         .data()
         .instances
         .iter_mut()
-        .for_each(|instance| instance.host_id = 2);
+        .for_each(|instance| instance.host_id = HostId(2));
     let before = f.store.data().mutations.len();
-    let owner = f.store.user_by_id(1).await.unwrap();
+    let owner = f.store.user_by_id(UserId(1)).await.unwrap();
 
     let error = f
         .manager
-        .copy(&source.uuid, copy_request(owner, "clone"))
+        .copy(source.uuid, copy_request(owner, "clone"))
         .await
         .unwrap_err();
 
@@ -1337,14 +1336,14 @@ async fn a_copy_placed_on_another_machine_than_its_source_is_refused() {
     // this machine (MULTI-NODE 13.3).
     let f = fixture(false, false);
     let source = setup(&f).await;
-    f.manager.stop(&source.uuid).await.unwrap();
+    f.manager.stop(source.uuid).await.unwrap();
     let before = f.store.data().mutations.len();
-    let owner = f.store.user_by_id(1).await.unwrap();
+    let owner = f.store.user_by_id(UserId(1)).await.unwrap();
     let mut request = copy_request(owner, "clone");
-    request.host_id = 2;
+    request.host_id = HostId(2);
     request.disk_gib = 30;
 
-    let error = f.manager.copy(&source.uuid, request).await.unwrap_err();
+    let error = f.manager.copy(source.uuid, request).await.unwrap_err();
 
     assert!(matches!(error, Error::CopyAcrossMachines(_)), "{error:?}");
     assert_copy_left_nothing(&f, before);
@@ -1356,13 +1355,13 @@ async fn a_machine_with_no_slot_cannot_take_an_instance() {
     // has no address range, so placement onto it is refused rather than
     // silently borrowing another machine's addresses (MULTI-NODE 7.2).
     let f = fixture(false, false);
-    f.store.data().slots[0].owner_host_id = 2;
-    let owner = f.store.add_user(1, "amber", "10.77.0.0/24");
+    f.store.data().slots[0].owner_host_id = HostId(2);
+    let owner = f.store.add_user(UserId(1), "amber", "10.77.0.0/24");
     f.store.add_image(Some(0xaa));
 
     let error = f.manager.create(request(owner, "web")).await.unwrap_err();
     assert!(
-        matches!(error, Error::NoSlotForHost { host_id: 1 }),
+        matches!(error, Error::NoSlotForHost { host_id: HostId(1) }),
         "{error:?}"
     );
     assert!(f.store.data().mutations.is_empty());
@@ -1374,12 +1373,12 @@ async fn a_draining_slot_takes_no_new_address() {
     // allocation (MULTI-NODE 17).
     let f = fixture(false, false);
     f.store.data().slots[0].state = SlotState::Draining;
-    let owner = f.store.add_user(1, "amber", "10.77.0.0/24");
+    let owner = f.store.add_user(UserId(1), "amber", "10.77.0.0/24");
     f.store.add_image(Some(0xaa));
 
     let error = f.manager.create(request(owner, "web")).await.unwrap_err();
     assert!(
-        matches!(error, Error::NoSlotForHost { host_id: 1 }),
+        matches!(error, Error::NoSlotForHost { host_id: HostId(1) }),
         "{error:?}"
     );
 }
@@ -1387,7 +1386,7 @@ async fn a_draining_slot_takes_no_new_address() {
 #[tokio::test]
 async fn new_from_a_retired_image_is_refused() {
     let f = fixture(false, false);
-    let owner = f.store.add_user(1, "amber", "10.77.0.0/24");
+    let owner = f.store.add_user(UserId(1), "amber", "10.77.0.0/24");
     f.store.add_image(Some(0xaa));
     f.store
         .data()
@@ -1404,7 +1403,7 @@ async fn new_from_a_retired_image_is_refused() {
 #[tokio::test]
 async fn new_addresses_advance() {
     let f = fixture(false, false);
-    let owner = f.store.add_user(1, "amber", "10.77.0.0/24");
+    let owner = f.store.add_user(UserId(1), "amber", "10.77.0.0/24");
     f.store.add_image(Some(0xaa));
     let first = f
         .manager
@@ -1413,8 +1412,8 @@ async fn new_addresses_advance() {
         .unwrap();
     let second = f.manager.create(request(owner, "two")).await.unwrap();
     assert_eq!(
-        (first.address.as_str(), second.address.as_str()),
-        ("10.77.0.2", "10.77.0.3")
+        (first.address.to_string(), second.address.to_string()),
+        ("10.77.0.2".to_string(), "10.77.0.3".to_string())
     );
     assert_ne!(first.mac, second.mac);
 }
@@ -1422,7 +1421,7 @@ async fn new_addresses_advance() {
 #[tokio::test]
 async fn new_validation() {
     let f = fixture(false, false);
-    let owner = f.store.add_user(1, "amber", "10.77.0.0/24");
+    let owner = f.store.add_user(UserId(1), "amber", "10.77.0.0/24");
     f.store.add_image(Some(0xaa));
     let mut cases = Vec::new();
     let mut r = request(owner.clone(), "");
@@ -1445,7 +1444,7 @@ async fn new_validation() {
 #[tokio::test]
 async fn new_nested_rejected_when_host_off() {
     let f = fixture(false, false);
-    let owner = f.store.add_user(1, "a", "10.77.0.0/24");
+    let owner = f.store.add_user(UserId(1), "a", "10.77.0.0/24");
     f.store.add_image(Some(0xaa));
     let mut r = request(owner, "lab");
     r.nested = true;
@@ -1458,7 +1457,7 @@ async fn new_nested_rejected_when_host_off() {
 async fn new_nested_allowed_when_host_on() {
     let mut f = fixture(false, false);
     f.manager.nested = Arc::new(|| (true, String::new()));
-    let owner = f.store.add_user(1, "a", "10.77.0.0/24");
+    let owner = f.store.add_user(UserId(1), "a", "10.77.0.0/24");
     f.store.add_image(Some(0xaa));
     let mut r = request(owner, "lab");
     r.nested = true;
@@ -1475,7 +1474,7 @@ async fn new_nested_allowed_when_host_on() {
 #[tokio::test]
 async fn new_without_a_version_on_the_only_machine_says_what_is_missing() {
     let f = fixture(false, false);
-    let owner = f.store.add_user(1, "a", "10.77.0.0/24");
+    let owner = f.store.add_user(UserId(1), "a", "10.77.0.0/24");
     f.store.add_image(None);
 
     let error = f.manager.create(request(owner, "web")).await.unwrap_err();
@@ -1494,7 +1493,7 @@ async fn new_without_a_version_on_the_only_machine_says_what_is_missing() {
 #[tokio::test]
 async fn new_asking_for_another_architecture_on_a_single_machine_is_refused() {
     let f = fixture(false, false);
-    let owner = f.store.add_user(1, "a", "10.77.0.0/24");
+    let owner = f.store.add_user(UserId(1), "a", "10.77.0.0/24");
     f.store.add_image(Some(0xaa));
     let mut r = request(owner, "web");
     r.arch = Some(Arch::Aarch64);
@@ -1510,19 +1509,19 @@ async fn new_asking_for_another_architecture_on_a_single_machine_is_refused() {
 #[tokio::test]
 async fn new_is_backed_by_the_chosen_machines_own_version_and_records_its_architecture() {
     let f = fixture(false, false);
-    let owner = f.store.add_user(1, "a", "10.77.0.0/24");
+    let owner = f.store.add_user(UserId(1), "a", "10.77.0.0/24");
     f.store.add_image(Some(0xaa));
-    f.store.hold(2, 0xbb, Arch::Aarch64);
+    f.store.hold(HostId(2), 0xbb, Arch::Aarch64);
     {
         let mut data = f.store.data();
         data.placeable_hosts = 2;
-        data.chosen_host = Some(2);
-        data.slots[0].owner_host_id = 2;
+        data.chosen_host = Some(HostId(2));
+        data.slots[0].owner_host_id = HostId(2);
     }
 
     let instance = f.manager.create(request(owner, "web")).await.unwrap();
 
-    assert_eq!(instance.host_id, 2);
+    assert_eq!(instance.host_id, HostId(2));
     assert_eq!(instance.base_checksum, Checksum::filled(0xbb));
     assert_eq!(instance.arch, Arch::Aarch64);
     // The domain is defined for the instance's architecture, not the
@@ -1534,7 +1533,7 @@ async fn new_is_backed_by_the_chosen_machines_own_version_and_records_its_archit
 #[tokio::test]
 async fn new_refuses_a_disk_smaller_than_the_image() {
     let f = fixture(false, false);
-    let owner = f.store.add_user(1, "a", "10.77.0.0/24");
+    let owner = f.store.add_user(UserId(1), "a", "10.77.0.0/24");
     f.store.add_image(Some(0xaa));
     let mut r = request(owner, "web");
     r.disk_gib = 1;
@@ -1551,7 +1550,7 @@ async fn new_refuses_a_disk_smaller_than_the_image() {
 #[tokio::test]
 async fn new_capacity_error_stops_everything() {
     let f = fixture(false, false);
-    let owner = f.store.add_user(1, "a", "10.77.0.0/24");
+    let owner = f.store.add_user(UserId(1), "a", "10.77.0.0/24");
     f.store.add_image(Some(0xaa));
     f.store.data().create_error = Some("the host has no room".into());
     assert!(f.manager.create(request(owner, "web")).await.is_err());
@@ -1564,13 +1563,13 @@ async fn create_and_resize_hand_the_store_the_configured_capacity() {
     // The store runs the check inside its own transaction, so the only
     // thing the manager can get wrong is the number it passes (SPEC 6.1).
     let f = fixture(false, false);
-    let owner = f.store.add_user(1, "a", "10.77.0.0/24");
+    let owner = f.store.add_user(UserId(1), "a", "10.77.0.0/24");
     f.store.add_image(Some(0xaa));
     f.manager.create(request(owner, "web")).await.unwrap();
     assert_eq!(f.store.data().seen_capacity, Some(TEST_CAPACITY));
 
     f.store.data().seen_capacity = None;
-    let uuid = f.store.data().instances[0].uuid.clone();
+    let uuid = f.store.data().instances[0].uuid;
     f.manager
         .resize(ResizeRequest {
             uuid,
@@ -1588,7 +1587,7 @@ async fn create_and_resize_hand_the_store_the_configured_capacity() {
 async fn new_unwind() {
     for point in ["overlay", "iso", "domain"] {
         let f = fixture(false, false);
-        let owner = f.store.add_user(1, "a", "10.77.0.0/24");
+        let owner = f.store.add_user(UserId(1), "a", "10.77.0.0/24");
         f.store.add_image(Some(0xaa));
         match point {
             "overlay" => *f.images.error.lock().unwrap() = Some("exploded".into()),
@@ -1614,7 +1613,7 @@ async fn stop_paths() {
         let f = fixture(false, false);
         let instance = setup(&f).await;
         f.fake.set_force_stop(forced);
-        let got = f.manager.stop(&instance.uuid).await.unwrap();
+        let got = f.manager.stop(instance.uuid).await.unwrap();
         assert_eq!(
             got,
             if forced {
@@ -1626,9 +1625,9 @@ async fn stop_paths() {
     }
     let f = fixture(false, false);
     let instance = setup(&f).await;
-    f.manager.stop(&instance.uuid).await.unwrap();
+    f.manager.stop(instance.uuid).await.unwrap();
     assert_eq!(
-        f.manager.stop(&instance.uuid).await.unwrap(),
+        f.manager.stop(instance.uuid).await.unwrap(),
         StopResult::AlreadyStopped
     );
 }
@@ -1644,8 +1643,8 @@ async fn stop_records_desired_before_wait() {
             Ok(())
         }
     });
-    assert!(f.manager.stop(&instance.uuid).await.is_err());
-    let stored = f.store.instance(&instance.uuid).await.unwrap();
+    assert!(f.manager.stop(instance.uuid).await.is_err());
+    let stored = f.store.instance(instance.uuid).await.unwrap();
     assert_eq!(
         (stored.desired_state, stored.state),
         (DesiredState::Stopped, State::Running)
@@ -1656,9 +1655,9 @@ async fn stop_records_desired_before_wait() {
 async fn start_after_stop() {
     let f = fixture(false, false);
     let instance = setup(&f).await;
-    f.manager.stop(&instance.uuid).await.unwrap();
-    f.manager.start(&instance.uuid).await.unwrap();
-    let stored = f.store.instance(&instance.uuid).await.unwrap();
+    f.manager.stop(instance.uuid).await.unwrap();
+    f.manager.start(instance.uuid).await.unwrap();
+    let stored = f.store.instance(instance.uuid).await.unwrap();
     assert_eq!(
         (stored.state, stored.desired_state),
         (State::Running, DesiredState::Running)
@@ -1669,7 +1668,7 @@ async fn start_after_stop() {
 async fn restart() {
     let f = fixture(false, false);
     let instance = setup(&f).await;
-    f.manager.restart(&instance.uuid).await.unwrap();
+    f.manager.restart(instance.uuid).await.unwrap();
     assert!(f.fake.calls().contains(&"reboot web".into()));
 }
 
@@ -1677,8 +1676,8 @@ async fn restart() {
 async fn remove() {
     let f = fixture(false, false);
     let instance = setup(&f).await;
-    let overlay = f.manager.overlay_path(&instance.uuid);
-    f.manager.remove(&instance.uuid).await.unwrap();
+    let overlay = f.manager.overlay_path(instance.uuid);
+    f.manager.remove(instance.uuid).await.unwrap();
     assert!(f.fake.domain("web").is_none());
     assert!(!overlay.exists());
     let data = f.store.data();
@@ -1691,7 +1690,7 @@ async fn remove_tolerates_missing_domain() {
     let f = fixture(false, false);
     let instance = setup(&f).await;
     f.fake.remove("web").await.unwrap();
-    f.manager.remove(&instance.uuid).await.unwrap();
+    f.manager.remove(instance.uuid).await.unwrap();
     assert!(f.store.data().instances.is_empty());
 }
 
@@ -1701,7 +1700,7 @@ async fn remove_is_only_user_driven() {
     let instance = setup(&f).await;
     f.manager.poll_once().await.unwrap();
     f.manager
-        .handle_event(&instance.uuid, State::Stopped)
+        .handle_event(instance.uuid, State::Stopped)
         .await
         .unwrap();
     f.manager.restore().await.unwrap();
@@ -1722,7 +1721,7 @@ async fn resize_disk_growth() {
     let result = f
         .manager
         .resize(ResizeRequest {
-            uuid: instance.uuid.clone(),
+            uuid: instance.uuid,
             vcpu: 2,
             memory_mib: 2048,
             disk_gib: 30,
@@ -1766,7 +1765,7 @@ async fn resize_memory_edits_xml_and_requires_restart() {
     let result = f
         .manager
         .resize(ResizeRequest {
-            uuid: instance.uuid.clone(),
+            uuid: instance.uuid,
             vcpu: 4,
             memory_mib: 4096,
             disk_gib: 20,
@@ -1818,7 +1817,7 @@ async fn resize_capacity_failure_changes_nothing() {
     assert!(f.resizer.calls.lock().unwrap().is_empty());
 }
 
-fn grow_to_30(uuid: &str) -> ResizeRequest {
+fn grow_to_30(uuid: InstanceId) -> ResizeRequest {
     ResizeRequest {
         uuid: uuid.to_owned(),
         vcpu: 2,
@@ -1836,7 +1835,7 @@ async fn resize_on_another_machine_grows_the_disk_there() {
     let instance = setup(&f).await;
     move_to_runner(&f);
 
-    f.manager.resize(grow_to_30(&instance.uuid)).await.unwrap();
+    f.manager.resize(grow_to_30(instance.uuid)).await.unwrap();
 
     assert!(
         f.resizer.calls.lock().unwrap().is_empty(),
@@ -1846,7 +1845,7 @@ async fn resize_on_another_machine_grows_the_disk_there() {
         *f.images.disk_resized.lock().unwrap(),
         [format!("2 {} 30", instance.uuid)]
     );
-    assert_eq!(f.store.instance(&instance.uuid).await.unwrap().disk_gib, 30);
+    assert_eq!(f.store.instance(instance.uuid).await.unwrap().disk_gib, 30);
 }
 
 #[tokio::test]
@@ -1856,9 +1855,9 @@ async fn a_failed_disk_resize_leaves_the_row_size() {
     move_to_runner(&f);
     *f.images.disk_error.lock().unwrap() = Some("runner unreachable".into());
 
-    assert!(f.manager.resize(grow_to_30(&instance.uuid)).await.is_err());
+    assert!(f.manager.resize(grow_to_30(instance.uuid)).await.is_err());
 
-    assert_eq!(f.store.instance(&instance.uuid).await.unwrap().disk_gib, 20);
+    assert_eq!(f.store.instance(instance.uuid).await.unwrap().disk_gib, 20);
 }
 
 #[tokio::test]
@@ -1867,9 +1866,9 @@ async fn a_failed_local_disk_resize_leaves_the_row_size() {
     let instance = setup(&f).await;
     *f.resizer.error.lock().unwrap() = Some("qemu-img failed".into());
 
-    assert!(f.manager.resize(grow_to_30(&instance.uuid)).await.is_err());
+    assert!(f.manager.resize(grow_to_30(instance.uuid)).await.is_err());
 
-    assert_eq!(f.store.instance(&instance.uuid).await.unwrap().disk_gib, 20);
+    assert_eq!(f.store.instance(instance.uuid).await.unwrap().disk_gib, 20);
 }
 
 fn copy_request(owner: User, name: &str) -> NewRequest {
@@ -1880,8 +1879,8 @@ fn copy_request(owner: User, name: &str) -> NewRequest {
 async fn copy_instance() {
     let f = fixture(false, false);
     let source = setup(&f).await;
-    f.manager.stop(&source.uuid).await.unwrap();
-    let owner = f.store.user_by_id(1).await.unwrap();
+    f.manager.stop(source.uuid).await.unwrap();
+    let owner = f.store.user_by_id(UserId(1)).await.unwrap();
     // A retired image still backs the instances that already use it.
     f.store
         .data()
@@ -1892,19 +1891,19 @@ async fn copy_instance() {
         .clear();
     let clone = f
         .manager
-        .copy(&source.uuid, copy_request(owner, "clone"))
+        .copy(source.uuid, copy_request(owner, "clone"))
         .await
         .unwrap();
     assert_ne!(clone.uuid, source.uuid);
     assert_eq!(clone.base_checksum, source.base_checksum);
     assert_eq!(clone.arch, source.arch);
     assert_eq!(
-        tokio::fs::read(f.manager.overlay_path(&clone.uuid))
+        tokio::fs::read(f.manager.overlay_path(clone.uuid))
             .await
             .unwrap(),
         b"overlay"
     );
-    let seed = f.iso.seeds.lock().unwrap()[&f.manager.seed_iso_path(&clone.uuid)].clone();
+    let seed = f.iso.seeds.lock().unwrap()[&f.manager.seed_iso_path(clone.uuid)].clone();
     assert_eq!(seed.instance_id, clone.uuid);
     assert_eq!(seed.hostname, "clone");
 }
@@ -1913,10 +1912,10 @@ async fn copy_instance() {
 async fn copy_running_source_refused() {
     let f = fixture(false, false);
     let source = setup(&f).await;
-    let owner = f.store.user_by_id(1).await.unwrap();
+    let owner = f.store.user_by_id(UserId(1)).await.unwrap();
     assert!(matches!(
         f.manager
-            .copy(&source.uuid, copy_request(owner, "clone"))
+            .copy(source.uuid, copy_request(owner, "clone"))
             .await,
         Err(Error::CopySourceRunning(_))
     ));
@@ -1926,12 +1925,12 @@ async fn copy_running_source_refused() {
 async fn copy_disk_shrink_refused() {
     let f = fixture(false, false);
     let source = setup(&f).await;
-    f.manager.stop(&source.uuid).await.unwrap();
-    let owner = f.store.user_by_id(1).await.unwrap();
+    f.manager.stop(source.uuid).await.unwrap();
+    let owner = f.store.user_by_id(UserId(1)).await.unwrap();
     let mut request = copy_request(owner, "clone");
     request.disk_gib = 10;
     assert!(matches!(
-        f.manager.copy(&source.uuid, request).await,
+        f.manager.copy(source.uuid, request).await,
         Err(Error::DiskShrink(_))
     ));
 }
@@ -1940,14 +1939,14 @@ async fn copy_disk_shrink_refused() {
 async fn copy_grows_disk() {
     let f = fixture(false, false);
     let source = setup(&f).await;
-    f.manager.stop(&source.uuid).await.unwrap();
-    let owner = f.store.user_by_id(1).await.unwrap();
+    f.manager.stop(source.uuid).await.unwrap();
+    let owner = f.store.user_by_id(UserId(1)).await.unwrap();
     let mut request = copy_request(owner, "clone");
     request.disk_gib = 30;
-    let clone = f.manager.copy(&source.uuid, request).await.unwrap();
+    let clone = f.manager.copy(source.uuid, request).await.unwrap();
     assert_eq!(
         f.resizer.calls.lock().unwrap().as_slice(),
-        &[(f.manager.overlay_path(&clone.uuid), 30)]
+        &[(f.manager.overlay_path(clone.uuid), 30)]
     );
 }
 
@@ -1955,7 +1954,7 @@ async fn copy_grows_disk() {
 async fn copy_unwind_on_create_failure() {
     let f = fixture(false, false);
     let source = setup(&f).await;
-    f.manager.stop(&source.uuid).await.unwrap();
+    f.manager.stop(source.uuid).await.unwrap();
     f.fake.set_hook(|operation, name| {
         if operation == "create" && name == "clone" {
             Err(HypervisorError::Remote("create failed".into()))
@@ -1963,28 +1962,24 @@ async fn copy_unwind_on_create_failure() {
             Ok(())
         }
     });
-    let owner = f.store.user_by_id(1).await.unwrap();
+    let owner = f.store.user_by_id(UserId(1)).await.unwrap();
     assert!(
         f.manager
-            .copy(&source.uuid, copy_request(owner, "clone"))
+            .copy(source.uuid, copy_request(owner, "clone"))
             .await
             .is_err()
     );
     assert_eq!(f.store.data().instances.len(), 1);
-    assert!(
-        !f.manager
-            .overlay_path("00000002-1111-4111-8111-111111111111")
-            .exists()
-    );
+    assert!(!f.manager.overlay_path(InstanceId::from_u128(2)).exists());
 }
 
 #[tokio::test]
 async fn rename_stopped_instance() {
     let f = fixture(true, false);
     let instance = setup(&f).await;
-    f.manager.stop(&instance.uuid).await.unwrap();
-    f.manager.rename(&instance.uuid, "api").await.unwrap();
-    assert_eq!(f.store.instance(&instance.uuid).await.unwrap().name, "api");
+    f.manager.stop(instance.uuid).await.unwrap();
+    f.manager.rename(instance.uuid, "api").await.unwrap();
+    assert_eq!(f.store.instance(instance.uuid).await.unwrap().name, "api");
     assert!(
         f.definer
             .xml
@@ -1995,7 +1990,7 @@ async fn rename_stopped_instance() {
             .contains("<name>api</name>")
     );
     assert_eq!(
-        f.manager.overlay_path(&instance.uuid),
+        f.manager.overlay_path(instance.uuid),
         f.manager
             .storage_dir
             .join(format!("{}.qcow2", instance.uuid))
@@ -2007,7 +2002,7 @@ async fn rename_running_instance_refused() {
     let f = fixture(true, false);
     let instance = setup(&f).await;
     assert!(matches!(
-        f.manager.rename(&instance.uuid, "api").await,
+        f.manager.rename(instance.uuid, "api").await,
         Err(Error::RenameNeedsStop(_))
     ));
 }
@@ -2016,7 +2011,7 @@ async fn rename_running_instance_refused() {
 async fn rename_same_name_is_noop() {
     let f = fixture(false, false);
     let instance = setup(&f).await;
-    f.manager.rename(&instance.uuid, "web").await.unwrap();
+    f.manager.rename(instance.uuid, "web").await.unwrap();
     assert!(f.definer.xml.lock().unwrap().is_empty());
 }
 
@@ -2025,18 +2020,18 @@ async fn rename_row_without_domain() {
     let f = fixture(false, false);
     let instance = setup(&f).await;
     f.fake.remove("web").await.unwrap();
-    f.manager.rename(&instance.uuid, "api").await.unwrap();
-    assert_eq!(f.store.instance(&instance.uuid).await.unwrap().name, "api");
+    f.manager.rename(instance.uuid, "api").await.unwrap();
+    assert_eq!(f.store.instance(instance.uuid).await.unwrap().name, "api");
 }
 
 #[tokio::test]
 async fn rename_without_definer_refused() {
     let f = fixture(false, false);
     let instance = setup(&f).await;
-    f.manager.stop(&instance.uuid).await.unwrap();
+    f.manager.stop(instance.uuid).await.unwrap();
     assert!(
         f.manager
-            .rename(&instance.uuid, "api")
+            .rename(instance.uuid, "api")
             .await
             .unwrap_err()
             .to_string()
@@ -2048,19 +2043,19 @@ async fn rename_without_definer_refused() {
 async fn rename_define_failure_reverts_row() {
     let f = fixture(true, false);
     let instance = setup(&f).await;
-    f.manager.stop(&instance.uuid).await.unwrap();
+    f.manager.stop(instance.uuid).await.unwrap();
     *f.definer.fail.lock().unwrap() = true;
-    assert!(f.manager.rename(&instance.uuid, "api").await.is_err());
-    assert_eq!(f.store.instance(&instance.uuid).await.unwrap().name, "web");
+    assert!(f.manager.rename(instance.uuid, "api").await.is_err());
+    assert_eq!(f.store.instance(instance.uuid).await.unwrap().name, "web");
 }
 
 #[tokio::test]
 async fn rename_store_failure_leaves_domain() {
     let f = fixture(true, false);
     let instance = setup(&f).await;
-    f.manager.stop(&instance.uuid).await.unwrap();
+    f.manager.stop(instance.uuid).await.unwrap();
     f.store.data().rename_error = Some("cooldown".into());
-    assert!(f.manager.rename(&instance.uuid, "api").await.is_err());
+    assert!(f.manager.rename(instance.uuid, "api").await.is_err());
     assert!(f.fake.domain("web").is_some());
 }
 
@@ -2070,7 +2065,7 @@ fn move_to_runner(f: &Fixture) {
         .data()
         .instances
         .iter_mut()
-        .for_each(|instance| instance.host_id = 2);
+        .for_each(|instance| instance.host_id = HostId(2));
 }
 
 #[tokio::test]
@@ -2080,15 +2075,15 @@ async fn rename_on_another_machine_keeps_the_disk() {
     // redefine on that machine instead (MULTI-NODE 11.5).
     let f = fixture(true, false);
     let instance = setup(&f).await;
-    f.manager.stop(&instance.uuid).await.unwrap();
+    f.manager.stop(instance.uuid).await.unwrap();
     move_to_runner(&f);
-    let overlay = f.manager.overlay_path(&instance.uuid);
+    let overlay = f.manager.overlay_path(instance.uuid);
     assert!(overlay.exists());
 
-    f.manager.rename(&instance.uuid, "api").await.unwrap();
+    f.manager.rename(instance.uuid, "api").await.unwrap();
 
     assert!(overlay.exists(), "the rename deleted the disk");
-    assert_eq!(f.store.instance(&instance.uuid).await.unwrap().name, "api");
+    assert_eq!(f.store.instance(instance.uuid).await.unwrap().name, "api");
     assert_eq!(*f.images.redefined.lock().unwrap(), ["2 api web"]);
     assert!(f.fake.domain("web").is_none());
     assert_eq!(f.fake.domain("api").unwrap().uuid, instance.uuid);
@@ -2102,14 +2097,14 @@ async fn rename_on_another_machine_keeps_the_disk() {
 async fn rename_on_another_machine_reverts_the_row_when_redefine_fails() {
     let f = fixture(true, false);
     let instance = setup(&f).await;
-    f.manager.stop(&instance.uuid).await.unwrap();
+    f.manager.stop(instance.uuid).await.unwrap();
     move_to_runner(&f);
     *f.images.error.lock().unwrap() = Some("runner unreachable".into());
 
-    assert!(f.manager.rename(&instance.uuid, "api").await.is_err());
+    assert!(f.manager.rename(instance.uuid, "api").await.is_err());
 
-    assert_eq!(f.store.instance(&instance.uuid).await.unwrap().name, "web");
-    assert!(f.manager.overlay_path(&instance.uuid).exists());
+    assert_eq!(f.store.instance(instance.uuid).await.unwrap().name, "web");
+    assert!(f.manager.overlay_path(instance.uuid).exists());
     assert!(f.fake.domain("web").is_some());
 }
 
@@ -2120,14 +2115,14 @@ async fn redefine_on_another_machine_goes_to_that_machine() {
     let f = fixture(true, false);
     let mut instance = setup(&f).await;
     move_to_runner(&f);
-    instance.host_id = 2;
+    instance.host_id = HostId(2);
     instance.memory_mib = 4096;
 
     f.manager.redefine(&instance).await.unwrap();
 
     assert_eq!(*f.images.redefined.lock().unwrap(), ["2 web -"]);
     assert!(f.definer.xml.lock().unwrap().is_empty());
-    assert!(f.manager.overlay_path(&instance.uuid).exists());
+    assert!(f.manager.overlay_path(instance.uuid).exists());
 }
 
 #[tokio::test]
@@ -2136,22 +2131,25 @@ async fn reconcile() {
     let instance = setup(&f).await;
     f.fake.set_domain(FakeDomain {
         name: "orphan-domain".into(),
-        uuid: "domain-only".into(),
+        uuid: InstanceId::from_u128(0xd0),
         xml: String::new(),
         state: State::Stopped,
         autostart: false,
     });
     let mut row = instance;
-    row.uuid = "row-only".into();
+    row.uuid = InstanceId::from_u128(0xa0);
     row.name = "orphan-row".into();
     f.store.data().instances.push(row.clone());
     let report = f.manager.reconcile().await.unwrap();
-    assert_eq!(report.domains_without_rows[0].uuid, "domain-only");
+    assert_eq!(
+        report.domains_without_rows[0].uuid,
+        InstanceId::from_u128(0xd0)
+    );
     assert!(
         report
             .rows_without_domains
             .iter()
-            .any(|item| item.uuid == "row-only")
+            .any(|item| item.uuid == InstanceId::from_u128(0xa0))
     );
 }
 
@@ -2182,9 +2180,9 @@ async fn reconcile_ignores_instances_on_other_hosts() {
     let f = fixture(false, false);
     let local = setup(&f).await;
     let mut remote = local;
-    remote.uuid = "remote-uuid".into();
+    remote.uuid = InstanceId::from_u128(0xee);
     remote.name = "remote".into();
-    remote.host_id = 2;
+    remote.host_id = HostId(2);
     f.store.data().instances.push(remote);
 
     let report = f.manager.reconcile().await.unwrap();
@@ -2198,7 +2196,7 @@ async fn poll_once_updates_observed_state() {
     f.fake.stop("web").await.unwrap();
     f.manager.poll_once().await.unwrap();
     assert_eq!(
-        f.store.instance(&instance.uuid).await.unwrap().state,
+        f.store.instance(instance.uuid).await.unwrap().state,
         State::Stopped
     );
 }
@@ -2208,7 +2206,7 @@ async fn poll_once_finishes_first_boot() {
     let f = fixture(true, false);
     let instance = setup(&f).await;
     assert!((f.manager.iso_exists)(
-        &f.manager.seed_iso_path(&instance.uuid)
+        &f.manager.seed_iso_path(instance.uuid)
     ));
     // Four polls over 90 s are not enough. The fifth, 120 s after the
     // first, finishes the cleanup (SPEC 5.2).
@@ -2223,7 +2221,7 @@ async fn poll_once_finishes_first_boot() {
 }
 
 fn seed_present(f: &Fixture, instance: &Instance) -> bool {
-    (f.manager.iso_exists)(&f.manager.seed_iso_path(&instance.uuid))
+    (f.manager.iso_exists)(&f.manager.seed_iso_path(instance.uuid))
 }
 
 #[tokio::test]
@@ -2279,7 +2277,7 @@ async fn poll_once_skips_first_boot_while_stopped() {
     f.fake.stop("web").await.unwrap();
     f.manager.poll_once().await.unwrap();
     assert!((f.manager.iso_exists)(
-        &f.manager.seed_iso_path(&instance.uuid)
+        &f.manager.seed_iso_path(instance.uuid)
     ));
 }
 
@@ -2288,15 +2286,15 @@ async fn handle_event() {
     let f = fixture(false, false);
     let instance = setup(&f).await;
     f.manager
-        .handle_event(&instance.uuid, State::Stopped)
+        .handle_event(instance.uuid, State::Stopped)
         .await
         .unwrap();
     assert_eq!(
-        f.store.instance(&instance.uuid).await.unwrap().state,
+        f.store.instance(instance.uuid).await.unwrap().state,
         State::Stopped
     );
     f.manager
-        .handle_event("unknown", State::Running)
+        .handle_event(InstanceId::from_u128(999), State::Running)
         .await
         .unwrap();
 }
@@ -2306,14 +2304,14 @@ async fn handle_event_running_finishes_first_boot() {
     let f = fixture(true, false);
     let instance = setup(&f).await;
     f.manager
-        .handle_event(&instance.uuid, State::Running)
+        .handle_event(instance.uuid, State::Running)
         .await
         .unwrap();
     // The first event only starts the time (SPEC 5.2).
     assert!(seed_present(&f, &instance));
     f.advance(FIRST_BOOT_SETTLE);
     f.manager
-        .handle_event(&instance.uuid, State::Running)
+        .handle_event(instance.uuid, State::Running)
         .await
         .unwrap();
     assert!(!seed_present(&f, &instance));
@@ -2323,7 +2321,7 @@ async fn handle_event_running_finishes_first_boot() {
 async fn a_stopped_event_breaks_the_first_boot_run() {
     let f = fixture(true, false);
     let instance = setup(&f).await;
-    let uuid = &instance.uuid;
+    let uuid = instance.uuid;
     f.manager.handle_event(uuid, State::Running).await.unwrap();
     f.advance(Duration::from_secs(100));
     f.manager.handle_event(uuid, State::Stopped).await.unwrap();
@@ -2350,7 +2348,7 @@ async fn a_remove_drops_the_first_boot_entry() {
     let f = fixture(true, false);
     let instance = setup(&f).await;
     f.manager.poll_once().await.unwrap();
-    f.manager.remove(&instance.uuid).await.unwrap();
+    f.manager.remove(instance.uuid).await.unwrap();
     assert!(f.manager.first_running.lock().unwrap().is_empty());
 }
 
@@ -2360,7 +2358,7 @@ async fn first_boot_without_definer_still_deletes_iso() {
     let instance = setup(&f).await;
     f.manager.finish_first_boot(&instance).await.unwrap();
     assert!(!(f.manager.iso_exists)(
-        &f.manager.seed_iso_path(&instance.uuid)
+        &f.manager.seed_iso_path(instance.uuid)
     ));
     assert!(
         f.log
@@ -2396,7 +2394,7 @@ async fn run_poller_polls_on_interval() {
 }
 
 async fn seed_restore(f: &Fixture, count: usize) -> Vec<Instance> {
-    let owner = f.store.add_user(1, "a", "10.77.0.0/24");
+    let owner = f.store.add_user(UserId(1), "a", "10.77.0.0/24");
     f.store.add_image(Some(0xaa));
     let mut result = Vec::new();
     for index in 0..count {
@@ -2407,7 +2405,7 @@ async fn seed_restore(f: &Fixture, count: usize) -> Vec<Instance> {
             .unwrap();
         f.fake.stop(&instance.name).await.unwrap();
         f.store
-            .set_observed_state(&instance.uuid, State::Stopped)
+            .set_observed_state(instance.uuid, State::Stopped)
             .await
             .unwrap();
         result.push(instance);
@@ -2436,7 +2434,7 @@ async fn restore_only_starts_desired_running_observed_stopped() {
     let f = fixture(false, false);
     let instances = seed_restore(&f, 2).await;
     f.store
-        .set_desired_state(&instances[1].uuid, DesiredState::Stopped)
+        .set_desired_state(instances[1].uuid, DesiredState::Stopped)
         .await
         .unwrap();
     f.manager.restore().await.unwrap();
@@ -2668,7 +2666,11 @@ fn manager_defaults() {
     assert_eq!(f.manager.batch_size, 4);
     assert_eq!(f.manager.cooldown, Duration::from_secs(86400));
     assert_eq!(f.manager.poll_every, Duration::from_secs(30));
-    assert!(f.manager.overlay_path("u").ends_with("u.qcow2"));
+    assert!(
+        f.manager
+            .overlay_path(InstanceId::from_u128(0xabc))
+            .ends_with("00000000-0000-0000-0000-000000000abc.qcow2")
+    );
 }
 
 #[test]
@@ -2688,16 +2690,16 @@ async fn rename_waits_for_a_concurrent_start() {
     // once powered off a running guest (SPEC 7.3).
     let mut f = fixture(true, false);
     let instance = setup(&f).await;
-    f.manager.stop(&instance.uuid).await.unwrap();
+    f.manager.stop(instance.uuid).await.unwrap();
     let gate = GateHyp::new(f.fake.clone());
     f.manager.hyp = gate.clone();
     gate.arm();
 
     let (renamed, _started, ()) = tokio::join!(
-        f.manager.rename(&instance.uuid, "api"),
+        f.manager.rename(instance.uuid, "api"),
         async {
             gate.entered.notified().await;
-            f.manager.start(&instance.uuid).await
+            f.manager.start(instance.uuid).await
         },
         gate.release_later(),
     );
@@ -2716,17 +2718,17 @@ async fn copy_waits_for_a_concurrent_start_of_the_source() {
     // (SPEC 15).
     let mut f = fixture(false, false);
     let instance = setup(&f).await;
-    f.manager.stop(&instance.uuid).await.unwrap();
-    let owner = f.store.data().users[&1].clone();
+    f.manager.stop(instance.uuid).await.unwrap();
+    let owner = f.store.data().users[&UserId(1)].clone();
     let gate = GateHyp::new(f.fake.clone());
     f.manager.hyp = gate.clone();
     gate.arm();
 
     let (copied, _started, ()) = tokio::join!(
-        f.manager.copy(&instance.uuid, copy_request(owner, "web2")),
+        f.manager.copy(instance.uuid, copy_request(owner, "web2")),
         async {
             gate.entered.notified().await;
-            f.manager.start(&instance.uuid).await
+            f.manager.start(instance.uuid).await
         },
         gate.release_later(),
     );
@@ -2743,12 +2745,12 @@ async fn remove_waits_for_create() {
     // A remove during a create once deleted the row, and the create then
     // started a domain that had no row (SPEC 11.1).
     let f = fixture(false, false);
-    let owner = f.store.add_user(1, "amber", "10.77.0.0/24");
+    let owner = f.store.add_user(UserId(1), "amber", "10.77.0.0/24");
     f.store.add_image(Some(0xaa));
     let entered = Arc::new(tokio::sync::Notify::new());
     let release = Arc::new(tokio::sync::Notify::new());
     *f.images.gate.lock().unwrap() = Some((entered.clone(), release.clone()));
-    let uuid = "00000001-1111-4111-8111-111111111111";
+    let uuid = InstanceId::from_u128(1);
 
     let (created, removed, ()) = tokio::join!(
         f.manager.create(request(owner, "web")),
@@ -2776,7 +2778,7 @@ async fn first_boot_cleanup_uses_the_current_row() {
     let stale = setup(&f).await;
     f.manager
         .resize(ResizeRequest {
-            uuid: stale.uuid.clone(),
+            uuid: stale.uuid,
             vcpu: 4,
             memory_mib: 4096,
             disk_gib: 20,
@@ -2804,7 +2806,7 @@ async fn poll_once_marks_a_row_without_a_domain_stopped() {
     f.manager.poll_once().await.unwrap();
 
     assert_eq!(
-        f.store.instance(&instance.uuid).await.unwrap().state,
+        f.store.instance(instance.uuid).await.unwrap().state,
         State::Stopped
     );
 }
@@ -2817,7 +2819,7 @@ async fn poll_does_not_downgrade_starting() {
     let instance = setup(&f).await;
     f.fake.stop("web").await.unwrap();
     f.store
-        .set_observed_state(&instance.uuid, State::Starting)
+        .set_observed_state(instance.uuid, State::Starting)
         .await
         .unwrap();
     f.manager
@@ -2826,7 +2828,7 @@ async fn poll_does_not_downgrade_starting() {
 
     f.manager.poll_once().await.unwrap();
     assert_eq!(
-        f.store.instance(&instance.uuid).await.unwrap().state,
+        f.store.instance(instance.uuid).await.unwrap().state,
         State::Starting
     );
 
@@ -2836,7 +2838,7 @@ async fn poll_does_not_downgrade_starting() {
         .store(false, std::sync::atomic::Ordering::SeqCst);
     f.manager.poll_once().await.unwrap();
     assert_eq!(
-        f.store.instance(&instance.uuid).await.unwrap().state,
+        f.store.instance(instance.uuid).await.unwrap().state,
         State::Stopped
     );
 }
@@ -2847,7 +2849,7 @@ async fn poll_corrects_a_starting_row_without_a_domain() {
     let instance = setup(&f).await;
     f.fake.remove("web").await.unwrap();
     f.store
-        .set_observed_state(&instance.uuid, State::Starting)
+        .set_observed_state(instance.uuid, State::Starting)
         .await
         .unwrap();
     f.manager
@@ -2857,7 +2859,7 @@ async fn poll_corrects_a_starting_row_without_a_domain() {
     f.manager.poll_once().await.unwrap();
 
     assert_eq!(
-        f.store.instance(&instance.uuid).await.unwrap().state,
+        f.store.instance(instance.uuid).await.unwrap().state,
         State::Stopped
     );
 }
@@ -2895,8 +2897,8 @@ async fn restore_skips_an_instance_that_changed_while_queued() {
     f.manager.batch_size = 1;
     let instances = seed_restore(&f, 3).await;
     let store = f.store.clone();
-    let second = instances[1].uuid.clone();
-    let third = instances[2].uuid.clone();
+    let second = instances[1].uuid;
+    let third = instances[2].uuid;
     f.fake.set_hook(move |operation, name| {
         if operation == "start" && name == "vm0" {
             let mut data = store.data();
@@ -2925,7 +2927,7 @@ async fn restore_recovers_a_stale_starting_row() {
     let f = fixture(false, false);
     let instances = seed_restore(&f, 1).await;
     f.store
-        .set_observed_state(&instances[0].uuid, State::Starting)
+        .set_observed_state(instances[0].uuid, State::Starting)
         .await
         .unwrap();
 
@@ -2933,7 +2935,7 @@ async fn restore_recovers_a_stale_starting_row() {
 
     assert!(f.fake.calls().contains(&"start vm0".into()));
     assert_eq!(
-        f.store.instance(&instances[0].uuid).await.unwrap().state,
+        f.store.instance(instances[0].uuid).await.unwrap().state,
         State::Running
     );
 }
@@ -2946,7 +2948,7 @@ async fn resize_redefine_failure_reverts_the_row() {
     let instance = setup(&f).await;
     *f.definer.fail.lock().unwrap() = true;
     let request = ResizeRequest {
-        uuid: instance.uuid.clone(),
+        uuid: instance.uuid,
         vcpu: 4,
         memory_mib: 4096,
         disk_gib: 30,
@@ -2955,7 +2957,7 @@ async fn resize_redefine_failure_reverts_the_row() {
 
     f.manager.resize(request.clone()).await.unwrap_err();
 
-    let row = f.store.instance(&instance.uuid).await.unwrap();
+    let row = f.store.instance(instance.uuid).await.unwrap();
     assert_eq!((row.vcpu, row.memory_mib, row.nested), (2, 2048, false));
     // The file did grow, so the row keeps the size the file has.
     assert_eq!(row.disk_gib, 30);
@@ -2990,14 +2992,8 @@ async fn two_connections_start_a_stopped_instance_without_an_error() {
         }
     });
 
-    f.manager
-        .start_for_connection(&instance.uuid)
-        .await
-        .unwrap();
-    f.manager
-        .start_for_connection(&instance.uuid)
-        .await
-        .unwrap();
+    f.manager.start_for_connection(instance.uuid).await.unwrap();
+    f.manager.start_for_connection(instance.uuid).await.unwrap();
 
     assert_eq!(f.fake.domain("web").unwrap().state, State::Running);
 }
@@ -3005,8 +3001,8 @@ async fn two_connections_start_a_stopped_instance_without_an_error() {
 fn place_on_runner(f: &Fixture) {
     let mut data = f.store.data();
     data.placeable_hosts = 2;
-    data.chosen_host = Some(2);
-    data.slots[0].owner_host_id = 2;
+    data.chosen_host = Some(HostId(2));
+    data.slots[0].owner_host_id = HostId(2);
 }
 
 #[tokio::test]
@@ -3017,7 +3013,7 @@ async fn a_lost_reply_from_a_runner_does_not_leave_a_domain_without_a_row() {
     let f = fixture(false, false);
     place_on_runner(&f);
     *f.images.lose_reply.lock().unwrap() = true;
-    let owner = f.store.add_user(1, "amber", "10.77.0.0/24");
+    let owner = f.store.add_user(UserId(1), "amber", "10.77.0.0/24");
     f.store.add_image(Some(0xaa));
 
     f.manager.create(request(owner, "web")).await.unwrap_err();
@@ -3033,8 +3029,8 @@ async fn an_unreachable_runner_keeps_the_row_of_a_failed_create() {
     let f = fixture(false, false);
     place_on_runner(&f);
     *f.images.error.lock().unwrap() = Some("timed out".into());
-    f.images.unreachable.lock().unwrap().push(2);
-    let owner = f.store.add_user(1, "amber", "10.77.0.0/24");
+    f.images.unreachable.lock().unwrap().push(HostId(2));
+    let owner = f.store.add_user(UserId(1), "amber", "10.77.0.0/24");
     f.store.add_image(Some(0xaa));
 
     let error = f.manager.create(request(owner, "web")).await.unwrap_err();
@@ -3050,13 +3046,13 @@ async fn a_failed_create_never_removes_a_domain_that_is_not_its_own() {
     place_on_runner(&f);
     f.fake.set_domain(FakeDomain {
         name: "web".into(),
-        uuid: "ffffffff-ffff-4fff-8fff-ffffffffffff".into(),
+        uuid: "ffffffff-ffff-4fff-8fff-ffffffffffff".parse().unwrap(),
         xml: String::new(),
         state: State::Running,
         autostart: false,
     });
     *f.images.error.lock().unwrap() = Some("no room".into());
-    let owner = f.store.add_user(1, "amber", "10.77.0.0/24");
+    let owner = f.store.add_user(UserId(1), "amber", "10.77.0.0/24");
     f.store.add_image(Some(0xaa));
 
     f.manager.create(request(owner, "web")).await.unwrap_err();
@@ -3070,7 +3066,7 @@ async fn a_failed_create_never_removes_a_domain_that_is_not_its_own() {
 #[tokio::test]
 async fn a_create_holds_the_row_provisioning_until_it_ends() {
     let f = fixture(false, false);
-    let owner = f.store.add_user(1, "amber", "10.77.0.0/24");
+    let owner = f.store.add_user(UserId(1), "amber", "10.77.0.0/24");
     f.store.add_image(Some(0xaa));
     let entered = Arc::new(tokio::sync::Notify::new());
     let release = Arc::new(tokio::sync::Notify::new());
@@ -3088,7 +3084,7 @@ async fn a_create_holds_the_row_provisioning_until_it_ends() {
 
     let instance = created.unwrap();
     assert_eq!(
-        f.store.instance(&instance.uuid).await.unwrap().state,
+        f.store.instance(instance.uuid).await.unwrap().state,
         State::Running
     );
     assert!(
@@ -3103,8 +3099,8 @@ async fn a_create_holds_the_row_provisioning_until_it_ends() {
 async fn a_copy_holds_the_row_provisioning_until_it_ends() {
     let f = fixture(false, false);
     let source = setup(&f).await;
-    f.manager.stop(&source.uuid).await.unwrap();
-    let owner = f.store.user_by_id(1).await.unwrap();
+    f.manager.stop(source.uuid).await.unwrap();
+    let owner = f.store.user_by_id(UserId(1)).await.unwrap();
     let seen = Arc::new(Mutex::new(None));
     let store = f.store.clone();
     let slot = seen.clone();
@@ -3117,13 +3113,13 @@ async fn a_copy_holds_the_row_provisioning_until_it_ends() {
 
     let clone = f
         .manager
-        .copy(&source.uuid, copy_request(owner, "clone"))
+        .copy(source.uuid, copy_request(owner, "clone"))
         .await
         .unwrap();
 
     assert_eq!(*seen.lock().unwrap(), Some(State::Provisioning));
     assert_eq!(
-        f.store.instance(&clone.uuid).await.unwrap().state,
+        f.store.instance(clone.uuid).await.unwrap().state,
         State::Running
     );
 }
@@ -3136,8 +3132,8 @@ async fn a_kept_row_is_a_plain_stopped_instance_that_restore_does_not_start() {
     let f = fixture(false, false);
     place_on_runner(&f);
     *f.images.error.lock().unwrap() = Some("timed out".into());
-    f.images.unreachable.lock().unwrap().push(2);
-    let owner = f.store.add_user(1, "amber", "10.77.0.0/24");
+    f.images.unreachable.lock().unwrap().push(HostId(2));
+    let owner = f.store.add_user(UserId(1), "amber", "10.77.0.0/24");
     f.store.add_image(Some(0xaa));
     f.manager.create(request(owner, "web")).await.unwrap_err();
     let row = f.store.data().instances[0].clone();
@@ -3147,16 +3143,16 @@ async fn a_kept_row_is_a_plain_stopped_instance_that_restore_does_not_start() {
     );
 
     f.images.unreachable.lock().unwrap().clear();
-    f.manager.restore_host(2).await.unwrap();
+    f.manager.restore_host(HostId(2)).await.unwrap();
     assert!(!f.fake.calls().iter().any(|call| call.starts_with("start ")));
-    f.manager.remove(&row.uuid).await.unwrap();
+    f.manager.remove(row.uuid).await.unwrap();
     assert!(f.store.data().instances.is_empty());
 }
 
 /// Makes a row look like one that a crash or a failed create left.
 async fn leave_provisioning(f: &Fixture, instance: &Instance) {
     f.store
-        .set_observed_state(&instance.uuid, State::Provisioning)
+        .set_observed_state(instance.uuid, State::Provisioning)
         .await
         .unwrap();
 }
@@ -3169,9 +3165,9 @@ fn is_still_provisioning<T: std::fmt::Debug>(result: Result<T>) -> bool {
 async fn an_action_refuses_a_provisioning_row() {
     let f = fixture(true, false);
     let instance = setup(&f).await;
-    let uuid = &instance.uuid;
+    let uuid = instance.uuid;
     leave_provisioning(&f, &instance).await;
-    let owner = f.store.user_by_id(1).await.unwrap();
+    let owner = f.store.user_by_id(UserId(1)).await.unwrap();
     let calls = f.fake.calls().len();
     let mutations = f.store.data().mutations.len();
 
@@ -3200,7 +3196,7 @@ async fn a_remove_works_on_a_provisioning_row_with_no_domain() {
     leave_provisioning(&f, &instance).await;
     f.fake.remove("web").await.unwrap();
 
-    f.manager.remove(&instance.uuid).await.unwrap();
+    f.manager.remove(instance.uuid).await.unwrap();
 
     assert!(f.store.data().instances.is_empty());
 }
@@ -3213,7 +3209,7 @@ async fn restore_settles_a_provisioning_row_whose_domain_exists() {
 
     f.manager.restore().await.unwrap();
 
-    let row = f.store.instance(&instance.uuid).await.unwrap();
+    let row = f.store.instance(instance.uuid).await.unwrap();
     assert_eq!(row.state, State::Running);
     assert!(
         f.store
@@ -3232,7 +3228,7 @@ async fn restore_stops_a_provisioning_row_that_has_no_domain_and_warns() {
 
     f.manager.restore().await.unwrap();
 
-    let row = f.store.instance(&instance.uuid).await.unwrap();
+    let row = f.store.instance(instance.uuid).await.unwrap();
     assert_eq!(
         (row.state, row.desired_state),
         (State::Stopped, DesiredState::Stopped)
@@ -3249,12 +3245,12 @@ async fn restore_leaves_a_provisioning_row_whose_create_runs_in_this_process() {
     let f = fixture(false, false);
     let instance = setup(&f).await;
     leave_provisioning(&f, &instance).await;
-    let _create_holds_the_lock = f.manager.lock_instance(&instance.uuid).await;
+    let _create_holds_the_lock = f.manager.lock_instance(instance.uuid).await;
 
     f.manager.restore().await.unwrap();
 
     assert_eq!(
-        f.store.instance(&instance.uuid).await.unwrap().state,
+        f.store.instance(instance.uuid).await.unwrap().state,
         State::Provisioning
     );
 }
@@ -3270,7 +3266,7 @@ async fn poll_leaves_a_provisioning_row_alone() {
     f.advance(FIRST_BOOT_SETTLE);
     f.manager.poll_once().await.unwrap();
     assert_eq!(
-        f.store.instance(&instance.uuid).await.unwrap().state,
+        f.store.instance(instance.uuid).await.unwrap().state,
         State::Provisioning
     );
     assert!(seed_present(&f, &instance));
@@ -3280,7 +3276,7 @@ async fn poll_leaves_a_provisioning_row_alone() {
     f.fake.remove("web").await.unwrap();
     f.manager.poll_once().await.unwrap();
     assert_eq!(
-        f.store.instance(&instance.uuid).await.unwrap().state,
+        f.store.instance(instance.uuid).await.unwrap().state,
         State::Provisioning
     );
 }
@@ -3293,15 +3289,15 @@ async fn restore_host_starts_a_stopped_row_on_that_machine() {
     let instances = seed_restore(&f, 1).await;
     move_to_runner(&f);
 
-    f.manager.restore_host(2).await.unwrap();
+    f.manager.restore_host(HostId(2)).await.unwrap();
 
     assert!(f.fake.calls().contains(&"start vm0".into()));
     assert_eq!(
-        f.store.instance(&instances[0].uuid).await.unwrap().state,
+        f.store.instance(instances[0].uuid).await.unwrap().state,
         State::Running
     );
-    assert!(f.images.acted_on.lock().unwrap().contains(&2));
-    assert!(!f.manager.is_restoring(2));
+    assert!(f.images.acted_on.lock().unwrap().contains(&HostId(2)));
+    assert!(!f.manager.is_restoring(HostId(2)));
 }
 
 #[tokio::test]
@@ -3311,7 +3307,7 @@ async fn restore_host_skips_a_row_with_no_domain() {
     move_to_runner(&f);
     f.fake.remove("vm0").await.unwrap();
 
-    f.manager.restore_host(2).await.unwrap();
+    f.manager.restore_host(HostId(2)).await.unwrap();
 
     assert!(!f.fake.calls().contains(&"start vm0".into()));
     assert!(
@@ -3328,11 +3324,11 @@ async fn restore_host_skips_a_row_that_the_user_stopped() {
     let instances = seed_restore(&f, 1).await;
     move_to_runner(&f);
     f.store
-        .set_desired_state(&instances[0].uuid, DesiredState::Stopped)
+        .set_desired_state(instances[0].uuid, DesiredState::Stopped)
         .await
         .unwrap();
 
-    f.manager.restore_host(2).await.unwrap();
+    f.manager.restore_host(HostId(2)).await.unwrap();
 
     assert!(!f.fake.calls().contains(&"start vm0".into()));
 }
@@ -3342,7 +3338,7 @@ async fn restore_host_leaves_other_machines_alone() {
     let f = fixture(false, false);
     seed_restore(&f, 1).await;
 
-    f.manager.restore_host(2).await.unwrap();
+    f.manager.restore_host(HostId(2)).await.unwrap();
 
     assert!(!f.fake.calls().contains(&"start vm0".into()));
 }
@@ -3352,9 +3348,9 @@ async fn restore_host_says_so_when_the_machine_cannot_be_reached() {
     let f = fixture(false, false);
     seed_restore(&f, 1).await;
     move_to_runner(&f);
-    f.images.unreachable.lock().unwrap().push(2);
+    f.images.unreachable.lock().unwrap().push(HostId(2));
 
-    assert!(f.manager.restore_host(2).await.is_err());
+    assert!(f.manager.restore_host(HostId(2)).await.is_err());
 }
 
 #[tokio::test]
@@ -3364,7 +3360,7 @@ async fn restore_host_shows_starting_while_it_works() {
     move_to_runner(&f);
     let manager = &f.manager;
     let seen = Arc::new(Mutex::new(Vec::new()));
-    let (store, slot, uuid) = (f.store.clone(), seen.clone(), instances[0].uuid.clone());
+    let (store, slot, uuid) = (f.store.clone(), seen.clone(), instances[0].uuid);
     f.fake.set_hook(move |operation, _| {
         if operation == "start" {
             let row = store
@@ -3378,7 +3374,7 @@ async fn restore_host_shows_starting_while_it_works() {
         Ok(())
     });
 
-    manager.restore_host(2).await.unwrap();
+    manager.restore_host(HostId(2)).await.unwrap();
 
     assert_eq!(*seen.lock().unwrap(), [Some(State::Starting)]);
 }
@@ -3390,11 +3386,11 @@ async fn two_restores_of_one_machine_start_a_vm_once() {
     move_to_runner(&f);
     // Both calls read the queue, then wait for the lock. The one that
     // gets it second must read the row again and see `starting`.
-    let held = f.manager.lock_instance(&instances[0].uuid).await;
+    let held = f.manager.lock_instance(instances[0].uuid).await;
 
     let (first, second, ()) = tokio::join!(
-        f.manager.restore_host(2),
-        f.manager.restore_host(2),
+        f.manager.restore_host(HostId(2)),
+        f.manager.restore_host(HostId(2)),
         async {
             tokio::time::sleep(Duration::from_millis(40)).await;
             drop(held);
@@ -3410,5 +3406,5 @@ async fn two_restores_of_one_machine_start_a_vm_once() {
         .filter(|call| call.as_str() == "start vm0")
         .count();
     assert_eq!(starts, 1);
-    assert!(!f.manager.is_restoring(2));
+    assert!(!f.manager.is_restoring(HostId(2)));
 }

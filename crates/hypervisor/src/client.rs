@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use bento_types::State;
+use bento_types::{InstanceId, State};
 
 use crate::DEFAULT_SOCKET_PATH;
 use crate::error::{
@@ -94,7 +94,7 @@ pub enum StopResult {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DomainInfo {
     pub name: String,
-    pub uuid: String,
+    pub uuid: InstanceId,
     pub state: State,
 }
 
@@ -182,16 +182,9 @@ impl std::fmt::Debug for Client {
 }
 
 impl Client {
-    /// Connects to `qemu:///system`. An empty path selects
-    /// [`DEFAULT_SOCKET_PATH`]; callers still pass the empty `socket_path`
-    /// of an unset URI.
-    pub async fn connect(socket_path: impl AsRef<Path>) -> Result<Self, Error> {
-        let supplied = socket_path.as_ref();
-        let path = if supplied.as_os_str().is_empty() {
-            Path::new(DEFAULT_SOCKET_PATH)
-        } else {
-            supplied
-        };
+    /// Connects to `qemu:///system`; `None` selects [`DEFAULT_SOCKET_PATH`].
+    pub async fn connect(socket_path: Option<&Path>) -> Result<Self, Error> {
+        let path = socket_path.unwrap_or(Path::new(DEFAULT_SOCKET_PATH));
         let rpc = Arc::new(RpcApi::connect(path, 0).await.map_err(|error| {
             operation_error(format!("connect to libvirtd at {}", path.display()), error)
         })?);
@@ -400,7 +393,7 @@ impl Hypervisor for Client {
             };
             infos.push(DomainInfo {
                 name: domain.name.clone(),
-                uuid: format_uuid(domain.uuid),
+                uuid: InstanceId::from_bytes(domain.uuid),
                 state,
             });
         }
@@ -516,23 +509,6 @@ fn state_from_libvirt(state: i32) -> State {
         // so `remove` still destroys it instead of undefining it running.
         _ => State::Running,
     }
-}
-
-fn format_uuid(uuid: [u8; 16]) -> String {
-    let hex = |bytes: &[u8]| {
-        bytes
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect::<String>()
-    };
-    format!(
-        "{}-{}-{}-{}-{}",
-        hex(&uuid[0..4]),
-        hex(&uuid[4..6]),
-        hex(&uuid[6..8]),
-        hex(&uuid[8..10]),
-        hex(&uuid[10..16])
-    )
 }
 
 #[cfg(test)]
@@ -1162,10 +1138,7 @@ mod tests {
         assert_eq!(domains.len(), 2);
         let by_name: HashMap<_, _> = domains
             .into_iter()
-            .map(|domain| {
-                assert!(!domain.uuid.is_empty());
-                (domain.name, domain.state)
-            })
+            .map(|domain| (domain.name, domain.state))
             .collect();
         assert_eq!(by_name["running-vm"], State::Running);
         assert_eq!(by_name["stopped-vm"], State::Stopped);
@@ -1186,15 +1159,6 @@ mod tests {
         for state in [-1, 8, 99] {
             assert_eq!(state_from_libvirt(state), State::Running);
         }
-    }
-
-    #[test]
-    fn uuid_uses_the_canonical_form() {
-        let uuid = [
-            0x6d, 0x1e, 0x0f, 0x1c, 0x9a, 0x3b, 0x4f, 0x6e, 0x8a, 0x2d, 0x3c, 0x5b, 0x7e, 0x9f,
-            0x1a, 0x2b,
-        ];
-        assert_eq!(format_uuid(uuid), "6d1e0f1c-9a3b-4f6e-8a2d-3c5b7e9f1a2b");
     }
 
     #[tokio::test]

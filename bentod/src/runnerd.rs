@@ -12,7 +12,7 @@ use bento_runner::{
     ImageRequest, InstanceRef, Inventory, PROTOCOL_VERSION, RedefineRequest, Reply, Samples,
     SqliteFence,
 };
-use bento_types::{ImageSource, State};
+use bento_types::{ImageSource, InstanceId, State};
 
 use crate::setup::{App, host_checks, shutdown_signal};
 
@@ -41,13 +41,13 @@ struct LocalHost {
 }
 
 impl LocalHost {
-    fn overlay_path(&self, uuid: &str) -> PathBuf {
+    fn overlay_path(&self, uuid: InstanceId) -> PathBuf {
         self.storage_dir.join(format!("{uuid}.qcow2"))
     }
 
     /// The seed image, which exists only until the first boot has read it
     /// (SPEC 5.2).
-    fn seed_iso_path(&self, uuid: &str) -> PathBuf {
+    fn seed_iso_path(&self, uuid: InstanceId) -> PathBuf {
         self.storage_dir.join(format!("{uuid}-seed.iso"))
     }
 
@@ -55,10 +55,10 @@ impl LocalHost {
     /// The controller sends facts and never paths, because only this
     /// machine knows where its storage is (MULTI-NODE 11.5).
     fn render(&self, facts: &DomainFacts<'_>) -> Result<String, HostError> {
-        let uuid = &facts.instance.uuid;
+        let uuid = facts.instance.uuid;
         bento_hypervisor::domain_xml(&bento_hypervisor::DomainSpec {
             name: facts.instance.name.clone(),
-            uuid: uuid.clone(),
+            uuid,
             vcpu: facts.vcpu,
             memory_mib: facts.memory_mib,
             disk_path: self.overlay_path(uuid).display().to_string(),
@@ -66,7 +66,7 @@ impl LocalHost {
                 .with_seed_iso
                 .then(|| self.seed_iso_path(uuid).display().to_string()),
             network: facts.network.to_owned(),
-            mac: facts.mac.to_owned(),
+            mac: facts.mac,
             nested: facts.nested,
             ksm: facts.ksm,
             arch: facts.arch,
@@ -96,7 +96,7 @@ struct DomainFacts<'a> {
     nested: bool,
     ksm: bool,
     network: &'a str,
-    mac: &'a str,
+    mac: bento_types::MacAddr,
     arch: bento_types::Arch,
     with_seed_iso: bool,
 }
@@ -188,11 +188,11 @@ impl Host for LocalHost {
                 }
             };
             domains.push(DomainUsage {
-                uuid: domain.uuid.clone(),
+                uuid: domain.uuid,
                 cpu_time_ns: sample.cpu_time_ns,
                 vcpus: sample.vcpus,
                 rss_kib: sample.rss_kib,
-                storage_used_bytes: overlay_bytes(&self.overlay_path(&domain.uuid)),
+                storage_used_bytes: overlay_bytes(&self.overlay_path(domain.uuid)),
             });
         }
         Ok(Samples { host, domains })
@@ -313,7 +313,7 @@ impl Host for LocalHost {
         request: &bento_runner::ProvisionRequest,
     ) -> Result<Reply, HostError> {
         check_arch(request.arch)?;
-        let uuid = &request.instance.uuid;
+        let uuid = request.instance.uuid;
         let overlay = self.overlay_path(uuid);
         let seed_iso = self.seed_iso_path(uuid);
 
@@ -338,7 +338,7 @@ impl Host for LocalHost {
             nested: request.nested,
             ksm: request.ksm,
             network: &request.network,
-            mac: &request.mac,
+            mac: request.mac,
             arch: request.arch,
             with_seed_iso: true,
         });
@@ -408,8 +408,8 @@ impl Host for LocalHost {
             self.hypervisor.as_ref(),
             &instance.name,
             &[
-                self.overlay_path(&instance.uuid),
-                self.seed_iso_path(&instance.uuid),
+                self.overlay_path(instance.uuid),
+                self.seed_iso_path(instance.uuid),
             ],
         )
         .await?;
@@ -421,7 +421,7 @@ impl Host for LocalHost {
 
     async fn redefine(&self, request: &RedefineRequest) -> Result<State, HostError> {
         check_arch(request.arch)?;
-        let uuid = &request.instance.uuid;
+        let uuid = request.instance.uuid;
         // The seed image stays until the first boot finishes (SPEC 5.2).
         // It is on this machine, so this machine decides whether the
         // drive stays attached.
@@ -435,7 +435,7 @@ impl Host for LocalHost {
             nested: request.nested,
             ksm: request.ksm,
             network: &request.network,
-            mac: &request.mac,
+            mac: request.mac,
             arch: request.arch,
             with_seed_iso,
         };
@@ -456,7 +456,7 @@ impl Host for LocalHost {
         };
 
         let old = InstanceRef {
-            uuid: uuid.clone(),
+            uuid,
             name: previous.to_owned(),
         };
         let old_xml = self.render(&facts(&old));
@@ -482,7 +482,7 @@ impl Host for LocalHost {
         // The overlay is a file on this machine, so the grow runs here
         // and not on the controller (SPEC 11.1, MULTI-NODE 11.5).
         self.resizer
-            .resize_overlay(&self.overlay_path(&instance.uuid), disk_gib)
+            .resize_overlay(&self.overlay_path(instance.uuid), disk_gib)
             .await
             .map_err(|error| HostError::new(format!("resize disk {}: {error}", instance.uuid)))?;
         self.observed(instance).await
@@ -719,7 +719,7 @@ mod tests {
             }
             self.fake.set_domain(bento_hypervisor::FakeDomain {
                 name,
-                uuid: field("uuid"),
+                uuid: field("uuid").parse().expect("test XML carries a uuid"),
                 xml: xml.to_owned(),
                 state: State::Stopped,
                 autostart: false,
@@ -731,15 +731,15 @@ mod tests {
     fn domain(name: &str, state: State) -> bento_hypervisor::FakeDomain {
         bento_hypervisor::FakeDomain {
             name: name.to_owned(),
-            uuid: "u-1".to_owned(),
-            xml: format!("<name>{name}</name><uuid>u-1</uuid>"),
+            uuid: "00000000-0000-0000-0000-0000000000a1".parse().unwrap(),
+            xml: format!("<name>{name}</name><uuid>00000000-0000-0000-0000-0000000000a1</uuid>"),
             state,
             autostart: false,
         }
     }
 
     fn xml(name: &str) -> String {
-        format!("<name>{name}</name><uuid>u-1</uuid>")
+        format!("<name>{name}</name><uuid>00000000-0000-0000-0000-0000000000a1</uuid>")
     }
 
     #[tokio::test]
@@ -747,8 +747,12 @@ mod tests {
         // A crash between the domain remove and the unlink leaves files
         // and no domain. The retry must finish the job (MULTI-NODE 14.2).
         let storage = tempfile::tempdir().unwrap();
-        let overlay = storage.path().join("u-1.qcow2");
-        let seed = storage.path().join("u-1-seed.iso");
+        let overlay = storage
+            .path()
+            .join("00000000-0000-0000-0000-0000000000a1.qcow2");
+        let seed = storage
+            .path()
+            .join("00000000-0000-0000-0000-0000000000a1-seed.iso");
         std::fs::write(&overlay, b"guest data").unwrap();
         let fake = bento_hypervisor::Fake::default();
 
@@ -765,9 +769,13 @@ mod tests {
     async fn a_file_that_cannot_be_removed_fails_the_remove() {
         let storage = tempfile::tempdir().unwrap();
         // A directory cannot be unlinked as a file.
-        let overlay = storage.path().join("u-1.qcow2");
+        let overlay = storage
+            .path()
+            .join("00000000-0000-0000-0000-0000000000a1.qcow2");
         std::fs::create_dir(&overlay).unwrap();
-        let seed = storage.path().join("u-1-seed.iso");
+        let seed = storage
+            .path()
+            .join("00000000-0000-0000-0000-0000000000a1-seed.iso");
         std::fs::write(&seed, b"seed").unwrap();
         let fake = bento_hypervisor::Fake::default();
         fake.set_domain(domain("web", State::Stopped));
@@ -776,7 +784,12 @@ mod tests {
             .await
             .unwrap_err();
 
-        assert!(error.0.contains("u-1.qcow2"), "{error}");
+        assert!(
+            error
+                .0
+                .contains("00000000-0000-0000-0000-0000000000a1.qcow2"),
+            "{error}"
+        );
         assert!(fake.domain("web").is_none());
         // The other file still went.
         assert!(!seed.exists());
@@ -803,7 +816,9 @@ mod tests {
         // The bug this test exists for: a rename on a runner went through
         // `RemoveInstance`, which deleted the overlay (MULTI-NODE 11.5).
         let storage = tempfile::tempdir().unwrap();
-        let overlay = storage.path().join("u-1.qcow2");
+        let overlay = storage
+            .path()
+            .join("00000000-0000-0000-0000-0000000000a1.qcow2");
         std::fs::write(&overlay, b"guest data").unwrap();
         let fake = Arc::new(bento_hypervisor::Fake::default());
         fake.set_domain(domain("web", State::Stopped));
@@ -817,7 +832,10 @@ mod tests {
             .unwrap();
 
         assert!(fake.domain("web").is_none());
-        assert_eq!(fake.domain("api").unwrap().uuid, "u-1");
+        assert_eq!(
+            fake.domain("api").unwrap().uuid.to_string(),
+            "00000000-0000-0000-0000-0000000000a1"
+        );
         assert_eq!(std::fs::read(&overlay).unwrap(), b"guest data");
     }
 

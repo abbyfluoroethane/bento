@@ -1,4 +1,4 @@
-use bento_types::Host;
+use bento_types::{Host, HostId};
 use rusqlite::{OptionalExtension, params};
 
 use crate::{Error, Result, Store, format_time, parse_time};
@@ -93,7 +93,7 @@ impl Store {
     }
 
     /// Returns one host by id.
-    pub async fn host(&self, id: i64) -> Result<Host> {
+    pub async fn host(&self, id: HostId) -> Result<Host> {
         self.with_conn(move |conn| {
             conn.query_row(
                 &format!(
@@ -129,6 +129,7 @@ pub(crate) fn scan_host(row: &rusqlite::Row<'_>) -> rusqlite::Result<Host> {
 #[cfg(test)]
 mod tests {
     use crate::tests::new_test_store;
+    use bento_types::HostId;
 
     const KONATA: &str = "ebb80f403ef641deaa486417f2b6992a";
     const TSUKASA: &str = "167eeb6836c44115aa084e7780e4328c";
@@ -209,7 +210,7 @@ mod tests {
                     "INSERT INTO hosts (name, libvirt_uri, created_at) VALUES (?, ?, ?)",
                     rusqlite::params!["linux", "qemu:///system", "1970-01-01T00:00:00Z"],
                 )?;
-                Ok(tx.last_insert_rowid())
+                Ok(HostId(tx.last_insert_rowid()))
             })
             .await
             .unwrap();
@@ -245,7 +246,7 @@ mod tests {
                     "INSERT INTO hosts (name, libvirt_uri, created_at) VALUES (?, ?, ?)",
                     rusqlite::params!["runner-b", "qemu:///system", "1970-01-01T00:00:00Z"],
                 )?;
-                Ok(tx.last_insert_rowid())
+                Ok(HostId(tx.last_insert_rowid()))
             })
             .await
             .unwrap();

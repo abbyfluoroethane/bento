@@ -189,7 +189,7 @@ pub struct RedefineRequest {
     pub ksm: bool,
     /// The libvirt network of the owner, for example `bento-user-1`.
     pub network: String,
-    pub mac: String,
+    pub mac: bento_types::MacAddr,
     /// The architecture recorded for the instance. A machine of another
     /// architecture refuses (MULTI-NODE 12).
     pub arch: bento_types::Arch,
@@ -217,7 +217,7 @@ pub struct ProvisionRequest {
     /// The libvirt network to attach to, for example `bento-user-1`. The
     /// machine already has it from [`Operation::ApplyNetwork`].
     pub network: String,
-    pub mac: String,
+    pub mac: bento_types::MacAddr,
     /// What cloud-init writes into the guest on first boot (SPEC 5.2).
     /// It carries the address, the gateway, and the owner's keys, so the
     /// machine needs no user table to build it.
@@ -257,7 +257,7 @@ pub struct ImageRequest {
 /// domain.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InstanceRef {
-    pub uuid: String,
+    pub uuid: bento_types::InstanceId,
     pub name: String,
 }
 
@@ -364,7 +364,7 @@ pub struct Inventory {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Domain {
-    pub uuid: String,
+    pub uuid: bento_types::InstanceId,
     pub name: String,
     pub state: bento_types::State,
 }
@@ -411,7 +411,7 @@ pub struct HostSample {
 pub struct DomainUsage {
     /// The UUID, because that is the identifier the controller keys on
     /// (SPEC 7.2). The name is a label and may have changed.
-    pub uuid: String,
+    pub uuid: bento_types::InstanceId,
     /// Cumulative processor time since the domain started, in
     /// nanoseconds.
     pub cpu_time_ns: u64,

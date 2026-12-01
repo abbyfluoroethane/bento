@@ -8,6 +8,7 @@ use std::sync::Arc;
 use anyhow::Result;
 use bento_network::{Applier, Plan, PortRange, Ruleset};
 use bento_store::Store;
+use bento_types::HostId;
 #[cfg(test)]
 use bento_types::Visibility;
 use tokio::sync::Mutex;
@@ -19,7 +20,7 @@ pub(crate) struct Firewall {
     high_ports: PortRange,
     /// This machine: the policy describes its guests and admits the ones
     /// that reach it over the underlay (MULTI-NODE 8.4).
-    host_id: i64,
+    host_id: HostId,
     /// The last applied text. It only picks the log level.
     last: Mutex<Option<String>>,
 }
@@ -30,7 +31,7 @@ impl Firewall {
         plan: Plan,
         applier: Arc<dyn Applier>,
         high_ports: PortRange,
-        host_id: i64,
+        host_id: HostId,
     ) -> Self {
         Self {
             store,
@@ -50,7 +51,7 @@ impl Firewall {
         plan: Plan,
         cfg: &bento_config::Config,
         applier: Arc<dyn Applier>,
-        host_id: i64,
+        host_id: HostId,
     ) -> Self {
         let high_ports = PortRange {
             from: cfg.listen.proxy_port_min,
@@ -86,7 +87,7 @@ pub(crate) async fn build_ruleset(
     store: &Store,
     plan: Plan,
     high_ports: PortRange,
-    host_id: i64,
+    host_id: HostId,
 ) -> Result<Ruleset> {
     let network =
         crate::netstate::machine_network(store, plan, high_ports, host_id, host_id).await?;
@@ -141,21 +142,21 @@ pub(crate) mod tests {
     }
 
     async fn create_web_instance(store: &Store, user: &User, visibility: Visibility) {
-        crate::test_fixtures::seed_image(store, 1).await;
+        crate::test_fixtures::seed_image(store, HostId(1)).await;
         store
             .create_instance(
                 bento_types::Instance {
-                    uuid: "uuid-1".into(),
+                    uuid: crate::test_fixtures::test_uuid("1"),
                     name: "web".into(),
                     owner_id: user.id,
-                    host_id: 1,
+                    host_id: HostId(1),
                     image_name: "debian-13".into(),
                     base_checksum: crate::test_fixtures::seeded_checksum(),
                     arch: crate::test_fixtures::host_arch(),
                     state: bento_types::State::Stopped,
                     desired_state: bento_types::DesiredState::Stopped,
-                    address: "10.100.0.2".into(),
-                    mac: "52:54:00:00:00:01".into(),
+                    address: "10.100.0.2".parse().unwrap(),
+                    mac: "52:54:00:00:00:01".parse().unwrap(),
                     vcpu: 2,
                     memory_mib: 2048,
                     disk_gib: 20,
@@ -178,7 +179,7 @@ pub(crate) mod tests {
     async fn off_instance_keeps_ssh_only() {
         let (_dir, store, plan, user) = store_with_user().await;
         create_web_instance(&store, &user, Visibility::Off).await;
-        let text = build_ruleset(&store, plan, HIGH_PORTS, 1)
+        let text = build_ruleset(&store, plan, HIGH_PORTS, HostId(1))
             .await
             .unwrap()
             .render()
@@ -191,7 +192,7 @@ pub(crate) mod tests {
     async fn reload_always_applies() {
         let (_dir, store, plan, _) = store_with_user().await;
         let applier = Arc::new(RecordingApplier::default());
-        let firewall = Firewall::new(store.clone(), plan, applier.clone(), HIGH_PORTS, 1);
+        let firewall = Firewall::new(store.clone(), plan, applier.clone(), HIGH_PORTS, HostId(1));
         firewall.reload().await.unwrap();
         firewall.reload().await.unwrap();
         assert_eq!(applier.0.lock().unwrap().len(), 2);
@@ -207,7 +208,7 @@ pub(crate) mod tests {
     async fn a_flushed_table_is_restored_by_the_next_reload() {
         let (_dir, store, plan, _) = store_with_user().await;
         let applier = Arc::new(RecordingApplier::default());
-        let firewall = Firewall::new(store, plan, applier.clone(), HIGH_PORTS, 1);
+        let firewall = Firewall::new(store, plan, applier.clone(), HIGH_PORTS, HostId(1));
         firewall.reload().await.unwrap();
         // `nft flush ruleset` empties the kernel. The recorder stands for it.
         applier.0.lock().unwrap().clear();
@@ -221,18 +222,18 @@ pub(crate) mod tests {
         create_web_instance(&store, &user, Visibility::Public).await;
         let applier = Arc::new(RecordingApplier::default());
         let range = HIGH_PORTS;
-        let serve = Firewall::new(store.clone(), plan, applier.clone(), range, 1);
-        let sshd = Firewall::new(store.clone(), plan, applier.clone(), range, 1);
+        let serve = Firewall::new(store.clone(), plan, applier.clone(), range, HostId(1));
+        let sshd = Firewall::new(store.clone(), plan, applier.clone(), range, HostId(1));
         serve.reload().await.unwrap();
         let public = applier.0.lock().unwrap().last().cloned().unwrap();
         store
-            .set_visibility("uuid-1", Visibility::Off)
+            .set_visibility(crate::test_fixtures::test_uuid("1"), Visibility::Off)
             .await
             .unwrap();
         sshd.reload().await.unwrap();
         assert_ne!(applier.0.lock().unwrap().last(), Some(&public));
         store
-            .set_visibility("uuid-1", Visibility::Public)
+            .set_visibility(crate::test_fixtures::test_uuid("1"), Visibility::Public)
             .await
             .unwrap();
         serve.reload().await.unwrap();
@@ -249,11 +250,11 @@ pub(crate) mod tests {
         cfg.listen.proxy_port_max = 20999;
         let first = Arc::new(RecordingApplier::default());
         let second = Arc::new(RecordingApplier::default());
-        Firewall::for_config(store.clone(), plan, &cfg, first.clone(), 1)
+        Firewall::for_config(store.clone(), plan, &cfg, first.clone(), HostId(1))
             .reload()
             .await
             .unwrap();
-        Firewall::for_config(store, plan, &cfg, second.clone(), 1)
+        Firewall::for_config(store, plan, &cfg, second.clone(), HostId(1))
             .reload()
             .await
             .unwrap();

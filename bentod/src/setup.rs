@@ -12,7 +12,7 @@ use bento_images::Store as ImageStore;
 use bento_lifecycle::Manager;
 use bento_network::Plan;
 use bento_store::Store;
-use bento_types::Capacity;
+use bento_types::{Capacity, HostId};
 
 use crate::adapters::{ImageDb, LifecycleStore};
 
@@ -55,12 +55,12 @@ impl App {
     /// (SPEC 4.1).
     pub(crate) async fn connect_libvirt(&self) -> Result<Arc<Client>> {
         Ok(Arc::new(
-            Client::connect(socket_path(&self.cfg.libvirt_uri)).await?,
+            Client::connect(socket_path(&self.cfg.libvirt_uri).as_deref()).await?,
         ))
     }
 
     /// Returns the content-addressed image store over the database (SPEC 5.1).
-    pub(crate) fn image_store(&self, host_id: i64) -> Arc<ImageStore> {
+    pub(crate) fn image_store(&self, host_id: HostId) -> Arc<ImageStore> {
         Arc::new(ImageStore::new(
             &self.cfg.image_dir,
             ImageDb {
@@ -85,7 +85,7 @@ impl App {
     }
 
     /// Builds the lifecycle manager over the given hypervisor connection.
-    pub(crate) fn manager(&self, hypervisor: Arc<Client>, host_id: i64) -> Result<Arc<Manager>> {
+    pub(crate) fn manager(&self, hypervisor: Arc<Client>, host_id: HostId) -> Result<Arc<Manager>> {
         self.manager_with_runners(hypervisor, host_id, None)
     }
 
@@ -99,7 +99,7 @@ impl App {
     pub(crate) fn manager_with_runners(
         &self,
         hypervisor: Arc<Client>,
-        host_id: i64,
+        host_id: HostId,
         runners: Option<crate::runners::InstanceSync>,
     ) -> Result<Arc<Manager>> {
         let images = self.image_store(host_id);
@@ -217,8 +217,8 @@ fn capacity_from(memory_bytes: u64, storage_bytes: u64, overcommit_ratio: f64) -
 }
 
 /// The Unix socket of the configured libvirt URI (SPEC 4.1).
-pub(crate) fn socket_path(uri: &str) -> PathBuf {
-    bento_preflight::libvirt_socket_path(uri)
+pub(crate) fn socket_path(uri: &str) -> Option<PathBuf> {
+    Some(bento_preflight::libvirt_socket_path(uri))
 }
 
 pub(crate) fn default_image(cfg: &Config) -> Option<String> {
@@ -289,11 +289,11 @@ mod tests {
     fn helper_parsing() {
         assert_eq!(
             socket_path("qemu:///system"),
-            PathBuf::from(bento_hypervisor::DEFAULT_SOCKET_PATH)
+            Some(PathBuf::from(bento_hypervisor::DEFAULT_SOCKET_PATH))
         );
         assert_eq!(
             socket_path("qemu:///system?socket=/run/libvirt/virtqemud-sock"),
-            PathBuf::from("/run/libvirt/virtqemud-sock")
+            Some(PathBuf::from("/run/libvirt/virtqemud-sock"))
         );
         assert_eq!(control_url("127.0.0.1:8080"), "http://127.0.0.1:8080");
         assert_eq!(control_url(":8080"), "http://127.0.0.1:8080");

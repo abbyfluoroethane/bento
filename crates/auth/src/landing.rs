@@ -135,6 +135,7 @@ mod tests {
     use crate::test_support::{
         FakeClock, TEST_EPOCH, new_oidc_service, new_oidc_service_with_signups, new_test_service,
     };
+    use bento_types::UserId;
     use http::header::{ACCEPT, COOKIE, LOCATION, SET_COOKIE};
 
     fn browser() -> HeaderMap {
@@ -155,7 +156,7 @@ mod tests {
     #[tokio::test]
     async fn a_signed_in_visitor_reaches_the_dashboard() {
         let test = new_oidc_service();
-        let session = test.service.new_session(42).await.unwrap();
+        let session = test.service.new_session(UserId(42)).await.unwrap();
         let mut headers = browser();
         headers.insert(
             COOKIE,
@@ -238,7 +239,7 @@ mod tests {
     #[tokio::test]
     async fn logging_out_is_not_undone_by_the_probe() {
         let test = new_oidc_service();
-        let session = test.service.new_session(42).await.unwrap();
+        let session = test.service.new_session(UserId(42)).await.unwrap();
         let mut headers = browser();
         headers.insert(
             COOKIE,

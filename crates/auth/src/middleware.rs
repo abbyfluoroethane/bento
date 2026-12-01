@@ -1,17 +1,14 @@
+use bento_types::UserId;
 use http::StatusCode;
 use http::header::{HeaderValue, WWW_AUTHENTICATE};
 use http::request::Parts;
 
 use crate::{HttpResponse, Service, bearer_token, redirect_response, text_response};
 
-/// The authenticated Bento user ID stored in request extensions.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct UserId(pub i64);
-
 /// Returns the authenticated user ID placed in request extensions, if
 /// any.
-pub fn user_id_from_parts(parts: &Parts) -> Option<i64> {
-    parts.extensions.get::<UserId>().map(|user| user.0)
+pub fn user_id_from_parts(parts: &Parts) -> Option<UserId> {
+    parts.extensions.get::<UserId>().copied()
 }
 
 fn unauthorized() -> Box<HttpResponse> {
@@ -41,7 +38,7 @@ impl Service {
             let target = format!("{}?next={encoded}", self.login_path);
             return Err(Box::new(redirect_response(&target)));
         };
-        parts.extensions.insert(UserId(session.user_id));
+        parts.extensions.insert(session.user_id);
         Ok(())
     }
 
@@ -59,7 +56,7 @@ impl Service {
             .authenticate_token(plaintext)
             .await
             .map_err(|_| unauthorized())?;
-        parts.extensions.insert(UserId(token.user_id));
+        parts.extensions.insert(token.user_id);
         Ok(())
     }
 
@@ -97,7 +94,7 @@ mod tests {
         let clock = FakeClock::new(TEST_EPOCH);
         let (service, _, _, _) = new_test_service(&clock);
         let service = service.with_session_ttl(Duration::HOUR);
-        let session = service.new_session(7).await.unwrap();
+        let session = service.new_session(UserId(7)).await.unwrap();
 
         let mut request = parts("/instances/web?tab=ports");
         let response = service.require_session(&mut request).await.unwrap_err();
@@ -112,7 +109,7 @@ mod tests {
             HeaderValue::from_str(&format!("{SESSION_COOKIE_NAME}={}", session.id)).unwrap(),
         );
         service.require_session(&mut request).await.unwrap();
-        assert_eq!(user_id_from_parts(&request), Some(7));
+        assert_eq!(user_id_from_parts(&request), Some(UserId(7)));
 
         clock.advance(Duration::hours(2));
         let response = service.require_session(&mut request).await.unwrap_err();
@@ -123,7 +120,7 @@ mod tests {
     async fn require_token() {
         let clock = FakeClock::new(TEST_EPOCH);
         let (service, _, _, _) = new_test_service(&clock);
-        let (plaintext, _) = service.mint_token(3, Duration::HOUR).await.unwrap();
+        let (plaintext, _) = service.mint_token(UserId(3), Duration::HOUR).await.unwrap();
 
         let mut request = parts("/api/instances");
         let response = service.require_token(&mut request).await.unwrap_err();
@@ -135,7 +132,7 @@ mod tests {
             HeaderValue::from_str(&format!("Bearer {plaintext}")).unwrap(),
         );
         service.require_token(&mut request).await.unwrap();
-        assert_eq!(user_id_from_parts(&request), Some(3));
+        assert_eq!(user_id_from_parts(&request), Some(UserId(3)));
 
         clock.advance(Duration::hours(2));
         let response = service.require_token(&mut request).await.unwrap_err();
@@ -147,8 +144,8 @@ mod tests {
         let clock = FakeClock::new(TEST_EPOCH);
         let (service, _, _, _) = new_test_service(&clock);
         let service = service.with_session_ttl(Duration::HOUR);
-        let session = service.new_session(7).await.unwrap();
-        let (plaintext, _) = service.mint_token(3, Duration::HOUR).await.unwrap();
+        let session = service.new_session(UserId(7)).await.unwrap();
+        let (plaintext, _) = service.mint_token(UserId(3), Duration::HOUR).await.unwrap();
 
         let mut request = parts("/");
         request.headers.insert(
@@ -163,14 +160,14 @@ mod tests {
             .require_session_or_token(&mut request)
             .await
             .unwrap();
-        assert_eq!(user_id_from_parts(&request), Some(3));
+        assert_eq!(user_id_from_parts(&request), Some(UserId(3)));
 
         request.headers.remove(AUTHORIZATION);
         service
             .require_session_or_token(&mut request)
             .await
             .unwrap();
-        assert_eq!(user_id_from_parts(&request), Some(7));
+        assert_eq!(user_id_from_parts(&request), Some(UserId(7)));
 
         request.headers.insert(
             AUTHORIZATION,
@@ -195,6 +192,6 @@ mod tests {
         let mut request = parts("/");
         assert_eq!(user_id_from_parts(&request), None);
         request.extensions.insert(UserId(9));
-        assert_eq!(user_id_from_parts(&request), Some(9));
+        assert_eq!(user_id_from_parts(&request), Some(UserId(9)));
     }
 }

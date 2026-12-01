@@ -235,10 +235,10 @@ impl App {
         let socket = self
             .config
             .as_ref()
-            .map(|config| bento_preflight::libvirt_socket_path(&config.libvirt_uri))
-            .unwrap_or_default();
+            .ok()
+            .map(|config| bento_preflight::libvirt_socket_path(&config.libvirt_uri));
         self.checks = self.host_checks();
-        self.census = runtime.block_on(libvirt::census(&socket));
+        self.census = runtime.block_on(libvirt::census(socket.as_deref()));
         self.fleet = View::read(
             runtime,
             self.role,

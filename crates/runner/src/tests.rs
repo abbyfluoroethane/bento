@@ -1,5 +1,6 @@
 use std::time::Duration;
 
+use bento_types::InstanceId;
 use time::OffsetDateTime;
 
 use crate::protocol::Refusal;
@@ -33,7 +34,7 @@ fn envelope(op: Operation) -> Envelope {
 
 fn instance() -> InstanceRef {
     InstanceRef {
-        uuid: "uuid-web".into(),
+        uuid: InstanceId::from_u128(1),
         name: "web".into(),
     }
 }
@@ -43,7 +44,7 @@ fn change(generation: i64, digest: &str, request_id: &str) -> Envelope {
     Envelope {
         request_id: request_id.into(),
         object: Some(ObjectFence {
-            object_id: instance().uuid,
+            object_id: instance().uuid.to_string(),
             generation,
             digest: digest.into(),
         }),

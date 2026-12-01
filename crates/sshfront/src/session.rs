@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use bento_types::{Instance, State, User};
+use bento_types::{Instance, State, User, UserId};
 use bytes::Bytes;
 use russh::keys::PrivateKeyWithHashAlg;
 use russh::server::{Handle, Msg};
@@ -406,12 +406,12 @@ async fn dispatch(server: &Server, authenticated: Authenticated, session: Box<dy
 /// Implements SPEC 10 steps 4-6: the SSH user name is the instance name,
 /// resolved to a UUID, and the connecting user must own it or hold a share on
 /// that UUID.
-async fn resolve_instance(server: &Server, name: &str, user_id: i64) -> Option<Instance> {
+async fn resolve_instance(server: &Server, name: &str, user_id: UserId) -> Option<Instance> {
     if name.is_empty() {
         return None;
     }
     let instance = server.instances.instance_by_name(name).await.ok()?;
-    match server.instances.has_access(&instance.uuid, user_id).await {
+    match server.instances.has_access(instance.uuid, user_id).await {
         Ok(true) => Some(instance),
         Ok(false) | Err(_) => None,
     }
@@ -426,7 +426,7 @@ async fn resolve_instance(server: &Server, name: &str, user_id: i64) -> Option<I
 pub(crate) async fn proxy(
     server: &Server,
     instance: Instance,
-    user_id: Option<i64>,
+    user_id: Option<UserId>,
     mut session: SessionParts,
 ) {
     // Step 7 starts a stopped instance without changing desired state. The
@@ -449,7 +449,7 @@ pub(crate) async fn proxy(
     }
 
     // Step 8 waits for sshd in the guest, for 120 seconds by default.
-    let address = guest_address(&instance.address);
+    let address = std::net::SocketAddr::new(instance.address.into(), 22).to_string();
     let timeout = server.start_timeout;
     let interval = server.dial_interval;
     let connection = match wait_ssh(server, &address, timeout, interval).await {
@@ -477,13 +477,13 @@ pub(crate) async fn proxy(
     }
 
     // SPEC 12: last_seen_at records the last SSH connection.
-    let _ = server.instances.touch_last_seen(&instance.uuid).await;
+    let _ = server.instances.touch_last_seen(instance.uuid).await;
 
     // Steps 9 and 10 open the guest session and join both directions.
     join(server, &instance, connection, session).await;
 }
 
-async fn still_the_same(server: &Server, snapshot: &Instance, user_id: Option<i64>) -> bool {
+async fn still_the_same(server: &Server, snapshot: &Instance, user_id: Option<UserId>) -> bool {
     let Ok(current) = server.instances.instance_by_name(&snapshot.name).await else {
         return false;
     };
@@ -492,17 +492,10 @@ async fn still_the_same(server: &Server, snapshot: &Instance, user_id: Option<i6
     }
     match user_id {
         Some(user_id) => matches!(
-            server.instances.has_access(&current.uuid, user_id).await,
+            server.instances.has_access(current.uuid, user_id).await,
             Ok(true)
         ),
         None => true,
-    }
-}
-
-fn guest_address(address: &str) -> String {
-    match address.parse::<std::net::IpAddr>() {
-        Ok(std::net::IpAddr::V6(_)) => format!("[{address}]:22"),
-        Ok(std::net::IpAddr::V4(_)) | Err(_) => format!("{address}:22"),
     }
 }
 
@@ -978,7 +971,9 @@ mod tests {
     use crate::StartError;
     use async_trait::async_trait;
     use bento_store::Error as StoreError;
-    use bento_types::{DesiredState, Instance, SshKey, State, User, Visibility};
+    use bento_types::{
+        DesiredState, HostId, Instance, InstanceId, SshKey, State, User, UserId, Visibility,
+    };
     use russh::keys::{Algorithm, PrivateKey};
     use time::OffsetDateTime;
     use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
@@ -1004,7 +999,7 @@ mod tests {
             Err(StoreError::NotFound)
         }
 
-        async fn user_by_id(&self, _id: i64) -> bento_store::Result<User> {
+        async fn user_by_id(&self, _id: UserId) -> bento_store::Result<User> {
             Err(StoreError::NotFound)
         }
     }
@@ -1012,8 +1007,8 @@ mod tests {
     #[derive(Default)]
     struct FakeInstances {
         by_name: Mutex<HashMap<String, Instance>>,
-        access: Mutex<HashMap<String, Vec<i64>>>,
-        touched: Mutex<Vec<String>>,
+        access: Mutex<HashMap<InstanceId, Vec<UserId>>>,
+        touched: Mutex<Vec<InstanceId>>,
     }
 
     #[async_trait]
@@ -1027,17 +1022,21 @@ mod tests {
                 .ok_or(StoreError::NotFound)
         }
 
-        async fn has_access(&self, instance_uuid: &str, user_id: i64) -> bento_store::Result<bool> {
+        async fn has_access(
+            &self,
+            instance_uuid: InstanceId,
+            user_id: UserId,
+        ) -> bento_store::Result<bool> {
             Ok(self
                 .access
                 .lock()
                 .unwrap()
-                .get(instance_uuid)
+                .get(&instance_uuid)
                 .is_some_and(|users| users.contains(&user_id)))
         }
 
-        async fn touch_last_seen(&self, uuid: &str) -> bento_store::Result<()> {
-            self.touched.lock().unwrap().push(uuid.to_owned());
+        async fn touch_last_seen(&self, uuid: InstanceId) -> bento_store::Result<()> {
+            self.touched.lock().unwrap().push(uuid);
             Ok(())
         }
     }
@@ -1249,28 +1248,28 @@ mod tests {
 
     fn user(name: &str) -> User {
         User {
-            id: 1,
+            id: UserId(1),
             name: name.to_owned(),
             email: format!("{name}@example.com"),
             oidc_subject: None,
-            subnet: "10.100.0.0/24".to_owned(),
+            subnet: "10.100.0.0/24".parse().unwrap(),
             created_at: OffsetDateTime::UNIX_EPOCH,
         }
     }
 
     fn web_instance(state: State) -> Instance {
         Instance {
-            uuid: "uuid-web".to_owned(),
+            uuid: InstanceId::from_u128(1),
             name: "web".to_owned(),
-            owner_id: 1,
-            host_id: 1,
+            owner_id: UserId(1),
+            host_id: HostId(1),
             image_name: "debian".to_owned(),
             base_checksum: bento_types::Checksum::filled(1),
             arch: bento_types::Arch::X86_64,
             state,
             desired_state: DesiredState::Running,
-            address: "10.100.0.2".to_owned(),
-            mac: "52:54:00:00:00:02".to_owned(),
+            address: "10.100.0.2".parse().unwrap(),
+            mac: "52:54:00:00:00:02".parse().unwrap(),
             vcpu: 2,
             memory_mib: 2048,
             disk_gib: 20,
@@ -1325,7 +1324,7 @@ mod tests {
                     .access
                     .lock()
                     .unwrap()
-                    .insert("uuid-web".to_owned(), vec![1]);
+                    .insert(InstanceId::from_u128(1), vec![UserId(1)]);
             }
             let starter = Arc::new(FakeStarter::default());
             let cli = Arc::new(FakeCli {
@@ -1357,7 +1356,7 @@ mod tests {
             .access
             .lock()
             .unwrap()
-            .insert("uuid-web".to_owned(), vec![1]);
+            .insert(InstanceId::from_u128(1), vec![UserId(1)]);
         let cli = Arc::new(FakeCli::default());
         let server = test_server(instances, Arc::new(FakeStarter::default()), cli.clone());
         let fake = fake_session("web", "", false).await;
@@ -1388,7 +1387,7 @@ mod tests {
             .access
             .lock()
             .unwrap()
-            .insert("uuid-web".to_owned(), vec![1]);
+            .insert(InstanceId::from_u128(1), vec![UserId(1)]);
         let fake = fake_session("web", "", false).await;
         dispatch(&server, Authenticated::User(user("frank")), fake.term).await;
         assert_eq!(starter.started.lock().unwrap().as_slice(), &["web"]);
@@ -1414,7 +1413,7 @@ mod tests {
             .access
             .lock()
             .unwrap()
-            .insert("uuid-web".to_owned(), vec![1]);
+            .insert(InstanceId::from_u128(1), vec![UserId(1)]);
         let starter = Arc::new(FakeStarter::default());
         let server = test_server(instances, starter.clone(), Arc::new(FakeCli::default()));
         let fake = fake_session("web", "", false).await;
@@ -1477,8 +1476,8 @@ mod tests {
 
     fn linked_user_row() -> User {
         User {
-            id: 9,
-            subnet: "10.100.7.0/24".to_owned(),
+            id: UserId(9),
+            subnet: "10.100.7.0/24".parse().unwrap(),
             ..user("carol")
         }
     }
@@ -1734,7 +1733,7 @@ mod tests {
             .access
             .lock()
             .unwrap()
-            .insert("uuid-web".to_owned(), vec![1]);
+            .insert(InstanceId::from_u128(1), vec![UserId(1)]);
         let mut server = test_server(
             instances,
             Arc::new(FakeStarter::default()),
@@ -1772,7 +1771,7 @@ mod tests {
         let instance = web_instance(State::Running);
         tokio::time::timeout(
             Duration::from_secs(5),
-            super::proxy(&server, instance, Some(1), parts),
+            super::proxy(&server, instance, Some(UserId(1)), parts),
         )
         .await
         .expect("the session did not end after a failed write");
@@ -1802,7 +1801,7 @@ mod tests {
         };
         let session = tokio::spawn({
             let instance = web_instance(State::Running);
-            async move { super::proxy(&server, instance, Some(1), parts).await }
+            async move { super::proxy(&server, instance, Some(UserId(1)), parts).await }
         });
         // Wait until the guest output arrives: the session is joined.
         for _ in 0..100 {
@@ -1848,7 +1847,7 @@ mod tests {
                 "removed and replaced at the same address",
                 Box::new(|instances: &FakeInstances| {
                     let mut other = web_instance(State::Running);
-                    other.uuid = "uuid-other".to_owned();
+                    other.uuid = InstanceId::from_u128(2);
                     instances
                         .by_name
                         .lock()
@@ -1860,7 +1859,7 @@ mod tests {
                 "moved to another address",
                 Box::new(|instances: &FakeInstances| {
                     let mut moved = web_instance(State::Running);
-                    moved.address = "10.100.0.9".to_owned();
+                    moved.address = "10.100.0.9".parse().unwrap();
                     instances
                         .by_name
                         .lock()

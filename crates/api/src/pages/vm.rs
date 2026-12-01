@@ -80,7 +80,7 @@ async fn page(
     };
     let (shell, instance) = load(state, user, uuid, &path, params).await?;
     let shares = if tab == Tab::Sharing && instance.owner_id == user.id {
-        match state.0.store.shares_for(&instance.uuid).await {
+        match state.0.store.shares_for(instance.uuid).await {
             Ok(shares) => {
                 let mut views = Vec::with_capacity(shares.len());
                 for share in shares {
@@ -117,7 +117,7 @@ async fn page(
         match state
             .0
             .metrics
-            .instance(&instance.uuid, std::time::Duration::from_secs(60))
+            .instance(instance.uuid, std::time::Duration::from_secs(60))
             .await
         {
             Ok(metrics) => (metrics.storage_used_gib, metrics.placeholder),
@@ -273,7 +273,7 @@ pub(crate) async fn metrics(
     match state
         .0
         .metrics
-        .instance(&instance.uuid, window_from(&params))
+        .instance(instance.uuid, window_from(&params))
         .await
     {
         Ok(metrics) => json(&InstanceMetricsJson {
@@ -431,14 +431,14 @@ pub(crate) async fn save_settings(
     };
     let mut changed = Vec::new();
     if spec != current {
-        if let Err(error) = state.0.lifecycle.resize(&instance.uuid, spec).await {
+        if let Err(error) = state.0.lifecycle.resize(instance.uuid, spec).await {
             let (status, message) = error_parts(&error);
             return fail(message, status).await;
         }
         changed.push("resources");
     }
     if port != instance.http_port {
-        if let Err(error) = state.0.lifecycle.set_http_port(&instance.uuid, port).await {
+        if let Err(error) = state.0.lifecycle.set_http_port(instance.uuid, port).await {
             let (status, message) = error_parts(&error);
             return fail(message, status).await;
         }
@@ -448,7 +448,7 @@ pub(crate) async fn save_settings(
         if let Err(error) = state
             .0
             .lifecycle
-            .set_visibility(&instance.uuid, visibility)
+            .set_visibility(instance.uuid, visibility)
             .await
         {
             let (status, message) = error_parts(&error);
@@ -457,7 +457,7 @@ pub(crate) async fn save_settings(
         changed.push("visibility");
     }
     if new_name != instance.name {
-        if let Err(error) = state.0.lifecycle.rename(&instance.uuid, &new_name).await {
+        if let Err(error) = state.0.lifecycle.rename(instance.uuid, &new_name).await {
             let (status, message) = error_parts(&error);
             return fail(message, status).await;
         }
@@ -508,7 +508,7 @@ pub(crate) async fn add_share(
         return Ok(warn(&path, "You own this VM"));
     }
     Ok(
-        match state.0.store.add_share(&instance.uuid, target.id).await {
+        match state.0.store.add_share(instance.uuid, target.id).await {
             Ok(()) => done(&path, &format!("Shared with {}", target.name)),
             Err(error) => {
                 let (_, message) = error_parts(&error);
@@ -533,7 +533,7 @@ pub(crate) async fn remove_share(
         Err(error) => return Err(failed(&state, &user, &path, error).await.into()),
     };
     Ok(
-        match state.0.store.remove_share(&instance.uuid, target.id).await {
+        match state.0.store.remove_share(instance.uuid, target.id).await {
             Ok(()) => done(&path, &format!("Revoked {}", target.name)),
             Err(error) => {
                 let (_, message) = error_parts(&error);
@@ -556,26 +556,24 @@ async fn action(
 ) -> Result<Response, HandlerError> {
     let path = format!("/vm/{uuid}/danger");
     let instance = owned(&state, &user, &uuid, &path).await?;
-    Ok(
-        match action.run(&*state.0.lifecycle, &instance.uuid).await {
-            Ok(()) => done(
-                &path,
-                &format!(
-                    "{} {}",
-                    match action {
-                        Action::Start => "Starting",
-                        Action::Stop => "Stopping",
-                        Action::Restart => "Restarting",
-                    },
-                    instance.name
-                ),
+    Ok(match action.run(&*state.0.lifecycle, instance.uuid).await {
+        Ok(()) => done(
+            &path,
+            &format!(
+                "{} {}",
+                match action {
+                    Action::Start => "Starting",
+                    Action::Stop => "Stopping",
+                    Action::Restart => "Restarting",
+                },
+                instance.name
             ),
-            Err(error) => {
-                let (_, message) = error_parts(&error);
-                warn(&path, &message)
-            }
-        },
-    )
+        ),
+        Err(error) => {
+            let (_, message) = error_parts(&error);
+            warn(&path, &message)
+        }
+    })
 }
 
 pub(crate) async fn start(
@@ -620,7 +618,7 @@ pub(crate) async fn delete(
     if form.confirm.trim() != instance.name {
         return Ok(warn(&path, "Name does not match"));
     }
-    Ok(match state.0.lifecycle.delete(&instance.uuid).await {
+    Ok(match state.0.lifecycle.delete(instance.uuid).await {
         Ok(()) => done("/", &format!("Deleted {}", instance.name)),
         Err(error) => {
             let (_, message) = error_parts(&error);

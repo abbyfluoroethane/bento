@@ -136,6 +136,7 @@ async fn sshd_inner(app: &App) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use bento_network::Plan;
+    use bento_types::HostId;
 
     use super::*;
     use crate::firewall::tests::RecordingApplier;
@@ -152,7 +153,7 @@ mod tests {
             Plan::new("10.100.0.0/16").unwrap(),
             applier.clone(),
             crate::firewall::tests::HIGH_PORTS,
-            1,
+            HostId(1),
         );
         prepare_firewall(&firewall).await.unwrap();
         assert_eq!(applier.0.lock().unwrap().len(), 1);

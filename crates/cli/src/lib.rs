@@ -213,7 +213,7 @@ impl Cli {
         if instance.owner_id == env.user.id {
             return Some(instance);
         }
-        match self.store.has_access(&instance.uuid, env.user.id).await {
+        match self.store.has_access(instance.uuid, env.user.id).await {
             Ok(true) => Some(instance),
             Ok(false) => {
                 env.access_denied(name);

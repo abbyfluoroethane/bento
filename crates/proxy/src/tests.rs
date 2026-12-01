@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use bento_types::{DesiredState, Instance, State, Visibility};
+use bento_types::{DesiredState, HostId, Instance, State, UserId, Visibility};
 use bytes::Bytes;
 use http::{Method, Request, Response, StatusCode, header};
 use http_body_util::BodyExt;
@@ -56,7 +56,7 @@ impl InstanceSource for FakeSource {
 
 struct FakeSessions {
     access: Access,
-    checked: Mutex<Vec<String>>,
+    checked: Mutex<Vec<InstanceId>>,
 }
 
 impl FakeSessions {
@@ -70,8 +70,8 @@ impl FakeSessions {
 
 #[async_trait]
 impl SessionChecker for FakeSessions {
-    async fn access(&self, _: &Request<ProxyBody>, uuid: &str) -> Access {
-        self.checked.lock().unwrap().push(uuid.to_owned());
+    async fn access(&self, _: &Request<ProxyBody>, uuid: InstanceId) -> Access {
+        self.checked.lock().unwrap().push(uuid);
         self.access
     }
 }
@@ -201,6 +201,14 @@ fn builder(source: Arc<dyn InstanceSource>) -> ProxyBuilder {
     ProxyBuilder::new(TEST_BASE, source)
 }
 
+/// A stable id for a test instance, derived from its name.
+fn instance_id(name: &str) -> InstanceId {
+    InstanceId::from_u128(
+        name.bytes()
+            .fold(1u128, |id, byte| id * 257 + u128::from(byte)),
+    )
+}
+
 fn request(host: &str) -> Request<ProxyBody> {
     Request::builder()
         .method(Method::GET)
@@ -212,17 +220,17 @@ fn request(host: &str) -> Request<ProxyBody> {
 
 fn running_instance(name: &str, visibility: Visibility) -> Instance {
     Instance {
-        uuid: format!("uuid-{name}"),
+        uuid: instance_id(name),
         name: name.to_owned(),
-        owner_id: 42,
-        host_id: 1,
+        owner_id: UserId(42),
+        host_id: HostId(1),
         image_name: "debian".to_owned(),
         base_checksum: bento_types::Checksum::filled(1),
         arch: bento_types::Arch::X86_64,
         state: State::Running,
         desired_state: DesiredState::Running,
-        address: "10.42.1.2".to_owned(),
-        mac: "02:00:00:00:00:01".to_owned(),
+        address: Ipv4Addr::new(10, 42, 1, 2),
+        mac: "02:00:00:00:00:01".parse().unwrap(),
         vcpu: 2,
         memory_mib: 2048,
         disk_gib: 20,
@@ -478,7 +486,7 @@ async fn authorization_runs_per_request_and_keys_on_uuid() {
             .status(),
         StatusCode::OK
     );
-    assert_eq!(&*sessions.checked.lock().unwrap(), &["uuid-box"]);
+    assert_eq!(&*sessions.checked.lock().unwrap(), &[instance_id("box")]);
 
     let (transport, _) = ok_transport();
     let forbidden_proxy = builder(source)
@@ -762,7 +770,7 @@ struct HeaderSpy(Mutex<Vec<(Option<String>, Option<String>)>>);
 
 #[async_trait]
 impl SessionChecker for HeaderSpy {
-    async fn access(&self, request: &Request<ProxyBody>, _: &str) -> Access {
+    async fn access(&self, request: &Request<ProxyBody>, _: InstanceId) -> Access {
         let get = |name| {
             request
                 .headers()
@@ -832,7 +840,7 @@ async fn forward_end_to_end() {
             .unwrap();
     });
     let mut instance = running_instance("box", Visibility::Public);
-    instance.address = address.ip().to_string();
+    instance.address = address.ip().to_string().parse().unwrap();
     instance.http_port = address.port();
     let proxy = builder(FakeSource::with(instance)).build().unwrap();
     let (status, _, body) = response_parts(
@@ -938,12 +946,12 @@ async fn unavailable_page_escapes_instance_name() {
     assert!(body.contains("&lt;script&gt;"));
 }
 
-struct FakeLastSeen(Mutex<Vec<String>>);
+struct FakeLastSeen(Mutex<Vec<InstanceId>>);
 
 #[async_trait]
 impl LastSeenRecorder for FakeLastSeen {
-    async fn touch_last_seen(&self, uuid: &str) -> Result<(), StoreError> {
-        self.0.lock().unwrap().push(uuid.to_owned());
+    async fn touch_last_seen(&self, uuid: InstanceId) -> Result<(), StoreError> {
+        self.0.lock().unwrap().push(uuid);
         Ok(())
     }
 }
@@ -974,7 +982,7 @@ async fn last_seen_is_touched_only_on_forward() {
             .status(),
         StatusCode::OK
     );
-    assert_eq!(&*recorder.0.lock().unwrap(), &["uuid-box"]);
+    assert_eq!(&*recorder.0.lock().unwrap(), &[instance_id("box")]);
     assert_eq!(
         proxy
             .handle(request(&format!("idle.{TEST_BASE}")), DEFAULT_PORT, REMOTE)
@@ -982,7 +990,7 @@ async fn last_seen_is_touched_only_on_forward() {
             .status(),
         StatusCode::SERVICE_UNAVAILABLE
     );
-    assert_eq!(&*recorder.0.lock().unwrap(), &["uuid-box"]);
+    assert_eq!(&*recorder.0.lock().unwrap(), &[instance_id("box")]);
 }
 
 #[tokio::test]
@@ -1213,7 +1221,7 @@ struct SwitchSessions(Mutex<Access>);
 
 #[async_trait]
 impl SessionChecker for SwitchSessions {
-    async fn access(&self, _: &Request<ProxyBody>, _: &str) -> Access {
+    async fn access(&self, _: &Request<ProxyBody>, _: InstanceId) -> Access {
         *self.0.lock().unwrap()
     }
 }
@@ -1322,7 +1330,7 @@ async fn assert_tunnel_closes(client: &mut tokio::net::TcpStream) {
 
 fn instance_at(upstream: SocketAddr, visibility: Visibility) -> Instance {
     let mut instance = running_instance("box", visibility);
-    instance.address = upstream.ip().to_string();
+    instance.address = upstream.ip().to_string().parse().unwrap();
     instance.http_port = upstream.port();
     instance
 }
@@ -1389,7 +1397,7 @@ async fn tunnel_ends_when_the_name_changes_hands() {
     let front = serve_front(Arc::new(proxy)).await;
 
     let mut client = open_tunnel(front, "box").await;
-    source.0.lock().unwrap().uuid = "uuid-other".to_owned();
+    source.0.lock().unwrap().uuid = instance_id("other");
     assert_tunnel_closes(&mut client).await;
 }
 
@@ -1414,18 +1422,18 @@ async fn tunnel_ends_on_shutdown() {
 #[test]
 fn a_recheck_revokes_a_missing_or_replaced_instance_and_tolerates_a_lookup_failure() {
     let current = instance_at("127.0.0.1:1".parse().unwrap(), Visibility::Public);
-    let uuid = current.uuid.clone();
+    let uuid = current.uuid;
     assert!(matches!(
-        Recheck::of(Ok(Some(current.clone())), &uuid),
+        Recheck::of(Ok(Some(current.clone())), uuid),
         Recheck::Authorize(_)
     ));
     assert!(matches!(
-        Recheck::of(Ok(Some(current)), "uuid-other"),
+        Recheck::of(Ok(Some(current)), instance_id("other")),
         Recheck::Revoked
     ));
-    assert!(matches!(Recheck::of(Ok(None), &uuid), Recheck::Revoked));
+    assert!(matches!(Recheck::of(Ok(None), uuid), Recheck::Revoked));
     assert!(matches!(
-        Recheck::of(Err(StoreError("database is locked".into())), &uuid),
+        Recheck::of(Err(StoreError("database is locked".into())), uuid),
         Recheck::LookupFailed
     ));
 }

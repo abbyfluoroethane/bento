@@ -34,7 +34,7 @@ impl Census {
 /// Connects, counts, and closes. The connection is not held between
 /// frames: a monitor left open overnight must not keep a libvirt client
 /// alive, and reconnecting costs one local socket round trip.
-pub async fn census(socket: &Path) -> Result<Census, String> {
+pub async fn census(socket: Option<&Path>) -> Result<Census, String> {
     let work = async {
         let client = Client::connect(socket)
             .await
@@ -66,7 +66,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_missing_socket_reports_the_reason_rather_than_hanging() {
-        let error = census(Path::new("/no/such/libvirt-sock"))
+        let error = census(Some(Path::new("/no/such/libvirt-sock")))
             .await
             .expect_err("no socket");
         assert!(!error.is_empty());

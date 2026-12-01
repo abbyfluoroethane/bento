@@ -8,7 +8,7 @@
 //! session cookie and is refused.
 
 use async_trait::async_trait;
-use bento_types::{Pairing, User};
+use bento_types::{Pairing, User, UserId};
 use http::{HeaderMap, StatusCode};
 use time::OffsetDateTime;
 
@@ -42,7 +42,7 @@ pub trait PairingStore: Send + Sync {
     async fn link_pairing(
         &self,
         id: i64,
-        user_id: i64,
+        user_id: UserId,
     ) -> std::result::Result<LinkOutcome, BackendError>;
 }
 
@@ -300,7 +300,7 @@ mod tests {
     fn fixture() -> Fixture {
         let clock = FakeClock::new(TEST_EPOCH);
         let (service, users, _, _) = new_test_service(&clock);
-        users.insert("subject-1", 42, "riley");
+        users.insert("subject-1", UserId(42), "riley");
         let pairings = Arc::new(FakePairingStore::new());
         Fixture {
             service: service.with_pairings(pairings.clone()),
@@ -309,7 +309,7 @@ mod tests {
         }
     }
 
-    async fn signed_in(service: &Service, user_id: i64) -> HeaderMap {
+    async fn signed_in(service: &Service, user_id: UserId) -> HeaderMap {
         let session = service.new_session(user_id).await.unwrap();
         let mut headers = HeaderMap::new();
         headers.insert(
@@ -338,7 +338,7 @@ mod tests {
             service, pairings, ..
         } = fixture();
         let pairing = pairings.insert("tok", TEST_EPOCH + Duration::minutes(3));
-        let headers = signed_in(&service, 42).await;
+        let headers = signed_in(&service, UserId(42)).await;
 
         let page = service.link_page_response(&headers, "tok").await;
         assert_eq!(page.status(), StatusCode::OK);
@@ -354,7 +354,7 @@ mod tests {
         let confirm = service.link_confirm_response(&headers, "tok").await;
         assert_eq!(confirm.status(), StatusCode::OK);
         assert!(confirm.body().contains("Key linked"));
-        assert_eq!(pairings.linked(), vec![(pairing.id, 42)]);
+        assert_eq!(pairings.linked(), vec![(pairing.id, UserId(42))]);
 
         let again = service.link_confirm_response(&headers, "tok").await;
         assert_eq!(again.status(), StatusCode::GONE);
@@ -370,7 +370,7 @@ mod tests {
         let expires = TEST_EPOCH + Duration::minutes(3);
         pairings.insert_for("one", "SHA256:same", expires);
         pairings.insert_for("two", "SHA256:same", expires);
-        let headers = signed_in(&service, 42).await;
+        let headers = signed_in(&service, UserId(42)).await;
 
         let first = service.link_confirm_response(&headers, "one").await;
         assert_eq!(first.status(), StatusCode::OK);
@@ -388,7 +388,7 @@ mod tests {
             clock,
         } = fixture();
         pairings.insert("tok", TEST_EPOCH + Duration::minutes(3));
-        let headers = signed_in(&service, 42).await;
+        let headers = signed_in(&service, UserId(42)).await;
         clock.advance(Duration::minutes(4));
 
         for response in [
@@ -407,7 +407,7 @@ mod tests {
             service, pairings, ..
         } = fixture();
         pairings.insert("tok", TEST_EPOCH + Duration::minutes(3));
-        let headers = signed_in(&service, 42).await;
+        let headers = signed_in(&service, UserId(42)).await;
         let response = service.link_confirm_response(&headers, "forged").await;
         assert_eq!(response.status(), StatusCode::GONE);
         assert!(pairings.linked().is_empty());
@@ -441,11 +441,11 @@ mod tests {
             linked_user_id: None,
         };
         let user = User {
-            id: 42,
+            id: UserId(42),
             name: "riley".into(),
             email: "riley@example.org".into(),
             oidc_subject: Some("subject-1".into()),
-            subnet: "10.100.0.0/24".into(),
+            subnet: "10.100.0.0/24".parse().unwrap(),
             created_at: TEST_EPOCH,
         };
         // The comment is whatever the connecting client put in its key.
@@ -467,11 +467,11 @@ mod tests {
             linked_user_id: None,
         };
         let user = User {
-            id: 42,
+            id: UserId(42),
             name: "riley".into(),
             email: String::new(),
             oidc_subject: None,
-            subnet: "10.100.0.0/24".into(),
+            subnet: "10.100.0.0/24".parse().unwrap(),
             created_at: TEST_EPOCH,
         };
         assert!(!confirm_page("tok", &pairing, &user).contains("Comment"));
@@ -484,7 +484,7 @@ mod tests {
         assert_eq!(PairingState::of(&pairing, now), PairingState::Pending);
         let at_expiry = pairing.expires_at;
         assert_eq!(PairingState::of(&pairing, at_expiry), PairingState::Expired);
-        pairing.linked_user_id = Some(1);
+        pairing.linked_user_id = Some(UserId(1));
         assert_eq!(PairingState::of(&pairing, now), PairingState::Linked);
         assert_eq!(PairingState::of(&pairing, at_expiry), PairingState::Linked);
         assert!(PairingState::Pending.refusal().is_none());

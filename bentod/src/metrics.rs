@@ -36,7 +36,7 @@ use bento_hostinfo::CpuTimes;
 use bento_hypervisor::{DomainSample, DomainSampler};
 use bento_lifecycle::Manager;
 use bento_store::Store;
-use bento_types::Instance;
+use bento_types::{HostId, Instance, InstanceId, UserId};
 
 /// How often [`SamplerTask::tick`] runs. The charts poll on the same
 /// period.
@@ -88,12 +88,12 @@ impl Series {
 }
 
 /// What one instance is using.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct InstanceState {
-    owner_id: i64,
+    owner_id: UserId,
     /// Which machine runs it. The account total measures processor time
     /// against the cores of the machine the instance is really on.
-    host_id: i64,
+    host_id: HostId,
     /// Percentage of the instance's own virtual processors.
     cpu_pct: Series,
     memory_used_mib: Series,
@@ -109,6 +109,21 @@ struct InstanceState {
     /// fresh one. The per-instance series keep their points: the charts
     /// show the gap, and a runner that is away keeps its charts flat.
     last_seen: i64,
+}
+
+impl InstanceState {
+    fn new(owner_id: UserId, host_id: HostId) -> Self {
+        Self {
+            owner_id,
+            host_id,
+            cpu_pct: Series::default(),
+            memory_used_mib: Series::default(),
+            storage_used_gib: 0.0,
+            cpu_ns_per_sec: 0.0,
+            previous: None,
+            last_seen: 0,
+        }
+    }
 }
 
 /// The series of one machine.
@@ -129,8 +144,8 @@ struct HostState {
 struct State {
     /// Keyed by host row id, and ordered by it, so the dashboard lists
     /// the machines in the same order on every poll.
-    hosts: BTreeMap<i64, HostState>,
-    instances: HashMap<String, InstanceState>,
+    hosts: BTreeMap<HostId, HostState>,
+    instances: HashMap<InstanceId, InstanceState>,
 }
 
 /// One host reading, as [`Sampler::record_host`] wants it.
@@ -166,7 +181,7 @@ impl Sampler {
     /// charts stay empty until it answers again.
     pub(crate) fn record_known(
         &self,
-        host_id: i64,
+        host_id: HostId,
         name: &str,
         cpu_count: u64,
         memory_total_mib: u64,
@@ -189,7 +204,7 @@ impl Sampler {
     }
 
     /// Drops the series of a machine that is no longer a host row.
-    pub(crate) fn retain_hosts(&self, live: &[i64]) {
+    pub(crate) fn retain_hosts(&self, live: &[HostId]) {
         let mut state = self.state.lock().expect("metrics state");
         state.hosts.retain(|host_id, _| live.contains(host_id));
     }
@@ -198,7 +213,7 @@ impl Sampler {
     ///
     /// The processor share needs two readings, so the first tick after
     /// startup records memory and storage but no processor point.
-    pub(crate) fn record_host(&self, host_id: i64, name: &str, reading: HostReading, at: i64) {
+    pub(crate) fn record_host(&self, host_id: HostId, name: &str, reading: HostReading, at: i64) {
         let mut state = self.state.lock().expect("metrics state");
         let host = state.hosts.entry(host_id).or_default();
         host.name = name.to_owned();
@@ -232,15 +247,18 @@ impl Sampler {
     /// reading becomes the new baseline instead of a huge spike.
     pub(crate) fn record_instance(
         &self,
-        uuid: &str,
-        owner_id: i64,
-        host_id: i64,
+        uuid: InstanceId,
+        owner_id: UserId,
+        host_id: HostId,
         sample: &DomainSample,
         storage_used_gib: f64,
         at: i64,
     ) {
         let mut state = self.state.lock().expect("metrics state");
-        let entry = state.instances.entry(uuid.to_owned()).or_default();
+        let entry = state
+            .instances
+            .entry(uuid)
+            .or_insert_with(|| InstanceState::new(owner_id, host_id));
         entry.owner_id = owner_id;
         entry.host_id = host_id;
         entry.storage_used_gib = storage_used_gib;
@@ -275,7 +293,7 @@ impl Sampler {
 
     /// Drops the series of an instance that no longer exists, so that a
     /// long-running control plane does not hold a deleted machine.
-    pub(crate) fn retain(&self, live: &[String]) {
+    pub(crate) fn retain(&self, live: &[InstanceId]) {
         let mut state = self.state.lock().expect("metrics state");
         state.instances.retain(|uuid, _| live.contains(uuid));
     }
@@ -302,7 +320,7 @@ pub(crate) struct SamplerTask {
     pub(crate) storage_dir: String,
     /// The machine this controller runs on. Its domains are read through
     /// the local libvirt socket; every other machine is asked.
-    pub(crate) local_host_id: i64,
+    pub(crate) local_host_id: HostId,
     /// Reads the other machines. `None` in a one-machine deployment and
     /// in tests that only exercise the local path.
     pub(crate) remote: Option<Arc<dyn RemoteSampler>>,
@@ -322,7 +340,7 @@ impl SamplerTask {
         self.sampler.retain(
             &instances
                 .iter()
-                .map(|instance| instance.uuid.clone())
+                .map(|instance| instance.uuid)
                 .collect::<Vec<_>>(),
         );
 
@@ -380,10 +398,10 @@ impl SamplerTask {
                     continue;
                 }
             };
-            let overlay = self.manager.overlay_path(&instance.uuid);
+            let overlay = self.manager.overlay_path(instance.uuid);
             let storage_used_gib = overlay_size_gib(&overlay);
             self.sampler.record_instance(
-                &instance.uuid,
+                instance.uuid,
                 instance.owner_id,
                 host.id,
                 &sample,
@@ -431,19 +449,19 @@ impl SamplerTask {
             at,
         );
 
-        let owners: HashMap<&str, i64> = instances
+        let owners: HashMap<InstanceId, UserId> = instances
             .iter()
-            .map(|instance| (instance.uuid.as_str(), instance.owner_id))
+            .map(|instance| (instance.uuid, instance.owner_id))
             .collect();
         for usage in samples.domains {
             // A domain the controller has no row for is not charted.
             // Only the controller can say who owns an instance, and a
             // reading with no owner would land in nobody's total.
-            let Some(owner_id) = owners.get(usage.uuid.as_str()).copied() else {
+            let Some(owner_id) = owners.get(&usage.uuid).copied() else {
                 continue;
             };
             self.sampler.record_instance(
-                &usage.uuid,
+                usage.uuid,
                 owner_id,
                 host.id,
                 &DomainSample {
@@ -515,10 +533,14 @@ impl Metrics for Sampler {
             .collect())
     }
 
-    async fn instance(&self, uuid: &str, window: Duration) -> Result<InstanceMetrics, BoxError> {
+    async fn instance(
+        &self,
+        uuid: InstanceId,
+        window: Duration,
+    ) -> Result<InstanceMetrics, BoxError> {
         let now = time::OffsetDateTime::now_utc().unix_timestamp();
         let state = self.state.lock().expect("metrics state");
-        let Some(entry) = state.instances.get(uuid) else {
+        let Some(entry) = state.instances.get(&uuid) else {
             // A stopped or brand new instance has no readings yet. The
             // charts say "No samples yet" rather than showing a zero
             // that reads as a measurement.
@@ -535,7 +557,7 @@ impl Metrics for Sampler {
         })
     }
 
-    async fn user(&self, user_id: i64) -> Result<UserMetrics, BoxError> {
+    async fn user(&self, user_id: UserId) -> Result<UserMetrics, BoxError> {
         let now = time::OffsetDateTime::now_utc().unix_timestamp();
         let state = self.state.lock().expect("metrics state");
         // Storage counts whatever the age of the reading: a stopped
@@ -576,6 +598,7 @@ impl Metrics for Sampler {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bento_types::HostId;
 
     fn reading(busy_total: u64, busy_idle: u64) -> HostReading {
         HostReading {
@@ -593,7 +616,7 @@ mod tests {
 
     /// The machine every test below records against, unless it names a
     /// second one.
-    const HOST: i64 = 7;
+    const HOST: HostId = HostId(7);
     const HOST_NAME: &str = "runner.example.org";
 
     fn sampler() -> Sampler {
@@ -614,7 +637,7 @@ mod tests {
         let hosts = sampler.hosts(Duration::from_secs(3600)).await.unwrap();
         assert_eq!(hosts.len(), 1);
         let host = &hosts[0];
-        assert_eq!(host.host_id, 7);
+        assert_eq!(host.host_id, HostId(7));
         assert_eq!(host.host_name, "runner.example.org");
         // Memory and storage are absolute, so one reading is enough.
         assert_eq!(host.memory_used_mib.len(), 1);
@@ -639,9 +662,19 @@ mod tests {
         let sampler = sampler();
         let at = now();
         // Two virtual processors, both idle to start.
-        sampler.record_instance("uuid-a", 1, HOST, &sample(0, 2, Some(512 * 1024)), 1.5, at);
+        sampler.record_instance(
+            crate::test_fixtures::test_uuid("a"),
+            UserId(1),
+            HOST,
+            &sample(0, 2, Some(512 * 1024)),
+            1.5,
+            at,
+        );
         let metrics = sampler
-            .instance("uuid-a", Duration::from_secs(3600))
+            .instance(
+                crate::test_fixtures::test_uuid("a"),
+                Duration::from_secs(3600),
+            )
             .await
             .unwrap();
         assert!(metrics.cpu_pct.is_empty(), "one reading is not a rate");
@@ -653,15 +686,18 @@ mod tests {
         // 30e9 nanoseconds of processor time over 30 seconds of wall
         // clock, against two virtual processors, is 50 percent.
         sampler.record_instance(
-            "uuid-a",
-            1,
+            crate::test_fixtures::test_uuid("a"),
+            UserId(1),
             HOST,
             &sample(30_000_000_000, 2, Some(512 * 1024)),
             1.5,
             at + 30,
         );
         let metrics = sampler
-            .instance("uuid-a", Duration::from_secs(3600))
+            .instance(
+                crate::test_fixtures::test_uuid("a"),
+                Duration::from_secs(3600),
+            )
             .await
             .unwrap();
         assert_eq!(metrics.cpu_pct.len(), 1);
@@ -680,18 +716,28 @@ mod tests {
     async fn a_restarted_domain_resets_rather_than_spiking() {
         let sampler = sampler();
         let t = now();
-        sampler.record_instance("uuid-a", 1, HOST, &sample(90_000_000_000, 2, None), 0.0, t);
+        sampler.record_instance(
+            crate::test_fixtures::test_uuid("a"),
+            UserId(1),
+            HOST,
+            &sample(90_000_000_000, 2, None),
+            0.0,
+            t,
+        );
         // The domain restarted, so its cumulative counter went backwards.
         sampler.record_instance(
-            "uuid-a",
-            1,
+            crate::test_fixtures::test_uuid("a"),
+            UserId(1),
             HOST,
             &sample(5_000_000_000, 2, None),
             0.0,
             t + 30,
         );
         let metrics = sampler
-            .instance("uuid-a", Duration::from_secs(3600))
+            .instance(
+                crate::test_fixtures::test_uuid("a"),
+                Duration::from_secs(3600),
+            )
             .await
             .unwrap();
         assert!(
@@ -701,15 +747,18 @@ mod tests {
         );
         // The next reading measures from the new baseline.
         sampler.record_instance(
-            "uuid-a",
-            1,
+            crate::test_fixtures::test_uuid("a"),
+            UserId(1),
             HOST,
             &sample(35_000_000_000, 2, None),
             0.0,
             t + 60,
         );
         let metrics = sampler
-            .instance("uuid-a", Duration::from_secs(3600))
+            .instance(
+                crate::test_fixtures::test_uuid("a"),
+                Duration::from_secs(3600),
+            )
             .await
             .unwrap();
         assert_eq!(metrics.cpu_pct.len(), 1);
@@ -720,17 +769,27 @@ mod tests {
     async fn a_guest_without_memory_statistics_still_charts_its_processor() {
         let sampler = sampler();
         let t = now();
-        sampler.record_instance("uuid-a", 1, HOST, &sample(0, 1, None), 0.0, t);
         sampler.record_instance(
-            "uuid-a",
-            1,
+            crate::test_fixtures::test_uuid("a"),
+            UserId(1),
+            HOST,
+            &sample(0, 1, None),
+            0.0,
+            t,
+        );
+        sampler.record_instance(
+            crate::test_fixtures::test_uuid("a"),
+            UserId(1),
             HOST,
             &sample(15_000_000_000, 1, None),
             0.0,
             t + 30,
         );
         let metrics = sampler
-            .instance("uuid-a", Duration::from_secs(3600))
+            .instance(
+                crate::test_fixtures::test_uuid("a"),
+                Duration::from_secs(3600),
+            )
             .await
             .unwrap();
         assert_eq!(metrics.cpu_pct.len(), 1);
@@ -744,7 +803,10 @@ mod tests {
     async fn an_unknown_instance_answers_empty_rather_than_failing() {
         let sampler = sampler();
         let metrics = sampler
-            .instance("no-such-uuid", Duration::from_secs(3600))
+            .instance(
+                crate::test_fixtures::test_uuid("no-such-uuid"),
+                Duration::from_secs(3600),
+            )
             .await
             .unwrap();
         assert!(metrics.cpu_pct.is_empty());
@@ -758,7 +820,11 @@ mod tests {
         let t = now();
         sampler.record_host(HOST, HOST_NAME, reading(1000, 850), t);
         // Two instances of one user, one of another.
-        for (uuid, owner) in [("a", 1), ("b", 1), ("c", 2)] {
+        for (uuid, owner) in [
+            (crate::test_fixtures::test_uuid("a"), UserId(1)),
+            (crate::test_fixtures::test_uuid("b"), UserId(1)),
+            (crate::test_fixtures::test_uuid("c"), UserId(2)),
+        ] {
             sampler.record_instance(uuid, owner, HOST, &sample(0, 2, Some(1024 * 1024)), 2.0, t);
             sampler.record_instance(
                 uuid,
@@ -769,7 +835,7 @@ mod tests {
                 t + 30,
             );
         }
-        let user = sampler.user(1).await.unwrap();
+        let user = sampler.user(UserId(1)).await.unwrap();
         // Each instance burned one core. Two cores of the host's eight
         // is 25 percent, not the 50 percent each instance shows against
         // its own two virtual processors.
@@ -778,7 +844,7 @@ mod tests {
         assert_eq!(user.storage_used_gib, 4.0);
         assert!(!user.placeholder);
 
-        let other = sampler.user(2).await.unwrap();
+        let other = sampler.user(UserId(2)).await.unwrap();
         assert_eq!(other.memory_used_mib, 1024);
     }
 
@@ -786,12 +852,29 @@ mod tests {
     async fn a_deleted_instance_is_dropped_from_the_series() {
         let sampler = sampler();
         let t = now();
-        sampler.record_instance("gone", 1, HOST, &sample(0, 1, Some(1024)), 1.0, t);
-        sampler.record_instance("kept", 1, HOST, &sample(0, 1, Some(1024)), 1.0, t);
-        sampler.retain(&["kept".to_string()]);
+        sampler.record_instance(
+            crate::test_fixtures::test_uuid("gone"),
+            UserId(1),
+            HOST,
+            &sample(0, 1, Some(1024)),
+            1.0,
+            t,
+        );
+        sampler.record_instance(
+            crate::test_fixtures::test_uuid("kept"),
+            UserId(1),
+            HOST,
+            &sample(0, 1, Some(1024)),
+            1.0,
+            t,
+        );
+        sampler.retain(&[crate::test_fixtures::test_uuid("kept")]);
         assert_eq!(
             sampler
-                .instance("gone", Duration::from_secs(3600))
+                .instance(
+                    crate::test_fixtures::test_uuid("gone"),
+                    Duration::from_secs(3600)
+                )
                 .await
                 .unwrap()
                 .storage_used_gib,
@@ -799,7 +882,10 @@ mod tests {
         );
         assert_eq!(
             sampler
-                .instance("kept", Duration::from_secs(3600))
+                .instance(
+                    crate::test_fixtures::test_uuid("kept"),
+                    Duration::from_secs(3600)
+                )
                 .await
                 .unwrap()
                 .storage_used_gib,
@@ -821,16 +907,16 @@ mod tests {
             small.cpu_count = 4;
             small
         };
-        sampler.record_host(3, "tsukasa.example.org", small(1000, 900), t);
+        sampler.record_host(HostId(3), "tsukasa.example.org", small(1000, 900), t);
         // Every tick of processor time was idle, so this machine did
         // nothing while the other one was a quarter busy.
-        sampler.record_host(3, "tsukasa.example.org", small(2000, 1900), t + 30);
+        sampler.record_host(HostId(3), "tsukasa.example.org", small(2000, 1900), t + 30);
 
         let hosts = sampler.hosts(Duration::from_secs(3600)).await.unwrap();
         assert_eq!(hosts.len(), 2, "both machines are charted");
         // Ordered by host row id, so the list does not shuffle between
         // polls.
-        assert_eq!(hosts[0].host_id, 3);
+        assert_eq!(hosts[0].host_id, HostId(3));
         assert_eq!(hosts[0].host_name, "tsukasa.example.org");
         assert_eq!(hosts[0].memory_total_mib, 8 * 1024);
         assert_eq!(hosts[0].cpu_count, 4);
@@ -844,7 +930,7 @@ mod tests {
     #[tokio::test]
     async fn a_machine_that_did_not_answer_is_still_listed() {
         let sampler = sampler();
-        sampler.record_known(3, "tsukasa.example.org", 4, 7549, 165);
+        sampler.record_known(HostId(3), "tsukasa.example.org", 4, 7549, 165);
         let hosts = sampler.hosts(Duration::from_secs(3600)).await.unwrap();
         assert_eq!(hosts.len(), 1);
         assert_eq!(hosts[0].host_name, "tsukasa.example.org");
@@ -856,12 +942,12 @@ mod tests {
         assert!(hosts[0].memory_used_mib.is_empty());
 
         // A reading is worth more than a memory, and replaces it.
-        sampler.record_host(3, "tsukasa.example.org", reading(1000, 850), now());
+        sampler.record_host(HostId(3), "tsukasa.example.org", reading(1000, 850), now());
         let hosts = sampler.hosts(Duration::from_secs(3600)).await.unwrap();
         assert_eq!(hosts[0].memory_total_mib, 16 * 1024);
         assert_eq!(hosts[0].memory_used_mib.len(), 1);
         // And the memory never overwrites the reading.
-        sampler.record_known(3, "tsukasa.example.org", 4, 7549, 165);
+        sampler.record_known(HostId(3), "tsukasa.example.org", 4, 7549, 165);
         let hosts = sampler.hosts(Duration::from_secs(3600)).await.unwrap();
         assert_eq!(hosts[0].memory_total_mib, 16 * 1024);
     }
@@ -873,22 +959,32 @@ mod tests {
         sampler.record_host(HOST, HOST_NAME, reading(1000, 850), t);
         let mut small = reading(1000, 900);
         small.cpu_count = 4;
-        sampler.record_host(3, "tsukasa.example.org", small, t);
+        sampler.record_host(HostId(3), "tsukasa.example.org", small, t);
 
         // One instance of the same account on each machine, each burning
         // one core.
-        for (uuid, host_id) in [("here", HOST), ("there", 3)] {
-            sampler.record_instance(uuid, 1, host_id, &sample(0, 2, Some(1024 * 1024)), 2.0, t);
+        for (uuid, host_id) in [
+            (crate::test_fixtures::test_uuid("here"), HOST),
+            (crate::test_fixtures::test_uuid("there"), HostId(3)),
+        ] {
             sampler.record_instance(
                 uuid,
-                1,
+                UserId(1),
+                host_id,
+                &sample(0, 2, Some(1024 * 1024)),
+                2.0,
+                t,
+            );
+            sampler.record_instance(
+                uuid,
+                UserId(1),
                 host_id,
                 &sample(30_000_000_000, 2, Some(1024 * 1024)),
                 2.0,
                 t + 30,
             );
         }
-        let user = sampler.user(1).await.unwrap();
+        let user = sampler.user(UserId(1)).await.unwrap();
         // One core of eight is 12.5 percent; one core of four is 25.
         // Measuring both against one machine would report the wrong
         // figure for the instance that is not on it.
@@ -902,7 +998,7 @@ mod tests {
         let sampler = sampler();
         let t = now();
         sampler.record_host(HOST, HOST_NAME, reading(1000, 850), t);
-        sampler.record_host(3, "retired.example.org", reading(1000, 850), t);
+        sampler.record_host(HostId(3), "retired.example.org", reading(1000, 850), t);
         sampler.retain_hosts(&[HOST]);
         let hosts = sampler.hosts(Duration::from_secs(3600)).await.unwrap();
         assert_eq!(hosts.len(), 1);
@@ -941,10 +1037,17 @@ mod tests {
         sampler.record_host(HOST, HOST_NAME, reading(1000, 850), now());
         let t = now();
         let old = t - 4 * INTERVAL.as_secs() as i64;
-        sampler.record_instance("uuid-a", 1, HOST, &sample(0, 2, Some(512 * 1024)), 2.0, old);
         sampler.record_instance(
-            "uuid-a",
-            1,
+            crate::test_fixtures::test_uuid("a"),
+            UserId(1),
+            HOST,
+            &sample(0, 2, Some(512 * 1024)),
+            2.0,
+            old,
+        );
+        sampler.record_instance(
+            crate::test_fixtures::test_uuid("a"),
+            UserId(1),
             HOST,
             &sample(30_000_000_000, 2, Some(512 * 1024)),
             2.0,
@@ -954,7 +1057,7 @@ mod tests {
         let stale = old + 30;
         assert!(t - stale > FRESH_FOR);
 
-        let totals = sampler.user(1).await.unwrap();
+        let totals = sampler.user(UserId(1)).await.unwrap();
         assert_eq!(totals.cpu_pct, 0.0);
         assert_eq!(totals.memory_used_mib, 0);
         // The disk is still there.
@@ -962,14 +1065,14 @@ mod tests {
 
         // The same instance counts again once it is read.
         sampler.record_instance(
-            "uuid-a",
-            1,
+            crate::test_fixtures::test_uuid("a"),
+            UserId(1),
             HOST,
             &sample(60_000_000_000, 2, Some(512 * 1024)),
             2.0,
             t,
         );
-        assert_eq!(sampler.user(1).await.unwrap().memory_used_mib, 512);
+        assert_eq!(sampler.user(UserId(1)).await.unwrap().memory_used_mib, 512);
     }
 
     #[tokio::test]
@@ -977,20 +1080,34 @@ mod tests {
         let sampler = sampler();
         let t = now();
         sampler.record_host(HOST, HOST_NAME, reading(1000, 850), t);
-        sampler.record_instance("uuid-a", 1, HOST, &sample(0, 2, None), 0.0, t - 60);
         sampler.record_instance(
-            "uuid-a",
-            1,
+            crate::test_fixtures::test_uuid("a"),
+            UserId(1),
+            HOST,
+            &sample(0, 2, None),
+            0.0,
+            t - 60,
+        );
+        sampler.record_instance(
+            crate::test_fixtures::test_uuid("a"),
+            UserId(1),
             HOST,
             &sample(30_000_000_000, 2, None),
             0.0,
             t - 30,
         );
-        assert!(sampler.user(1).await.unwrap().cpu_pct > 0.0);
+        assert!(sampler.user(UserId(1)).await.unwrap().cpu_pct > 0.0);
 
         // The domain restarted: the counter is lower than before.
-        sampler.record_instance("uuid-a", 1, HOST, &sample(1_000, 2, None), 0.0, t);
-        assert_eq!(sampler.user(1).await.unwrap().cpu_pct, 0.0);
+        sampler.record_instance(
+            crate::test_fixtures::test_uuid("a"),
+            UserId(1),
+            HOST,
+            &sample(1_000, 2, None),
+            0.0,
+            t,
+        );
+        assert_eq!(sampler.user(UserId(1)).await.unwrap().cpu_pct, 0.0);
     }
 
     #[tokio::test]
@@ -999,14 +1116,31 @@ mod tests {
         let t = now();
         sampler.record_host(HOST, HOST_NAME, reading(1000, 850), t);
         let gap = 10 * INTERVAL.as_secs() as i64;
-        sampler.record_instance("uuid-a", 1, HOST, &sample(0, 1, None), 0.0, t - gap);
-        sampler.record_instance("uuid-a", 1, HOST, &sample(60_000_000_000, 1, None), 0.0, t);
+        sampler.record_instance(
+            crate::test_fixtures::test_uuid("a"),
+            UserId(1),
+            HOST,
+            &sample(0, 1, None),
+            0.0,
+            t - gap,
+        );
+        sampler.record_instance(
+            crate::test_fixtures::test_uuid("a"),
+            UserId(1),
+            HOST,
+            &sample(60_000_000_000, 1, None),
+            0.0,
+            t,
+        );
 
         let metrics = sampler
-            .instance("uuid-a", Duration::from_secs(3600))
+            .instance(
+                crate::test_fixtures::test_uuid("a"),
+                Duration::from_secs(3600),
+            )
             .await
             .unwrap();
         assert!(metrics.cpu_pct.is_empty(), "no rate over a long gap");
-        assert_eq!(sampler.user(1).await.unwrap().cpu_pct, 0.0);
+        assert_eq!(sampler.user(UserId(1)).await.unwrap().cpu_pct, 0.0);
     }
 }

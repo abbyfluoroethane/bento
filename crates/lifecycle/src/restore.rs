@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use bento_hypervisor::Hypervisor;
-use bento_types::{DesiredState, Instance, State};
+use bento_types::{DesiredState, HostId, Instance, InstanceId, State};
 
 use crate::{Error, Manager, Result};
 
@@ -46,7 +46,7 @@ impl Manager {
         // Before the normal work, so that a row that a crash left behind
         // is not read as an instance that is simply stopped.
         self.settle_provisioning(self.host_id, &states).await?;
-        let known: HashSet<String> = states.keys().cloned().collect();
+        let known: HashSet<InstanceId> = states.keys().copied().collect();
         // This also clears a `starting` that an earlier, interrupted
         // restore left on a row whose domain is shut off.
         self.store
@@ -72,7 +72,7 @@ impl Manager {
     /// observed states of a runner come from its own observer, so this
     /// call does not write them from the domain list; it settles only the
     /// rows that a crash left `provisioning`.
-    pub async fn restore_host(&self, host_id: i64) -> Result<()> {
+    pub async fn restore_host(&self, host_id: HostId) -> Result<()> {
         let hyp = self.hyp_of_host(host_id).await?;
         let _restoring = HostRestoring::raise(self, host_id);
         let domains = hyp.list().await.map_err(|error| {
@@ -86,14 +86,14 @@ impl Manager {
             .map(|domain| (domain.uuid, domain.state))
             .collect();
         self.settle_provisioning(host_id, &states).await?;
-        let known: HashSet<String> = states.keys().cloned().collect();
+        let known: HashSet<InstanceId> = states.keys().copied().collect();
         self.start_queued(host_id, &hyp, &known).await
     }
 
     /// True while a [`Manager::restore_host`] for that machine runs. The
     /// observer of a runner must then leave a `starting` row alone, as the
     /// local poll does (SPEC 11.2, MULTI-NODE 14.3).
-    pub fn is_restoring(&self, host_id: i64) -> bool {
+    pub fn is_restoring(&self, host_id: HostId) -> bool {
         self.restoring_hosts
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -102,7 +102,7 @@ impl Manager {
 
     /// The hypervisor of one machine: the local one, or one reached
     /// through its runner (MULTI-NODE 13.1).
-    async fn hyp_of_host(&self, host_id: i64) -> Result<Arc<dyn Hypervisor>> {
+    async fn hyp_of_host(&self, host_id: HostId) -> Result<Arc<dyn Hypervisor>> {
         if host_id == self.host_id {
             return Ok(Arc::clone(&self.hyp));
         }
@@ -124,8 +124,8 @@ impl Manager {
     /// (SPEC 11.1): the user removes it or creates it again.
     async fn settle_provisioning(
         &self,
-        host_id: i64,
-        domains: &HashMap<String, State>,
+        host_id: HostId,
+        domains: &HashMap<InstanceId, State>,
     ) -> Result<()> {
         let rows = self
             .store
@@ -138,19 +138,19 @@ impl Manager {
                 ))
             })?;
         for row in rows {
-            let Some(_guard) = self.try_lock_instance(&row.uuid) else {
+            let Some(_guard) = self.try_lock_instance(row.uuid) else {
                 continue;
             };
             let outcome = match domains.get(&row.uuid) {
-                Some(state) => self.store.finish_provisioning(&row.uuid, *state).await,
+                Some(state) => self.store.finish_provisioning(row.uuid, *state).await,
                 None => match self
                     .store
-                    .finish_provisioning(&row.uuid, State::Stopped)
+                    .finish_provisioning(row.uuid, State::Stopped)
                     .await
                 {
                     Ok(true) => self
                         .store
-                        .set_desired_state(&row.uuid, DesiredState::Stopped)
+                        .set_desired_state(row.uuid, DesiredState::Stopped)
                         .await
                         .map(|()| true),
                     other => other,
@@ -183,9 +183,9 @@ impl Manager {
     /// [`Manager::restore_host`].
     async fn start_queued(
         &self,
-        host_id: i64,
+        host_id: HostId,
         hyp: &Arc<dyn Hypervisor>,
-        known: &HashSet<String>,
+        known: &HashSet<InstanceId>,
     ) -> Result<()> {
         let instances = self
             .store
@@ -227,8 +227,8 @@ impl Manager {
                 // over the list read above (SPEC 11.1, 11.2). A second
                 // restore of the same machine sees `starting` here and
                 // skips the row.
-                let _guard = self.lock_instance(&queued.uuid).await;
-                let Ok(instance) = self.store.instance(&queued.uuid).await else {
+                let _guard = self.lock_instance(queued.uuid).await;
+                let Ok(instance) = self.store.instance(queued.uuid).await else {
                     self.log
                         .info(&format!("restore: {} is gone; skipped", queued.name));
                     continue;
@@ -244,7 +244,7 @@ impl Manager {
                 }
                 if let Err(error) = self
                     .store
-                    .set_observed_state(&instance.uuid, State::Starting)
+                    .set_observed_state(instance.uuid, State::Starting)
                     .await
                 {
                     self.log.warn(&format!(
@@ -273,7 +273,7 @@ impl Manager {
                     self.sync_observed(hyp, &instance).await;
                 } else if let Err(error) = self
                     .store
-                    .set_observed_state(&instance.uuid, State::Running)
+                    .set_observed_state(instance.uuid, State::Running)
                     .await
                 {
                     self.log.warn(&format!(
@@ -311,7 +311,7 @@ impl Manager {
 
     async fn sync_observed(&self, hyp: &Arc<dyn Hypervisor>, instance: &Instance) {
         let state = hyp.state(&instance.name).await.unwrap_or(State::Stopped);
-        if let Err(error) = self.store.set_observed_state(&instance.uuid, state).await {
+        if let Err(error) = self.store.set_observed_state(instance.uuid, state).await {
             self.log.warn(&format!(
                 "observed state not recorded: {error}",
                 error = bento_types::error_chain(&*error)
@@ -341,11 +341,11 @@ impl Drop for RestoringFlag<'_> {
 /// flag that the local poll reads.
 struct HostRestoring<'a> {
     manager: &'a Manager,
-    host_id: i64,
+    host_id: HostId,
 }
 
 impl<'a> HostRestoring<'a> {
-    fn raise(manager: &'a Manager, host_id: i64) -> Self {
+    fn raise(manager: &'a Manager, host_id: HostId) -> Self {
         *manager
             .restoring_hosts
             .lock()

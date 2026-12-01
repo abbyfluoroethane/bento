@@ -1,4 +1,4 @@
-use bento_types::Pairing;
+use bento_types::{Pairing, UserId};
 use rusqlite::{OptionalExtension, params};
 use time::OffsetDateTime;
 
@@ -105,7 +105,7 @@ impl Store {
     /// than two keys. An expired or already-used pairing is
     /// [`Error::NotFound`] for the same reason: the check and the write
     /// cannot be separated.
-    pub async fn link_pairing(&self, id: i64, user_id: i64) -> Result<i64> {
+    pub async fn link_pairing(&self, id: i64, user_id: UserId) -> Result<i64> {
         let now = self.clock();
         self.with_tx(move |tx| {
             let claimed = tx.execute(

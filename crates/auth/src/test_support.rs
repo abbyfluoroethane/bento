@@ -3,7 +3,7 @@ use std::io;
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use bento_types::{Pairing, Token, User};
+use bento_types::{InstanceId, Pairing, Token, User, UserId};
 use time::{Duration, OffsetDateTime, macros::datetime};
 
 use crate::{
@@ -45,7 +45,7 @@ impl FakeUserStore {
         }
     }
 
-    pub(crate) fn insert(&self, subject: &str, id: i64, name: &str) {
+    pub(crate) fn insert(&self, subject: &str, id: UserId, name: &str) {
         self.users.lock().unwrap().insert(
             subject.into(),
             User {
@@ -53,7 +53,7 @@ impl FakeUserStore {
                 name: name.into(),
                 email: format!("{name}@example.org"),
                 oidc_subject: Some(subject.into()),
-                subnet: "10.100.0.0/24".into(),
+                subnet: "10.100.0.0/24".parse().unwrap(),
                 created_at: TEST_EPOCH,
             },
         );
@@ -72,7 +72,7 @@ impl UserStore for FakeUserStore {
         Ok(self.users.lock().unwrap().get(subject).cloned())
     }
 
-    async fn user_by_id(&self, id: i64) -> std::result::Result<Option<User>, BackendError> {
+    async fn user_by_id(&self, id: UserId) -> std::result::Result<Option<User>, BackendError> {
         if *self.failed.lock().unwrap() {
             return Err(BackendError(Box::new(io::Error::other("db is on fire"))));
         }
@@ -117,7 +117,7 @@ impl Provisioner for FakeProvisioner {
         if *self.fail.lock().unwrap() {
             return Err(BackendError(Box::new(io::Error::other("no subnets left"))));
         }
-        let id = 100 + self.created.lock().unwrap().len() as i64;
+        let id = UserId(100 + self.created.lock().unwrap().len() as i64);
         self.created.lock().unwrap().push(account.clone());
         self.users
             .insert(&account.oidc_subject, id, &account.preferred_name);
@@ -132,7 +132,7 @@ impl Provisioner for FakeProvisioner {
 #[derive(Default)]
 pub(crate) struct FakePairingStore {
     pairings: Mutex<HashMap<String, Pairing>>,
-    linked: Mutex<Vec<(i64, i64)>>,
+    linked: Mutex<Vec<(i64, UserId)>>,
     keys: Mutex<Vec<String>>,
 }
 
@@ -169,7 +169,7 @@ impl FakePairingStore {
         pairing
     }
 
-    pub(crate) fn linked(&self) -> Vec<(i64, i64)> {
+    pub(crate) fn linked(&self) -> Vec<(i64, UserId)> {
         self.linked.lock().unwrap().clone()
     }
 }
@@ -186,7 +186,7 @@ impl PairingStore for FakePairingStore {
     async fn link_pairing(
         &self,
         id: i64,
-        user_id: i64,
+        user_id: UserId,
     ) -> std::result::Result<LinkOutcome, BackendError> {
         let mut pairings = self.pairings.lock().unwrap();
         let Some(pairing) = pairings.values_mut().find(|pairing| pairing.id == id) else {
@@ -209,7 +209,7 @@ impl PairingStore for FakePairingStore {
 }
 
 pub(crate) struct FakeAccessStore {
-    allowed: Mutex<HashMap<String, HashSet<i64>>>,
+    allowed: Mutex<HashMap<InstanceId, HashSet<UserId>>>,
     failed: Mutex<bool>,
 }
 
@@ -221,17 +221,17 @@ impl FakeAccessStore {
         }
     }
 
-    pub(crate) fn grant(&self, instance_uuid: &str, user_id: i64) {
+    pub(crate) fn grant(&self, instance_uuid: InstanceId, user_id: UserId) {
         self.allowed
             .lock()
             .unwrap()
-            .entry(instance_uuid.into())
+            .entry(instance_uuid)
             .or_default()
             .insert(user_id);
     }
 
-    pub(crate) fn revoke(&self, instance_uuid: &str, user_id: i64) {
-        if let Some(users) = self.allowed.lock().unwrap().get_mut(instance_uuid) {
+    pub(crate) fn revoke(&self, instance_uuid: InstanceId, user_id: UserId) {
+        if let Some(users) = self.allowed.lock().unwrap().get_mut(&instance_uuid) {
             users.remove(&user_id);
         }
     }
@@ -245,8 +245,8 @@ impl FakeAccessStore {
 impl AccessStore for FakeAccessStore {
     async fn has_access(
         &self,
-        instance_uuid: &str,
-        user_id: i64,
+        instance_uuid: InstanceId,
+        user_id: UserId,
     ) -> std::result::Result<bool, BackendError> {
         if *self.failed.lock().unwrap() {
             return Err(BackendError(Box::new(io::Error::other("db is on fire"))));
@@ -255,7 +255,7 @@ impl AccessStore for FakeAccessStore {
             .allowed
             .lock()
             .unwrap()
-            .get(instance_uuid)
+            .get(&instance_uuid)
             .is_some_and(|users| users.contains(&user_id)))
     }
 }
@@ -287,7 +287,7 @@ impl FakeTokenStore {
 impl TokenStore for FakeTokenStore {
     async fn create_token(
         &self,
-        user_id: i64,
+        user_id: UserId,
         hash: &str,
         expires_at: Option<OffsetDateTime>,
     ) -> std::result::Result<Token, BackendError> {
@@ -431,7 +431,7 @@ pub(crate) fn new_oidc_service_with_signups() -> TestOidc {
 fn build_oidc_service(signups: bool) -> TestOidc {
     let clock = FakeClock::new(TEST_EPOCH);
     let (service, users, _, _) = new_test_service(&clock);
-    users.insert("subject-1", 42, "shaun");
+    users.insert("subject-1", UserId(42), "shaun");
     let exchanger = Arc::new(FakeExchanger::new());
     let verifier = Arc::new(FakeVerifier::new());
     let provisioner = Arc::new(FakeProvisioner::new(users));

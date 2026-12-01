@@ -2,7 +2,9 @@ use std::collections::HashMap;
 use std::str::FromStr;
 use std::time::Duration;
 
-use bento_types::{Capacity, Ceiling, DesiredState, Instance, State, Visibility};
+use bento_types::{
+    Capacity, Ceiling, DesiredState, HostId, Instance, InstanceId, State, UserId, Visibility,
+};
 use rusqlite::types::Value;
 use rusqlite::{OptionalExtension, Transaction, params, params_from_iter};
 
@@ -30,7 +32,7 @@ impl Store {
             check_capacity_tx(
                 tx,
                 instance.host_id,
-                "",
+                None,
                 instance.memory_mib,
                 instance.disk_gib,
                 capacity,
@@ -53,9 +55,9 @@ impl Store {
                     instance.host_id,
                     instance.image_name,
                     instance.base_checksum.hex(),
-                    instance.state.as_str(),
-                    instance.desired_state.as_str(),
-                    instance.address,
+                    instance.state,
+                    instance.desired_state,
+                    instance.address.to_string(),
                     instance.mac,
                     instance.vcpu,
                     to_sql_int(instance.memory_mib)?,
@@ -63,10 +65,10 @@ impl Store {
                     instance.nested,
                     instance.ksm,
                     instance.http_port,
-                    instance.visibility.as_str(),
+                    instance.visibility,
                     format_time(created_at)?,
                     instance.slot.map(to_sql_int).transpose()?,
-                    instance.arch.as_str(),
+                    instance.arch,
                 ],
             )?;
             Ok(())
@@ -77,12 +79,11 @@ impl Store {
     /// Deletes an instance and releases its name in one transaction. Shares
     /// cascade with the row (SPEC 7.2). The returned instance lets the
     /// caller clean up its domain and overlay.
-    pub async fn delete_instance(&self, uuid: impl Into<String>) -> Result<Instance> {
-        let uuid = uuid.into();
+    pub async fn delete_instance(&self, uuid: InstanceId) -> Result<Instance> {
         let now = self.clock();
         self.with_tx(move |tx| {
-            let instance = get_instance_tx(tx, Key::Uuid, &uuid)?;
-            tx.execute("DELETE FROM instances WHERE uuid = ?", [&uuid])?;
+            let instance = get_instance_tx(tx, uuid)?;
+            tx.execute("DELETE FROM instances WHERE uuid = ?", [uuid])?;
             release_name_tx(tx, &instance.name, instance.owner_id, now())?;
             Ok(instance)
         })
@@ -94,15 +95,14 @@ impl Store {
     /// Bento never redirects the old name.
     pub async fn rename_instance(
         &self,
-        uuid: impl Into<String>,
+        uuid: InstanceId,
         new_name: impl Into<String>,
         name_cooldown: Duration,
     ) -> Result<()> {
-        let uuid = uuid.into();
         let new_name = new_name.into();
         let now = self.clock();
         self.with_tx(move |tx| {
-            let instance = get_instance_tx(tx, Key::Uuid, &uuid)?;
+            let instance = get_instance_tx(tx, uuid)?;
             if instance.name == new_name {
                 return Ok(());
             }
@@ -121,21 +121,27 @@ impl Store {
     /// excluded (SPEC 6.1, 11.1).
     pub async fn resize(
         &self,
-        uuid: impl Into<String>,
+        uuid: InstanceId,
         vcpu: u32,
         memory_mib: u64,
         disk_gib: u64,
         nested: bool,
         capacity: Capacity,
     ) -> Result<()> {
-        let uuid = uuid.into();
         self.with_tx(move |tx| {
             // Read to fail with NotFound on an unknown UUID, and to learn
             // which machine the instance is on: a resize is weighed
             // against that machine's ceiling, not the controller's
             // (MULTI-NODE 12).
-            let existing = get_instance_tx(tx, Key::Uuid, &uuid)?;
-            check_capacity_tx(tx, existing.host_id, &uuid, memory_mib, disk_gib, capacity)?;
+            let existing = get_instance_tx(tx, uuid)?;
+            check_capacity_tx(
+                tx,
+                existing.host_id,
+                Some(uuid),
+                memory_mib,
+                disk_gib,
+                capacity,
+            )?;
             tx.execute(
                 "UPDATE instances SET vcpu = ?, memory = ?, disk = ?, nested = ? WHERE uuid = ?",
                 params![
@@ -157,22 +163,28 @@ impl Store {
     /// (SPEC 6.1, 11.1).
     pub async fn check_resize(
         &self,
-        uuid: impl Into<String>,
+        uuid: InstanceId,
         memory_mib: u64,
         disk_gib: u64,
         capacity: Capacity,
     ) -> Result<()> {
-        let uuid = uuid.into();
         self.with_tx(move |tx| {
-            let existing = get_instance_tx(tx, Key::Uuid, &uuid)?;
-            check_capacity_tx(tx, existing.host_id, &uuid, memory_mib, disk_gib, capacity)
+            let existing = get_instance_tx(tx, uuid)?;
+            check_capacity_tx(
+                tx,
+                existing.host_id,
+                Some(uuid),
+                memory_mib,
+                disk_gib,
+                capacity,
+            )
         })
         .await
     }
 
     /// Returns one instance by UUID, its identifier (SPEC 7.2).
-    pub async fn instance(&self, uuid: impl Into<String>) -> Result<Instance> {
-        self.get_instance("uuid", uuid.into()).await
+    pub async fn instance(&self, uuid: InstanceId) -> Result<Instance> {
+        self.get_instance("uuid", uuid).await
     }
 
     /// Returns one instance by its current label. The proxy and SSH
@@ -182,10 +194,10 @@ impl Store {
     }
 
     /// Lists one user's instances, oldest first.
-    pub async fn instances_by_owner(&self, owner_id: i64) -> Result<Vec<Instance>> {
+    pub async fn instances_by_owner(&self, owner_id: UserId) -> Result<Vec<Instance>> {
         self.list_instances(
             "WHERE owner_id = ? ORDER BY created_at, uuid",
-            vec![Value::Integer(owner_id)],
+            vec![Value::Integer(owner_id.0)],
         )
         .await
     }
@@ -199,10 +211,10 @@ impl Store {
 
     /// Lists one host's instances, oldest first. Host-local checks must not
     /// treat instances on another host as missing (MULTI-NODE 21).
-    pub async fn instances_on_host(&self, host_id: i64) -> Result<Vec<Instance>> {
+    pub async fn instances_on_host(&self, host_id: HostId) -> Result<Vec<Instance>> {
         self.list_instances(
             "WHERE host_id = ? ORDER BY created_at, uuid",
-            vec![Value::Integer(host_id)],
+            vec![Value::Integer(host_id.0)],
         )
         .await
     }
@@ -211,30 +223,26 @@ impl Store {
     /// is stopped (SPEC 11.2). A `provisioning` row has no domain yet and
     /// is not listed. Restore must not act on another host's
     /// instances (MULTI-NODE 21).
-    pub async fn instances_to_restore(&self, host_id: i64) -> Result<Vec<Instance>> {
+    pub async fn instances_to_restore(&self, host_id: HostId) -> Result<Vec<Instance>> {
         self.list_instances(
             "WHERE host_id = ? AND desired_state = 'running' AND state = 'stopped' \
              ORDER BY created_at, uuid",
-            vec![Value::Integer(host_id)],
+            vec![Value::Integer(host_id.0)],
         )
         .await
     }
 
     /// Records the last user action. Bento is authoritative for desired
     /// state (SPEC 11.1).
-    pub async fn set_desired_state(
-        &self,
-        uuid: impl Into<String>,
-        state: DesiredState,
-    ) -> Result<()> {
-        self.update_instance(uuid.into(), "desired_state", Value::Text(state.to_string()))
+    pub async fn set_desired_state(&self, uuid: InstanceId, state: DesiredState) -> Result<()> {
+        self.update_instance(uuid, "desired_state", Value::Text(state.to_string()))
             .await
     }
 
     /// Records what libvirt reports. Libvirt is authoritative for observed
     /// state (SPEC 11.1).
-    pub async fn set_observed_state(&self, uuid: impl Into<String>, state: State) -> Result<()> {
-        self.update_instance(uuid.into(), "state", Value::Text(state.to_string()))
+    pub async fn set_observed_state(&self, uuid: InstanceId, state: State) -> Result<()> {
+        self.update_instance(uuid, "state", Value::Text(state.to_string()))
             .await
     }
 
@@ -245,15 +253,14 @@ impl Store {
     /// (SPEC 11.1).
     pub async fn set_observed_state_if(
         &self,
-        uuid: impl Into<String>,
+        uuid: InstanceId,
         expected: State,
         new: State,
     ) -> Result<bool> {
-        let uuid = uuid.into();
         self.with_tx(move |tx| {
             let changed = tx.execute(
                 "UPDATE instances SET state = ? WHERE uuid = ? AND state = ?",
-                params![new.as_str(), uuid, expected.as_str()],
+                params![new, uuid, expected],
             )?;
             Ok(changed > 0)
         })
@@ -264,16 +271,11 @@ impl Store {
     /// `provisioning`, and says whether a row changed. It is false for a
     /// row that is gone or already finished, so the caller can tell that
     /// someone else (a cleanup) took the row (SPEC 11.2).
-    pub async fn finish_provisioning(
-        &self,
-        uuid: impl Into<String>,
-        observed: State,
-    ) -> Result<bool> {
-        let uuid = uuid.into();
+    pub async fn finish_provisioning(&self, uuid: InstanceId, observed: State) -> Result<bool> {
         self.with_tx(move |tx| {
             let changed = tx.execute(
                 "UPDATE instances SET state = ? WHERE uuid = ? AND state = 'provisioning'",
-                params![observed.as_str(), uuid],
+                params![observed, uuid],
             )?;
             Ok(changed > 0)
         })
@@ -283,17 +285,17 @@ impl Store {
     /// Lists the rows of one host that a `create` or `copy` started and
     /// did not finish. At startup each is either a crash leftover or a
     /// create still running in this process, so the caller decides which.
-    pub async fn provisioning_instances(&self, host_id: i64) -> Result<Vec<Instance>> {
+    pub async fn provisioning_instances(&self, host_id: HostId) -> Result<Vec<Instance>> {
         self.list_instances(
             "WHERE host_id = ? AND state = 'provisioning' ORDER BY created_at, uuid",
-            vec![Value::Integer(host_id)],
+            vec![Value::Integer(host_id.0)],
         )
         .await
     }
 
     /// Applies the 30-second domain poll in one transaction (SPEC 12).
     /// UUIDs without rows are skipped; the reconcile report covers them.
-    pub async fn update_observed_states(&self, states: HashMap<String, State>) -> Result<()> {
+    pub async fn update_observed_states(&self, states: HashMap<InstanceId, State>) -> Result<()> {
         if states.is_empty() {
             return Ok(());
         }
@@ -305,7 +307,7 @@ impl Store {
                 "UPDATE instances SET state = ? WHERE uuid = ? AND state <> 'provisioning'",
             )?;
             for (uuid, state) in states {
-                statement.execute(params![state.as_str(), uuid])?;
+                statement.execute(params![state, uuid])?;
             }
             Ok(())
         })
@@ -313,36 +315,28 @@ impl Store {
     }
 
     /// Sets proxy visibility (SPEC 9.2).
-    pub async fn set_visibility(
-        &self,
-        uuid: impl Into<String>,
-        visibility: Visibility,
-    ) -> Result<()> {
-        self.update_instance(
-            uuid.into(),
-            "visibility",
-            Value::Text(visibility.to_string()),
-        )
-        .await
+    pub async fn set_visibility(&self, uuid: InstanceId, visibility: Visibility) -> Result<()> {
+        self.update_instance(uuid, "visibility", Value::Text(visibility.to_string()))
+            .await
     }
 
     /// Sets the default HTTP port targeted by the proxy (SPEC 9.1).
-    pub async fn set_http_port(&self, uuid: impl Into<String>, port: u16) -> Result<()> {
-        self.update_instance(uuid.into(), "http_port", Value::Integer(i64::from(port)))
+    pub async fn set_http_port(&self, uuid: InstanceId, port: u16) -> Result<()> {
+        self.update_instance(uuid, "http_port", Value::Integer(i64::from(port)))
             .await
     }
 
     /// Records an SSH connection or HTTP request (SPEC 12). Bento never
     /// acts on this column; it only feeds instance listings.
-    pub async fn touch_last_seen(&self, uuid: impl Into<String>) -> Result<()> {
+    pub async fn touch_last_seen(&self, uuid: InstanceId) -> Result<()> {
         let value = format_time((self.now)())?;
-        self.update_instance(uuid.into(), "last_seen_at", Value::Text(value))
+        self.update_instance(uuid, "last_seen_at", Value::Text(value))
             .await
     }
 
     async fn update_instance(
         &self,
-        uuid: String,
+        uuid: InstanceId,
         column: &'static str,
         value: Value,
     ) -> Result<()> {
@@ -356,10 +350,14 @@ impl Store {
         .await
     }
 
-    async fn get_instance(&self, column: &'static str, value: String) -> Result<Instance> {
+    async fn get_instance(
+        &self,
+        column: &'static str,
+        value: impl rusqlite::ToSql + Send + 'static,
+    ) -> Result<Instance> {
         self.with_conn(move |conn| {
             let sql = format!("SELECT {INSTANCE_COLUMNS} FROM instances WHERE {column} = ?");
-            conn.query_row(&sql, [value], scan_instance)
+            conn.query_row(&sql, [&value as &dyn rusqlite::ToSql], scan_instance)
                 .optional()?
                 .ok_or(Error::NotFound)
         })
@@ -381,63 +379,32 @@ impl Store {
     }
 }
 
-/// The column a lookup matches on. A closed set, so that no caller-supplied
-/// text reaches the SQL.
-#[derive(Debug, Clone, Copy)]
-enum Key {
-    Uuid,
-}
-
-impl Key {
-    fn column(self) -> &'static str {
-        match self {
-            Self::Uuid => "uuid",
-        }
-    }
-}
-
-fn get_instance_tx(tx: &Transaction<'_>, key: Key, value: &str) -> Result<Instance> {
-    let sql = format!(
-        "SELECT {INSTANCE_COLUMNS} FROM instances WHERE {} = ?",
-        key.column()
-    );
-    tx.query_row(&sql, [value], scan_instance)
+fn get_instance_tx(tx: &Transaction<'_>, uuid: InstanceId) -> Result<Instance> {
+    let sql = format!("SELECT {INSTANCE_COLUMNS} FROM instances WHERE uuid = ?");
+    tx.query_row(&sql, [uuid], scan_instance)
         .optional()?
         .ok_or(Error::NotFound)
 }
 
-/// Refuses a create or a resize that would provision more memory or more
-/// virtual disk than the host holds (SPEC 6.1).
+/// Refuses work that would take one machine past its ceiling (SPEC 6.1).
 ///
-/// The sums cover every instance on the host, not one owner's, because
-/// the ceiling is the host. `exclude_uuid` drops the row being resized
-/// from the sums, so that a resize is measured against its own new
-/// figures rather than against its old ones twice. A create passes an
-/// empty string, which matches no row.
-///
-/// An unbounded ceiling skips its check. A limit of zero allows nothing.
-/// See [`Capacity::unbounded`].
-/// Refuses work that would take one machine past its ceiling
-/// (SPEC 6.1).
-///
-/// The sum is of that machine's instances only, and `capacity` is that
-/// machine's ceiling. Capacity belongs to a host: a deployment with two
-/// machines has two ceilings, and adding them together would let one
-/// machine be filled past its own (MULTI-NODE 12). Summing the whole
-/// deployment against one machine's figures was right when there was one
-/// machine, and became wrong the moment placement could choose another.
+/// The sum covers that machine's instances only, whoever owns them, and
+/// `capacity` is that machine's ceiling: capacity belongs to a host
+/// (MULTI-NODE 12). `exclude` drops the row being resized from the sum, so
+/// a resize is measured against its new figures only. An unbounded ceiling
+/// skips its check; a limit of zero allows nothing.
 fn check_capacity_tx(
     tx: &Transaction<'_>,
-    host_id: i64,
-    exclude_uuid: &str,
+    host_id: HostId,
+    exclude: Option<InstanceId>,
     add_memory: u64,
     add_disk: u64,
     capacity: Capacity,
 ) -> Result<()> {
     let (memory, disk) = tx.query_row(
         "SELECT COALESCE(SUM(memory), 0), COALESCE(SUM(disk), 0) \
-         FROM instances WHERE host_id = ? AND uuid != ?",
-        params![host_id, exclude_uuid],
+         FROM instances WHERE host_id = ?1 AND (?2 IS NULL OR uuid != ?2)",
+        params![host_id, exclude],
         |row| Ok((get_u64(row, 0)?, get_u64(row, 1)?)),
     )?;
     for (resource, used, requested, limit) in [
@@ -460,9 +427,6 @@ fn check_capacity_tx(
 }
 
 pub(crate) fn scan_instance(row: &rusqlite::Row<'_>) -> rusqlite::Result<Instance> {
-    let state_text: String = row.get(6)?;
-    let desired_text: String = row.get(7)?;
-    let visibility_text: String = row.get(16)?;
     let created_text: String = row.get(17)?;
     let last_seen_text: Option<String> = row.get(18)?;
     Ok(Instance {
@@ -472,10 +436,10 @@ pub(crate) fn scan_instance(row: &rusqlite::Row<'_>) -> rusqlite::Result<Instanc
         host_id: row.get(3)?,
         image_name: row.get(4)?,
         base_checksum: parse_enum(5, &row.get::<_, String>(5)?)?,
-        arch: parse_enum(20, &row.get::<_, String>(20)?)?,
-        state: parse_enum(6, &state_text)?,
-        desired_state: parse_enum(7, &desired_text)?,
-        address: row.get(8)?,
+        arch: row.get(20)?,
+        state: row.get(6)?,
+        desired_state: row.get(7)?,
+        address: parse_enum(8, &row.get::<_, String>(8)?)?,
         mac: row.get(9)?,
         vcpu: row.get(10)?,
         memory_mib: get_u64(row, 11)?,
@@ -483,7 +447,7 @@ pub(crate) fn scan_instance(row: &rusqlite::Row<'_>) -> rusqlite::Result<Instanc
         nested: row.get(13)?,
         ksm: row.get(14)?,
         http_port: row.get(15)?,
-        visibility: parse_enum(16, &visibility_text)?,
+        visibility: row.get(16)?,
         slot: get_opt_u64(row, 19)?,
         created_at: parse_time(17, &created_text)?,
         last_seen_at: last_seen_text
@@ -512,7 +476,7 @@ mod tests {
     use std::collections::HashMap;
     use std::time::Duration;
 
-    use bento_types::{Capacity, Ceiling, DesiredState, State, Visibility};
+    use bento_types::{Capacity, Ceiling, DesiredState, InstanceId, State, Visibility};
     use time::Duration as TimeDuration;
 
     use crate::Error;
@@ -530,21 +494,21 @@ mod tests {
             .await
             .unwrap();
         store
-            .set_observed_state(&instance.uuid, State::Running)
+            .set_observed_state(instance.uuid, State::Running)
             .await
             .unwrap();
 
         let moved = store
-            .set_observed_state_if(&instance.uuid, State::Stopped, State::Running)
+            .set_observed_state_if(instance.uuid, State::Stopped, State::Running)
             .await
             .unwrap();
         assert!(!moved, "the row was not stopped");
         let moved = store
-            .set_observed_state_if(&instance.uuid, State::Running, State::Stopped)
+            .set_observed_state_if(instance.uuid, State::Running, State::Stopped)
             .await
             .unwrap();
         assert!(moved);
-        let row = store.instance(&instance.uuid).await.unwrap();
+        let row = store.instance(instance.uuid).await.unwrap();
         assert_eq!(row.state, State::Stopped);
     }
 
@@ -758,7 +722,7 @@ mod tests {
             .await
             .unwrap();
         expected.created_at = clock.now();
-        assert_eq!(store.instance(&expected.uuid).await.unwrap(), expected);
+        assert_eq!(store.instance(expected.uuid).await.unwrap(), expected);
         assert_eq!(store.instance_by_name("web").await.unwrap(), expected);
     }
 
@@ -775,21 +739,21 @@ mod tests {
             .create_instance(instance.clone(), Duration::ZERO, Capacity::unbounded())
             .await
             .unwrap();
-        store.add_share(&instance.uuid, other.id).await.unwrap();
-        let deleted = store.delete_instance(&instance.uuid).await.unwrap();
+        store.add_share(instance.uuid, other.id).await.unwrap();
+        let deleted = store.delete_instance(instance.uuid).await.unwrap();
         assert_eq!(deleted.uuid, instance.uuid);
         assert_eq!(deleted.name, "web");
         assert!(matches!(
-            store.instance(&instance.uuid).await,
+            store.instance(instance.uuid).await,
             Err(Error::NotFound)
         ));
-        assert!(store.shares_for(&instance.uuid).await.unwrap().is_empty());
+        assert!(store.shares_for(instance.uuid).await.unwrap().is_empty());
         assert_eq!(
             store.released_name("web").await.unwrap().previous_owner_id,
             owner.id
         );
         assert!(matches!(
-            store.delete_instance("no-such-uuid").await,
+            store.delete_instance(InstanceId::from_u128(999)).await,
             Err(Error::NotFound)
         ));
     }
@@ -809,23 +773,27 @@ mod tests {
                 .unwrap();
         }
         store
-            .set_desired_state("uuid-001", DesiredState::Stopped)
+            .set_desired_state(InstanceId::from_u128(1), DesiredState::Stopped)
             .await
             .unwrap();
         store
             .update_observed_states(HashMap::from([
-                ("uuid-000".into(), State::Stopped),
-                ("uuid-001".into(), State::Stopped),
-                ("uuid-002".into(), State::Running),
-                ("unknown".into(), State::Running),
+                (InstanceId::from_u128(0), State::Stopped),
+                (InstanceId::from_u128(1), State::Stopped),
+                (InstanceId::from_u128(2), State::Running),
+                (InstanceId::from_u128(999), State::Running),
             ]))
             .await
             .unwrap();
         let restore = store.instances_to_restore(host.id).await.unwrap();
         assert_eq!(restore.len(), 1);
-        assert_eq!(restore[0].uuid, "uuid-000");
+        assert_eq!(restore[0].uuid, InstanceId::from_u128(0));
         assert_eq!(
-            store.instance("uuid-002").await.unwrap().state,
+            store
+                .instance(InstanceId::from_u128(2))
+                .await
+                .unwrap()
+                .state,
             State::Running
         );
     }
@@ -850,8 +818,8 @@ mod tests {
         // Restore does not start a row with no domain.
         let restore = store.instances_to_restore(host.id).await.unwrap();
         assert_eq!(
-            restore.iter().map(|i| i.uuid.as_str()).collect::<Vec<_>>(),
-            vec!["uuid-001"]
+            restore.iter().map(|i| i.uuid).collect::<Vec<_>>(),
+            vec![InstanceId::from_u128(1)]
         );
         // It still holds its resources, its name, and its address.
         let usage = store.usage_for(owner.id).await.unwrap();
@@ -866,44 +834,56 @@ mod tests {
         // The poll does not overwrite it; it still updates other rows.
         store
             .update_observed_states(HashMap::from([
-                ("uuid-000".into(), State::Stopped),
-                ("uuid-001".into(), State::Running),
+                (InstanceId::from_u128(0), State::Stopped),
+                (InstanceId::from_u128(1), State::Running),
             ]))
             .await
             .unwrap();
         assert_eq!(
-            store.instance("uuid-000").await.unwrap().state,
+            store
+                .instance(InstanceId::from_u128(0))
+                .await
+                .unwrap()
+                .state,
             State::Provisioning
         );
         assert_eq!(
-            store.instance("uuid-001").await.unwrap().state,
+            store
+                .instance(InstanceId::from_u128(1))
+                .await
+                .unwrap()
+                .state,
             State::Running
         );
         let listed = store.provisioning_instances(host.id).await.unwrap();
         assert_eq!(listed.len(), 1);
-        assert_eq!(listed[0].uuid, "uuid-000");
+        assert_eq!(listed[0].uuid, InstanceId::from_u128(0));
 
         // finish_provisioning changes only a provisioning row, once.
         assert!(
             !store
-                .finish_provisioning("uuid-001", State::Stopped)
+                .finish_provisioning(InstanceId::from_u128(1), State::Stopped)
                 .await
                 .unwrap()
         );
         assert!(
             store
-                .finish_provisioning("uuid-000", State::Stopped)
+                .finish_provisioning(InstanceId::from_u128(0), State::Stopped)
                 .await
                 .unwrap()
         );
         assert!(
             !store
-                .finish_provisioning("uuid-000", State::Running)
+                .finish_provisioning(InstanceId::from_u128(0), State::Running)
                 .await
                 .unwrap()
         );
         assert_eq!(
-            store.instance("uuid-000").await.unwrap().state,
+            store
+                .instance(InstanceId::from_u128(0))
+                .await
+                .unwrap()
+                .state,
             State::Stopped
         );
         assert!(
@@ -915,7 +895,7 @@ mod tests {
         );
         assert!(
             !store
-                .finish_provisioning("no-such", State::Stopped)
+                .finish_provisioning(InstanceId::from_u128(999), State::Stopped)
                 .await
                 .unwrap()
         );
@@ -973,15 +953,17 @@ mod tests {
         assert_eq!(owned.len(), 1);
         assert_eq!(owned[0].uuid, mine.uuid);
         store
-            .set_visibility(&mine.uuid, Visibility::Private)
+            .set_visibility(mine.uuid, Visibility::Private)
             .await
             .unwrap();
-        store.set_http_port(&mine.uuid, 8080).await.unwrap();
-        let updated = store.instance(&mine.uuid).await.unwrap();
+        store.set_http_port(mine.uuid, 8080).await.unwrap();
+        let updated = store.instance(mine.uuid).await.unwrap();
         assert_eq!(updated.visibility, Visibility::Private);
         assert_eq!(updated.http_port, 8080);
         assert!(matches!(
-            store.set_visibility("no-such", Visibility::Off).await,
+            store
+                .set_visibility(InstanceId::from_u128(999), Visibility::Off)
+                .await,
             Err(Error::NotFound)
         ));
     }
@@ -997,13 +979,13 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(
-            store.instance(&instance.uuid).await.unwrap().last_seen_at,
+            store.instance(instance.uuid).await.unwrap().last_seen_at,
             None
         );
         clock.advance(TimeDuration::minutes(90));
-        store.touch_last_seen(&instance.uuid).await.unwrap();
+        store.touch_last_seen(instance.uuid).await.unwrap();
         assert_eq!(
-            store.instance(&instance.uuid).await.unwrap().last_seen_at,
+            store.instance(instance.uuid).await.unwrap().last_seen_at,
             Some(clock.now())
         );
     }
@@ -1025,10 +1007,10 @@ mod tests {
             .await
             .unwrap();
         store
-            .resize(&instance.uuid, 4, 4096, 40, true, capacity)
+            .resize(instance.uuid, 4, 4096, 40, true, capacity)
             .await
             .unwrap();
-        let resized = store.instance(&instance.uuid).await.unwrap();
+        let resized = store.instance(instance.uuid).await.unwrap();
         assert_eq!(resized.vcpu, 4);
         assert_eq!(resized.memory_mib, 4096);
         assert_eq!(resized.disk_gib, 40);
@@ -1037,7 +1019,7 @@ mod tests {
         // One MiB past the host refuses, and changes nothing.
         assert!(matches!(
             store
-                .resize(&instance.uuid, 4, 4097, 40, true, capacity)
+                .resize(instance.uuid, 4, 4097, 40, true, capacity)
                 .await,
             Err(Error::Capacity {
                 resource: "memory",
@@ -1045,14 +1027,16 @@ mod tests {
             })
         ));
         assert_eq!(
-            store.instance(&instance.uuid).await.unwrap().memory_mib,
+            store.instance(instance.uuid).await.unwrap().memory_mib,
             4096
         );
 
         // A resize of an instance that does not exist is still a 404,
         // not a pass because the sums happen to fit.
         assert!(matches!(
-            store.resize("no-such-uuid", 1, 1, 1, false, capacity).await,
+            store
+                .resize(InstanceId::from_u128(999), 1, 1, 1, false, capacity)
+                .await,
             Err(Error::NotFound)
         ));
     }

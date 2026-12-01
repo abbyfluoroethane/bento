@@ -281,18 +281,18 @@ mod tests {
             .create_instance(instance.clone(), Duration::ZERO, Capacity::unbounded())
             .await
             .unwrap();
-        store.touch_last_seen(&instance.uuid).await.unwrap();
+        store.touch_last_seen(instance.uuid).await.unwrap();
 
         let output_directory = tempfile::tempdir().unwrap();
         let destination = output_directory.path().join("backup.db");
         store.dump_db(&destination).await.unwrap();
-        store.delete_instance(&instance.uuid).await.unwrap();
+        store.delete_instance(instance.uuid).await.unwrap();
 
         let restored = Store::open(&destination).await.unwrap();
         let user = restored.user_by_name("alice").await.unwrap();
         assert_eq!(user.id, owner.id);
         assert_eq!(user.subnet, owner.subnet);
-        let restored_instance = restored.instance(&instance.uuid).await.unwrap();
+        let restored_instance = restored.instance(instance.uuid).await.unwrap();
         assert_eq!(restored_instance.name, "web");
         assert_eq!(restored_instance.address, instance.address);
         assert!(restored_instance.last_seen_at.is_some());
@@ -313,11 +313,11 @@ mod tests {
         store.dump_db(&backup).await.unwrap();
 
         // Whatever happened after the backup is what the restore undoes.
-        store.delete_instance(&instance.uuid).await.unwrap();
-        assert!(store.instance(&instance.uuid).await.is_err());
+        store.delete_instance(instance.uuid).await.unwrap();
+        assert!(store.instance(instance.uuid).await.is_err());
 
         store.restore_db(&backup).await.unwrap();
-        assert_eq!(store.instance(&instance.uuid).await.unwrap().name, "web");
+        assert_eq!(store.instance(instance.uuid).await.unwrap().name, "web");
         assert_eq!(store.user_by_name("alice").await.unwrap().id, owner.id);
     }
 
@@ -533,7 +533,7 @@ mod tests {
 
         assert!(error.to_string().contains("unchanged"), "{error}");
         assert_eq!(
-            store.instance(&instance.uuid).await.unwrap().owner_id,
+            store.instance(instance.uuid).await.unwrap().owner_id,
             owner.id
         );
         assert_eq!(files_beside(&live), files_before);

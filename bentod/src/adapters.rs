@@ -21,8 +21,8 @@ use bento_proxy::{Access, ProxyBody, StoreError as ProxyStoreError};
 use bento_sshfront::{PairingRequest, PendingLink, StartError};
 use bento_store::{Error as StoreError, Store};
 use bento_types::{
-    Capacity, Checksum, DesiredState, Image, ImageVersion, Instance, Share, SshKey, State, Token,
-    User, Visibility,
+    Capacity, Checksum, DesiredState, HostId, Image, ImageVersion, Instance, InstanceId,
+    Ipv4Prefix, Share, SshKey, State, Token, User, UserId, Visibility,
 };
 use http::{Request, StatusCode};
 use time::OffsetDateTime;
@@ -35,7 +35,7 @@ use crate::firewall::Firewall;
 /// The image database of the controller's own machine (host row `host_id`).
 pub(crate) struct ImageDb {
     pub(crate) store: Store,
-    pub(crate) host_id: i64,
+    pub(crate) host_id: HostId,
 }
 
 #[async_trait]
@@ -76,7 +76,7 @@ impl DB for ImageDb {
 /// it to report one (SPEC 6.1, MULTI-NODE 12).
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct LocalCapacity {
-    pub(crate) host_id: i64,
+    pub(crate) host_id: HostId,
     pub(crate) capacity: Capacity,
     /// A deployment setting, so it applies to every machine's memory.
     pub(crate) overcommit_ratio: f64,
@@ -94,29 +94,32 @@ impl bento_lifecycle::Store for LifecycleStore {
     ) -> Result<(), LifecycleError> {
         Ok(self.0.create_instance(instance, cooldown, capacity).await?)
     }
-    async fn delete_instance(&self, uuid: &str) -> Result<Instance, LifecycleError> {
+    async fn delete_instance(&self, uuid: InstanceId) -> Result<Instance, LifecycleError> {
         Ok(self.0.delete_instance(uuid).await?)
     }
-    async fn instance(&self, uuid: &str) -> Result<Instance, LifecycleError> {
+    async fn instance(&self, uuid: InstanceId) -> Result<Instance, LifecycleError> {
         Ok(self.0.instance(uuid).await?)
     }
     async fn instances(&self) -> Result<Vec<Instance>, LifecycleError> {
         Ok(self.0.instances().await?)
     }
-    async fn instances_on_host(&self, host_id: i64) -> Result<Vec<Instance>, LifecycleError> {
+    async fn instances_on_host(&self, host_id: HostId) -> Result<Vec<Instance>, LifecycleError> {
         Ok(self.0.instances_on_host(host_id).await?)
     }
-    async fn instances_to_restore(&self, host_id: i64) -> Result<Vec<Instance>, LifecycleError> {
+    async fn instances_to_restore(&self, host_id: HostId) -> Result<Vec<Instance>, LifecycleError> {
         Ok(self.0.instances_to_restore(host_id).await?)
     }
     async fn finish_provisioning(
         &self,
-        uuid: &str,
+        uuid: InstanceId,
         observed: State,
     ) -> Result<bool, LifecycleError> {
         Ok(self.0.finish_provisioning(uuid, observed).await?)
     }
-    async fn provisioning_instances(&self, host_id: i64) -> Result<Vec<Instance>, LifecycleError> {
+    async fn provisioning_instances(
+        &self,
+        host_id: HostId,
+    ) -> Result<Vec<Instance>, LifecycleError> {
         Ok(self.0.provisioning_instances(host_id).await?)
     }
     async fn image(&self, name: &str) -> Result<Image, LifecycleError> {
@@ -124,12 +127,12 @@ impl bento_lifecycle::Store for LifecycleStore {
     }
     async fn host_current_version(
         &self,
-        host_id: i64,
+        host_id: HostId,
         image_name: &str,
     ) -> Result<Option<ImageVersion>, LifecycleError> {
         Ok(self.0.host_current_version(host_id, image_name).await?)
     }
-    async fn host_capacity(&self, host_id: i64) -> Result<Capacity, LifecycleError> {
+    async fn host_capacity(&self, host_id: HostId) -> Result<Capacity, LifecycleError> {
         // This machine's ceiling is read from the machine itself at
         // startup, which is more accurate than an observation and is what
         // a single-machine deployment has always used (SPEC 6.1).
@@ -203,12 +206,12 @@ impl bento_lifecycle::Store for LifecycleStore {
         Ok(self.0.slots().await?)
     }
 
-    async fn user_by_id(&self, id: i64) -> Result<User, LifecycleError> {
+    async fn user_by_id(&self, id: UserId) -> Result<User, LifecycleError> {
         Ok(self.0.user_by_id(id).await?)
     }
     async fn rename_instance(
         &self,
-        uuid: &str,
+        uuid: InstanceId,
         new_name: &str,
         cooldown: Duration,
     ) -> Result<(), LifecycleError> {
@@ -216,7 +219,7 @@ impl bento_lifecycle::Store for LifecycleStore {
     }
     async fn check_resize(
         &self,
-        uuid: &str,
+        uuid: InstanceId,
         memory_mib: u64,
         disk_gib: u64,
         capacity: Capacity,
@@ -228,7 +231,7 @@ impl bento_lifecycle::Store for LifecycleStore {
     }
     async fn resize(
         &self,
-        uuid: &str,
+        uuid: InstanceId,
         vcpu: u32,
         memory_mib: u64,
         disk_gib: u64,
@@ -242,17 +245,21 @@ impl bento_lifecycle::Store for LifecycleStore {
     }
     async fn set_desired_state(
         &self,
-        uuid: &str,
+        uuid: InstanceId,
         state: DesiredState,
     ) -> Result<(), LifecycleError> {
         Ok(self.0.set_desired_state(uuid, state).await?)
     }
-    async fn set_observed_state(&self, uuid: &str, state: State) -> Result<(), LifecycleError> {
+    async fn set_observed_state(
+        &self,
+        uuid: InstanceId,
+        state: State,
+    ) -> Result<(), LifecycleError> {
         Ok(self.0.set_observed_state(uuid, state).await?)
     }
     async fn update_observed_states(
         &self,
-        states: std::collections::HashMap<String, State>,
+        states: std::collections::HashMap<InstanceId, State>,
     ) -> Result<(), LifecycleError> {
         Ok(self.0.update_observed_states(states).await?)
     }
@@ -273,25 +280,25 @@ pub(crate) struct RunnerFleet {
     pub(crate) hypervisor: Arc<bento_hypervisor::Client>,
     pub(crate) storage_dir: PathBuf,
     /// This machine.
-    pub(crate) host_id: i64,
+    pub(crate) host_id: HostId,
     /// Sends work to another machine. Absent when the deployment has one
     /// machine and no runner service is configured.
     pub(crate) runners: Option<crate::runners::InstanceSync>,
 }
 
 impl RunnerFleet {
-    fn overlay_path(&self, uuid: &str) -> PathBuf {
+    fn overlay_path(&self, uuid: InstanceId) -> PathBuf {
         self.storage_dir.join(format!("{uuid}.qcow2"))
     }
 
-    fn seed_iso_path(&self, uuid: &str) -> PathBuf {
+    fn seed_iso_path(&self, uuid: InstanceId) -> PathBuf {
         self.storage_dir.join(format!("{uuid}-seed.iso"))
     }
 
     /// Builds an instance on this machine, cleaning up after itself when
     /// a step fails.
     async fn provision_here(&self, spec: &bento_lifecycle::ProvisionSpec) -> anyhow::Result<State> {
-        let uuid = &spec.instance.uuid;
+        let uuid = spec.instance.uuid;
         let overlay = self.overlay_path(uuid);
         let seed_iso = self.seed_iso_path(uuid);
         anyhow::ensure!(
@@ -316,13 +323,13 @@ impl RunnerFleet {
                 .with_context(|| format!("seed image for {uuid}"))?;
             let xml = bento_hypervisor::domain_xml(&bento_hypervisor::DomainSpec {
                 name: spec.instance.name.clone(),
-                uuid: uuid.clone(),
+                uuid,
                 vcpu: spec.instance.vcpu,
                 memory_mib: spec.instance.memory_mib,
                 disk_path: overlay.display().to_string(),
                 iso_path: Some(seed_iso.display().to_string()),
                 network: spec.network.clone(),
-                mac: spec.instance.mac.clone(),
+                mac: spec.instance.mac,
                 nested: spec.instance.nested,
                 ksm: spec.instance.ksm,
                 arch: spec.instance.arch,
@@ -350,7 +357,7 @@ impl RunnerFleet {
     /// was never finished. Failures are logged, not returned: the caller
     /// is already reporting why, and a cleanup error would replace the
     /// reason with a consequence.
-    async fn remove_files(&self, uuid: &str) {
+    async fn remove_files(&self, uuid: InstanceId) {
         for path in [self.seed_iso_path(uuid), self.overlay_path(uuid)] {
             match tokio::fs::remove_file(&path).await {
                 Ok(()) => {}
@@ -391,7 +398,7 @@ impl bento_lifecycle::Fleet for RunnerFleet {
             .map_err(LifecycleError::from)
     }
 
-    async fn hypervisor(&self, host_id: i64) -> Option<Arc<dyn bento_hypervisor::Hypervisor>> {
+    async fn hypervisor(&self, host_id: HostId) -> Option<Arc<dyn bento_hypervisor::Hypervisor>> {
         if host_id == self.host_id {
             return Some(self.hypervisor.clone());
         }
@@ -425,7 +432,7 @@ impl bento_lifecycle::Fleet for RunnerFleet {
         let instance = &spec.instance;
         let request = bento_runner::RedefineRequest {
             instance: bento_runner::InstanceRef {
-                uuid: instance.uuid.clone(),
+                uuid: instance.uuid,
                 name: instance.name.clone(),
             },
             previous_name: spec.previous_name.clone(),
@@ -434,7 +441,7 @@ impl bento_lifecycle::Fleet for RunnerFleet {
             nested: instance.nested,
             ksm: instance.ksm,
             network: spec.network.clone(),
-            mac: instance.mac.clone(),
+            mac: instance.mac,
             arch: instance.arch,
         };
         runners
@@ -445,7 +452,7 @@ impl bento_lifecycle::Fleet for RunnerFleet {
 
     async fn resize_disk(
         &self,
-        host_id: i64,
+        host_id: HostId,
         instance: &bento_types::Instance,
         disk_gib: u64,
     ) -> Result<(), LifecycleError> {
@@ -466,7 +473,7 @@ impl bento_lifecycle::Fleet for RunnerFleet {
             .resize_disk(
                 &host,
                 bento_runner::InstanceRef {
-                    uuid: instance.uuid.clone(),
+                    uuid: instance.uuid,
                     name: instance.name.clone(),
                 },
                 disk_gib,
@@ -478,11 +485,11 @@ impl bento_lifecycle::Fleet for RunnerFleet {
 
     async fn deprovision(
         &self,
-        host_id: i64,
+        host_id: HostId,
         instance: &bento_types::Instance,
     ) -> Result<(), LifecycleError> {
         if host_id == self.host_id {
-            self.remove_files(&instance.uuid).await;
+            self.remove_files(instance.uuid).await;
             return Ok(());
         }
         // A machine other than this one removed its own files when it
@@ -507,7 +514,7 @@ enum FleetError {
 pub(crate) struct Backend {
     pub(crate) manager: Arc<Manager>,
     pub(crate) store: Store,
-    pub(crate) host_id: i64,
+    pub(crate) host_id: HostId,
     pub(crate) frontend_key: String,
     pub(crate) firewall: Option<Arc<Firewall>>,
 }
@@ -522,7 +529,7 @@ impl Backend {
 
     async fn new_request(
         &self,
-        owner_id: i64,
+        owner_id: UserId,
         spec: bento_api::CreateSpec,
     ) -> anyhow::Result<NewRequest> {
         let bento_api::CreateSpec {
@@ -590,19 +597,19 @@ impl bento_cli::Lifecycle for CliBackend {
     }
 
     async fn start(&self, instance: Instance) -> Result<(), CliError> {
-        Ok(self.0.manager.start(&instance.uuid).await?)
+        Ok(self.0.manager.start(instance.uuid).await?)
     }
 
     async fn stop(&self, instance: Instance) -> Result<StopResult, CliError> {
-        Ok(self.0.manager.stop(&instance.uuid).await?)
+        Ok(self.0.manager.stop(instance.uuid).await?)
     }
 
     async fn restart(&self, instance: Instance) -> Result<(), CliError> {
-        Ok(self.0.manager.restart(&instance.uuid).await?)
+        Ok(self.0.manager.restart(instance.uuid).await?)
     }
 
     async fn remove(&self, instance: Instance) -> Result<(), CliError> {
-        self.0.manager.remove(&instance.uuid).await?;
+        self.0.manager.remove(instance.uuid).await?;
         self.0.reload_firewall().await.map_err(|error| {
             io::Error::other(format!("instance removed, firewall reload failed: {error}"))
         })?;
@@ -610,7 +617,7 @@ impl bento_cli::Lifecycle for CliBackend {
     }
 
     async fn rename(&self, instance: Instance, new_name: &str) -> Result<(), CliError> {
-        Ok(self.0.manager.rename(&instance.uuid, new_name).await?)
+        Ok(self.0.manager.rename(instance.uuid, new_name).await?)
     }
 
     async fn copy(
@@ -634,7 +641,7 @@ impl bento_cli::Lifecycle for CliBackend {
                 },
             )
             .await?;
-        let instance = self.0.manager.copy(&source.uuid, request).await?;
+        let instance = self.0.manager.copy(source.uuid, request).await?;
         self.0.reload_firewall().await.map_err(|error| {
             io::Error::other(format!("instance copied, firewall reload failed: {error}"))
         })?;
@@ -667,7 +674,7 @@ impl bento_cli::Lifecycle for CliBackend {
     }
 
     async fn set_http_port(&self, instance: Instance, port: u16) -> Result<(), CliError> {
-        self.0.store.set_http_port(&instance.uuid, port).await?;
+        self.0.store.set_http_port(instance.uuid, port).await?;
         self.0.reload_firewall().await.map_err(|error| {
             io::Error::other(format!("port stored, firewall reload failed: {error}"))
         })?;
@@ -681,7 +688,7 @@ impl bento_cli::Lifecycle for CliBackend {
     ) -> Result<(), CliError> {
         self.0
             .store
-            .set_visibility(&instance.uuid, visibility)
+            .set_visibility(instance.uuid, visibility)
             .await?;
         self.0.reload_firewall().await.map_err(|error| {
             io::Error::other(format!(
@@ -748,7 +755,7 @@ impl bento_api::Lifecycle for ApiBackend {
         })?;
         Ok(instance)
     }
-    async fn delete(&self, uuid: &str) -> Result<(), ApiError> {
+    async fn delete(&self, uuid: InstanceId) -> Result<(), ApiError> {
         self.0
             .manager
             .remove(uuid)
@@ -757,14 +764,14 @@ impl bento_api::Lifecycle for ApiBackend {
         self.0.reload_firewall().await?;
         Ok(())
     }
-    async fn start(&self, uuid: &str) -> Result<(), ApiError> {
+    async fn start(&self, uuid: InstanceId) -> Result<(), ApiError> {
         self.0
             .manager
             .start(uuid)
             .await
             .map_err(api_lifecycle_error)
     }
-    async fn stop(&self, uuid: &str) -> Result<(), ApiError> {
+    async fn stop(&self, uuid: InstanceId) -> Result<(), ApiError> {
         self.0
             .manager
             .stop(uuid)
@@ -772,21 +779,21 @@ impl bento_api::Lifecycle for ApiBackend {
             .map_err(api_lifecycle_error)?;
         Ok(())
     }
-    async fn restart(&self, uuid: &str) -> Result<(), ApiError> {
+    async fn restart(&self, uuid: InstanceId) -> Result<(), ApiError> {
         self.0
             .manager
             .restart(uuid)
             .await
             .map_err(api_lifecycle_error)
     }
-    async fn rename(&self, uuid: &str, new_name: &str) -> Result<(), ApiError> {
+    async fn rename(&self, uuid: InstanceId, new_name: &str) -> Result<(), ApiError> {
         self.0
             .manager
             .rename(uuid, new_name)
             .await
             .map_err(api_lifecycle_error)
     }
-    async fn resize(&self, uuid: &str, spec: bento_api::ResizeSpec) -> Result<(), ApiError> {
+    async fn resize(&self, uuid: InstanceId, spec: bento_api::ResizeSpec) -> Result<(), ApiError> {
         self.0
             .manager
             .resize(bento_lifecycle::ResizeRequest {
@@ -800,12 +807,16 @@ impl bento_api::Lifecycle for ApiBackend {
             .map_err(api_lifecycle_error)?;
         Ok(())
     }
-    async fn set_http_port(&self, uuid: &str, port: u16) -> Result<(), ApiError> {
+    async fn set_http_port(&self, uuid: InstanceId, port: u16) -> Result<(), ApiError> {
         self.0.store.set_http_port(uuid, port).await?;
         self.0.reload_firewall().await?;
         Ok(())
     }
-    async fn set_visibility(&self, uuid: &str, visibility: Visibility) -> Result<(), ApiError> {
+    async fn set_visibility(
+        &self,
+        uuid: InstanceId,
+        visibility: Visibility,
+    ) -> Result<(), ApiError> {
         self.0.store.set_visibility(uuid, visibility).await?;
         self.0.reload_firewall().await?;
         Ok(())
@@ -853,7 +864,7 @@ fn api_store_error(error: StoreError) -> ApiError {
 
 #[async_trait]
 impl bento_api::Store for ApiStore {
-    async fn user_by_id(&self, id: i64) -> Result<User, ApiError> {
+    async fn user_by_id(&self, id: UserId) -> Result<User, ApiError> {
         self.0.user_by_id(id).await.map_err(api_store_error)
     }
     async fn user_by_name(&self, name: &str) -> Result<User, ApiError> {
@@ -862,19 +873,19 @@ impl bento_api::Store for ApiStore {
     async fn users(&self) -> Result<Vec<User>, ApiError> {
         self.0.users().await.map_err(api_store_error)
     }
-    async fn usage_for(&self, user_id: i64) -> Result<bento_store::Usage, ApiError> {
+    async fn usage_for(&self, user_id: UserId) -> Result<bento_store::Usage, ApiError> {
         self.0.usage_for(user_id).await.map_err(api_store_error)
     }
-    async fn instance(&self, uuid: &str) -> Result<Instance, ApiError> {
+    async fn instance(&self, uuid: InstanceId) -> Result<Instance, ApiError> {
         self.0.instance(uuid).await.map_err(api_store_error)
     }
-    async fn instances_by_owner(&self, owner_id: i64) -> Result<Vec<Instance>, ApiError> {
+    async fn instances_by_owner(&self, owner_id: UserId) -> Result<Vec<Instance>, ApiError> {
         self.0
             .instances_by_owner(owner_id)
             .await
             .map_err(api_store_error)
     }
-    async fn instances_shared_with(&self, user_id: i64) -> Result<Vec<Instance>, ApiError> {
+    async fn instances_shared_with(&self, user_id: UserId) -> Result<Vec<Instance>, ApiError> {
         self.0
             .instances_shared_with(user_id)
             .await
@@ -883,19 +894,23 @@ impl bento_api::Store for ApiStore {
     async fn instances(&self) -> Result<Vec<Instance>, ApiError> {
         self.0.instances().await.map_err(api_store_error)
     }
-    async fn add_share(&self, instance_uuid: &str, user_id: i64) -> Result<(), ApiError> {
+    async fn add_share(&self, instance_uuid: InstanceId, user_id: UserId) -> Result<(), ApiError> {
         self.0
             .add_share(instance_uuid, user_id)
             .await
             .map_err(api_store_error)
     }
-    async fn remove_share(&self, instance_uuid: &str, user_id: i64) -> Result<(), ApiError> {
+    async fn remove_share(
+        &self,
+        instance_uuid: InstanceId,
+        user_id: UserId,
+    ) -> Result<(), ApiError> {
         self.0
             .remove_share(instance_uuid, user_id)
             .await
             .map_err(api_store_error)
     }
-    async fn shares_for(&self, instance_uuid: &str) -> Result<Vec<Share>, ApiError> {
+    async fn shares_for(&self, instance_uuid: InstanceId) -> Result<Vec<Share>, ApiError> {
         self.0
             .shares_for(instance_uuid)
             .await
@@ -912,7 +927,7 @@ impl bento_api::Store for ApiStore {
     }
     async fn add_ssh_key(
         &self,
-        user_id: i64,
+        user_id: UserId,
         public_key: &str,
         fingerprint: &str,
         comment: &str,
@@ -922,13 +937,13 @@ impl bento_api::Store for ApiStore {
             .await
             .map_err(api_store_error)
     }
-    async fn ssh_keys_for_user(&self, user_id: i64) -> Result<Vec<SshKey>, ApiError> {
+    async fn ssh_keys_for_user(&self, user_id: UserId) -> Result<Vec<SshKey>, ApiError> {
         self.0
             .ssh_keys_for_user(user_id)
             .await
             .map_err(api_store_error)
     }
-    async fn delete_ssh_key(&self, user_id: i64, key_id: i64) -> Result<(), ApiError> {
+    async fn delete_ssh_key(&self, user_id: UserId, key_id: i64) -> Result<(), ApiError> {
         self.0
             .delete_ssh_key(user_id, key_id)
             .await
@@ -967,7 +982,7 @@ impl bento_auth::UserStore for AuthUsers {
         }
     }
 
-    async fn user_by_id(&self, id: i64) -> Result<Option<User>, BackendError> {
+    async fn user_by_id(&self, id: UserId) -> Result<Option<User>, BackendError> {
         match self.0.user_by_id(id).await {
             Ok(user) => Ok(Some(user)),
             Err(StoreError::NotFound) => Ok(None),
@@ -994,7 +1009,7 @@ impl bento_auth::PairingStore for AuthPairings {
     async fn link_pairing(
         &self,
         id: i64,
-        user_id: i64,
+        user_id: UserId,
     ) -> Result<bento_auth::LinkOutcome, BackendError> {
         use bento_auth::LinkOutcome;
         match self.0.link_pairing(id, user_id).await {
@@ -1013,7 +1028,7 @@ pub(crate) struct AuthAccess(pub(crate) Store);
 
 #[async_trait]
 impl bento_auth::AccessStore for AuthAccess {
-    async fn has_access(&self, uuid: &str, user_id: i64) -> Result<bool, BackendError> {
+    async fn has_access(&self, uuid: InstanceId, user_id: UserId) -> Result<bool, BackendError> {
         self.0.has_access(uuid, user_id).await.map_err(backend)
     }
 }
@@ -1024,7 +1039,7 @@ pub(crate) struct AuthTokens(pub(crate) Store);
 impl bento_auth::TokenStore for AuthTokens {
     async fn create_token(
         &self,
-        user_id: i64,
+        user_id: UserId,
         hash: &str,
         expires_at: Option<OffsetDateTime>,
     ) -> Result<Token, BackendError> {
@@ -1086,6 +1101,20 @@ pub(crate) async fn access_status(
     headers: &http::HeaderMap,
     uuid: &str,
 ) -> StatusCode {
+    let Ok(uuid) = uuid.parse::<InstanceId>() else {
+        // A malformed id names no instance, so nobody has access to it, but
+        // the answer still tells a signed-in caller from a stranger.
+        let signed_in = if let Some(plaintext) = bento_auth::bearer_token(headers) {
+            service.authenticate_token(plaintext).await.is_ok()
+        } else {
+            service.session_from_headers(headers).await.is_some()
+        };
+        return if signed_in {
+            StatusCode::FORBIDDEN
+        } else {
+            StatusCode::UNAUTHORIZED
+        };
+    };
     // The token goes first, as in `user_from_headers`; a bad token does not
     // fall back to a cookie.
     let result = if let Some(plaintext) = bento_auth::bearer_token(headers) {
@@ -1121,7 +1150,7 @@ impl bento_proxy::InstanceSource for ProxySource {
 
 #[async_trait]
 impl bento_proxy::LastSeenRecorder for ProxySource {
-    async fn touch_last_seen(&self, uuid: &str) -> Result<(), ProxyStoreError> {
+    async fn touch_last_seen(&self, uuid: InstanceId) -> Result<(), ProxyStoreError> {
         self.0
             .touch_last_seen(uuid)
             .await
@@ -1136,7 +1165,7 @@ pub(crate) struct RemoteSession {
 
 #[async_trait]
 impl bento_proxy::SessionChecker for RemoteSession {
-    async fn access(&self, request: &Request<ProxyBody>, uuid: &str) -> Access {
+    async fn access(&self, request: &Request<ProxyBody>, uuid: InstanceId) -> Access {
         let Ok(url) = reqwest::Url::parse(&format!("{}/access/{uuid}", self.base)) else {
             return Access::Forbidden;
         };
@@ -1167,7 +1196,7 @@ pub(crate) struct Starter(pub(crate) Arc<bento_lifecycle::Manager>);
 impl bento_sshfront::Starter for Starter {
     async fn start_instance(&self, instance: Instance) -> Result<(), StartError> {
         self.0
-            .start_for_connection(&instance.uuid)
+            .start_for_connection(instance.uuid)
             .await
             .map_err(|error| StartError(Box::new(error)))
     }
@@ -1179,7 +1208,7 @@ pub(crate) struct RunnerRestore(pub(crate) Arc<bento_lifecycle::Manager>);
 
 #[async_trait]
 impl crate::runners::HostRestore for RunnerRestore {
-    async fn restore_host(&self, host_id: i64) -> anyhow::Result<()> {
+    async fn restore_host(&self, host_id: HostId) -> anyhow::Result<()> {
         Ok(self.0.restore_host(host_id).await?)
     }
 }
@@ -1285,7 +1314,7 @@ impl AccountProvisioner {
     /// failure blocks the account: the control-plane convergence loop
     /// re-ensures both every tick (SPEC 6.2, 6.3).
     async fn settle(&self, user: &User) {
-        let network = match user_network(self.plan, &user.subnet) {
+        let network = match user_network(self.plan, user.subnet) {
             Ok(network) => network,
             Err(error) => {
                 tracing::warn!(user = %user.name, %error, "new account: no network plan");
@@ -1381,11 +1410,8 @@ impl bento_sshfront::KeyLinker for Linker {
     }
 }
 
-pub(crate) fn user_network(plan: Plan, subnet: &str) -> anyhow::Result<UserNetwork> {
-    let prefix = subnet
-        .parse::<bento_config::Ipv4Prefix>()
-        .map_err(|error| anyhow::anyhow!("user subnet {subnet:?}: {error}"))?;
-    let index = plan.index(prefix)?;
+pub(crate) fn user_network(plan: Plan, subnet: Ipv4Prefix) -> anyhow::Result<UserNetwork> {
+    let index = plan.index(subnet)?;
     Ok(UserNetwork::new(plan, index)?)
 }
 

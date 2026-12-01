@@ -38,6 +38,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{any, delete, get, post};
 #[cfg(test)]
 use bento_store::Usage;
+use bento_types::InstanceId;
 #[cfg(test)]
 use bento_types::{Instance, Share, SshKey, User, Visibility};
 use serde::{Deserialize, Serialize};
@@ -120,6 +121,13 @@ async fn authenticate(
         }
         Err(_) => error_response(StatusCode::UNAUTHORIZED, "unauthorized"),
     }
+}
+
+/// Parses an instance UUID from a request path. A malformed one names no
+/// instance, so it answers like an unknown one.
+pub(crate) fn instance_id(text: &str) -> Result<InstanceId, HandlerError> {
+    text.parse()
+        .map_err(|_| HandlerError::Failure(Box::new(StoreError::NotFound)))
 }
 
 async fn not_found() -> Response {

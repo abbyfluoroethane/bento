@@ -9,8 +9,8 @@ use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
 use std::time::Duration;
 
-use bento_types::{Arch, Checksum};
-use serde::{Deserialize, Serialize};
+use bento_types::{Arch, Checksum, Ipv4Prefix};
+use serde::Deserialize;
 
 mod duration;
 pub use duration::{GoDuration, parse_go_duration};
@@ -482,75 +482,6 @@ impl Default for Defaults {
             memory_mib: defaults::MEMORY_MIB,
             disk_gib: defaults::DISK_GIB,
         }
-    }
-}
-
-/// An IPv4 network in CIDR form, as `private_range` and a user's subnet
-/// carry it. This is the one CIDR parser in the workspace (SPEC 6.2).
-/// An address with host bits set is allowed, because a guest address is
-/// written as `10.100.0.5/24`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct Ipv4Prefix {
-    pub addr: std::net::Ipv4Addr,
-    pub bits: u8,
-}
-
-impl Ipv4Prefix {
-    /// Whether the prefix covers `address`.
-    pub fn contains(self, address: std::net::Ipv4Addr) -> bool {
-        let mask: u32 = match self.bits {
-            0 => 0,
-            bits @ 1..=32 => u32::MAX << (32 - bits),
-            _ => return false,
-        };
-        (u32::from(address) & mask) == (u32::from(self.addr) & mask)
-    }
-}
-
-impl std::fmt::Display for Ipv4Prefix {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}/{}", self.addr, self.bits)
-    }
-}
-
-/// Parses `10.100.0.0/16`. Rejects an IPv6 range, which SPEC 7.1 leaves
-/// out of version 1, and a prefix length above 32.
-impl std::str::FromStr for Ipv4Prefix {
-    type Err = String;
-
-    fn from_str(s: &str) -> Result<Self, String> {
-        let (addr_part, bits_part) = s
-            .split_once('/')
-            .ok_or_else(|| format!("{s:?} is not a CIDR range"))?;
-        let addr: IpAddr = addr_part
-            .parse()
-            .map_err(|_| format!("{addr_part:?} is not an IP address"))?;
-        let bits: u8 = bits_part
-            .parse()
-            .map_err(|_| format!("{bits_part:?} is not a prefix length"))?;
-        let addr = match addr {
-            IpAddr::V4(v4) => v4,
-            IpAddr::V6(_) => {
-                return Err(format!("must be an IPv4 range, got {s:?}"));
-            }
-        };
-        if bits > 32 {
-            return Err(format!("prefix length /{bits} exceeds /32"));
-        }
-        Ok(Ipv4Prefix { addr, bits })
-    }
-}
-
-impl<'de> Deserialize<'de> for Ipv4Prefix {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let text = String::deserialize(deserializer)?;
-        text.parse().map_err(serde::de::Error::custom)
-    }
-}
-
-impl Serialize for Ipv4Prefix {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.collect_str(self)
     }
 }
 
@@ -1554,17 +1485,6 @@ endpoint = "http://10.0.0.97:10443"
         )))
         .unwrap();
         assert_eq!(cfg.images[0].sources.len(), 2);
-    }
-
-    #[test]
-    fn prefix_round_trips() {
-        let prefix: Ipv4Prefix = "10.100.0.0/16".parse().unwrap();
-        assert_eq!(prefix.to_string(), "10.100.0.0/16");
-        assert!(prefix.contains("10.100.4.9".parse().unwrap()));
-        assert!(!prefix.contains("10.101.0.1".parse().unwrap()));
-        for bad in ["10.0.0.0", "10.0.0.0/33", "x/8", "10.0.0.0/x", "fd00::/48"] {
-            assert!(bad.parse::<Ipv4Prefix>().is_err(), "{bad}");
-        }
     }
 
     /// Every config in the repository, including the TOML blocks in the

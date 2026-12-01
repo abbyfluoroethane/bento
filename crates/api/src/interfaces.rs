@@ -6,7 +6,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use axum::http::{HeaderMap, StatusCode};
 use bento_store::Usage;
-use bento_types::{Instance, Share, SshKey, User, Visibility};
+use bento_types::{HostId, Instance, InstanceId, Share, SshKey, User, UserId, Visibility};
 
 /// An error returned through a consumer-side interface.
 pub type BoxError = Box<dyn StdError + Send + Sync + 'static>;
@@ -77,20 +77,24 @@ impl StatusError {
 /// The binary wires the persistence implementation; tests use a fake.
 #[async_trait]
 pub trait Store: Send + Sync + 'static {
-    async fn user_by_id(&self, id: i64) -> Result<User, BoxError>;
+    async fn user_by_id(&self, id: UserId) -> Result<User, BoxError>;
     async fn user_by_name(&self, name: &str) -> Result<User, BoxError>;
     /// Every account, sorted by name.
     async fn users(&self) -> Result<Vec<User>, BoxError>;
-    async fn usage_for(&self, user_id: i64) -> Result<Usage, BoxError>;
+    async fn usage_for(&self, user_id: UserId) -> Result<Usage, BoxError>;
 
-    async fn instance(&self, uuid: &str) -> Result<Instance, BoxError>;
-    async fn instances_by_owner(&self, owner_id: i64) -> Result<Vec<Instance>, BoxError>;
-    async fn instances_shared_with(&self, user_id: i64) -> Result<Vec<Instance>, BoxError>;
+    async fn instance(&self, uuid: InstanceId) -> Result<Instance, BoxError>;
+    async fn instances_by_owner(&self, owner_id: UserId) -> Result<Vec<Instance>, BoxError>;
+    async fn instances_shared_with(&self, user_id: UserId) -> Result<Vec<Instance>, BoxError>;
     async fn instances(&self) -> Result<Vec<Instance>, BoxError>;
 
-    async fn add_share(&self, instance_uuid: &str, user_id: i64) -> Result<(), BoxError>;
-    async fn remove_share(&self, instance_uuid: &str, user_id: i64) -> Result<(), BoxError>;
-    async fn shares_for(&self, instance_uuid: &str) -> Result<Vec<Share>, BoxError>;
+    async fn add_share(&self, instance_uuid: InstanceId, user_id: UserId) -> Result<(), BoxError>;
+    async fn remove_share(
+        &self,
+        instance_uuid: InstanceId,
+        user_id: UserId,
+    ) -> Result<(), BoxError>;
+    async fn shares_for(&self, instance_uuid: InstanceId) -> Result<Vec<Share>, BoxError>;
 
     async fn images(&self) -> Result<Vec<bento_types::Image>, BoxError>;
     /// Per image and architecture: sources, holders, and instances on an
@@ -101,13 +105,13 @@ pub trait Store: Send + Sync + 'static {
 
     async fn add_ssh_key(
         &self,
-        user_id: i64,
+        user_id: UserId,
         public_key: &str,
         fingerprint: &str,
         comment: &str,
     ) -> Result<i64, BoxError>;
-    async fn ssh_keys_for_user(&self, user_id: i64) -> Result<Vec<SshKey>, BoxError>;
-    async fn delete_ssh_key(&self, user_id: i64, key_id: i64) -> Result<(), BoxError>;
+    async fn ssh_keys_for_user(&self, user_id: UserId) -> Result<Vec<SshKey>, BoxError>;
+    async fn delete_ssh_key(&self, user_id: UserId, key_id: i64) -> Result<(), BoxError>;
 
     /// Writes a consistent snapshot with the SQLite backup API (SPEC 12.1).
     /// `destination` must not exist.
@@ -145,20 +149,24 @@ pub struct ResizeSpec {
 #[async_trait]
 pub trait Lifecycle: Send + Sync + 'static {
     async fn create(&self, owner: User, spec: CreateSpec) -> Result<Instance, BoxError>;
-    async fn delete(&self, uuid: &str) -> Result<(), BoxError>;
-    async fn start(&self, uuid: &str) -> Result<(), BoxError>;
-    async fn stop(&self, uuid: &str) -> Result<(), BoxError>;
-    async fn restart(&self, uuid: &str) -> Result<(), BoxError>;
-    async fn rename(&self, uuid: &str, new_name: &str) -> Result<(), BoxError>;
-    async fn resize(&self, uuid: &str, spec: ResizeSpec) -> Result<(), BoxError>;
+    async fn delete(&self, uuid: InstanceId) -> Result<(), BoxError>;
+    async fn start(&self, uuid: InstanceId) -> Result<(), BoxError>;
+    async fn stop(&self, uuid: InstanceId) -> Result<(), BoxError>;
+    async fn restart(&self, uuid: InstanceId) -> Result<(), BoxError>;
+    async fn rename(&self, uuid: InstanceId, new_name: &str) -> Result<(), BoxError>;
+    async fn resize(&self, uuid: InstanceId, spec: ResizeSpec) -> Result<(), BoxError>;
 
     /// This lives on the lifecycle because a port change must also reload the
     /// nftables table (SPEC 6.3 rule 1).
-    async fn set_http_port(&self, uuid: &str, port: u16) -> Result<(), BoxError>;
+    async fn set_http_port(&self, uuid: InstanceId, port: u16) -> Result<(), BoxError>;
 
     /// This lives here for the same reason: published ports follow visibility,
     /// and SPEC 6.3 reloads the whole table on every change.
-    async fn set_visibility(&self, uuid: &str, visibility: Visibility) -> Result<(), BoxError>;
+    async fn set_visibility(
+        &self,
+        uuid: InstanceId,
+        visibility: Visibility,
+    ) -> Result<(), BoxError>;
 }
 
 /// Resolves the user behind a request. An error means the request is
@@ -179,9 +187,9 @@ pub struct Point {
 }
 
 /// Host-wide resource figures for the dashboard's front page.
-#[derive(Debug, Clone, Default, serde::Serialize)]
+#[derive(Debug, Clone, serde::Serialize)]
 pub struct HostMetrics {
-    pub host_id: i64,
+    pub host_id: HostId,
     pub host_name: String,
     /// CPU busy time as a percentage of all cores, oldest first.
     pub cpu_pct: Vec<Point>,
@@ -230,10 +238,10 @@ pub trait Metrics: Send + Sync + 'static {
     async fn hosts(&self, window: std::time::Duration) -> Result<Vec<HostMetrics>, BoxError>;
     async fn instance(
         &self,
-        uuid: &str,
+        uuid: InstanceId,
         window: std::time::Duration,
     ) -> Result<InstanceMetrics, BoxError>;
-    async fn user(&self, user_id: i64) -> Result<UserMetrics, BoxError>;
+    async fn user(&self, user_id: UserId) -> Result<UserMetrics, BoxError>;
 }
 
 /// The operator's defaults for a new instance, shown in the form.

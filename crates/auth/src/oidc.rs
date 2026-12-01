@@ -768,6 +768,7 @@ impl Service {
 #[cfg(test)]
 mod tests {
     use base64::Engine;
+    use bento_types::UserId;
     use http::header::{COOKIE, LOCATION, SET_COOKIE};
     use jsonwebtoken::jwk::JwkSet;
     use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
@@ -878,7 +879,10 @@ mod tests {
         assert!(session_cookie.contains("Domain=bento.example.org"));
         assert!(session_cookie.contains("HttpOnly"));
         assert!(session_cookie.contains("Secure"));
-        assert_eq!(service.sessions.get(&session_id).await.unwrap().user_id, 42);
+        assert_eq!(
+            service.sessions.get(&session_id).await.unwrap().user_id,
+            UserId(42)
+        );
         for name in [STATE_COOKIE_NAME, NONCE_COOKIE_NAME, NEXT_COOKIE_NAME] {
             let cleared = response_cookies
                 .iter()
@@ -1267,7 +1271,7 @@ mod tests {
     #[tokio::test]
     async fn logout() {
         let TestOidc { service, .. } = new_oidc_service();
-        let session = service.new_session(42).await.unwrap();
+        let session = service.new_session(UserId(42)).await.unwrap();
         let mut headers = HeaderMap::new();
         headers.insert(
             COOKIE,

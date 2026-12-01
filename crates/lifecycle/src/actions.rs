@@ -1,12 +1,12 @@
 use bento_hypervisor::{Error as HypervisorError, StopResult};
-use bento_types::{DesiredState, Instance, State};
+use bento_types::{DesiredState, Instance, InstanceId, State};
 
 use crate::{Error, Manager, Result};
 
 /// The complete target shape of an instance.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResizeRequest {
-    pub uuid: String,
+    pub uuid: InstanceId,
     pub vcpu: u32,
     pub memory_mib: u64,
     pub disk_gib: u64,
@@ -22,7 +22,7 @@ pub struct ResizeResult {
 
 impl Manager {
     /// Starts a stopped instance and records desired running (SPEC 11.1).
-    pub async fn start(&self, uuid: &str) -> Result<()> {
+    pub async fn start(&self, uuid: InstanceId) -> Result<()> {
         let (_guard, instance) = self.locked_instance(uuid).await?;
         Self::refuse_provisioning(&instance)?;
         let hyp = self.hyp_for(&instance).await?;
@@ -52,7 +52,7 @@ impl Manager {
     /// machine that runs it. Unlike [`Manager::start`] it leaves the desired
     /// state alone, so a later host reboot returns the instance to what the
     /// user last asked for (SPEC 10 step 7, 11.2).
-    pub async fn start_for_connection(&self, uuid: &str) -> Result<()> {
+    pub async fn start_for_connection(&self, uuid: InstanceId) -> Result<()> {
         let (_guard, instance) = self.locked_instance(uuid).await?;
         Self::refuse_provisioning(&instance)?;
         let hyp = self.hyp_for(&instance).await?;
@@ -83,7 +83,7 @@ impl Manager {
     /// Requests ACPI shutdown, waits, and only then destroys. Desired stopped
     /// is persisted before the wait so a crash cannot restore it running
     /// (SPEC 11.1).
-    pub async fn stop(&self, uuid: &str) -> Result<StopResult> {
+    pub async fn stop(&self, uuid: InstanceId) -> Result<StopResult> {
         let (_guard, instance) = self.locked_instance(uuid).await?;
         Self::refuse_provisioning(&instance)?;
         self.store
@@ -114,7 +114,7 @@ impl Manager {
     }
 
     /// Reboots and records desired running (SPEC 11.1).
-    pub async fn restart(&self, uuid: &str) -> Result<()> {
+    pub async fn restart(&self, uuid: InstanceId) -> Result<()> {
         let (_guard, instance) = self.locked_instance(uuid).await?;
         Self::refuse_provisioning(&instance)?;
         self.hyp_for(&instance)
@@ -138,7 +138,7 @@ impl Manager {
     /// overlay, shares, then released name. The store combines the final two
     /// in one transaction. Nothing invokes this on a timer: Bento never
     /// deletes an instance on its own (SPEC section 3).
-    pub async fn remove(&self, uuid: &str) -> Result<()> {
+    pub async fn remove(&self, uuid: InstanceId) -> Result<()> {
         // A `provisioning` row is allowed here, and a missing domain is
         // tolerated below: this is how the user cleans up (SPEC 11.2).
         // The lock makes a remove wait for a create of the same instance
@@ -183,7 +183,7 @@ impl Manager {
     /// growth is supported, and host capacity is checked before any host
     /// mutation.
     pub async fn resize(&self, request: ResizeRequest) -> Result<ResizeResult> {
-        let (_guard, mut instance) = self.locked_instance(&request.uuid).await?;
+        let (_guard, mut instance) = self.locked_instance(request.uuid).await?;
         Self::refuse_provisioning(&instance)?;
         if request.vcpu == 0 || request.memory_mib == 0 || request.disk_gib == 0 {
             return Err(Error::operation(
@@ -217,12 +217,7 @@ impl Manager {
         // failed grow must leave the stored size as the file has it
         // (SPEC 11.1).
         self.store
-            .check_resize(
-                &request.uuid,
-                request.memory_mib,
-                request.disk_gib,
-                capacity,
-            )
+            .check_resize(request.uuid, request.memory_mib, request.disk_gib, capacity)
             .await
             .map_err(external)?;
         if result.disk_grown {
@@ -230,7 +225,7 @@ impl Manager {
         }
         self.store
             .resize(
-                &request.uuid,
+                request.uuid,
                 request.vcpu,
                 request.memory_mib,
                 request.disk_gib,
@@ -253,7 +248,7 @@ impl Manager {
                 if let Err(revert) = self
                     .store
                     .resize(
-                        &request.uuid,
+                        request.uuid,
                         vcpu,
                         memory_mib,
                         request.disk_gib,
@@ -281,7 +276,7 @@ impl Manager {
         if instance.host_id == self.host_id {
             return self
                 .resizer
-                .resize_overlay(&self.overlay_path(&instance.uuid), disk_gib)
+                .resize_overlay(&self.overlay_path(instance.uuid), disk_gib)
                 .await
                 .map_err(external);
         }
@@ -304,7 +299,7 @@ impl Manager {
         let xml = self
             .domain_xml_by_uuid(
                 instance,
-                (self.iso_exists)(&self.seed_iso_path(&instance.uuid)),
+                (self.iso_exists)(&self.seed_iso_path(instance.uuid)),
             )
             .await?;
         definer.define(&xml).await.map_err(|error| {

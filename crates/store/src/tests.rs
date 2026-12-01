@@ -1,10 +1,11 @@
 use std::ops::Deref;
 use std::sync::{Arc, Mutex};
 
-use bento_config::Ipv4Prefix;
+use std::net::Ipv4Addr;
+
 use bento_types::{
-    Arch, Checksum, DesiredState, Host, Image, ImageSource, ImageVersion, Instance, State, User,
-    Visibility,
+    Arch, Checksum, DesiredState, Host, Image, ImageSource, ImageVersion, Instance, InstanceId,
+    Ipv4Prefix, MacAddr, State, User, Visibility,
 };
 use rusqlite::Connection;
 use time::macros::datetime;
@@ -120,7 +121,7 @@ pub(crate) fn test_version() -> ImageVersion {
 
 pub(crate) fn test_instance(number: usize, name: &str, owner: &User, host: &Host) -> Instance {
     Instance {
-        uuid: format!("uuid-{number:03}"),
+        uuid: InstanceId::from_u128(number as u128),
         name: name.into(),
         owner_id: owner.id,
         host_id: host.id,
@@ -129,8 +130,8 @@ pub(crate) fn test_instance(number: usize, name: &str, owner: &User, host: &Host
         arch: Arch::X86_64,
         state: State::Stopped,
         desired_state: DesiredState::Running,
-        address: format!("10.100.0.{}", number + 2),
-        mac: format!("52:54:00:00:00:{:02x}", number + 1),
+        address: Ipv4Addr::new(10, 100, 0, u8::try_from(number + 2).unwrap()),
+        mac: MacAddr::from_octets([0x52, 0x54, 0, 0, 0, u8::try_from(number + 1).unwrap()]),
         vcpu: 1,
         memory_mib: 512,
         disk_gib: 10,
@@ -230,9 +231,31 @@ async fn instance_name_unique() {
             rusqlite::params![uuid, name, address, mac],
         )
     };
-    insert("uuid-1", "web", "10.100.1.2", "52:54:00:00:00:01").unwrap();
-    assert!(insert("uuid-2", "web", "10.100.1.3", "52:54:00:00:00:02").is_err());
-    assert!(insert("uuid-1", "other", "10.100.1.4", "52:54:00:00:00:03").is_err());
+    insert(
+        &InstanceId::from_u128(1).to_string(),
+        "web",
+        "10.100.1.2",
+        "52:54:00:00:00:01",
+    )
+    .unwrap();
+    assert!(
+        insert(
+            &InstanceId::from_u128(2).to_string(),
+            "web",
+            "10.100.1.3",
+            "52:54:00:00:00:02"
+        )
+        .is_err()
+    );
+    assert!(
+        insert(
+            &InstanceId::from_u128(1).to_string(),
+            "other",
+            "10.100.1.4",
+            "52:54:00:00:00:03"
+        )
+        .is_err()
+    );
 }
 
 #[tokio::test]

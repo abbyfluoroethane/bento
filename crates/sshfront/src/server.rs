@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use bento_store::Error as StoreError;
-use bento_types::{Instance, SshKey, User};
+use bento_types::{Instance, InstanceId, SshKey, User, UserId};
 use russh::keys::{HashAlg, PrivateKey, PrivateKeyWithHashAlg, PublicKey};
 use russh::server::{self, Auth, Msg, Session};
 use russh::{Channel, ChannelId, ChannelOpenFailure};
@@ -48,7 +48,7 @@ impl<T> AsyncReadWrite for T where T: AsyncRead + AsyncWrite + Unpin {}
 #[async_trait]
 pub trait KeyStore: Send + Sync {
     async fn ssh_key_by_fingerprint(&self, fingerprint: &str) -> bento_store::Result<SshKey>;
-    async fn user_by_id(&self, id: i64) -> bento_store::Result<User>;
+    async fn user_by_id(&self, id: UserId) -> bento_store::Result<User>;
 }
 
 #[async_trait]
@@ -57,7 +57,7 @@ impl KeyStore for bento_store::Store {
         self.ssh_key_by_fingerprint(fingerprint).await
     }
 
-    async fn user_by_id(&self, id: i64) -> bento_store::Result<User> {
+    async fn user_by_id(&self, id: UserId) -> bento_store::Result<User> {
         self.user_by_id(id).await
     }
 }
@@ -68,8 +68,12 @@ impl KeyStore for bento_store::Store {
 #[async_trait]
 pub trait InstanceStore: Send + Sync {
     async fn instance_by_name(&self, name: &str) -> bento_store::Result<Instance>;
-    async fn has_access(&self, instance_uuid: &str, user_id: i64) -> bento_store::Result<bool>;
-    async fn touch_last_seen(&self, uuid: &str) -> bento_store::Result<()>;
+    async fn has_access(
+        &self,
+        instance_uuid: InstanceId,
+        user_id: UserId,
+    ) -> bento_store::Result<bool>;
+    async fn touch_last_seen(&self, uuid: InstanceId) -> bento_store::Result<()>;
 }
 
 #[async_trait]
@@ -78,11 +82,15 @@ impl InstanceStore for bento_store::Store {
         self.instance_by_name(name).await
     }
 
-    async fn has_access(&self, instance_uuid: &str, user_id: i64) -> bento_store::Result<bool> {
+    async fn has_access(
+        &self,
+        instance_uuid: InstanceId,
+        user_id: UserId,
+    ) -> bento_store::Result<bool> {
         self.has_access(instance_uuid, user_id).await
     }
 
-    async fn touch_last_seen(&self, uuid: &str) -> bento_store::Result<()> {
+    async fn touch_last_seen(&self, uuid: InstanceId) -> bento_store::Result<()> {
         self.touch_last_seen(uuid).await
     }
 }
@@ -599,7 +607,9 @@ mod tests {
 
     use async_trait::async_trait;
     use bento_store::Error as StoreError;
-    use bento_types::{DesiredState, Instance, SshKey, State, User, Visibility};
+    use bento_types::{
+        DesiredState, HostId, Instance, InstanceId, SshKey, State, User, UserId, Visibility,
+    };
     use bytes::Bytes;
     use russh::client;
     use russh::keys::{Algorithm, HashAlg, PrivateKey, PrivateKeyWithHashAlg, PublicKey};
@@ -616,7 +626,7 @@ mod tests {
 
     struct FakeKeys {
         by_fingerprint: Mutex<HashMap<String, SshKey>>,
-        users: Mutex<HashMap<i64, User>>,
+        users: Mutex<HashMap<UserId, User>>,
         fail: Mutex<bool>,
     }
 
@@ -634,7 +644,7 @@ mod tests {
                 .ok_or(StoreError::NotFound)
         }
 
-        async fn user_by_id(&self, id: i64) -> bento_store::Result<User> {
+        async fn user_by_id(&self, id: UserId) -> bento_store::Result<User> {
             self.users
                 .lock()
                 .unwrap()
@@ -647,8 +657,8 @@ mod tests {
     #[derive(Default)]
     struct FakeInstances {
         by_name: Mutex<HashMap<String, Instance>>,
-        access: Mutex<HashMap<String, Vec<i64>>>,
-        touched: Mutex<Vec<String>>,
+        access: Mutex<HashMap<InstanceId, Vec<UserId>>>,
+        touched: Mutex<Vec<InstanceId>>,
     }
 
     #[async_trait]
@@ -662,17 +672,21 @@ mod tests {
                 .ok_or(StoreError::NotFound)
         }
 
-        async fn has_access(&self, instance_uuid: &str, user_id: i64) -> bento_store::Result<bool> {
+        async fn has_access(
+            &self,
+            instance_uuid: InstanceId,
+            user_id: UserId,
+        ) -> bento_store::Result<bool> {
             Ok(self
                 .access
                 .lock()
                 .unwrap()
-                .get(instance_uuid)
+                .get(&instance_uuid)
                 .is_some_and(|users| users.contains(&user_id)))
         }
 
-        async fn touch_last_seen(&self, uuid: &str) -> bento_store::Result<()> {
-            self.touched.lock().unwrap().push(uuid.to_owned());
+        async fn touch_last_seen(&self, uuid: InstanceId) -> bento_store::Result<()> {
+            self.touched.lock().unwrap().push(uuid);
             Ok(())
         }
     }
@@ -738,16 +752,16 @@ mod tests {
 
     fn user() -> User {
         User {
-            id: 1,
+            id: UserId(1),
             name: "frank".to_owned(),
             email: "frank@example.com".to_owned(),
             oidc_subject: None,
-            subnet: "10.100.0.0/24".to_owned(),
+            subnet: "10.100.0.0/24".parse().unwrap(),
             created_at: OffsetDateTime::UNIX_EPOCH,
         }
     }
 
-    fn ssh_key(user_id: i64, fingerprint: &str) -> SshKey {
+    fn ssh_key(user_id: UserId, fingerprint: &str) -> SshKey {
         SshKey {
             id: 1,
             user_id,
@@ -760,17 +774,17 @@ mod tests {
 
     fn instance() -> Instance {
         Instance {
-            uuid: "uuid-web".to_owned(),
+            uuid: InstanceId::from_u128(1),
             name: "web".to_owned(),
-            owner_id: 1,
-            host_id: 1,
+            owner_id: UserId(1),
+            host_id: HostId(1),
             image_name: "debian".to_owned(),
             base_checksum: bento_types::Checksum::filled(1),
             arch: bento_types::Arch::X86_64,
             state: State::Running,
             desired_state: DesiredState::Running,
-            address: "10.100.0.2".to_owned(),
-            mac: "52:54:00:00:00:02".to_owned(),
+            address: "10.100.0.2".parse().unwrap(),
+            mac: "52:54:00:00:00:02".parse().unwrap(),
             vcpu: 2,
             memory_mib: 2048,
             disk_gib: 20,
@@ -789,9 +803,9 @@ mod tests {
         Arc::new(FakeKeys {
             by_fingerprint: Mutex::new(HashMap::from([(
                 fingerprint.clone(),
-                ssh_key(1, &fingerprint),
+                ssh_key(UserId(1), &fingerprint),
             )])),
-            users: Mutex::new(HashMap::from([(1, user())])),
+            users: Mutex::new(HashMap::from([(UserId(1), user())])),
             fail: Mutex::new(false),
         })
     }
@@ -1066,7 +1080,7 @@ mod tests {
             .access
             .lock()
             .unwrap()
-            .insert("uuid-web".to_owned(), vec![1]);
+            .insert(InstanceId::from_u128(1), vec![UserId(1)]);
         let mut frontend = frontend(
             &client_key,
             frontend_key.clone(),
@@ -1088,7 +1102,10 @@ mod tests {
         let (output, status) = run_command(&client, "uname -a").await;
         assert_eq!(status, 7);
         assert_eq!(output, b"guest ran: uname -a\n");
-        assert_eq!(instances.touched.lock().unwrap().as_slice(), &["uuid-web"]);
+        assert_eq!(
+            instances.touched.lock().unwrap().as_slice(),
+            &[InstanceId::from_u128(1)]
+        );
 
         frontend_task.abort();
         guest_task.abort();
@@ -1229,7 +1246,7 @@ mod tests {
             .access
             .lock()
             .unwrap()
-            .insert("uuid-web".to_owned(), vec![1]);
+            .insert(InstanceId::from_u128(1), vec![UserId(1)]);
         let mut frontend = frontend(
             &client_key,
             frontend_key.clone(),
@@ -1412,7 +1429,10 @@ mod tests {
             ]
         );
         // SPEC 14.6: the web terminal counts as a use, as SSH does.
-        assert_eq!(instances.touched.lock().unwrap().as_slice(), ["uuid-web"]);
+        assert_eq!(
+            instances.touched.lock().unwrap().as_slice(),
+            [InstanceId::from_u128(1)]
+        );
         guest_task.abort();
     }
 
@@ -1594,7 +1614,7 @@ mod tests {
             .access
             .lock()
             .unwrap()
-            .insert("uuid-web".to_owned(), vec![1]);
+            .insert(InstanceId::from_u128(1), vec![UserId(1)]);
         let mut frontend = frontend(
             &client_key,
             frontend_key,

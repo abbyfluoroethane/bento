@@ -7,6 +7,7 @@
 //! This one stays for the tests and for the dashboard preview server,
 //! where there is no host to read.
 
+use bento_types::{HostId, InstanceId, UserId};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -67,7 +68,7 @@ impl Metrics for PlaceholderMetrics {
         let seed = hash("host");
         let now = time::OffsetDateTime::now_utc().unix_timestamp();
         Ok(vec![HostMetrics {
-            host_id: 1,
+            host_id: HostId(1),
             host_name: "runner.example.org".to_string(),
             cpu_pct: series(seed, window, 4.0, 88.0),
             memory_used_mib: series(seed ^ 0xa5a5, window, 5_200.0, 13_800.0),
@@ -79,8 +80,12 @@ impl Metrics for PlaceholderMetrics {
         }])
     }
 
-    async fn instance(&self, uuid: &str, window: Duration) -> Result<InstanceMetrics, BoxError> {
-        let seed = hash(uuid);
+    async fn instance(
+        &self,
+        uuid: InstanceId,
+        window: Duration,
+    ) -> Result<InstanceMetrics, BoxError> {
+        let seed = hash(&uuid.to_string());
         let now = time::OffsetDateTime::now_utc().unix_timestamp();
         Ok(InstanceMetrics {
             cpu_pct: series(seed, window, 1.0, 95.0),
@@ -90,7 +95,7 @@ impl Metrics for PlaceholderMetrics {
         })
     }
 
-    async fn user(&self, user_id: i64) -> Result<UserMetrics, BoxError> {
+    async fn user(&self, user_id: UserId) -> Result<UserMetrics, BoxError> {
         let seed = hash(&format!("user:{user_id}"));
         let now = time::OffsetDateTime::now_utc().unix_timestamp();
         Ok(UserMetrics {
@@ -112,7 +117,7 @@ mod tests {
         let hosts = metrics.hosts(Duration::from_secs(3600)).await.unwrap();
         assert_eq!(hosts.len(), 1);
         let host = &hosts[0];
-        assert_eq!(host.host_id, 1);
+        assert_eq!(host.host_id, HostId(1));
         assert_eq!(host.host_name, "runner.example.org");
         assert!(host.placeholder);
         assert!(host.cpu_pct.len() >= 120);
@@ -126,11 +131,11 @@ mod tests {
         assert_eq!(host.cpu_pct[10], again[0].cpu_pct[10]);
         // Different instances get different series.
         let a = metrics
-            .instance("a", Duration::from_secs(600))
+            .instance(InstanceId::from_u128(1), Duration::from_secs(600))
             .await
             .unwrap();
         let b = metrics
-            .instance("b", Duration::from_secs(600))
+            .instance(InstanceId::from_u128(2), Duration::from_secs(600))
             .await
             .unwrap();
         assert_ne!(a.cpu_pct[3].value, b.cpu_pct[3].value);

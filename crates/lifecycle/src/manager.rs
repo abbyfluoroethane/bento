@@ -11,8 +11,8 @@ use bento_cloudinit::Seed;
 use bento_hypervisor::{AutostartClearer, Definer, DomainSpec, Hypervisor};
 use bento_network::{AddressStore, Ipv4Prefix, Plan, Slots, UserNetwork};
 use bento_types::{
-    Capacity, Deployment, DesiredState, Image, ImageVersion, Instance, Placing, Slot, SlotState,
-    State, User,
+    Capacity, Deployment, DesiredState, HostId, Image, ImageVersion, Instance, InstanceId, Placing,
+    Slot, SlotState, State, User, UserId,
 };
 use time::OffsetDateTime;
 use tokio::sync::OwnedMutexGuard;
@@ -37,38 +37,40 @@ pub trait Store: Send + Sync {
     ) -> std::result::Result<(), DynError>;
     /// Deletes the row, cascades shares, and releases the name in one
     /// transaction (SPEC 11.1 steps 3 and 4).
-    async fn delete_instance(&self, uuid: &str) -> std::result::Result<Instance, DynError>;
-    async fn instance(&self, uuid: &str) -> std::result::Result<Instance, DynError>;
+    async fn delete_instance(&self, uuid: InstanceId) -> std::result::Result<Instance, DynError>;
+    async fn instance(&self, uuid: InstanceId) -> std::result::Result<Instance, DynError>;
     async fn instances(&self) -> std::result::Result<Vec<Instance>, DynError>;
     /// Lists one host's instances for host-local checks (MULTI-NODE 21).
-    async fn instances_on_host(&self, host_id: i64)
-    -> std::result::Result<Vec<Instance>, DynError>;
+    async fn instances_on_host(
+        &self,
+        host_id: HostId,
+    ) -> std::result::Result<Vec<Instance>, DynError>;
     /// Lists one host's desired-running, observed-stopped instances. Restore
     /// must not act on another host's instances (SPEC 11.2, MULTI-NODE 21).
     async fn instances_to_restore(
         &self,
-        host_id: i64,
+        host_id: HostId,
     ) -> std::result::Result<Vec<Instance>, DynError>;
     /// Ends the `provisioning` state of a row that a create or a copy
     /// built, and records the state libvirt shows. It changes a row only
     /// while it is `provisioning`, and says whether it did (SPEC 11.2).
     async fn finish_provisioning(
         &self,
-        uuid: &str,
+        uuid: InstanceId,
         observed: State,
     ) -> std::result::Result<bool, DynError>;
     /// Lists the rows of one host that are still `provisioning`: a create
     /// that is running now, or one that a crash cut short (SPEC 11.2).
     async fn provisioning_instances(
         &self,
-        host_id: i64,
+        host_id: HostId,
     ) -> std::result::Result<Vec<Instance>, DynError>;
     async fn image(&self, name: &str) -> std::result::Result<Image, DynError>;
     /// The version one machine backs new instances of an image with, if it
     /// holds one (MULTI-NODE 13.2).
     async fn host_current_version(
         &self,
-        host_id: i64,
+        host_id: HostId,
         image_name: &str,
     ) -> std::result::Result<Option<ImageVersion>, DynError>;
     /// The ceiling of one machine (SPEC 6.1, MULTI-NODE 12).
@@ -76,7 +78,7 @@ pub trait Store: Send + Sync {
     /// Capacity belongs to a host. A deployment with two machines has two
     /// ceilings, and an instance is weighed against the ceiling of the
     /// machine it will run on, never against the controller's.
-    async fn host_capacity(&self, host_id: i64) -> std::result::Result<Capacity, DynError>;
+    async fn host_capacity(&self, host_id: HostId) -> std::result::Result<Capacity, DynError>;
     /// Chooses the machine for a new instance (MULTI-NODE 12).
     ///
     /// It returns the machine and the version of the image that machine
@@ -95,11 +97,11 @@ pub trait Store: Send + Sync {
     async fn deployment(&self) -> std::result::Result<Deployment, DynError>;
     /// Every runner slot and who owns it (MULTI-NODE 7.2).
     async fn slots(&self) -> std::result::Result<Vec<Slot>, DynError>;
-    async fn user_by_id(&self, id: i64) -> std::result::Result<User, DynError>;
+    async fn user_by_id(&self, id: UserId) -> std::result::Result<User, DynError>;
     /// Changes the row name and releases the old one atomically (SPEC 7.2).
     async fn rename_instance(
         &self,
-        uuid: &str,
+        uuid: InstanceId,
         new_name: &str,
         cooldown: Duration,
     ) -> std::result::Result<(), DynError>;
@@ -108,7 +110,7 @@ pub trait Store: Send + Sync {
     /// shrink again, so the check comes first (SPEC 11.1).
     async fn check_resize(
         &self,
-        uuid: &str,
+        uuid: InstanceId,
         memory_mib: u64,
         disk_gib: u64,
         capacity: Capacity,
@@ -117,7 +119,7 @@ pub trait Store: Send + Sync {
     /// excluded from the host sums.
     async fn resize(
         &self,
-        uuid: &str,
+        uuid: InstanceId,
         vcpu: u32,
         memory_mib: u64,
         disk_gib: u64,
@@ -126,24 +128,24 @@ pub trait Store: Send + Sync {
     ) -> std::result::Result<(), DynError>;
     async fn set_desired_state(
         &self,
-        uuid: &str,
+        uuid: InstanceId,
         state: DesiredState,
     ) -> std::result::Result<(), DynError>;
     async fn set_observed_state(
         &self,
-        uuid: &str,
+        uuid: InstanceId,
         state: State,
     ) -> std::result::Result<(), DynError>;
     async fn update_observed_states(
         &self,
-        states: HashMap<String, State>,
+        states: HashMap<InstanceId, State>,
     ) -> std::result::Result<(), DynError>;
 }
 
 /// The answer of placement.
 #[derive(Debug, Clone)]
 pub struct Placed {
-    pub host_id: i64,
+    pub host_id: HostId,
     pub version: ImageVersion,
 }
 
@@ -167,7 +169,7 @@ pub trait Fleet: Send + Sync {
     /// Removes the domain, the overlay, and the seed image.
     async fn deprovision(
         &self,
-        host_id: i64,
+        host_id: HostId,
         instance: &Instance,
     ) -> std::result::Result<(), DynError>;
     /// The hypervisor of one machine.
@@ -180,7 +182,7 @@ pub trait Fleet: Send + Sync {
     /// `None` means the machine cannot be reached, which is what a
     /// deployment with no runner endpoints answers for any machine but
     /// its own.
-    async fn hypervisor(&self, host_id: i64) -> Option<Arc<dyn Hypervisor>>;
+    async fn hypervisor(&self, host_id: HostId) -> Option<Arc<dyn Hypervisor>>;
     /// Defines an existing instance again on the machine that runs it,
     /// and keeps its overlay and seed image (MULTI-NODE 11.5).
     ///
@@ -194,7 +196,7 @@ pub trait Fleet: Send + Sync {
     /// controller must not run `qemu-img` for it.
     async fn resize_disk(
         &self,
-        host_id: i64,
+        host_id: HostId,
         instance: &Instance,
         disk_gib: u64,
     ) -> std::result::Result<(), DynError>;
@@ -204,7 +206,7 @@ pub trait Fleet: Send + Sync {
 #[derive(Debug, Clone)]
 pub struct RedefineSpec {
     /// The machine that runs it.
-    pub host_id: i64,
+    pub host_id: HostId,
     /// The instance with the name and size it is to have.
     pub instance: Instance,
     /// The libvirt network of the owner (SPEC 6.2).
@@ -217,7 +219,7 @@ pub struct RedefineSpec {
 #[derive(Debug, Clone)]
 pub struct ProvisionSpec {
     /// The machine that will run it.
-    pub host_id: i64,
+    pub host_id: HostId,
     pub instance: Instance,
     /// The libvirt network of the owner (SPEC 6.2).
     pub network: String,
@@ -291,7 +293,7 @@ impl LifecycleLogger for TracingLogger {
 }
 
 pub type NestedProbe = Arc<dyn Fn() -> (bool, String) + Send + Sync>;
-pub type UuidMint = Arc<dyn Fn() -> String + Send + Sync>;
+pub type UuidMint = Arc<dyn Fn() -> InstanceId + Send + Sync>;
 pub type Clock = Arc<dyn Fn() -> OffsetDateTime + Send + Sync>;
 pub type DeleteIsoFuture = Pin<Box<dyn Future<Output = std::result::Result<(), DynError>> + Send>>;
 pub type DeleteIso = Arc<dyn Fn(PathBuf) -> DeleteIsoFuture + Send + Sync>;
@@ -312,7 +314,7 @@ pub struct Config {
     pub autostart_clearer: Option<Arc<dyn AutostartClearer>>,
     pub store: Arc<dyn Store>,
     /// Selects rows for host-local work (MULTI-NODE 21).
-    pub host_id: i64,
+    pub host_id: HostId,
     /// The machines an instance can live on. `bentod` supplies one that
     /// acts locally or calls a runner, whichever machine an instance is
     /// on (MULTI-NODE 13.1).
@@ -352,7 +354,7 @@ impl Config {
             definer: None,
             autostart_clearer: None,
             store,
-            host_id: 0,
+            host_id: HostId(0),
             fleet,
             iso,
             resizer: None,
@@ -388,7 +390,7 @@ pub struct Manager {
     pub(crate) definer: Option<Arc<dyn Definer>>,
     pub(crate) autostart_clearer: Option<Arc<dyn AutostartClearer>>,
     pub(crate) store: Arc<dyn Store>,
-    pub(crate) host_id: i64,
+    pub(crate) host_id: HostId,
     /// The machines an instance can live on (MULTI-NODE 13.1).
     pub(crate) fleet: Arc<dyn Fleet>,
     pub(crate) iso: Arc<dyn IsoBuilder>,
@@ -412,7 +414,7 @@ pub struct Manager {
     /// acts on it holds the lock across both, so a start, a rename, a copy,
     /// a removal, and a create of the same instance cannot interleave
     /// (SPEC 11.1, 12).
-    locks: std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    locks: std::sync::Mutex<HashMap<InstanceId, Arc<tokio::sync::Mutex<()>>>>,
     /// True while `restore` runs. The poller then leaves a `starting` row
     /// alone when the domain is still shut off, so the user sees `starting`
     /// (SPEC 11.2). It is false again when restore ends, so nothing stays
@@ -422,12 +424,12 @@ pub struct Manager {
     /// of calls. The observer of a runner reads it through
     /// [`Manager::is_restoring`], so that it does not write `stopped` over
     /// a `starting` row (SPEC 11.2, MULTI-NODE 14.3).
-    pub(crate) restoring_hosts: std::sync::Mutex<HashMap<i64, usize>>,
+    pub(crate) restoring_hosts: std::sync::Mutex<HashMap<HostId, usize>>,
     /// When each instance that still has a seed ISO was first seen
     /// `running` in an unbroken run of polls (SPEC 5.2). It lives in
     /// memory only: a restart of bentod loses it and the time starts
     /// again, which only delays the cleanup.
-    pub(crate) first_running: std::sync::Mutex<HashMap<String, OffsetDateTime>>,
+    pub(crate) first_running: std::sync::Mutex<HashMap<InstanceId, OffsetDateTime>>,
 }
 
 impl Manager {
@@ -489,7 +491,9 @@ impl Manager {
             start_poll: config.start_poll_interval,
             start_wait: config.start_timeout,
             sleep: config.sleep.unwrap_or_else(|| Arc::new(TokioSleep)),
-            new_uuid: config.new_uuid.unwrap_or_else(|| Arc::new(random_uuid)),
+            new_uuid: config
+                .new_uuid
+                .unwrap_or_else(|| Arc::new(InstanceId::random)),
             now: config
                 .now
                 .unwrap_or_else(|| Arc::new(OffsetDateTime::now_utc)),
@@ -502,11 +506,11 @@ impl Manager {
         })
     }
 
-    fn lock_for(&self, uuid: &str) -> Arc<tokio::sync::Mutex<()>> {
+    fn lock_for(&self, uuid: InstanceId) -> Arc<tokio::sync::Mutex<()>> {
         self.locks
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .entry(uuid.to_owned())
+            .entry(uuid)
             .or_default()
             .clone()
     }
@@ -515,30 +519,30 @@ impl Manager {
     /// from the first read of the row to the last write, and the row must
     /// be read again after the guard is taken. A method that holds it must
     /// not call another method that takes it for the same UUID.
-    pub(crate) async fn lock_instance(&self, uuid: &str) -> OwnedMutexGuard<()> {
+    pub(crate) async fn lock_instance(&self, uuid: InstanceId) -> OwnedMutexGuard<()> {
         self.lock_for(uuid).lock_owned().await
     }
 
     /// Takes the lock only when no action holds it. A background sweep uses
     /// this so that one slow action cannot stall the sweep of every other
     /// instance.
-    pub(crate) fn try_lock_instance(&self, uuid: &str) -> Option<OwnedMutexGuard<()>> {
+    pub(crate) fn try_lock_instance(&self, uuid: InstanceId) -> Option<OwnedMutexGuard<()>> {
         self.lock_for(uuid).try_lock_owned().ok()
     }
 
     /// Drops the lock entry of an instance whose row is gone. A holder that
     /// still has the guard keeps its own handle, so this is safe to call
     /// while the guard is held.
-    pub(crate) fn forget_lock(&self, uuid: &str) {
+    pub(crate) fn forget_lock(&self, uuid: InstanceId) {
         self.locks
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(uuid);
+            .remove(&uuid);
         // The first-boot time of a removed instance goes with it.
         self.first_running
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(uuid);
+            .remove(&uuid);
     }
 
     /// Takes the action lock, then reads the row. The row is read after
@@ -546,7 +550,7 @@ impl Manager {
     /// already changed.
     pub(crate) async fn locked_instance(
         &self,
-        uuid: &str,
+        uuid: InstanceId,
     ) -> Result<(OwnedMutexGuard<()>, Instance)> {
         let guard = self.lock_instance(uuid).await;
         let instance = self
@@ -578,12 +582,12 @@ impl Manager {
             })
     }
 
-    pub fn overlay_path(&self, uuid: &str) -> PathBuf {
+    pub fn overlay_path(&self, uuid: InstanceId) -> PathBuf {
         self.storage_dir.join(format!("{uuid}.qcow2"))
     }
 
     /// Seed path, present only until the first successful boot (SPEC 5.2).
-    pub fn seed_iso_path(&self, uuid: &str) -> PathBuf {
+    pub fn seed_iso_path(&self, uuid: InstanceId) -> PathBuf {
         self.storage_dir.join(format!("{uuid}-seed.iso"))
     }
 
@@ -608,12 +612,7 @@ impl Manager {
         owner: &User,
         with_iso: bool,
     ) -> Result<String> {
-        let subnet = owner.subnet.parse::<Ipv4Prefix>().map_err(|error| {
-            Error::operation(format!(
-                "lifecycle: user {} has a bad subnet {:?}: {error}",
-                owner.name, owner.subnet
-            ))
-        })?;
+        let subnet = owner.subnet;
         let index = self.plan.index(subnet).map_err(|error| {
             Error::operation(format!(
                 "lifecycle: subnet {}/{} outside the private range: {error}",
@@ -625,13 +624,13 @@ impl Manager {
         let network = UserNetwork::new(self.plan, index).map_err(Error::caused)?;
         bento_hypervisor::domain_xml(&DomainSpec {
             name: instance.name.clone(),
-            uuid: instance.uuid.clone(),
+            uuid: instance.uuid,
             vcpu: instance.vcpu,
             memory_mib: instance.memory_mib,
-            disk_path: self.overlay_path(&instance.uuid).display().to_string(),
-            iso_path: with_iso.then(|| self.seed_iso_path(&instance.uuid).display().to_string()),
+            disk_path: self.overlay_path(instance.uuid).display().to_string(),
+            iso_path: with_iso.then(|| self.seed_iso_path(instance.uuid).display().to_string()),
             network: network.name,
-            mac: instance.mac.clone(),
+            mac: instance.mac,
             nested: instance.nested,
             ksm: instance.ksm,
             arch: instance.arch,
@@ -659,30 +658,9 @@ impl Manager {
     }
 }
 
-/// Makes an ID for an instance, process, or request (MULTI-NODE 11.3).
+/// Makes an ID for a process or a request (MULTI-NODE 11.3).
 pub fn random_uuid() -> String {
-    let mut bytes: [u8; 16] = rand::random();
-    bytes[6] = bytes[6] & 0x0f | 0x40;
-    bytes[8] = bytes[8] & 0x3f | 0x80;
-    format!(
-        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
-        bytes[0],
-        bytes[1],
-        bytes[2],
-        bytes[3],
-        bytes[4],
-        bytes[5],
-        bytes[6],
-        bytes[7],
-        bytes[8],
-        bytes[9],
-        bytes[10],
-        bytes[11],
-        bytes[12],
-        bytes[13],
-        bytes[14],
-        bytes[15]
-    )
+    InstanceId::random().to_string()
 }
 
 pub(crate) struct AddressView(pub(crate) Arc<dyn Store>);
@@ -696,8 +674,8 @@ impl AddressStore for AddressView {
         let rows = self.0.instances().await?;
         Ok(rows
             .into_iter()
-            .filter_map(|instance| instance.address.parse().ok())
-            .filter(|address: &Ipv4Addr| subnet.contains(*address))
+            .map(|instance| instance.address)
+            .filter(|address| subnet.contains(*address))
             .collect())
     }
 }
@@ -715,7 +693,7 @@ impl AddressStore for AddressView {
 /// has not been given one yet.
 pub(crate) async fn allocate_in_owned_slot(
     store: &Arc<dyn Store>,
-    host_id: i64,
+    host_id: HostId,
     subnet: Ipv4Prefix,
 ) -> Result<(Ipv4Addr, u64)> {
     let deployment = store.deployment().await.map_err(Error::caused)?;
