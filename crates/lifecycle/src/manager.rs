@@ -12,7 +12,7 @@ use bento_hypervisor::{AutostartClearer, Definer, DomainSpec, Hypervisor};
 use bento_network::{AddressStore, Ipv4Prefix, Plan, Slots, UserNetwork};
 use bento_types::{
     Capacity, Deployment, DesiredState, HostId, Image, ImageVersion, Instance, InstanceId, Placing,
-    Slot, SlotState, State, User, UserId,
+    Slot, SlotNumber, State, User, UserId,
 };
 use time::OffsetDateTime;
 use tokio::sync::OwnedMutexGuard;
@@ -695,16 +695,16 @@ pub(crate) async fn allocate_in_owned_slot(
     store: &Arc<dyn Store>,
     host_id: HostId,
     subnet: Ipv4Prefix,
-) -> Result<(Ipv4Addr, u64)> {
+) -> Result<(Ipv4Addr, SlotNumber)> {
     let deployment = store.deployment().await.map_err(Error::caused)?;
     let slots = Slots::new(deployment.runner_prefix).map_err(Error::caused)?;
-    let mut owned: Vec<u64> = store
+    let mut owned: Vec<SlotNumber> = store
         .slots()
         .await
         .map_err(Error::caused)?
         .into_iter()
-        .filter(|slot| slot.owner_host_id == host_id && slot.state == SlotState::Active)
-        .map(|slot| slot.slot)
+        .filter(|slot| slot.owner_host_id == host_id && slot.state.is_active())
+        .map(|slot| slot.number)
         .collect();
     owned.sort_unstable();
     if owned.is_empty() {
@@ -714,8 +714,7 @@ pub(crate) async fn allocate_in_owned_slot(
     let view = AddressView(store.clone());
     let mut exhausted = None;
     for slot in owned {
-        let number = u32::try_from(slot).map_err(Error::caused)?;
-        match bento_network::allocate_address(&view, subnet, slots, number).await {
+        match bento_network::allocate_address(&view, subnet, slots, slot).await {
             Ok(address) => return Ok((address, slot)),
             Err(error @ bento_network::Error::AddressesExhausted) => exhausted = Some(error),
             Err(error) => return Err(Error::caused(error)),

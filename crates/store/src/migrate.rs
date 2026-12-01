@@ -1,26 +1,11 @@
-//! Ordered schema migrations (MULTI-NODE section 16).
+//! Ordered schema migrations (SPEC 16.2).
 //!
-//! Version 1 evolved the schema with `CREATE TABLE IF NOT EXISTS` and one
-//! ad hoc column check. That is enough while every deployment runs one
-//! host and one binary. It is not enough once a controller and its
-//! runners can hold different builds, because nothing records which
-//! shape a database already has.
-//!
-//! So the schema now has a version. `schema.sql` remains the baseline
-//! that creates a new database, and every change after that baseline is
-//! one numbered migration applied in order and recorded in
-//! `schema_migrations`.
-//!
-//! Two rules keep this safe for a database that predates the table:
-//!
-//! 1. `schema.sql` still runs first and is still idempotent, so an
-//!    existing database is unchanged by it.
-//! 2. Every migration inspects before it mutates. A migration whose work
-//!    the old ad hoc path already did finds nothing to do and only
-//!    records its version.
-//!
-//! A migration never rewrites an earlier migration. To correct one, add
-//! the next number.
+//! `schema.sql` is the baseline: idempotent, it creates a new database and
+//! leaves an old one alone. Every later change is one numbered migration,
+//! applied in order and recorded in `schema_migrations`. A migration
+//! inspects before it mutates, so a database that already has its change
+//! only records the version. A shipped migration is never edited; the fix
+//! is the next number.
 
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior};
 
@@ -139,7 +124,7 @@ const MIGRATIONS_TABLE: &str = "CREATE TABLE IF NOT EXISTS schema_migrations (
 /// Applies every migration the database does not have, oldest first.
 ///
 /// Call this after `schema.sql`, on a connection no other writer holds.
-pub(crate) fn apply(conn: &mut Connection, now: crate::Clock) -> Result<()> {
+pub(crate) fn apply(conn: &mut Connection, clock: &crate::Clock) -> Result<()> {
     debug_assert!(
         MIGRATIONS
             .windows(2)
@@ -151,16 +136,16 @@ pub(crate) fn apply(conn: &mut Connection, now: crate::Clock) -> Result<()> {
         "migration versions must start at 1",
     );
 
-    apply_list(conn, MIGRATIONS, now)
+    apply_list(conn, MIGRATIONS, clock)
 }
 
 /// [`apply`] over an explicit list, so a test can give it a migration
 /// that fails.
-fn apply_list(conn: &mut Connection, list: &[Migration], now: crate::Clock) -> Result<()> {
+fn apply_list(conn: &mut Connection, list: &[Migration], clock: &crate::Clock) -> Result<()> {
     conn.execute_batch(MIGRATIONS_TABLE)?;
     let current = current_version(conn)?;
     refuse_newer(current, list)?;
-    apply_after(conn, list, current, now)
+    apply_after(conn, list, current, clock)
 }
 
 /// Runs every migration above `current`. `current` may be stale: another
@@ -172,20 +157,20 @@ fn apply_after(
     conn: &mut Connection,
     list: &[Migration],
     current: i64,
-    now: crate::Clock,
+    clock: &crate::Clock,
 ) -> Result<()> {
     for migration in list.iter().filter(|m| m.version > current) {
         if migration.foreign_keys_off {
             let was_on: bool = conn.query_row("PRAGMA foreign_keys", [], |row| row.get(0))?;
             conn.pragma_update(None, "foreign_keys", false)?;
-            let result = apply_one(conn, migration, now.clone());
+            let result = apply_one(conn, migration, clock);
             // Restore even when the migration failed: the connection
             // outlives this call.
             let restored = conn.pragma_update(None, "foreign_keys", was_on);
             result?;
             restored?;
         } else {
-            apply_one(conn, migration, now.clone())?;
+            apply_one(conn, migration, clock)?;
         }
     }
     Ok(())
@@ -193,7 +178,7 @@ fn apply_after(
 
 /// One migration in its own immediate transaction, with the row that
 /// records it.
-fn apply_one(conn: &mut Connection, migration: &Migration, now: crate::Clock) -> Result<()> {
+fn apply_one(conn: &mut Connection, migration: &Migration, clock: &crate::Clock) -> Result<()> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let recorded: bool = tx.query_row(
         "SELECT EXISTS (SELECT 1 FROM schema_migrations WHERE version = ?)",
@@ -209,7 +194,7 @@ fn apply_one(conn: &mut Connection, migration: &Migration, now: crate::Clock) ->
         rusqlite::params![
             migration.version,
             migration.name,
-            crate::format_time(now())?
+            crate::format_time(clock.now())?
         ],
     )?;
     tx.commit()?;
@@ -217,7 +202,7 @@ fn apply_one(conn: &mut Connection, migration: &Migration, now: crate::Clock) ->
 }
 
 /// Refuses a database that a later build has migrated. An older binary
-/// would run its old code against a schema it does not know (SPEC 12.1).
+/// would run its old code against a schema it does not know (SPEC 16.2).
 fn refuse_newer(recorded: i64, list: &[Migration]) -> Result<()> {
     let known = list.last().map_or(0, |m| m.version);
     if recorded > known {
@@ -228,7 +213,7 @@ fn refuse_newer(recorded: i64, list: &[Migration]) -> Result<()> {
 
 /// Checks a database file that is about to replace the live one. It reads
 /// only, and tolerates a copy that has no `schema_migrations` table (a
-/// 0.9 copy).
+/// copy that predates migrations).
 pub(crate) fn check_source(source: &Connection) -> Result<()> {
     let has_table: bool = source.query_row(
         "SELECT EXISTS (SELECT 1 FROM sqlite_master \
@@ -264,7 +249,7 @@ fn has_column(tx: &Transaction<'_>, table: &str, column: &str) -> rusqlite::Resu
     Ok(false)
 }
 
-/// Adds the version 1.1 image-source columns to databases created by 0.9.
+/// Adds the image-source columns to databases that predate migrations.
 ///
 /// This was the one ad hoc migration, and it ran on every open. A
 /// database that already took it finds all three columns present and
@@ -289,7 +274,7 @@ fn image_source_columns(tx: &Transaction<'_>) -> rusqlite::Result<()> {
     Ok(())
 }
 
-/// Ends bootc support (SPEC 5.1). OCI images no instance uses are deleted
+/// Ends bootc support (SPEC 19.5). OCI images no instance uses are deleted
 /// with their versions. An OCI image an instance still uses stays as a
 /// retired image, with its versions, so the overlay's backing file stays
 /// valid; the store reports it as `retired`. The `kind` columns stay in
@@ -324,11 +309,11 @@ fn retire_oci_images(tx: &Transaction<'_>) -> rusqlite::Result<()> {
     Ok(())
 }
 
-/// Keys a host row on the machine it names (MULTI-NODE 16).
+/// Keys a host row on the machine it names (SPEC 16.1).
 ///
-/// Version 1 read the transient kernel hostname and keyed the row on that
+/// Older builds read the transient kernel hostname and keyed the row on that
 /// string, so each rename minted a row and the instances of one machine
-/// spread across rows that all described it. A version-1 deployment ran
+/// spread across rows that all described it. A single-host deployment ran
 /// one host by construction, so every row here is that machine, however
 /// many names it answered to. Keep the oldest row, move the instances of
 /// the others onto it, and let the machine claim it at the next startup.
@@ -356,15 +341,15 @@ fn host_machine_id(tx: &Transaction<'_>) -> rusqlite::Result<()> {
     Ok(())
 }
 
-/// Adds the runner and slot model (MULTI-NODE 16).
+/// Adds the runner and slot model (SPEC 9.1, 16.1).
 ///
-/// A version-1 deployment ran one host and gave each user a whole `/24`.
+/// A single-host deployment ran one host and gave each user a whole `/24`.
 /// That is exactly one slot, numbered 0, owned by that host, so the
 /// migration writes it rather than asking anybody. Existing addresses
 /// stay valid, because a `/24` slot has the same bounds the `/24` had.
 fn runners_and_slots(tx: &Transaction<'_>) -> rusqlite::Result<()> {
     // What the controller needs to reach a runner and to decide whether
-    // it may place there (MULTI-NODE 16). A version-1 host has no
+    // it may place there (SPEC 16.1). A single-host row has no
     // endpoint: the controller talks to its own libvirt socket.
     if !has_column(tx, "hosts", "endpoint")? {
         tx.execute_batch("ALTER TABLE hosts ADD COLUMN endpoint TEXT;")?;
@@ -379,7 +364,7 @@ fn runners_and_slots(tx: &Transaction<'_>) -> rusqlite::Result<()> {
         )?;
     }
 
-    // The slot that supplied the address of an instance (MULTI-NODE 16).
+    // The slot that supplied the address of an instance (SPEC 9.1).
     if !has_column(tx, "instances", "slot")? {
         tx.execute_batch(
             "ALTER TABLE instances ADD COLUMN slot INTEGER REFERENCES runner_slots(slot);",
@@ -398,7 +383,7 @@ fn runners_and_slots(tx: &Transaction<'_>) -> rusqlite::Result<()> {
     }
 
     // An instance may only hold an address from a slot its own host owns
-    // (MULTI-NODE 16). The controller checks this in the transaction that
+    // (SPEC 9.1). The controller checks this in the transaction that
     // claims the address; the triggers are what make the rule true of the
     // table itself, whatever writes to it.
     for (name, event) in [
@@ -420,7 +405,7 @@ fn runners_and_slots(tx: &Transaction<'_>) -> rusqlite::Result<()> {
     Ok(())
 }
 
-/// Adds the table that records what a runner last said (MULTI-NODE 16).
+/// Adds the table that records what a runner last said (SPEC 15.7).
 ///
 /// `schema.sql` creates it for a new database. This migration exists so
 /// an upgraded database gets it too, and so the version is recorded.
@@ -444,7 +429,7 @@ fn host_observations(tx: &Transaction<'_>) -> rusqlite::Result<()> {
 }
 
 /// Adds the table that records which image versions each machine holds
-/// (MULTI-NODE 13.2).
+/// (SPEC 7.4).
 fn host_images(tx: &Transaction<'_>) -> rusqlite::Result<()> {
     tx.execute_batch(
         "CREATE TABLE IF NOT EXISTS host_images (
@@ -458,7 +443,7 @@ fn host_images(tx: &Transaction<'_>) -> rusqlite::Result<()> {
 }
 
 /// Adds the next hop other machines use to reach a machine's guest slots
-/// (MULTI-NODE 8.5).
+/// (SPEC 9.5).
 ///
 /// It is separate from `endpoint` because management traffic and guest
 /// data need not share a path: a deployment can keep management on the
@@ -473,7 +458,7 @@ fn host_underlay(tx: &Transaction<'_>) -> rusqlite::Result<()> {
 }
 
 /// Adds the per-object generation the controller dispatches at
-/// (MULTI-NODE 11.3).
+/// (SPEC 15.5).
 ///
 /// A runner refuses two orders that claim one generation but want
 /// different things, because it cannot tell which is right. The
@@ -493,7 +478,7 @@ fn dispatch_generations(tx: &Transaction<'_>) -> rusqlite::Result<()> {
     )
 }
 
-/// Makes an SSH key fingerprint unique (SPEC 13, SPEC 12).
+/// Makes an SSH key fingerprint unique (SPEC 13.2, 16.1).
 ///
 /// Until now nothing stopped two rows sharing a fingerprint, and the SSH
 /// lookup took the oldest. A user could register another person's public
@@ -507,7 +492,7 @@ fn dispatch_generations(tx: &Transaction<'_>) -> rusqlite::Result<()> {
 ///   all of them. The oldest row is what logins already used, but it may
 ///   be the squatter, and no data in the database says which user holds
 ///   the private key. Keeping either would hand a login to a guess. The
-///   real owner links the key again over SSH (SPEC 13), which proves
+///   real owner links the key again over SSH (SPEC 13.2), which proves
 ///   possession. The cost is one re-link for a user who did nothing
 ///   wrong; the alternative is a login to the wrong account.
 ///
@@ -558,7 +543,7 @@ fn unique_ssh_key_fingerprints(tx: &Transaction<'_>) -> rusqlite::Result<()> {
 }
 
 /// Lets `tokens.expires_at` be NULL, and stores NULL for a token that never
-/// expires (SPEC 13). Earlier versions wrote the Unix epoch for such a
+/// expires (SPEC 13.4). Earlier versions wrote the Unix epoch for such a
 /// token, because the column was NOT NULL. SQLite cannot drop NOT NULL in
 /// place, so the table is rebuilt. A database whose column is already
 /// nullable skips the rebuild; the epoch rows are still converted, which
@@ -599,7 +584,7 @@ fn nullable_token_expiry(tx: &Transaction<'_>) -> rusqlite::Result<()> {
 }
 
 /// Lets `instances.state` hold `provisioning`: a row that `create` or
-/// `copy` inserted before its domain exists (SPEC 11.2).
+/// `copy` inserted before its domain exists (SPEC 14.4).
 ///
 /// SQLite cannot change a CHECK in place, so the table is rebuilt. The
 /// new table is the old table's own SQL with the CHECK widened, so every
@@ -686,7 +671,7 @@ fn broken_references(tx: &Transaction<'_>) -> rusqlite::Result<i64> {
 }
 
 /// Adds the outcome of the last network apply to a host's observation
-/// (MULTI-NODE 14.3, 15).
+/// (SPEC 9.8, 15.7).
 ///
 /// This is not a value of `health`: `observe_host` rewrites `health` on
 /// every poll and would erase it. These columns are written only by
@@ -703,7 +688,7 @@ fn host_network_result(tx: &Transaction<'_>) -> rusqlite::Result<()> {
 }
 
 /// Gives every image one source per architecture and every version, current
-/// pointer, and instance an architecture (SPEC 5.1, MULTI-NODE 12).
+/// pointer, and instance an architecture (SPEC 7.2, 8.2).
 ///
 /// Until now each version was fetched for the controller's architecture:
 /// the fleet gate made every machine hold the same checksum. So a version
@@ -884,7 +869,7 @@ mod tests {
     use super::*;
 
     fn clock() -> crate::Clock {
-        std::sync::Arc::new(|| time::OffsetDateTime::UNIX_EPOCH)
+        crate::Clock::manual(time::OffsetDateTime::UNIX_EPOCH)
     }
 
     fn baseline() -> Connection {
@@ -896,12 +881,12 @@ mod tests {
     #[test]
     fn applies_every_migration_once() {
         let mut conn = baseline();
-        apply(&mut conn, clock()).unwrap();
+        apply(&mut conn, &clock()).unwrap();
         let after_first = current_version(&conn).unwrap();
         assert_eq!(after_first, MIGRATIONS.last().unwrap().version);
 
         // A second open must be a no-op, not a second application.
-        apply(&mut conn, clock()).unwrap();
+        apply(&mut conn, &clock()).unwrap();
         assert_eq!(current_version(&conn).unwrap(), after_first);
         let rows: i64 = conn
             .query_row("SELECT COUNT(*) FROM schema_migrations", [], |row| {
@@ -913,7 +898,7 @@ mod tests {
 
     #[test]
     fn adopts_a_database_that_predates_the_table() {
-        // A 0.9 database: no `kind`, no `source_digest`, and no record of
+        // An old database: no `kind`, no `source_digest`, and no record of
         // any migration. The columns must appear exactly once.
         let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(
@@ -961,7 +946,7 @@ mod tests {
         // existing database alone, then the migrations carry it forward
         // (`open_connection`).
         conn.execute_batch(crate::SCHEMA_SQL).unwrap();
-        apply(&mut conn, clock()).unwrap();
+        apply(&mut conn, &clock()).unwrap();
 
         let tx = conn.transaction().unwrap();
         assert!(has_column(&tx, "image_versions", "arch").unwrap());
@@ -990,8 +975,8 @@ mod tests {
             .unwrap();
         assert_eq!(stranded, 0);
 
-        // A version-1 deployment is one host holding a whole /24, which
-        // is slot 0 (MULTI-NODE 16). Every instance moves onto it.
+        // A single-host deployment is one host holding a whole /24, which
+        // is slot 0 (SPEC 9.1). Every instance moves onto it.
         let (slot, owner): (i64, i64) = conn
             .query_row("SELECT slot, owner_host_id FROM runner_slots", [], |r| {
                 Ok((r.get(0)?, r.get(1)?))
@@ -1017,13 +1002,13 @@ mod tests {
     fn an_instance_cannot_hold_an_address_from_a_slot_its_host_does_not_own() {
         // The controller checks this in the transaction that claims the
         // address. The trigger is what makes it true of the table
-        // (MULTI-NODE 16).
+        // (SPEC 9.1).
         let mut conn = baseline();
-        apply(&mut conn, clock()).unwrap();
+        apply(&mut conn, &clock()).unwrap();
         conn.execute_batch(
             "INSERT INTO hosts (id, machine_id, name, libvirt_uri, created_at) VALUES
-                 (1, 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 'konata', 'qemu:///system', 'x'),
-                 (2, 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb', 'tsukasa', 'qemu:///system', 'x');
+                 (1, 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 'alpha', 'qemu:///system', 'x'),
+                 (2, 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb', 'bravo', 'qemu:///system', 'x');
              INSERT INTO runner_slots (slot, owner_host_id) VALUES (0, 1), (1, 2);
              INSERT INTO users (id, name, email, subnet, created_at) VALUES
                  (1, 'alice', 'alice@example.org', '10.100.0.0/24', 'x');
@@ -1042,9 +1027,9 @@ mod tests {
             )
         };
 
-        // konata owns slot 0, so this is allowed.
+        // alpha owns slot 0, so this is allowed.
         insert(1, 0, "web", "10.100.0.2", "52:54:00:00:00:01").unwrap();
-        // konata does not own slot 1.
+        // alpha does not own slot 1.
         let error = insert(1, 1, "db", "10.100.0.66", "52:54:00:00:00:02").unwrap_err();
         assert!(
             error.to_string().contains("does not own its slot"),
@@ -1074,7 +1059,7 @@ mod tests {
             foreign_keys_off: false,
         }];
         let mut conn = baseline();
-        assert!(apply_list(&mut conn, &list, clock()).is_err());
+        assert!(apply_list(&mut conn, &list, &clock()).is_err());
         assert_eq!(current_version(&conn).unwrap(), 0);
         let table: bool = conn
             .query_row(
@@ -1106,9 +1091,9 @@ mod tests {
         // Both processes read version 0, then the first one finishes.
         let stale = current_version(&second).unwrap();
         assert_eq!(stale, 0);
-        apply_list(&mut first, &list, clock()).unwrap();
+        apply_list(&mut first, &list, &clock()).unwrap();
 
-        apply_after(&mut second, &list, stale, clock()).unwrap();
+        apply_after(&mut second, &list, stale, &clock()).unwrap();
 
         let rows: i64 = first
             .query_row("SELECT COUNT(*) FROM schema_migrations", [], |row| {
@@ -1125,13 +1110,13 @@ mod tests {
     #[test]
     fn a_database_newer_than_the_binary_is_refused() {
         let mut conn = baseline();
-        apply(&mut conn, clock()).unwrap();
+        apply(&mut conn, &clock()).unwrap();
         conn.execute(
             "INSERT INTO schema_migrations (version, name, applied_at) VALUES (999, 'later', 'x')",
             [],
         )
         .unwrap();
-        let error = apply(&mut conn, clock()).unwrap_err();
+        let error = apply(&mut conn, &clock()).unwrap_err();
         assert!(
             matches!(error, crate::Error::SchemaTooNew { recorded: 999, .. }),
             "{error}"
@@ -1165,7 +1150,7 @@ mod tests {
             )
             .unwrap();
         }
-        apply(&mut conn, clock()).unwrap();
+        apply(&mut conn, &clock()).unwrap();
         conn
     }
 
@@ -1215,7 +1200,7 @@ mod tests {
                  VALUES (1, 1, 'key', 'SHA256:x', 'x');",
         )
         .unwrap();
-        apply(&mut conn, clock()).unwrap();
+        apply(&mut conn, &clock()).unwrap();
         assert_eq!(key_ids(&conn), vec![1]);
         assert_eq!(
             current_version(&conn).unwrap(),
@@ -1242,7 +1227,7 @@ mod tests {
                  (2, 1, 'later', '2030-01-01T00:00:00Z');",
         )
         .unwrap();
-        apply(&mut conn, clock()).unwrap();
+        apply(&mut conn, &clock()).unwrap();
         let expiry = |hash: &str| -> Option<String> {
             conn.query_row(
                 "SELECT expires_at FROM tokens WHERE hash = ?",
@@ -1265,11 +1250,11 @@ mod tests {
     fn at_version_9() -> Connection {
         let mut conn = baseline();
         conn.pragma_update(None, "foreign_keys", true).unwrap();
-        apply_list(&mut conn, &MIGRATIONS[..9], clock()).unwrap();
+        apply_list(&mut conn, &MIGRATIONS[..9], &clock()).unwrap();
         conn.execute_batch(
             "INSERT INTO hosts (id, machine_id, name, libvirt_uri, created_at) VALUES
-                 (1, 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 'konata', 'qemu:///system', 'x'),
-                 (2, 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb', 'tsukasa', 'qemu:///system', 'x');
+                 (1, 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 'alpha', 'qemu:///system', 'x'),
+                 (2, 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb', 'bravo', 'qemu:///system', 'x');
              INSERT INTO runner_slots (slot, owner_host_id) VALUES (0, 1), (1, 2);
              INSERT INTO users (id, name, email, subnet, created_at) VALUES
                  (1, 'alice', 'alice@example.org', '10.100.0.0/24', 'x'),
@@ -1333,7 +1318,7 @@ mod tests {
         let mut conn = at_version_9();
         assert!(insert_instance(&conn, "provisioning").is_err());
 
-        apply(&mut conn, clock()).unwrap();
+        apply(&mut conn, &clock()).unwrap();
         insert_instance(&conn, "provisioning").unwrap();
         assert!(insert_instance(&conn, "bogus").is_err());
     }
@@ -1352,7 +1337,7 @@ mod tests {
                 .collect::<Vec<_>>()
         };
 
-        apply(&mut conn, clock()).unwrap();
+        apply(&mut conn, &clock()).unwrap();
 
         assert_eq!(instance_rows(&conn), rows_before);
         assert_eq!(dependents(&conn, "instances"), dependents_before);
@@ -1396,9 +1381,9 @@ mod tests {
     #[test]
     fn the_rebuilt_instances_table_keeps_refusing_what_it_refused() {
         let mut conn = at_version_9();
-        apply(&mut conn, clock()).unwrap();
+        apply(&mut conn, &clock()).unwrap();
 
-        // Slot-owner triggers (MULTI-NODE 16): host 1 does not own slot 1.
+        // Slot-owner triggers (SPEC 9.1): host 1 does not own slot 1.
         let error = conn
             .execute("UPDATE instances SET slot = 1 WHERE uuid = 'web'", [])
             .unwrap_err();
@@ -1450,7 +1435,7 @@ mod tests {
     #[test]
     fn the_instances_rebuild_runs_once_and_skips_a_table_that_already_accepts_it() {
         let mut conn = at_version_9();
-        apply(&mut conn, clock()).unwrap();
+        apply(&mut conn, &clock()).unwrap();
         let sql_after_first: String = conn
             .query_row(
                 "SELECT sql FROM sqlite_master WHERE name = 'instances'",
@@ -1458,7 +1443,7 @@ mod tests {
                 |r| r.get(0),
             )
             .unwrap();
-        apply(&mut conn, clock()).unwrap();
+        apply(&mut conn, &clock()).unwrap();
         let sql_after_second: String = conn
             .query_row(
                 "SELECT sql FROM sqlite_master WHERE name = 'instances'",
@@ -1479,7 +1464,7 @@ mod tests {
             .unwrap();
         let marker = "CREATE TRIGGER marker AFTER DELETE ON instances BEGIN SELECT 1; END;";
         conn.execute_batch(marker).unwrap();
-        apply(&mut conn, clock()).unwrap();
+        apply(&mut conn, &clock()).unwrap();
         assert_eq!(
             current_version(&conn).unwrap(),
             MIGRATIONS.last().unwrap().version
@@ -1512,7 +1497,7 @@ mod tests {
         }];
         let mut conn = baseline();
         conn.pragma_update(None, "foreign_keys", true).unwrap();
-        assert!(apply_list(&mut conn, &list, clock()).is_err());
+        assert!(apply_list(&mut conn, &list, &clock()).is_err());
         let on: bool = conn
             .query_row("PRAGMA foreign_keys", [], |r| r.get(0))
             .unwrap();
@@ -1527,14 +1512,14 @@ mod tests {
         conn.execute("UPDATE instances SET owner_id = 99 WHERE uuid = 'db'", [])
             .unwrap();
         conn.pragma_update(None, "foreign_keys", true).unwrap();
-        apply(&mut conn, clock()).unwrap();
+        apply(&mut conn, &clock()).unwrap();
         assert_eq!(instance_rows(&conn).len(), 2);
     }
 
     #[test]
     fn network_result_columns_are_added_once_and_a_present_column_only_records() {
         let mut conn = at_version_9();
-        apply(&mut conn, clock()).unwrap();
+        apply(&mut conn, &clock()).unwrap();
         let tx = conn.transaction().unwrap();
         assert!(has_column(&tx, "host_observations", "network_error").unwrap());
         assert!(has_column(&tx, "host_observations", "network_checked_at").unwrap());
@@ -1543,7 +1528,7 @@ mod tests {
         // The column exists but the version is not recorded.
         conn.execute("DELETE FROM schema_migrations WHERE version = 11", [])
             .unwrap();
-        apply(&mut conn, clock()).unwrap();
+        apply(&mut conn, &clock()).unwrap();
         assert_eq!(
             current_version(&conn).unwrap(),
             MIGRATIONS.last().unwrap().version
@@ -1556,7 +1541,7 @@ mod tests {
             .iter()
             .take_while(|m| m.version <= version)
             .count();
-        apply_list(&mut conn, &MIGRATIONS[..known], clock()).unwrap();
+        apply_list(&mut conn, &MIGRATIONS[..known], &clock()).unwrap();
         conn
     }
 
@@ -1572,7 +1557,7 @@ mod tests {
             "INSERT INTO users (id, name, email, subnet, created_at)
                  VALUES (1, 'alice', 'alice@example.org', '10.100.1.0/24', 'x');
              INSERT INTO hosts (id, name, libvirt_uri, created_at) VALUES
-                 (1, 'konata', 'qemu:///system', 'x'), (2, 'tsukasa', 'qemu:///system', 'x');
+                 (1, 'alpha', 'qemu:///system', 'x'), (2, 'bravo', 'qemu:///system', 'x');
              INSERT INTO host_observations (host_id, health, arch) VALUES
                  (1, 'ok', 'aarch64'), (2, 'ok', NULL);
              INSERT INTO images (name, url, pinned_checksum, current_checksum) VALUES
@@ -1592,7 +1577,7 @@ mod tests {
         ))
         .unwrap();
 
-        apply(&mut conn, clock()).unwrap();
+        apply(&mut conn, &clock()).unwrap();
 
         let host_arch = bento_types::Arch::host().unwrap_or(bento_types::Arch::X86_64);
         let versions: Vec<(String, String)> = conn
@@ -1637,7 +1622,7 @@ mod tests {
             .unwrap()
             .collect::<rusqlite::Result<_>>()
             .unwrap();
-        // Konata holds the old current version; tsukasa holds only the old
+        // Konata holds the old current version; bravo holds only the old
         // one, so its newest becomes current.
         assert_eq!(current, vec![(1, NEW.to_owned()), (2, OLD.to_owned())]);
         let arches: Vec<(String, String, String)> = conn
@@ -1691,7 +1676,7 @@ mod tests {
             "INSERT INTO users (id, name, email, subnet, created_at)
                  VALUES (1, 'alice', 'alice@example.org', '10.100.1.0/24', 'x');
              INSERT INTO hosts (id, name, libvirt_uri, created_at)
-                 VALUES (1, 'konata', 'qemu:///system', 'x');
+                 VALUES (1, 'alpha', 'qemu:///system', 'x');
              INSERT INTO images (name, url, kind, current_checksum) VALUES
                  ('used', 'quay.io/example/used:1', 'oci', '{OLD}'),
                  ('unused', 'quay.io/example/unused:1', 'oci', '{NEW}');
@@ -1706,7 +1691,7 @@ mod tests {
         ))
         .unwrap();
 
-        apply(&mut conn, clock()).unwrap();
+        apply(&mut conn, &clock()).unwrap();
 
         let images: Vec<String> = conn
             .prepare("SELECT name FROM images")

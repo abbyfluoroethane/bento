@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use bento_types::{Image, ImageSource};
+use bento_types::{Image, ImageSource, SlotNumber};
 use time::macros::format_description;
 use tokio::sync::watch;
 use tokio::task::JoinSet;
@@ -386,7 +386,7 @@ async fn slots_inner(app: &App, args: &[OsString]) -> Result<()> {
             let [slot, machine] = rest else {
                 anyhow::bail!("usage: bentod slots give <slot> <machine>");
             };
-            let slot: u64 = slot
+            let slot: SlotNumber = slot
                 .parse()
                 .map_err(|_| anyhow::anyhow!("{slot:?} is not a slot number"))?;
             give_slot(app, slot, machine).await
@@ -414,12 +414,12 @@ async fn show_slots(app: &App) -> Result<()> {
             .map_or("(unknown)".to_owned(), |host| host.name.clone());
         let count = instances
             .iter()
-            .filter(|instance| instance.slot == Some(slot.slot))
+            .filter(|instance| instance.slot == Some(slot.number))
             .count();
         println!(
             "{:<6}  {:<10}  {:<20}  {count}",
-            slot.slot,
-            slot.state.as_str(),
+            slot.number,
+            slot.state.name(),
             owner
         );
     }
@@ -527,7 +527,7 @@ async fn set_prefix(app: &App, prefix: u8) -> Result<()> {
     Ok(())
 }
 
-async fn give_slot(app: &App, slot: u64, machine: &str) -> Result<()> {
+async fn give_slot(app: &App, slot: SlotNumber, machine: &str) -> Result<()> {
     let host = app
         .store
         .hosts()
@@ -546,7 +546,7 @@ async fn give_slot(app: &App, slot: u64, machine: &str) -> Result<()> {
     let claimed = app.store.claim_slot(slot, host.id).await?;
     println!(
         "slot {} -> {} (ownership epoch {})",
-        claimed.slot, host.name, claimed.ownership_epoch
+        claimed.number, host.name, claimed.ownership_epoch
     );
     println!("the controller installs the routes on its next poll.");
     Ok(())

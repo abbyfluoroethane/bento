@@ -9,15 +9,15 @@ use rusqlite::types::Value;
 use rusqlite::{OptionalExtension, Transaction, params, params_from_iter};
 
 use crate::names::{claim_name_tx, release_name_tx};
-use crate::{Error, Result, Store, format_time, get_opt_u64, get_u64, parse_time, to_sql_int};
+use crate::{Error, Result, Store, format_time, get_u64, parse_time, to_sql_int};
 
 const INSTANCE_COLUMNS: &str = "uuid, name, owner_id, host_id, image_name, base_checksum, \
      state, desired_state, address, mac, vcpu, memory, disk, nested, ksm, \
      http_port, visibility, created_at, last_seen_at, slot, arch";
 
 impl Store {
-    /// Inserts an instance after checking name cooldown (SPEC 7.2) and
-    /// host capacity (SPEC 6.1) in the same transaction. The check and
+    /// Inserts an instance after checking name cooldown (SPEC 10.2) and
+    /// host capacity (SPEC 8.1) in the same transaction. The check and
     /// the insert share a transaction so that two concurrent creates
     /// cannot both pass when only one fits.
     pub async fn create_instance(
@@ -26,9 +26,15 @@ impl Store {
         name_cooldown: Duration,
         capacity: Capacity,
     ) -> Result<()> {
-        let now = self.clock();
+        let clock = self.clock.clone();
         self.with_tx(move |tx| {
-            claim_name_tx(tx, &instance.name, instance.owner_id, name_cooldown, now())?;
+            claim_name_tx(
+                tx,
+                &instance.name,
+                instance.owner_id,
+                name_cooldown,
+                clock.now(),
+            )?;
             check_capacity_tx(
                 tx,
                 instance.host_id,
@@ -38,7 +44,7 @@ impl Store {
                 capacity,
             )?;
             let created_at = if instance.created_at == time::OffsetDateTime::UNIX_EPOCH {
-                now()
+                clock.now()
             } else {
                 instance.created_at
             };
@@ -67,7 +73,7 @@ impl Store {
                     instance.http_port,
                     instance.visibility,
                     format_time(created_at)?,
-                    instance.slot.map(to_sql_int).transpose()?,
+                    instance.slot,
                     instance.arch,
                 ],
             )?;
@@ -77,20 +83,20 @@ impl Store {
     }
 
     /// Deletes an instance and releases its name in one transaction. Shares
-    /// cascade with the row (SPEC 7.2). The returned instance lets the
+    /// cascade with the row (SPEC 10.2). The returned instance lets the
     /// caller clean up its domain and overlay.
     pub async fn delete_instance(&self, uuid: InstanceId) -> Result<Instance> {
-        let now = self.clock();
+        let clock = self.clock.clone();
         self.with_tx(move |tx| {
             let instance = get_instance_tx(tx, uuid)?;
             tx.execute("DELETE FROM instances WHERE uuid = ?", [uuid])?;
-            release_name_tx(tx, &instance.name, instance.owner_id, now())?;
+            release_name_tx(tx, &instance.name, instance.owner_id, clock.now())?;
             Ok(instance)
         })
         .await
     }
 
-    /// Changes an instance label (SPEC 7.3). Claiming the new name,
+    /// Changes an instance label (SPEC 10.3). Claiming the new name,
     /// updating the row, and releasing the old name share one transaction.
     /// Bento never redirects the old name.
     pub async fn rename_instance(
@@ -100,25 +106,25 @@ impl Store {
         name_cooldown: Duration,
     ) -> Result<()> {
         let new_name = new_name.into();
-        let now = self.clock();
+        let clock = self.clock.clone();
         self.with_tx(move |tx| {
             let instance = get_instance_tx(tx, uuid)?;
             if instance.name == new_name {
                 return Ok(());
             }
-            claim_name_tx(tx, &new_name, instance.owner_id, name_cooldown, now())?;
+            claim_name_tx(tx, &new_name, instance.owner_id, name_cooldown, clock.now())?;
             tx.execute(
                 "UPDATE instances SET name = ? WHERE uuid = ?",
                 params![new_name, uuid],
             )?;
-            release_name_tx(tx, &instance.name, instance.owner_id, now())
+            release_name_tx(tx, &instance.name, instance.owner_id, clock.now())
         })
         .await
     }
 
     /// Updates vCPU, memory, disk, and nested virtualization, rerunning
     /// the capacity check with the instance's own current figures
-    /// excluded (SPEC 6.1, 11.1).
+    /// excluded (SPEC 8.1, 14.2).
     pub async fn resize(
         &self,
         uuid: InstanceId,
@@ -132,7 +138,7 @@ impl Store {
             // Read to fail with NotFound on an unknown UUID, and to learn
             // which machine the instance is on: a resize is weighed
             // against that machine's ceiling, not the controller's
-            // (MULTI-NODE 12).
+            // (SPEC 8.1).
             let existing = get_instance_tx(tx, uuid)?;
             check_capacity_tx(
                 tx,
@@ -160,7 +166,7 @@ impl Store {
     /// Runs the capacity check of [`Store::resize`] and writes nothing.
     /// A disk resize cannot be undone, so the caller asks here before it
     /// grows a file, and writes the row only after the file has grown
-    /// (SPEC 6.1, 11.1).
+    /// (SPEC 8.1, 14.2).
     pub async fn check_resize(
         &self,
         uuid: InstanceId,
@@ -182,13 +188,13 @@ impl Store {
         .await
     }
 
-    /// Returns one instance by UUID, its identifier (SPEC 7.2).
+    /// Returns one instance by UUID, its identifier (SPEC 10.2).
     pub async fn instance(&self, uuid: InstanceId) -> Result<Instance> {
         self.get_instance("uuid", uuid).await
     }
 
     /// Returns one instance by its current label. The proxy and SSH
-    /// frontend resolve the name on every request (SPEC 7.1).
+    /// frontend resolve the name on every request (SPEC 10.1).
     pub async fn instance_by_name(&self, name: impl Into<String>) -> Result<Instance> {
         self.get_instance("name", name.into()).await
     }
@@ -203,14 +209,14 @@ impl Store {
     }
 
     /// Lists every instance, oldest first. The reconcile report compares
-    /// this list with host domains (SPEC 6.1).
+    /// this list with host domains (SPEC 8.3).
     pub async fn instances(&self) -> Result<Vec<Instance>> {
         self.list_instances("ORDER BY created_at, uuid", Vec::new())
             .await
     }
 
     /// Lists one host's instances, oldest first. Host-local checks must not
-    /// treat instances on another host as missing (MULTI-NODE 21).
+    /// treat instances on another host as missing (SPEC 8.3).
     pub async fn instances_on_host(&self, host_id: HostId) -> Result<Vec<Instance>> {
         self.list_instances(
             "WHERE host_id = ? ORDER BY created_at, uuid",
@@ -220,9 +226,8 @@ impl Store {
     }
 
     /// Lists instances whose desired state is running while observed state
-    /// is stopped (SPEC 11.2). A `provisioning` row has no domain yet and
-    /// is not listed. Restore must not act on another host's
-    /// instances (MULTI-NODE 21).
+    /// is stopped (SPEC 14.5). A `provisioning` row has no domain yet and
+    /// is not listed. Restore never acts on another host's instances.
     pub async fn instances_to_restore(&self, host_id: HostId) -> Result<Vec<Instance>> {
         self.list_instances(
             "WHERE host_id = ? AND desired_state = 'running' AND state = 'stopped' \
@@ -233,14 +238,14 @@ impl Store {
     }
 
     /// Records the last user action. Bento is authoritative for desired
-    /// state (SPEC 11.1).
+    /// state (SPEC 14.1).
     pub async fn set_desired_state(&self, uuid: InstanceId, state: DesiredState) -> Result<()> {
         self.update_instance(uuid, "desired_state", Value::Text(state.to_string()))
             .await
     }
 
     /// Records what libvirt reports. Libvirt is authoritative for observed
-    /// state (SPEC 11.1).
+    /// state (SPEC 14.1).
     pub async fn set_observed_state(&self, uuid: InstanceId, state: State) -> Result<()> {
         self.update_instance(uuid, "state", Value::Text(state.to_string()))
             .await
@@ -250,7 +255,7 @@ impl Store {
     /// `expected`, and says whether a row changed. A caller that read the
     /// state, acted, and writes the result uses this so that a poll or a
     /// second process that moved the row in between is not overwritten
-    /// (SPEC 11.1).
+    /// (SPEC 14.1).
     pub async fn set_observed_state_if(
         &self,
         uuid: InstanceId,
@@ -270,7 +275,7 @@ impl Store {
     /// Ends provisioning: records `observed` on a row that still holds
     /// `provisioning`, and says whether a row changed. It is false for a
     /// row that is gone or already finished, so the caller can tell that
-    /// someone else (a cleanup) took the row (SPEC 11.2).
+    /// someone else (a cleanup) took the row (SPEC 14.4).
     pub async fn finish_provisioning(&self, uuid: InstanceId, observed: State) -> Result<bool> {
         self.with_tx(move |tx| {
             let changed = tx.execute(
@@ -293,7 +298,7 @@ impl Store {
         .await
     }
 
-    /// Applies the 30-second domain poll in one transaction (SPEC 12).
+    /// Applies the 30-second domain poll in one transaction (SPEC 14.6).
     /// UUIDs without rows are skipped; the reconcile report covers them.
     pub async fn update_observed_states(&self, states: HashMap<InstanceId, State>) -> Result<()> {
         if states.is_empty() {
@@ -302,7 +307,7 @@ impl Store {
         self.with_tx(move |tx| {
             // A `provisioning` row belongs to the `create` or `copy` that
             // inserted it until `finish_provisioning` runs. A poll that
-            // finds no domain must not turn it into `stopped` (SPEC 11.2).
+            // finds no domain must not turn it into `stopped` (SPEC 14.4).
             let mut statement = tx.prepare(
                 "UPDATE instances SET state = ? WHERE uuid = ? AND state <> 'provisioning'",
             )?;
@@ -314,22 +319,22 @@ impl Store {
         .await
     }
 
-    /// Sets proxy visibility (SPEC 9.2).
+    /// Sets proxy visibility (SPEC 11.4).
     pub async fn set_visibility(&self, uuid: InstanceId, visibility: Visibility) -> Result<()> {
         self.update_instance(uuid, "visibility", Value::Text(visibility.to_string()))
             .await
     }
 
-    /// Sets the default HTTP port targeted by the proxy (SPEC 9.1).
+    /// Sets the default HTTP port targeted by the proxy (SPEC 11.3).
     pub async fn set_http_port(&self, uuid: InstanceId, port: u16) -> Result<()> {
         self.update_instance(uuid, "http_port", Value::Integer(i64::from(port)))
             .await
     }
 
-    /// Records an SSH connection or HTTP request (SPEC 12). Bento never
+    /// Records an SSH connection or HTTP request (SPEC 16.1). Bento never
     /// acts on this column; it only feeds instance listings.
     pub async fn touch_last_seen(&self, uuid: InstanceId) -> Result<()> {
-        let value = format_time((self.now)())?;
+        let value = format_time(self.clock.now())?;
         self.update_instance(uuid, "last_seen_at", Value::Text(value))
             .await
     }
@@ -386,11 +391,11 @@ fn get_instance_tx(tx: &Transaction<'_>, uuid: InstanceId) -> Result<Instance> {
         .ok_or(Error::NotFound)
 }
 
-/// Refuses work that would take one machine past its ceiling (SPEC 6.1).
+/// Refuses work that would take one machine past its ceiling (SPEC 8.1).
 ///
 /// The sum covers that machine's instances only, whoever owns them, and
 /// `capacity` is that machine's ceiling: capacity belongs to a host
-/// (MULTI-NODE 12). `exclude` drops the row being resized from the sum, so
+/// (SPEC 8.1). `exclude` drops the row being resized from the sum, so
 /// a resize is measured against its new figures only. An unbounded ceiling
 /// skips its check; a limit of zero allows nothing.
 fn check_capacity_tx(
@@ -448,7 +453,7 @@ pub(crate) fn scan_instance(row: &rusqlite::Row<'_>) -> rusqlite::Result<Instanc
         ksm: row.get(14)?,
         http_port: row.get(15)?,
         visibility: row.get(16)?,
-        slot: get_opt_u64(row, 19)?,
+        slot: row.get(19)?,
         created_at: parse_time(17, &created_text)?,
         last_seen_at: last_seen_text
             .as_deref()
@@ -476,12 +481,13 @@ mod tests {
     use std::collections::HashMap;
     use std::time::Duration;
 
-    use bento_types::{Capacity, Ceiling, DesiredState, InstanceId, State, Visibility};
+    use bento_types::{Capacity, Ceiling, DesiredState, InstanceId, SlotNumber, State, Visibility};
     use time::Duration as TimeDuration;
 
     use crate::Error;
     use crate::tests::{
-        FakeClock, new_test_store, new_test_store_with_clock, seed_store, test_instance, test_range,
+        new_test_store, new_test_store_with_clock, seed_store, test_clock, test_instance,
+        test_range,
     };
 
     #[tokio::test]
@@ -591,8 +597,7 @@ mod tests {
     #[tokio::test]
     async fn capacity_counts_every_owner_not_one() {
         // The ceiling is the host, so another user's instance takes room
-        // from this one. This is the whole difference from the per-user
-        // quota that section 6.1 used to describe.
+        // from this one (SPEC 8.1).
         let store = new_test_store().await;
         let (owner, host) = seed_store(&store).await;
         let other = store
@@ -620,7 +625,7 @@ mod tests {
 
     #[tokio::test]
     async fn capacity_counts_one_machine_not_the_whole_deployment() {
-        // Capacity belongs to a host (MULTI-NODE 12). Summing every
+        // Capacity belongs to a host (SPEC 8.1). Summing every
         // instance in the deployment against one machine's ceiling was
         // right when there was one machine, and refuses work the moment
         // there are two: a full machine would block a create bound for an
@@ -628,10 +633,10 @@ mod tests {
         let store = new_test_store().await;
         let (owner, host) = seed_store(&store).await;
         let second = store
-            .register_runner("tsukasa", "http://10.0.0.97:10443", "10.0.0.97")
+            .register_runner("bravo", "http://192.0.2.97:10443", "192.0.2.97")
             .await
             .unwrap();
-        store.claim_slot(0, second.id).await.unwrap();
+        store.claim_slot(SlotNumber(0), second.id).await.unwrap();
         let capacity = Capacity::limited(2048, 100);
 
         // Fill the second machine.
@@ -643,7 +648,7 @@ mod tests {
             .unwrap();
 
         // The first machine is still empty, so a create bound for it fits.
-        store.claim_slot(0, host.id).await.unwrap();
+        store.claim_slot(SlotNumber(0), host.id).await.unwrap();
         let mut mine = test_instance(2, "mine", &owner, &host);
         mine.memory_mib = 2048;
         store
@@ -652,7 +657,7 @@ mod tests {
             .expect("a full machine refused a create bound for an empty one");
 
         // And the machine that is full still refuses.
-        store.claim_slot(0, second.id).await.unwrap();
+        store.claim_slot(SlotNumber(0), second.id).await.unwrap();
         let mut third = test_instance(3, "third", &owner, &second);
         third.memory_mib = 1;
         assert!(matches!(
@@ -709,7 +714,7 @@ mod tests {
 
     #[tokio::test]
     async fn instance_round_trip() {
-        let clock = FakeClock::new();
+        let clock = test_clock();
         let store = new_test_store_with_clock(clock.clone()).await;
         let (owner, host) = seed_store(&store).await;
         let mut expected = test_instance(1, "web", &owner, &host);
@@ -970,7 +975,7 @@ mod tests {
 
     #[tokio::test]
     async fn touch_last_seen() {
-        let clock = FakeClock::new();
+        let clock = test_clock();
         let store = new_test_store_with_clock(clock.clone()).await;
         let (owner, host) = seed_store(&store).await;
         let instance = test_instance(1, "web", &owner, &host);

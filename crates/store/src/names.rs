@@ -6,17 +6,76 @@ use time::OffsetDateTime;
 
 use crate::{Error, Result, Store, format_time, parse_time};
 
+/// What holds a name right now (SPEC 10.2).
+#[derive(Debug, PartialEq, Eq)]
+enum NameState {
+    /// A live instance holds it, and nobody can take it.
+    Live,
+    /// No instance holds it and no release record exists.
+    Free,
+    /// Released by `previous_owner`. The record stays after the cooldown
+    /// ends; the timestamp decides.
+    Released {
+        previous_owner: UserId,
+        released_at: OffsetDateTime,
+    },
+}
+
+impl NameState {
+    /// Whether `user` may take `name` now. The previous owner may retake a
+    /// released name at once; anyone else waits out the cooldown.
+    fn claimable_by(
+        &self,
+        name: &str,
+        user: UserId,
+        now: OffsetDateTime,
+        cooldown: Duration,
+    ) -> Result<()> {
+        match self {
+            Self::Live => Err(Error::NameTaken),
+            Self::Free => Ok(()),
+            Self::Released { previous_owner, .. } if *previous_owner == user => Ok(()),
+            Self::Released { released_at, .. } => {
+                match remaining_cooldown(*released_at, now, cooldown) {
+                    Some(remaining) => Err(Error::NameCooldown {
+                        name: name.to_string(),
+                        remaining,
+                    }),
+                    None => Ok(()),
+                }
+            }
+        }
+    }
+
+    fn read(tx: &Transaction<'_>, name: &str) -> Result<Self> {
+        let live = tx
+            .query_row("SELECT 1 FROM instances WHERE name = ?", [name], |_| Ok(()))
+            .optional()?
+            .is_some();
+        if live {
+            return Ok(Self::Live);
+        }
+        let release = tx
+            .query_row(
+                "SELECT previous_owner_id, released_at FROM released_names WHERE name = ?",
+                [name],
+                |row| Ok((row.get::<_, UserId>(0)?, row.get::<_, String>(1)?)),
+            )
+            .optional()?;
+        match release {
+            None => Ok(Self::Free),
+            Some((previous_owner, released_at)) => Ok(Self::Released {
+                previous_owner,
+                released_at: parse_time(1, &released_at)?,
+            }),
+        }
+    }
+}
+
 impl Store {
-    /// Checks whether a user may take a name under SPEC 7.2:
-    ///
-    /// 1. The previous owner may retake a released name immediately.
-    /// 2. Another user waits out the cooldown; the error carries the
-    ///    remaining time for the CLI message (SPEC 15).
-    /// 3. A name held by a live instance is never available.
-    ///
-    /// Released rows remain after expiry (SPEC 12); timestamp comparison
-    /// gates the claim. This check alone is advisory: create and rename
-    /// repeat it inside their own transactions.
+    /// Checks whether a user may take a name (SPEC 10.2). The error carries
+    /// the remaining cooldown for the CLI message (SPEC 18.1). The check is
+    /// advisory: create and rename repeat it in their own transactions.
     pub async fn claim_name(
         &self,
         name: impl Into<String>,
@@ -24,13 +83,13 @@ impl Store {
         cooldown: Duration,
     ) -> Result<()> {
         let name = name.into();
-        let now = self.clock();
-        self.with_tx(move |tx| claim_name_tx(tx, &name, user_id, cooldown, now()))
+        let clock = self.clock.clone();
+        self.with_tx(move |tx| claim_name_tx(tx, &name, user_id, cooldown, clock.now()))
             .await
     }
 
-    /// Returns a name's release record, which remains after cooldown expiry
-    /// (SPEC 12).
+    /// A name's release record, which stays after the cooldown ends
+    /// (SPEC 16.1).
     pub async fn released_name(&self, name: impl Into<String>) -> Result<ReleasedName> {
         let name = name.into();
         self.with_conn(move |conn| {
@@ -53,39 +112,11 @@ pub(crate) fn claim_name_tx(
     cooldown: Duration,
     now: OffsetDateTime,
 ) -> Result<()> {
-    if tx
-        .query_row("SELECT 1 FROM instances WHERE name = ?", [name], |_| Ok(()))
-        .optional()?
-        .is_some()
-    {
-        return Err(Error::NameTaken);
-    }
-
-    let release = tx
-        .query_row(
-            "SELECT previous_owner_id, released_at FROM released_names WHERE name = ?",
-            [name],
-            |row| Ok((row.get::<_, UserId>(0)?, row.get::<_, String>(1)?)),
-        )
-        .optional()?;
-    let Some((previous_owner_id, released_text)) = release else {
-        return Ok(());
-    };
-    if previous_owner_id == user_id {
-        return Ok(());
-    }
-    let released_at = parse_time(1, &released_text)?;
-    if let Some(remaining) = remaining_cooldown(released_at, now, cooldown) {
-        return Err(Error::NameCooldown {
-            name: name.to_string(),
-            remaining,
-        });
-    }
-    Ok(())
+    NameState::read(tx, name)?.claimable_by(name, user_id, now, cooldown)
 }
 
-/// Records a release from delete or rename (SPEC 7.2). Releasing the same
-/// name again replaces the row so cooldown restarts at the newest release.
+/// Records a release from delete or rename. A second release of the same
+/// name replaces the row, so the cooldown restarts (SPEC 10.2).
 pub(crate) fn release_name_tx(
     tx: &Transaction<'_>,
     name: &str,
@@ -126,6 +157,42 @@ fn scan_released_name(row: &rusqlite::Row<'_>) -> rusqlite::Result<ReleasedName>
 }
 
 #[cfg(test)]
+mod state_tests {
+    use time::macros::datetime;
+
+    use super::*;
+
+    const NOW: OffsetDateTime = datetime!(2026-01-02 0:00 UTC);
+    const COOLDOWN: Duration = Duration::from_secs(3600);
+
+    fn released(owner: i64, ago: Duration) -> NameState {
+        NameState::Released {
+            previous_owner: UserId(owner),
+            released_at: NOW - ago,
+        }
+    }
+
+    #[test]
+    fn a_name_is_claimable_by_the_rule_of_its_state() {
+        let alice = UserId(1);
+        let free = |state: NameState| state.claimable_by("web", alice, NOW, COOLDOWN);
+        assert!(free(NameState::Free).is_ok());
+        assert!(matches!(free(NameState::Live), Err(Error::NameTaken)));
+        // The previous owner retakes it at once.
+        assert!(free(released(1, Duration::ZERO)).is_ok());
+        // Another user waits out the rest of the cooldown.
+        let Err(Error::NameCooldown { remaining, .. }) =
+            free(released(2, Duration::from_secs(600)))
+        else {
+            panic!("a fresh release is in cooldown");
+        };
+        assert_eq!(remaining, Duration::from_secs(3000));
+        // At exactly the cooldown the name is free.
+        assert!(free(released(2, COOLDOWN)).is_ok());
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use bento_types::{Capacity, InstanceId};
     use std::time::Duration;
@@ -134,7 +201,8 @@ mod tests {
 
     use crate::Error;
     use crate::tests::{
-        FakeClock, new_test_store, new_test_store_with_clock, seed_store, test_instance, test_range,
+        new_test_store, new_test_store_with_clock, seed_store, test_clock, test_instance,
+        test_range,
     };
 
     const COOLDOWN: Duration = Duration::from_secs(24 * 60 * 60);
@@ -157,7 +225,7 @@ mod tests {
             ),
         ];
         for (case, advance_hours, use_other, expected_remaining) in cases {
-            let clock = FakeClock::new();
+            let clock = test_clock();
             let store = new_test_store_with_clock(clock.clone()).await;
             let (owner, host) = seed_store(&store).await;
             let other = store
@@ -212,7 +280,7 @@ mod tests {
 
     #[tokio::test]
     async fn released_name_row_kept_after_expiry() {
-        let clock = FakeClock::new();
+        let clock = test_clock();
         let store = new_test_store_with_clock(clock.clone()).await;
         let (owner, host) = seed_store(&store).await;
         let other = store
@@ -241,7 +309,7 @@ mod tests {
 
     #[tokio::test]
     async fn rename_releases_old_name() {
-        let clock = FakeClock::new();
+        let clock = test_clock();
         let store = new_test_store_with_clock(clock).await;
         let (owner, host) = seed_store(&store).await;
         let other = store
@@ -293,7 +361,7 @@ mod tests {
 
     #[tokio::test]
     async fn create_instance_respects_cooldown() {
-        let clock = FakeClock::new();
+        let clock = test_clock();
         let store = new_test_store_with_clock(clock.clone()).await;
         let (owner, host) = seed_store(&store).await;
         let other = store

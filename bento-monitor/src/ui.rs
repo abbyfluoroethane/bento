@@ -391,7 +391,7 @@ fn runner_lines(runner: &fleet::Runner, fleet: &Fleet) -> Vec<Line<'static>> {
             runner
                 .slots
                 .iter()
-                .map(|(slot, state)| format!("{slot} ({})", state.as_str()))
+                .map(|(slot, state)| format!("{slot} ({})", state.name()))
                 .collect::<Vec<_>>()
                 .join(", ")
         },

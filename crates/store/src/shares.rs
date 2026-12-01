@@ -5,14 +5,14 @@ use crate::{Error, Result, Store, format_time, parse_time};
 
 impl Store {
     /// Grants `user_id` access to an instance. Shares key on UUID, never
-    /// name (SPEC 7.2, 12). Adding an existing share is a no-op.
+    /// name (SPEC 10.2, 16.1). Adding an existing share is a no-op.
     pub async fn add_share(&self, instance_uuid: InstanceId, user_id: UserId) -> Result<()> {
-        let now = self.clock();
+        let clock = self.clock.clone();
         self.with_conn(move |conn| {
             conn.execute(
                 "INSERT INTO shares (instance_uuid, user_id, created_at) VALUES (?, ?, ?) \
                  ON CONFLICT(instance_uuid, user_id) DO NOTHING",
-                params![instance_uuid, user_id, format_time(now())?],
+                params![instance_uuid, user_id, format_time(clock.now())?],
             )?;
             Ok(())
         })
@@ -62,7 +62,7 @@ impl Store {
     }
 
     /// Reports whether `user_id` owns the instance or holds a share on it.
-    /// Authorization runs this check on every request (SPEC 13).
+    /// Authorization runs this check on every request (SPEC 13.1).
     pub async fn has_access(&self, instance_uuid: InstanceId, user_id: UserId) -> Result<bool> {
         self.with_conn(move |conn| {
             let found = conn

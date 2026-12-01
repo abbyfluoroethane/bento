@@ -136,9 +136,67 @@ integer_id!(
     UserId
 );
 
+/// One runner slot: a subprefix of every user `/24`, numbered from 0
+/// (SPEC 6.2). At most 8 exist, so it is a small integer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct SlotNumber(pub u32);
+
+impl SlotNumber {
+    pub const fn get(self) -> u32 {
+        self.0
+    }
+}
+
+impl fmt::Display for SlotNumber {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(&self.0, f)
+    }
+}
+
+impl FromStr for SlotNumber {
+    type Err = ParseError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        s.parse()
+            .map(Self)
+            .map_err(|_| ParseError::new("slot number", s))
+    }
+}
+
+impl From<u32> for SlotNumber {
+    fn from(value: u32) -> Self {
+        Self(value)
+    }
+}
+
+#[cfg(feature = "sqlite")]
+impl rusqlite::types::ToSql for SlotNumber {
+    fn to_sql(&self) -> rusqlite::Result<rusqlite::types::ToSqlOutput<'_>> {
+        Ok(i64::from(self.0).into())
+    }
+}
+
+#[cfg(feature = "sqlite")]
+impl rusqlite::types::FromSql for SlotNumber {
+    fn column_result(value: rusqlite::types::ValueRef<'_>) -> rusqlite::types::FromSqlResult<Self> {
+        let number = i64::column_result(value)?;
+        u32::try_from(number)
+            .map(Self)
+            .map_err(|_| rusqlite::types::FromSqlError::OutOfRange(number))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn slot_number_is_a_plain_integer_on_the_wire() {
+        assert_eq!(serde_json::to_string(&SlotNumber(3)).unwrap(), "3");
+        assert_eq!("3".parse::<SlotNumber>().unwrap(), SlotNumber(3));
+        assert!("-1".parse::<SlotNumber>().is_err());
+    }
 
     #[test]
     fn instance_id_is_hyphenated_lower_case_text() {

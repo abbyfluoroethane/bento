@@ -11,6 +11,8 @@ use std::net::Ipv4Addr;
 
 use serde::{Deserialize, Serialize};
 
+use bento_types::SlotNumber;
+
 use crate::slot::Slots;
 use crate::subnet::require_slash_24;
 use crate::{
@@ -57,7 +59,7 @@ pub struct MachineUser {
 /// One slot owned by another machine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RemoteSlot {
-    pub slot: u32,
+    pub slot: SlotNumber,
     /// Where to send that slot's traffic (MULTI-NODE 8.5).
     pub next_hop: Ipv4Addr,
 }
@@ -143,7 +145,7 @@ impl MachineNetwork {
         }
         let mut seen = HashSet::new();
         for remote in &self.remote_slots {
-            if remote.slot >= slots.count() {
+            if remote.slot.get() >= slots.count() {
                 return Err(Error::NoSuchSlot {
                     slot: remote.slot,
                     bits: self.runner_prefix,
@@ -210,7 +212,7 @@ mod tests {
                 },
             ],
             remote_slots: vec![RemoteSlot {
-                slot: 1,
+                slot: SlotNumber(1),
                 next_hop: hop(97),
             }],
             frontends: Vec::new(),
@@ -241,7 +243,7 @@ mod tests {
         let mut plan = two_machines();
         plan.runner_prefix = 24;
         plan.remote_slots = vec![RemoteSlot {
-            slot: 0,
+            slot: SlotNumber(0),
             next_hop: hop(97),
         }];
         assert!(plan.routes().unwrap().is_empty());
@@ -298,12 +300,12 @@ mod tests {
             }),
             ("two machines owning one slot", |plan| {
                 plan.remote_slots.push(RemoteSlot {
-                    slot: 1,
+                    slot: SlotNumber(1),
                     next_hop: hop(98),
                 })
             }),
             ("a slot that does not exist", |plan| {
-                plan.remote_slots[0].slot = 2
+                plan.remote_slots[0].slot = SlotNumber(2)
             }),
             ("a user subnet outside the range", |plan| {
                 plan.users[0].subnet = prefix("192.168.9.0/24")

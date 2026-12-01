@@ -2,6 +2,8 @@ use std::collections::BTreeSet;
 use std::fmt::Write;
 use std::net::Ipv4Addr;
 
+use bento_types::SlotNumber;
+
 use crate::slot::Slots;
 use crate::subnet::{masked, require_slash_24};
 use crate::{Error, Ipv4Prefix, Result, UserNetwork, check_interface_name};
@@ -52,7 +54,7 @@ pub struct Ruleset {
     /// (MULTI-NODE 9). Non-empty means guests of these users also run on
     /// another machine, so packets can arrive over the underlay
     /// (MULTI-NODE 8.4).
-    pub remote_slots: Vec<u32>,
+    pub remote_slots: Vec<SlotNumber>,
     /// Addresses a guest must never reach: every runner endpoint and
     /// underlay address and the controller (MULTI-NODE 11.1). They sit
     /// outside the private range, so the egress accept alone would pass
@@ -65,7 +67,7 @@ struct Checked<'a> {
     rules: &'a Ruleset,
     users: Vec<&'a FirewallUser>,
     slots: Slots,
-    remote: BTreeSet<u32>,
+    remote: BTreeSet<SlotNumber>,
     management: BTreeSet<Ipv4Addr>,
     private_range: Ipv4Prefix,
 }
@@ -117,7 +119,11 @@ impl Ruleset {
             return Err(Error::PrefixLength(self.private_range.bits));
         }
         let slots = Slots::new(self.runner_prefix)?;
-        if let Some(&slot) = self.remote_slots.iter().find(|&&s| s >= slots.count()) {
+        if let Some(&slot) = self
+            .remote_slots
+            .iter()
+            .find(|&&s| s.get() >= slots.count())
+        {
             return Err(Error::NoSuchSlot {
                 slot,
                 bits: self.runner_prefix,
@@ -374,6 +380,7 @@ impl Checked<'_> {
             return Ok(vec![masked(subnet)]);
         }
         (0..self.slots.count())
+            .map(SlotNumber)
             .filter(|slot| !self.remote.contains(slot))
             .map(|slot| self.slots.prefix(subnet, slot))
             .collect()
@@ -476,7 +483,7 @@ pub(crate) mod tests {
         Ruleset {
             frontends: vec![Ipv4Addr::new(10, 0, 0, 188)],
             runner_prefix: 25,
-            remote_slots: vec![1],
+            remote_slots: vec![SlotNumber(1)],
             management: vec![Ipv4Addr::new(10, 0, 0, 10), Ipv4Addr::new(10, 0, 0, 21)],
             ..two_user_ruleset()
         }
@@ -708,7 +715,7 @@ pub(crate) mod tests {
     #[test]
     fn ruleset_render_rejects_a_remote_slot_that_does_not_exist() {
         let mut rules = multi_node_ruleset();
-        rules.remote_slots = vec![2];
+        rules.remote_slots = vec![SlotNumber(2)];
         assert!(rules.render().is_err());
     }
 

@@ -5,7 +5,7 @@ use time::OffsetDateTime;
 use crate::{Error, Result, Store, format_time, parse_time};
 
 impl Store {
-    /// Records a pending SSH key link and returns the row (SPEC 13). Only
+    /// Records a pending SSH key link and returns the row (SPEC 13.2). Only
     /// the hash of the link token arrives here; the store never sees the
     /// token itself, which exists once in the URL handed to the user.
     ///
@@ -24,9 +24,9 @@ impl Store {
         let public_key = public_key.into();
         let fingerprint = fingerprint.into();
         let comment = comment.into();
-        let now = self.clock();
+        let clock = self.clock.clone();
         self.with_tx(move |tx| {
-            let created_at = now().to_offset(time::UtcOffset::UTC);
+            let created_at = clock.now().to_offset(time::UtcOffset::UTC);
             tx.execute(
                 "DELETE FROM pairings WHERE linked_user_id IS NULL AND expires_at <= ?",
                 [format_time(created_at)?],
@@ -106,12 +106,12 @@ impl Store {
     /// [`Error::NotFound`] for the same reason: the check and the write
     /// cannot be separated.
     pub async fn link_pairing(&self, id: i64, user_id: UserId) -> Result<i64> {
-        let now = self.clock();
+        let clock = self.clock.clone();
         self.with_tx(move |tx| {
             let claimed = tx.execute(
                 "UPDATE pairings SET linked_user_id = ? \
                  WHERE id = ? AND linked_user_id IS NULL AND expires_at > ?",
-                params![user_id, id, format_time(now())?],
+                params![user_id, id, format_time(clock.now())?],
             )?;
             if claimed == 0 {
                 return Err(Error::NotFound);
@@ -133,7 +133,7 @@ impl Store {
                 &public_key,
                 &fingerprint,
                 &comment,
-                now(),
+                clock.now(),
             )?;
             Ok(tx.last_insert_rowid())
         })
@@ -161,11 +161,11 @@ mod tests {
     use time::Duration;
 
     use crate::Error;
-    use crate::tests::{FakeClock, new_test_store_with_clock, seed_store};
+    use crate::tests::{new_test_store_with_clock, seed_store, test_clock};
 
     #[tokio::test]
     async fn pairing_links_one_key_once() {
-        let clock = FakeClock::new();
+        let clock = test_clock();
         let store = new_test_store_with_clock(clock.clone()).await;
         let (user, _) = seed_store(&store).await;
 
@@ -210,7 +210,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_expired_pairing_links_nothing_and_is_still_readable() {
-        let clock = FakeClock::new();
+        let clock = test_clock();
         let store = new_test_store_with_clock(clock.clone()).await;
         let (user, _) = seed_store(&store).await;
         let pairing = store
@@ -247,7 +247,7 @@ mod tests {
 
     #[tokio::test]
     async fn creating_a_pairing_sweeps_expired_ones() {
-        let clock = FakeClock::new();
+        let clock = test_clock();
         let store = new_test_store_with_clock(clock.clone()).await;
         let (user, _) = seed_store(&store).await;
         let stale = store

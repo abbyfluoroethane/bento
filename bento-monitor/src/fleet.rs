@@ -14,7 +14,7 @@ use std::path::Path;
 
 use bento_config::Config;
 use bento_store::{Observation, Store};
-use bento_types::{Arch, Deployment, Host, Lease, Placement, Slot, SlotState};
+use bento_types::{Arch, Deployment, Host, Lease, Placement, Slot, SlotNumber, SlotState};
 use bento_types::{HostHealth, HostId};
 use time::OffsetDateTime;
 
@@ -180,7 +180,7 @@ pub struct Runner {
     pub hypervisor_version: Option<String>,
     pub last_error: Option<String>,
     /// The slots this machine owns, and what each one is doing.
-    pub slots: Vec<(u64, SlotState)>,
+    pub slots: Vec<(SlotNumber, SlotState)>,
     pub instances: usize,
     pub running: usize,
     /// What the instance rows on this machine reserve (SPEC 8.1).
@@ -240,7 +240,7 @@ impl Runner {
             slots: slots
                 .iter()
                 .filter(|slot| slot.owner_host_id == host.id)
-                .map(|slot| (slot.slot, slot.state))
+                .map(|slot| (slot.number, slot.state.clone()))
                 .collect(),
             instances: mine.len(),
             running: mine
@@ -397,6 +397,7 @@ pub fn until(deadline: OffsetDateTime, now: OffsetDateTime) -> String {
 mod tests {
     use super::*;
     use bento_store::HostSeen;
+    use bento_types::Handover;
     use bento_types::{Checksum, HostId, Image, ImageSource, ImageVersion, InstanceId, UserId};
     use time::macros::datetime;
 
@@ -441,27 +442,31 @@ mod tests {
             visibility: bento_types::Visibility::Private,
             created_at: datetime!(2026-01-01 0:00 UTC),
             last_seen_at: None,
-            slot: Some(0),
+            slot: Some(SlotNumber(0)),
         }
     }
 
-    fn slot(number: u64, owner: i64, state: SlotState) -> Slot {
+    fn slot(number: u32, owner: i64, state: SlotState) -> Slot {
         Slot {
-            slot: number,
             state,
-            owner_host_id: HostId(owner),
             ownership_epoch: 1,
-            source_host_id: None,
-            destination_host_id: None,
-            operation_id: None,
+            ..Slot::new(SlotNumber(number), HostId(owner))
         }
+    }
+
+    fn moving() -> SlotState {
+        SlotState::Moving(Handover {
+            source: HostId(2),
+            destination: HostId(1),
+            operation_id: "op".into(),
+        })
     }
 
     fn runner(host: &Host, observation: Option<Observation>) -> Runner {
         Runner::new(
             host,
             observation,
-            &[slot(0, 1, SlotState::Active), slot(1, 2, SlotState::Moving)],
+            &[slot(0, 1, SlotState::Active), slot(1, 2, moving())],
             &[
                 instance(1, bento_types::State::Running),
                 instance(1, bento_types::State::Stopped),
@@ -497,7 +502,7 @@ mod tests {
         assert_eq!(runner.memory_mib, 4096);
         assert_eq!(runner.disk_gib, 40);
         assert_eq!(runner.vcpu, 4);
-        assert_eq!(runner.slots, vec![(0, SlotState::Active)]);
+        assert_eq!(runner.slots, vec![(SlotNumber(0), SlotState::Active)]);
         assert!(runner.is_local, "the machine ids match");
         assert_eq!(runner.refusal(), None);
     }
@@ -513,7 +518,7 @@ mod tests {
         // The rows are still counted: the controller placed them, and a
         // machine it cannot reach still holds them.
         assert_eq!(runner.instances, 1);
-        assert_eq!(runner.slots, vec![(1, SlotState::Moving)]);
+        assert_eq!(runner.slots, vec![(SlotNumber(1), moving())]);
     }
 
     #[test]

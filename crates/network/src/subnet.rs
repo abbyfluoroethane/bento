@@ -3,6 +3,8 @@ use std::net::{IpAddr, Ipv4Addr};
 
 use async_trait::async_trait;
 
+use bento_types::SlotNumber;
+
 use crate::slot::Slots;
 use crate::{DynError, Error, Ipv4Prefix, Result};
 
@@ -110,7 +112,7 @@ pub async fn allocate_address<S: AddressStore + ?Sized>(
     store: &S,
     subnet: Ipv4Prefix,
     slots: Slots,
-    slot: u32,
+    slot: SlotNumber,
 ) -> Result<Ipv4Addr> {
     require_slash_24(subnet)?;
     let hosts = slots.assignable(slot)?;
@@ -316,7 +318,7 @@ mod tests {
         for (name, used, want) in cases {
             let slots = Slots::new(24).unwrap();
             match (
-                allocate_address(&FakeAddressStore(used), subnet, slots, 0).await,
+                allocate_address(&FakeAddressStore(used), subnet, slots, SlotNumber(0)).await,
                 want,
             ) {
                 (Ok(got), Some(want)) => assert_eq!(got, want, "{name}"),
@@ -332,7 +334,7 @@ mod tests {
             &FakeAddressStore::default(),
             prefix("10.77.0.0/16"),
             Slots::new(24).unwrap(),
-            0,
+            SlotNumber(0),
         )
         .await;
         assert!(matches!(result, Err(Error::NotSlash24(_))));
@@ -347,24 +349,34 @@ mod tests {
         let at = |last| Ipv4Addr::new(10, 100, 1, last);
         let empty = FakeAddressStore::default();
         assert_eq!(
-            allocate_address(&empty, subnet, slots, 0).await.unwrap(),
+            allocate_address(&empty, subnet, slots, SlotNumber(0))
+                .await
+                .unwrap(),
             at(2)
         );
         assert_eq!(
-            allocate_address(&empty, subnet, slots, 1).await.unwrap(),
+            allocate_address(&empty, subnet, slots, SlotNumber(1))
+                .await
+                .unwrap(),
             at(129)
         );
 
         let full_low = FakeAddressStore((2..=126).map(at).collect());
         assert!(matches!(
-            allocate_address(&full_low, subnet, slots, 0).await,
+            allocate_address(&full_low, subnet, slots, SlotNumber(0)).await,
             Err(Error::AddressesExhausted)
         ));
         assert_eq!(
-            allocate_address(&full_low, subnet, slots, 1).await.unwrap(),
+            allocate_address(&full_low, subnet, slots, SlotNumber(1))
+                .await
+                .unwrap(),
             at(129)
         );
-        assert!(allocate_address(&empty, subnet, slots, 2).await.is_err());
+        assert!(
+            allocate_address(&empty, subnet, slots, SlotNumber(2))
+                .await
+                .is_err()
+        );
     }
 
     #[test]

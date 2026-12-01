@@ -376,7 +376,10 @@ async fn placement_adapter_passes_the_configured_overcommit_ratio() {
         .ensure_host(machine_id, "runner-b.example.org", "qemu:///system")
         .await
         .unwrap();
-    env.store.claim_slot(0, host.id).await.unwrap();
+    env.store
+        .claim_slot(bento_types::SlotNumber(0), host.id)
+        .await
+        .unwrap();
     crate::test_fixtures::seed_image(&env.store, host.id).await;
     env.store
         .observe_host(
