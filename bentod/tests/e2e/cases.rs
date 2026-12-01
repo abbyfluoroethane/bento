@@ -190,7 +190,7 @@ async fn an_instance_runs_through_its_whole_lifecycle() {
         bento.storage_files()
     );
 
-    // SPEC 14.5 makes an orderly stop part of the contract.
+    // An orderly stop releases the controller lease (SPEC 15.4).
     bento.shutdown();
 }
 
@@ -336,7 +336,7 @@ async fn an_overlay_is_backed_by_the_fetched_image() {
         backing.display()
     );
 
-    // An orderly SIGTERM stop is part of the contract (SPEC 14.5).
+    // An orderly SIGTERM stop releases the controller lease (SPEC 15.4).
     bento.shutdown();
 }
 

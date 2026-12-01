@@ -2,20 +2,7 @@
 
 Problems that are true at the current commit. Each entry says what happens, why,
 and what the fix is. Remove an entry when its fix lands. The numbers are cited
-from SPEC.md.
-
-## 1. Fixed: the controller machine needed a hostname-named runner entry
-
-`serve` now converges the routes and proxy ARP of its own machine; no `[[runners]]` entry is needed (SPEC 3.4).
-
-## 2. Fixed: the seed ISO of an instance on a runner was never removed
-
-The controller poll settles the first boot from the runner inventory and sends `RemoveSeed` (SPEC 14.7).
-
-## 3. Fixed: a `private` instance under a parent instance domain could not sign in
-
-The session cookie now has `Domain` set to the suffix that the base domain and
-the instance domain share (SPEC 13.3).
+from SPEC.md and from the code, so a number is never reused.
 
 ## 4. Nothing mints an API token
 
@@ -51,8 +38,8 @@ remove a machine except by editing the database.
 
 ## 7. `console` is a stub
 
-**What happens.** `ssh bento console NAME` prints that the serial console is not
-wired. The help text still lists it.
+**What happens.** `ssh bento console NAME` fails with `the serial console is not
+available; connect with ssh instead`. The help text still lists it.
 
 **Fix.** Wire the libvirt console stream (SPEC 21.9), or remove the command.
 
@@ -84,12 +71,47 @@ inputs by it.
 
 ## 10. The startup check does not look for `nft` or `ip`
 
-**What happens.** A machine without `nft` starts and fails when it first applies a
-ruleset. A machine without `ip` fails when it first installs a route.
+**What happens.** `serve` and `runner` check `/dev/kvm`, the libvirt socket,
+`qemu-img`, `xorriso`, and the two directories (SPEC 4.2). They do not look for
+`nft` or `ip`, and they do not try a ruleset. A machine without `nft` starts and
+fails when it first applies a ruleset. A machine without `ip` fails when it first
+installs a route.
 
-**Fix.** Add both to the host checks (SPEC 4.2).
+**Meanwhile.** `bentod check` looks for `nft` and loads a test table with
+`nft -c`. Nothing checks for `ip`. Run `bentod check` as root before the first
+start.
 
-## 11. Fixed: `bentod sync-images` could not run while `serve` held the lease
+**Fix.** Add `nft`, `nft -c`, and `ip` to the startup checks. `ip` is fatal only
+when another machine owns a slot (SPEC 4.1). Add `ip` to `bentod check`.
 
-It now speaks under the lease that `serve` holds, as `sshd` does (SPEC 15.4).
+## 12. The controller machine joins a multi-machine deployment by hand
 
+**What happens.** A deployment with one machine needs no `[[runners]]` entry and
+no `bentod runner`. When a second machine joins, a create is refused with
+`<hostname>: never answered the controller`, and the other machines have no route
+to the guests of the controller machine. Nothing says why.
+
+**Cause.** The poll calls only a machine that has an endpoint, and `serve` does
+not observe its own machine in process. Placement weighs only machines that the
+poll observed (SPEC 8.2). The other machines get the next hop to the controller
+machine from its `underlay`, which only a `[[runners]]` entry sets (SPEC 3.4).
+
+**Fix.** The operator lists the controller machine in `[[runners]]`, with its
+kernel hostname as `name` and its `underlay`, and runs `bentod runner` there. A
+`name` that is not the kernel hostname makes a second host row, and that row
+reports `mismatched`. `[runner] listen` must not equal the proxy's main address.
+Config validation checks neither. A better fix is for `serve` to write the
+observation of its own machine, and to take the controller's underlay from a
+config key that needs no runner.
+
+## 13. A runner and the controller proxy share one default port
+
+**What happens.** `[runner] listen` and `listen.https` both default to
+`127.0.0.1:10443`. On the controller machine in a multi-machine deployment, the
+runner or the proxy fails to bind, whichever starts second.
+
+**Cause.** Config validation compares only `listen.http`, `listen.https`, and
+`listen.ssh` (SPEC 4.3).
+
+**Fix.** Include `runner.listen` in the overlap check of the controller
+role, or give the runner another default port.

@@ -204,7 +204,7 @@ pub struct InstanceRef {
 
 impl Operation {
     /// Whether the operation changes runner state. A read never records
-    /// an epoch (SPEC 15.8).
+    /// an epoch (SPEC 15.3).
     pub fn mutates(&self) -> bool {
         match self {
             Operation::Health

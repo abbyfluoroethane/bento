@@ -14,7 +14,7 @@ One Rust workspace, one binary (`bentod`) plus the `bento-monitor` screen. One c
 * Versions live in `[workspace.dependencies]`. Every TLS user is `default-features = false` with the `ring` feature. `aws-lc-rs` does not build on the host.
 * No Node, no JavaScript build, no frontend framework. Vendor finished files under `crates/dashboard/assets`.
 * No C bindings beyond the bundled SQLite. libvirt speaks XDR over the socket.
-* Each crate declares the narrow trait it needs. Only `bentod` knows concrete types (`bentod/src/adapters.rs`).
+* Each crate declares the narrow trait it needs. Only `bentod` knows concrete types (`bentod/src/adapters/`).
 * Host-touching code sits behind a trait with an in-memory fake. A new trait comes with a fake. A behavior change comes with a test.
 * Domain errors from the lifecycle and the store map to a status in one place, `error_parts` in `crates/api/src/lib.rs`. A handler never maps one itself. A handler may answer 400, 403, 404, or 415 for input it rejects at the edge.
 * Visibility and the HTTP port change through the lifecycle, never the store. Both reload the firewall.
@@ -24,6 +24,7 @@ One Rust workspace, one binary (`bentod`) plus the `bento-monitor` screen. One c
 * A change to the runner protocol bumps `PROTOCOL_VERSION`. Both ends ship together (SPEC 15.9).
 * `schema.sql` is the baseline. A schema change after it ships as the next numbered migration in `crates/store/src/migrate.rs`. Never edit an applied migration; add the next number. A migration inspects before it mutates, so a database that already has the change only records the version.
 * A migration is safe because there is a way back: `bentod dump-db` writes a copy, `bentod restore-db` reads one and then migrates it forward, and `bento-monitor` offers both on the Config tab. Take a copy before running a migration against real data.
+* Host checks live in `crates/preflight` and nowhere else. `serve` and `runner` run its startup checks, `bentod check` runs all of them, and `bento-monitor` shows them (SPEC 4.2). A check is fatal only when a process refuses to start without it.
 * Read settings from the parsed `Config`. A missing required value stops `serve` at startup.
 * A backend gap does not block frontend work. Put it behind a trait with a placeholder, badge placeholder data in the UI, and file a GitHub issue assigned to zackerthescar.
 * There are no per-user quotas (issue #22). Capacity belongs to a machine (SPEC 8.1). The dashboard compares provisioned resources against one machine at a time.

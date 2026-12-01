@@ -1,11 +1,21 @@
 # Bento
 
-Bento runs Linux virtual machines on one or more libvirt/KVM machines, which may differ in architecture (x86_64 and aarch64). A user creates
-a machine over SSH or in the web dashboard. Bento gives the machine a
+Bento runs Linux virtual machines on one or more libvirt/KVM machines. A user
+creates a machine over SSH or in the web dashboard. Bento gives the machine a
 static address on the owner's private /24, boots it from an allowlisted
 cloud image with cloud-init, and publishes it as `NAME.<your-domain>` over
 HTTPS and as `ssh NAME@<your-domain>`. One binary, `bentod`, runs
 everything.
+
+**Mixed architectures.** One controller drives any number of machines, and the
+machines may differ in architecture (x86_64 and aarch64). A guest has the
+architecture of the machine that runs it, because KVM runs only native guests.
+Each image in the allowlist has one source for each architecture. Each machine
+fetches only the source for its own architecture, and Bento identifies every
+version by its checksum, so two machines need not hold the same bytes. A new
+instance goes to a machine that holds the image, of the architecture the user
+asks for with `--arch` (SPEC 7, 8.2). Bento does not move an instance from one
+machine to another.
 
 [SPEC.md](SPEC.md) is the system specification. It is authoritative and
 covers one controller with runners on other machines. Read it before you
@@ -38,7 +48,9 @@ every 30 seconds.
 **Host.** You need a Linux machine with `/dev/kvm`, `libvirtd` on
 `qemu:///system`, and `qemu-img`, `xorriso`, `nft`, and `ip` on `PATH`. Run
 `bentod` as root: it runs `nft` and `ip` and binds port 22. `bentod serve`
-refuses to start if a requirement is missing (SPEC 4).
+refuses to start when `/dev/kvm`, the libvirt socket, `qemu-img`, `xorriso`, or
+a directory is missing (SPEC 4.2). It does not look for `nft` or `ip`. Run
+`bentod check` first. It lists every requirement with a fix and changes nothing.
 
 **Config.** Copy [`bento.example.toml`](bento.example.toml) to
 `/etc/bento/bento.toml`. Set `base_domain`, the `[oidc]` provider for
@@ -56,11 +68,13 @@ bentod fetch-images
 bentod serve    # control plane: database, policy, restore, dashboard (port 10080)
 bentod proxy    # HTTP proxy: the main port and ports 3000-9999
 bentod sshd     # SSH frontend and CLI: port 22
-bentod runner   # on every machine that holds guests and is not the controller
+bentod runner   # on every other machine that holds guests; on the controller machine too, once there are two machines
 ```
 
-More than one machine, and mixed architectures, are in `DEPLOYING.md`
-section 6 and SPEC 9 and 15.
+One machine needs no runner. With more than one machine, list every machine in
+`[[runners]]`, the controller machine included, and run `bentod runner` on each
+(SPEC 3.4). `DEPLOYING.md` section 6 has the steps, and SPEC 9 and 15 have the
+network and the protocol.
 
 **TLS** (SPEC 11.1). Bento does not terminate TLS. Put a TLS terminator such
 as Caddy in front, with a wildcard certificate for the base domain, and
@@ -125,6 +139,9 @@ The crates:
   no C library.
 - `crates/runner`: the runner protocol and its fence (SPEC 15).
 - `crates/hostinfo`: machine ID, hostname, and host figures.
+- `crates/preflight`: the host checks behind `bentod check`, the startup
+  checks of `serve` and `runner`, and the Host tab of `bento-monitor`
+  (SPEC 4.2).
 - `crates/sshfront`, `crates/cli`: SSH frontend and command line (SPEC 12,
   18).
 - `crates/proxy`: the HTTP proxy behind the TLS terminator (SPEC 11).
@@ -136,9 +153,11 @@ The crates:
 
 Bento runs for one operator on a real deployment. Every crate has unit tests
 against fakes, and the end-to-end suite drives the real binary through the
-instance lifecycle. Four things have no automated test and need live hardware:
-a guest boot, the nftables policy on a real kernel, routes and proxy ARP across
-two machines, and an aarch64 guest (SPEC 20).
+instance lifecycle, including a controller and a runner of different
+architectures as real processes. These have no automated test and need live
+hardware: a guest boot, the nftables policy on a real kernel, routes and proxy
+ARP across two machines, the effect of a host firewall, and a guest of each
+architecture (SPEC 20).
 
 Known gaps are in [KNOWN-ISSUES.md](KNOWN-ISSUES.md). The ones that matter first:
 

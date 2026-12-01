@@ -18,9 +18,21 @@ missing (SPEC 4.2):
 - `qemu-img` and `xorriso` on `PATH`
 - a writable image directory and storage directory
 
+A runner also refuses to start when its libvirt reports an architecture other
+than x86_64 or aarch64.
+
 `nft` and `ip` must also be on `PATH`. The startup check does not look for them,
 so a machine without one starts and then fails at the first ruleset or route
-(KNOWN-ISSUES 10).
+(KNOWN-ISSUES 10). **Run `bentod check` on every machine before the first
+start.** It lists every requirement with a fix and changes nothing. It also
+looks for `nft` and loads a test table, which proves that the process may change
+the firewall. It does not look for `ip`. A fatal line gives exit status 1. Run
+it as root: another user sees only what that user can do.
+
+```
+sudo bentod check                # the role follows the configuration
+sudo bentod check --online       # also resolves the DNS names and the OIDC issuer
+```
 
 On Fedora, `libvirt-daemon-kvm`, `qemu-img`, `xorriso`, and `nftables`
 cover it. KSM is a warning, not a requirement; enable it or run
@@ -29,8 +41,13 @@ cover it. KSM is a warning, not a requirement; enable it or run
 A name in `operators` can download the database, which holds emails, OIDC
 subjects, and token hashes (SPEC 19.6). It does not give root on any machine.
 
+### Root access
+
 Bento needs root: it runs `nft` and `ip`, writes sysctls, and by default binds
-port 22.
+port 22. Membership of the libvirt group is not enough. `nft` needs
+`CAP_NET_ADMIN` in the host network namespace, and port 22 needs
+`CAP_NET_BIND_SERVICE`.
+
 Bento does not terminate TLS. A TLS terminator such as Caddy goes in
 front of the proxy (section 5, SPEC 11.1).
 
@@ -486,11 +503,28 @@ systemctl enable --now bentod-serve bentod-proxy bentod-sshd
 machine's libvirt (SPEC 15). A deployment with one machine does not need it,
 and nothing breaks if it never runs.
 
-**Which units go where.** The controller machine runs `serve`, `proxy`, and
-`sshd`. It does not run `bentod-runner`: `serve` installs the routes and proxy
-ARP of its own machine (SPEC 3.4). A machine that
-only holds guests runs `bentod-runner` **alone**. Do not enable
-`bentod-serve`, `bentod-proxy`, or `bentod-sshd` there: one deployment has
+**Which units go where.** A machine that only holds guests runs
+`bentod-runner` **alone**. The controller machine runs `serve`, `proxy`, and
+`sshd`. Once the deployment has a second machine, it also runs
+`bentod-runner` and has its own `[[runners]]` entry (SPEC 3.4):
+
+* Placement weighs only machines that the poll has observed, and the poll calls
+  only a machine with an `endpoint`. An unlisted controller machine never
+  answers, and a create fails with `never answered the controller`.
+* The other machines route to the guests of the controller machine, and admit
+  the frontend, through its `underlay` address. With no entry they have neither.
+* The `name` of the entry must be the kernel hostname of the controller machine
+  (`hostname`). `serve` merges the entry into the host row that it made for its
+  own machine. Another name makes a second row that reports `mismatched`.
+* `[runner] listen` must be an address of its own, normally the underlay
+  address. Its default, `127.0.0.1:10443`, is also the default of the proxy's
+  main listener, and config validation does not compare the two
+  (KNOWN-ISSUES 13).
+
+`serve` converges the routes and proxy ARP flags of its own machine itself, so
+a single-machine deployment runs no `ip` command (SPEC 3.4). KNOWN-ISSUES 12
+records that the entry is manual. Do not enable `bentod-serve`, `bentod-proxy`,
+or `bentod-sshd` on any other machine: one deployment has
 one control plane, and a second `serve` against a second database would
 be a second Bento.
 
@@ -553,9 +587,17 @@ runner listening addr=10.0.0.97:10443 machine_id=0123abcd... accepted_epoch=0
 The machine ID is that machine's `/etc/machine-id`. It is the identity
 Bento keys the host row on, so a rename never makes a second row.
 
-**On the controller**, add the machine to the configuration:
+**On the controller**, add the machine to the configuration. The first time you
+add a second machine, also add the controller machine itself, with its kernel
+hostname as the `name`, its own underlay address, and a `[runner] listen` of its
+own, and start `bentod-runner` there (see "Which units go where"):
 
 ```toml
+[[runners]]
+name = "controller.example.org"      # the output of `hostname` on the controller
+endpoint = "http://10.0.0.188:10443"
+underlay = "10.0.0.188"
+
 [[runners]]
 name = "runner-a"
 endpoint = "http://10.0.0.97:10443"
@@ -716,11 +758,12 @@ done, missing, or waiting on an earlier one, and runs the ones that are
 missing; **Config** shows what `/etc/bento/bento.toml` parses to, with
 the OIDC secret reported as set or missing but never printed,
 and runs `fetch-images`, `images`, and `reconcile`; **Host** shows the
-SPEC 4.2 requirement checks, processor, memory, swap, free space on the
+startup checks of SPEC 4.2, processor, memory, swap, free space on the
 image and storage directories, and the libvirt domains.
 
 **The screen knows what the machine is.** A controller runs `serve`, the
-proxy, the SSH frontend, and its own runner. A machine that holds only
+proxy, the SSH frontend, and a runner (needed once there is a second machine).
+A machine that holds only
 guests runs the runner service alone (SPEC 3.4). The header names
 the role, and the Services and Install screens count only the units that
 role calls for, so a healthy runner does not read as a controller three
@@ -913,6 +956,16 @@ On the Install tab, Enter opens a prompt for the selected step. `y` runs
 it, and any other key cancels. A long prompt scrolls, and `y` works only
 after the end was shown. A step that is done does not run again. The
 unit and enable steps wait while the configuration file does not load.
+
+## 9. Containers and user namespaces
+
+Run Bento on a dedicated host or in a dedicated virtual machine. In a container
+or a user namespace, `nft` cannot change the firewall of the host, because the
+namespace does not own the host network namespace, and `nft -c` fails with
+`Operation not permitted` even for root. The libvirt host must also see the
+image and storage directories at the same paths that Bento uses, because a
+qcow2 overlay records the absolute path of its backing file (SPEC 7.2).
+`bentod check` reports both (`container` and `nftables changes permitted`).
 
 ## Known operator gaps
 
