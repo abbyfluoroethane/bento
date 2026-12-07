@@ -1222,6 +1222,14 @@ mod tests {
     #[test]
     fn enter_opens_a_prompt_and_never_confirms_it() {
         let mut app = app();
+        // The directory step reads the host. On a host that runs Bento
+        // the directories exist and the step answers with an error, not a
+        // prompt, so point it at a tree that has none of them.
+        let root = tempfile::tempdir().unwrap();
+        app.paths.config = root.path().join("etc/bento.toml");
+        app.paths.image_dir = root.path().join("images");
+        app.paths.storage_dir = root.path().join("storage");
+        app.paths.key_dir = root.path().join("keys");
         app.tab = Tab::Install;
         app.step_cursor = 1;
         assert_eq!(app.on_key(Key::Enter), Outcome::None);
