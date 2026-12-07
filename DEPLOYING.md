@@ -109,6 +109,23 @@ old one.
 A machine needs KVM for its own architecture. A hosted arm64 CI runner has no
 KVM. A real aarch64 machine does, for example one running Asahi Linux.
 
+Every domain boots UEFI, so a machine needs the firmware for its
+architecture: `edk2-ovmf` on x86_64 and `edk2-aarch64` on aarch64 (Fedora
+package names). `bentod check` does not look for it. On x86_64, libvirt
+chooses the Secure Boot build of OVMF, with the usual keys enrolled. The
+Fedora 44 cloud image boots with it. An image with an unsigned boot
+loader does not.
+
+The packages for a Fedora machine of either architecture: `libvirt-daemon-kvm
+qemu-kvm qemu-img xorriso nftables ksmtuned` and the firmware. `ksmtuned`
+supplies `ksm.service`. If you set the KSM values by hand, disable
+`ksmtuned.service`: it counts page cache as free memory and can turn KSM off.
+The package install enables the modular libvirt sockets but does not start
+them until the next boot: `systemctl start virtqemud.socket
+virtnetworkd.socket`. `pages_to_scan` counts pages, so a 4 KiB-page x86_64
+kernel needs four times the value of a 16 KiB-page Asahi kernel for the same
+scan rate.
+
 An entry that still uses `url` and `checksum` directly is read as the source for
 the architecture of the machine that reads the file, with a warning. Move it
 under `[[images.sources]]`.
