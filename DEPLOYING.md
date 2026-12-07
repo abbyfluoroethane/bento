@@ -115,8 +115,9 @@ under `[[images.sources]]`.
 
 ### Building the binary
 
-Rust nightly, from `rust-toolchain.toml` (a floating `nightly` channel, so
-a new nightly can break the build); `rustup` picks it up on its own. `make build` produces `target/release/bentod` with the
+Rust stable, from `rust-toolchain.toml`. The channel is pinned to the
+release that Fedora ships (the `rust` package), so a `dnf` build and a
+`rustup` build use the same compiler. `rustup` picks it up on its own. `make build` produces `target/release/bentod` with the
 dashboard assets embedded, so the deployed artifact is one file and
 needs no Node runtime. The same build produces
 `target/release/bento-monitor`, the terminal screen over the units

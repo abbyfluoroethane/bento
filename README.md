@@ -107,7 +107,7 @@ configuration page (SPEC 19.6).
 
 ## Development quickstart
 
-You need Rust nightly (`rust-toolchain.toml`) and a C compiler for the
+You need the Rust release that `rust-toolchain.toml` pins and a C compiler for the
 bundled SQLite. You do not need Node, cmake, or clang. The dashboard is
 server-rendered, and every TLS user is pinned to the `ring` provider.
 
