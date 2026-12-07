@@ -225,6 +225,14 @@ impl Checked<'_> {
         text.push_str("\t\t# G1: a guest uses only its own source address\n");
         for user in &self.users {
             let local = self.local_prefixes(user.network.subnet)?;
+            // A machine that owns no slot yet holds no guest of this user,
+            // so no source on the bridge is its own. nft refuses an empty
+            // set, and a machine that has just joined has no slot until the
+            // operator gives it one (SPEC 9.1).
+            if local.is_empty() {
+                line!(text, "\t\tiifname {:?} drop", user.network.bridge);
+                continue;
+            }
             line!(
                 text,
                 "\t\tiifname {:?} ip saddr != {} drop",
@@ -658,6 +666,35 @@ pub(crate) mod tests {
             text.contains("iifname \"bento1\" ip saddr != 10.77.1.0/25 drop"),
             "{text}"
         );
+    }
+
+    #[test]
+    fn a_machine_that_owns_no_slot_drops_every_source_on_a_bridge() {
+        // A machine that has just joined owns no slot. An empty set is an
+        // nft syntax error, and it failed the whole table (SPEC 9.1, G1).
+        let rules = Ruleset {
+            remote_slots: vec![SlotNumber(0), SlotNumber(1)],
+            ..multi_node_ruleset()
+        };
+        let text = rules.render().unwrap();
+        assert!(!text.contains("{  }"), "an empty set:\n{text}");
+        let forward = chain(&text, "forward");
+        for bridge in ["bento1", "bento2"] {
+            let check = format!("\t\tiifname \"{bridge}\" drop\n");
+            let check_at = forward
+                .find(&check)
+                .unwrap_or_else(|| panic!("no drop for {bridge}:\n{text}"));
+            // G1 still comes before any accept for the bridge.
+            assert!(
+                !forward[..check_at]
+                    .lines()
+                    .any(|line| line.contains(&format!("iifname \"{bridge}\""))
+                        && line.ends_with("accept")),
+                "an accept precedes the drop:\n{text}"
+            );
+        }
+        // No underlay accept: no slot here is a valid destination.
+        assert!(!text.contains("# R6:\n\t\tiifname != {"), "{text}");
     }
 
     #[test]
