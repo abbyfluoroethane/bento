@@ -68,7 +68,8 @@ fi
 
 # Only the bentod units that are on this machine. serve owns the
 # database (SPEC 3.2), so the machine that runs it is the one to copy.
-units=$("$systemctl" list-unit-files 'bentod-*' --no-legend | awk '{print $1}' | sed 's/\.service$//')
+# systemctl exits 1 when no unit matches, which is a new machine.
+units=$({ "$systemctl" list-unit-files 'bentod-*' --no-legend || true; } | awk '{print $1}' | sed 's/\.service$//')
 has_unit() { grep -qx "$1" <<< "$units"; }
 
 # The configuration serve reads, from its own unit, so the copy comes

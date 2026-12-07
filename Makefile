@@ -21,10 +21,11 @@ build:
 install:
 	@scripts/install.sh $(CURDIR)/target/release
 
-# Sends the build to every other runner over SSH and installs it there.
-# Run it as yourself, not with sudo.
+# Sends this tree to every other runner over SSH, builds it there for
+# that machine's architecture, and installs it. Run it as yourself, not
+# with sudo.
 install-runners:
-	@scripts/install-runners.sh $(CURDIR)/target/release
+	@scripts/install-runners.sh
 
 # Start the monitor against this host, without installing it first.
 monitor:

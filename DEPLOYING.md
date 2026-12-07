@@ -567,7 +567,13 @@ answers with something unexpected.
 **On the new machine**, run `bento-monitor` and work down the Install
 tab, exactly as for a first host:
 
-1. Build and install the binaries.
+1. Build and install the binaries. Install the pinned compiler first
+   (`dnf install rust cargo gcc make` on Fedora). From the controller,
+   `make install-runners` can do the build and the install before the
+   machine is in `bento.toml`: give it a `Host` entry and a file that
+   names only it, for example
+   `BENTO_CONFIG=/tmp/new.toml make install-runners`, where the file holds
+   one `[[runners]]` entry with its `name` and `endpoint`.
 2. Write the configuration. Set `[runner] listen` to this machine's own
    underlay address, and `fence_db` to a path on local disk. The header
    reads `runner` from here on, and the Install and Services tabs then
@@ -678,7 +684,7 @@ then restart the units yourself:
 ```
 make build                 # also writes target/release/BUILD
 sudo make install          # this machine
-make install-runners       # every other runner, over SSH; not with sudo
+make install-runners       # every other runner builds and installs, over SSH; not with sudo
 ```
 
 `sudo make install` does not build. Under sudo, root has no toolchain,
@@ -704,11 +710,11 @@ migration. The install compares it with the build it replaces:
   change. Install every machine, then restart them all together
   (SPEC 15.9).
 
-**`make install-runners` sends one build to every other runner.** It
-reads the `[[runners]]` of `/etc/bento/bento.toml`, skips the entry at
-this machine's own `[runner] listen` address, and connects to each
-other runner **by its name**. Each runner therefore needs a `Host`
-entry in your `~/.ssh/config`:
+**`make install-runners` builds on every other runner.** It reads the
+`[[runners]]` of `/etc/bento/bento.toml`, skips the entry at this
+machine's own `[runner] listen` address, and connects to each other
+runner **by its name**. Each runner therefore needs a `Host` entry in
+your `~/.ssh/config`:
 
 ```
 Host runner-a
@@ -719,11 +725,29 @@ Host runner-a
 
 The SSH details stay out of `bento.toml` on purpose. The configuration
 refuses an unknown key, so a new key there stops an older binary, and
-that is the binary a rollback must start. On each runner, the command
-copies the build and `scripts/install.sh` to a temporary directory and
-runs the script under `sudo`. Then it compares the sha256 of both
-binaries with the local build. Do not compare the file size: two builds
-can have the same size and different contents.
+that is the binary a rollback must start.
+
+A deployment can mix x86_64 and aarch64 machines, and one binary does
+not run on both. So the command does not send a binary. It sends the
+source tree (the files git tracks, and the untracked files git does not
+ignore, without `target/`) to `~/.cache/bento-build/src` on each
+runner, builds it there as you with `make build`, and then runs
+`scripts/install.sh` from that tree under `sudo`. The `target/`
+directory stays between runs, so the next build is incremental.
+
+Each runner needs the compiler that `rust-toolchain.toml` pins, in the
+login environment of your SSH user. On Fedora, `dnf install rust cargo
+gcc make` gives the same release when the pin follows Fedora. A
+`rustup` install also works: it reads the pin from the tree. The command
+stops before it builds when the `rustc` of a runner is another release.
+
+Two builds for two architectures cannot have the same checksum, so the
+check is the `BUILD` file, not the binary. Before it sends the tree, the
+command writes the `BUILD` of that tree. A runner whose build reports
+another commit, protocol, or schema is refused before the install.
+After the install, it checks that `/usr/local/bin` holds the binaries
+that the runner built. A runner that fails stops the run, and the
+runners after it are not touched.
 
 It restarts nothing. At the end it prints one `ssh -t <runner> 'sudo
 systemctl restart bentod-runner'` line for each runner. Restart `serve`

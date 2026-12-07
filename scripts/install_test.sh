@@ -39,7 +39,8 @@ EOF
 cat > "$work/systemctl" <<'EOF'
 #!/usr/bin/env bash
 case $1 in
-list-unit-files) for unit in $UNITS; do echo "$unit.service enabled disabled"; done ;;
+# Like systemctl, it exits 1 when no unit matches.
+list-unit-files) [ -n "${UNITS:-}" ] || exit 1; for unit in $UNITS; do echo "$unit.service enabled disabled"; done ;;
 show) echo "{ path=/usr/local/bin/bentod ; argv[]=/usr/local/bin/bentod -config /srv/bento.toml serve ; ignore_errors=no }" ;;
 esac
 EOF
@@ -100,6 +101,12 @@ expect "restart   sudo systemctl restart bentod-runner" "$out" "runner restart"
 [ -e "$backup/bento.db" ] && fail "a runner holds no database to copy"
 [ -e "$work/bentod.log" ] && fail "a runner must not run dump-db"
 
+# A new machine has no bentod unit yet. The install still goes in.
+fresh bbb2222 1 7
+out=$(UNITS= install) || fail "a machine with no unit must install: $out"
+expect "no bentod units here yet" "$out" "no units"
+grep -q "new monitor" "$work/bin/bento-monitor" || fail "a machine with no unit gets the new monitor"
+
 # A schema and a protocol change are both called out.
 fresh ccc3333 2 8
 out=$(UNITS=$controller install)
@@ -139,8 +146,8 @@ done
 [ "$(ls -d "$work"/state/rollback/*-* | wc -l)" -eq 2 ] || fail "only two backups must stay"
 
 # install-runners: the entry at this machine's listen address is this
-# machine, and every other runner gets the build by its name.
-fresh abc1234 1 7
+# machine, and every other runner gets the tree by its name, builds it,
+# and installs its own build.
 cat > "$work/bento.toml" <<'EOF'
 [runner]
 listen = "10.0.0.188:10443"
@@ -154,35 +161,58 @@ name = "tsukasa"
 endpoint = "http://10.0.0.97:10443/"
 underlay = "10.0.0.97"
 EOF
-want=$(sha256sum < "$work/release/bentod" | awk '{print $1}')
-wantm=$(sha256sum < "$work/release/bento-monitor" | awk '{print $1}')
+channel=$(sed -n 's/^channel[ \t]*=[ \t]*"\([^"]*\)".*/\1/p' "$here/../rust-toolchain.toml")
+# The BUILD this tree gives, which the runner must report back.
+mkdir -p "$work/expected"
+"$here/build-info.sh" "$work/expected" > /dev/null
+# A fake ssh. The unpack keeps the archive, the build writes the BUILD
+# the test asks for, and the checksums agree unless SUMS_DIFFER is set.
 cat > "$work/ssh" <<EOF
 #!/usr/bin/env bash
 echo "ssh \$*" >> "$work/ssh.log"
 case "\$*" in
-*mktemp*) echo /tmp/bento-remote ;;
+*"tar -xzf"*) cat > "$work/sent.tar.gz" ;;
+*"rustc --version"*) echo "\${REMOTE_RUSTC:-rustc $channel (0000000 2026-01-01)}" ;;
+*"uname -m"*) echo x86_64 ;;
+*"make build"*) echo "compiling" ;;
+*"cat "*BUILD) cat "\${REMOTE_BUILD:-$work/expected/BUILD}" ;;
 *install.sh*) echo "installed abc1234 (was aaa1111)"; echo "  restart   sudo systemctl restart bentod-runner" ;;
-*bento-monitor) echo "$wantm  /usr/local/bin/bento-monitor" ;;
-*bentod) echo "\${REMOTE_SHA:-$want}  /usr/local/bin/bentod" ;;
+*sha256sum*) echo "aaaa  built"; echo "\${SUMS_DIFFER:-aaaa}  installed" ;;
 esac
 EOF
-printf '#!/bin/sh\necho "scp $*" >> %s/ssh.log\n' "$work" > "$work/scp"
-chmod +x "$work/ssh" "$work/scp"
+chmod +x "$work/ssh"
 runners() {
-    rm -f "$work/ssh.log"
-    BENTO_CONFIG=$work/bento.toml BENTO_SSH=$work/ssh BENTO_SCP=$work/scp \
-        "$here/install-runners.sh" "$work/release" 2>&1 < /dev/null
+    rm -f "$work/ssh.log" "$work/sent.tar.gz"
+    BENTO_CONFIG=$work/bento.toml BENTO_SSH=$work/ssh \
+        "$here/install-runners.sh" 2>&1 < /dev/null
 }
 out=$(runners)
 log=$(cat "$work/ssh.log")
+# The install output reaches a log file that stderr goes to, with what
+# came before it.
+BENTO_CONFIG=$work/bento.toml BENTO_SSH=$work/ssh "$here/install-runners.sh" \
+    > /dev/null 2> "$work/stderr.log" < /dev/null || fail "install-runners with stderr in a file"
+grep -q "compiling" "$work/stderr.log" || fail "the build output is kept in the log"
+grep -q "installed abc1234" "$work/stderr.log" || fail "the install output is kept in the log"
 expect "== tsukasa" "$out" "the other runner"
 refuse "konata" "$log" "this machine is not a target"
-expect "scp -q $work/release/bentod $work/release/bento-monitor $work/release/BUILD $here/install.sh tsukasa:/tmp/bento-remote/" "$log" "the build goes over"
-expect "tsukasa sudo /tmp/bento-remote/install.sh /tmp/bento-remote" "$log" "the install runs there"
-expect "sha256 of both binaries matches this build" "$out" "checksum check"
+tar -tzf "$work/sent.tar.gz" | grep -qx "scripts/install.sh" || fail "the tree goes over"
+tar -tzf "$work/sent.tar.gz" | grep -q "^target/" && fail "target/ stays here"
+expect "BENTO_COMMIT=$(sed -n 's/^commit=//p' "$work/expected/BUILD") make build" "$log" "the runner builds the commit sent"
+expect "/.cache/bento-build/src/scripts/install.sh" "$log" "the install runs there"
+expect "holds the x86_64 build of" "$out" "checksum check"
 expect "ssh -t tsukasa 'sudo systemctl restart bentod-runner'" "$out" "restart summary"
 
-out=$(REMOTE_SHA=0000 runners) && fail "a checksum mismatch must fail"
+out=$(REMOTE_RUSTC="rustc 1.1.0 (0000000 2020-01-01)" runners) && fail "another compiler must fail"
+expect "tsukasa has rustc 1.1.0" "$out" "compiler mismatch"
+grep -q "make build" "$work/ssh.log" && fail "no build with the wrong compiler"
+
+printf 'commit=other\nprotocol=0\nschema=0\n' > "$work/other-BUILD"
+out=$(REMOTE_BUILD=$work/other-BUILD runners) && fail "another BUILD must fail"
+expect "tsukasa built a different BUILD" "$out" "BUILD mismatch"
+grep -q "install.sh" "$work/ssh.log" && fail "no install after a BUILD mismatch"
+
+out=$(SUMS_DIFFER=bbbb runners) && fail "an installed binary that differs must fail"
 expect "tsukasa has a different bentod" "$out" "checksum mismatch"
 
 if [ "$failures" -gt 0 ]; then

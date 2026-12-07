@@ -114,7 +114,7 @@ server-rendered, and every TLS user is pinned to the `ring` provider.
 ```
 make build       # target/release/bentod and target/release/bento-monitor
 sudo make install   # install on this machine, with a backup and a rollback line
-make install-runners  # send the build to every other runner over SSH
+make install-runners  # every other runner builds this tree and installs it, over SSH
 make monitor     # build and start the terminal screen against this host
 make check       # fmt, clippy -D warnings, every test, install script tests
 make unit        # the in-process tests only

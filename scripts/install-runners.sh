@@ -1,31 +1,40 @@
 #!/usr/bin/env bash
-# Sends this build to every other runner and installs it there
-# (DEPLOYING.md section 6). Run it as the operator, not with sudo: it
-# connects with the operator's SSH keys, and each runner runs
-# install.sh under its own sudo.
+# Builds this source tree on every other runner and installs the result
+# there (DEPLOYING.md section 6). Run it as the operator, not with sudo:
+# it connects with the operator's SSH keys, builds as the operator on
+# each runner, and runs install.sh there under the runner's own sudo.
+#
+# Each runner builds for itself, because a deployment can mix x86_64 and
+# aarch64 machines (SPEC 6.2) and one binary cannot run on both. The
+# runner already has an SSH login and a sudo for the install, so a
+# compiler there is the smaller addition than a cross toolchain here.
+#
+# Two builds of one tree for two architectures cannot share a checksum.
+# What the machines must agree on is the BUILD file: the commit, the
+# runner protocol (SPEC 15.9), and the schema. The script writes the
+# BUILD of the tree it sends before it sends it, and refuses a runner
+# whose build reports anything else. It also refuses a runner whose
+# compiler is not the release that rust-toolchain.toml pins.
 #
 # The runners are the [[runners]] of the controller configuration. The
 # entry whose endpoint is this machine's own [runner] listen address is
-# this machine, which `sudo make install` covers. A runner is reached
-# by its name, so ~/.ssh/config needs a Host entry for each one. The
-# SSH details stay out of bento.toml on purpose: the configuration
-# refuses an unknown key, so a new key there would stop an older
-# binary, and that is the binary a rollback needs to start.
+# this machine, which `make build` and `sudo make install` cover. A
+# runner is reached by its name, so ~/.ssh/config needs a Host entry for
+# each one. The SSH details stay out of bento.toml on purpose: the
+# configuration refuses an unknown key, so a new key there would stop an
+# older binary, and that is the binary a rollback needs to start.
 #
-# Every machine must run the same build (DEPLOYING.md section 6;
-# SPEC 15.6 covers the protocol), so the check
-# after each install compares checksums. It never trusts the file size.
-#
-# Usage: install-runners.sh [release-dir]
+# Usage: install-runners.sh
 set -euo pipefail
 
 root=$(cd "$(dirname "$0")/.." && pwd)
-release=${1:-$root/target/release}
 config=${BENTO_CONFIG:-/etc/bento/bento.toml}
 bin_dir=/usr/local/bin
-# Tests replace these.
+# On each runner, relative to the operator's home. The tree is replaced
+# on each run and target/ is kept, so a second build is incremental.
+build_dir=${BENTO_BUILD_DIR:-.cache/bento-build}
+# Tests replace this.
 ssh=${BENTO_SSH:-ssh}
-scp=${BENTO_SCP:-scp}
 binaries=(bentod bento-monitor)
 
 die() {
@@ -33,11 +42,11 @@ die() {
     exit 1
 }
 
-for name in "${binaries[@]}" BUILD; do
-    [ -f "$release/$name" ] || die "$release/$name is missing; run make build first"
-done
 [ -r "$config" ] || die "cannot read $config"
 [ "$(id -u)" -ne 0 ] || die "run it as yourself, not with sudo; it uses your SSH keys"
+
+channel=$(sed -n 's/^channel[ \t]*=[ \t]*"\([^"]*\)".*/\1/p' "$root/rust-toolchain.toml")
+[ -n "$channel" ] || die "no channel in $root/rust-toolchain.toml"
 
 # Prints "name endpoint" for each [[runners]] entry, then "listen
 # address" for this machine's [runner] section.
@@ -68,13 +77,28 @@ if [ ${#targets[@]} -eq 0 ]; then
     exit 0
 fi
 
-commit=$(sed -n 's/^commit=//p' "$release/BUILD")
-for name in "${binaries[@]}"; do
-    if ! cmp -s "$release/$name" "$bin_dir/$name"; then
-        echo "install-runners: note: this machine does not run $commit yet; run sudo make install too"
-        break
-    fi
-done
+# The BUILD of the tree that goes out, written now, so a change to the
+# tree after `make build` here cannot pass unseen.
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+"$root/scripts/build-info.sh" "$work" > /dev/null
+commit=$(sed -n 's/^commit=//p' "$work/BUILD")
+if ! cmp -s "$work/BUILD" "$root/target/release/BUILD"; then
+    echo "install-runners: note: target/release does not hold $commit; run make build and sudo make install here too"
+fi
+
+# The tracked files and the untracked ones git does not ignore: the tree
+# as `make build` here sees it, without target/ and .git/. A tracked
+# file deleted in the work tree is left out.
+git -C "$root" ls-files -z --cached --others --exclude-standard |
+    while IFS= read -r -d '' file; do
+        [ -e "$root/$file" ] && printf '%s\0' "$file"
+    done > "$work/files"
+tar -C "$root" --null -T "$work/files" -czf "$work/source.tar.gz"
+
+# Each remote command runs in the operator's login environment, where a
+# rustup install puts cargo.
+remote_env='[ -f "$HOME/.cargo/env" ] && . "$HOME/.cargo/env";'
 
 tty=()
 [ -t 0 ] && tty=(-t)
@@ -83,24 +107,51 @@ for target in "${targets[@]}"; do
     echo "== $target"
     "$ssh" -o BatchMode=yes "$target" true ||
         die "cannot reach $target over SSH; add a Host $target entry to ~/.ssh/config"
-    remote=$("$ssh" "$target" mktemp -d)
-    [[ $remote == /tmp/* ]] || die "mktemp on $target gave \"$remote\", not a directory under /tmp"
-    "$scp" -q "$release/bentod" "$release/bento-monitor" "$release/BUILD" \
-        "$root/scripts/install.sh" "$target:$remote/"
+
+    # Swap the tree in and carry target/ over, so files deleted here go
+    # there too and the build stays incremental.
+    "$ssh" "$target" "set -e; mkdir -p $build_dir; cd $build_dir; rm -rf src.new; mkdir src.new;
+        tar -xzf - -C src.new; if [ -d src/target ]; then mv src/target src.new/; fi;
+        rm -rf src; mv src.new src" < "$work/source.tar.gz" ||
+        die "cannot unpack the source on $target"
+
+    # Inside the tree, so a rustup there reads rust-toolchain.toml.
+    version=$("$ssh" "$target" "$remote_env cd $build_dir/src && rustc --version" 2> /dev/null) ||
+        die "$target has no rustc; install Rust $channel there (dnf install rust cargo gcc make)"
+    case " $version " in
+    *" $channel "*) ;;
+    *) die "$target has $version, not the $channel that rust-toolchain.toml pins" ;;
+    esac
+    arch=$("$ssh" "$target" uname -m)
+    echo "  build     $commit on $target ($arch, $version)"
+
+    # As the operator: a build as root would leave target/ owned by
+    # root. The build log goes to stderr, and to the screen.
+    "$ssh" "$target" "$remote_env cd $build_dir/src && BENTO_COMMIT=$commit make build" >&2 ||
+        die "the build on $target failed; the runners after it were not touched"
+
+    remote_build=$("$ssh" "$target" cat "$build_dir/src/target/release/BUILD")
+    [ "$remote_build" = "$(cat "$work/BUILD")" ] ||
+        die "$target built a different BUILD:
+$remote_build
+not:
+$(cat "$work/BUILD")"
+
+    release=$build_dir/src/target/release
     # tee keeps the output on the screen and gives the restart line to
-    # the summary below.
-    if ! output=$("$ssh" "${tty[@]}" "$target" "sudo $remote/install.sh $remote" | tee /dev/stderr); then
-        "$ssh" "$target" rm -rf "$remote"
+    # the summary below. It appends: a plain open of /dev/stderr
+    # truncates a log file that stderr is redirected to. sudo does not
+    # keep a relative path's base, so the path is made absolute there.
+    if ! output=$("$ssh" "${tty[@]}" "$target" "cd && sudo \"\$PWD/$build_dir/src/scripts/install.sh\" \"\$PWD/$release\"" | tee -a /dev/stderr); then
         die "the install on $target failed; the runners after it were not touched"
     fi
-    "$ssh" "$target" rm -rf "$remote"
 
+    # The installed binaries must be the ones this run built there.
     for name in "${binaries[@]}"; do
-        want=$(sha256sum < "$release/$name" | awk '{print $1}')
-        have=$("$ssh" "$target" sha256sum "$bin_dir/$name" | awk '{print $1}')
-        [ "$want" = "$have" ] || die "$target has a different $name ($have, not $want)"
+        sums=$("$ssh" "$target" "sha256sum $release/$name $bin_dir/$name" | awk '{print $1}' | sort -u | wc -l)
+        [ "$sums" -eq 1 ] || die "$target has a different $name in $bin_dir than the one it built"
     done
-    echo "  checked   sha256 of both binaries matches this build"
+    echo "  checked   $bin_dir holds the $arch build of $commit"
 
     line=$(sed -n 's/^  restart   \(sudo .*\)$/\1/p' <<< "${output//$'\r'/}")
     [ -n "$line" ] && restarts+=("ssh -t $target '$line'")
