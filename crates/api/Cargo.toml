@@ -11,7 +11,6 @@ axum.workspace = true
 bento-store.workspace = true
 bento-types.workspace = true
 futures.workspace = true
-minijinja = "2"
 russh.workspace = true
 serde.workspace = true
 serde_json.workspace = true

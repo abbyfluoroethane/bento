@@ -1,0 +1,268 @@
+@import 'tailwindcss';
+@import "tw-animate-css";
+@import "shadcn-svelte/tailwind.css";
+
+@custom-variant dark (&:is(.dark *));
+
+/* IBM Plex, self-hosted and subset to Latin (SPEC 17.3). The same files
+   serve the sign-in page, so they keep their /assets/fonts paths. */
+@font-face {
+	font-family: 'IBM Plex Sans';
+	font-style: normal;
+	font-weight: 400;
+	font-display: swap;
+	src: url('/assets/fonts/ibm-plex-sans-latin-400-normal.woff2') format('woff2');
+}
+@font-face {
+	font-family: 'IBM Plex Sans';
+	font-style: normal;
+	font-weight: 500;
+	font-display: swap;
+	src: url('/assets/fonts/ibm-plex-sans-latin-500-normal.woff2') format('woff2');
+}
+@font-face {
+	font-family: 'IBM Plex Sans';
+	font-style: normal;
+	font-weight: 600;
+	font-display: swap;
+	src: url('/assets/fonts/ibm-plex-sans-latin-600-normal.woff2') format('woff2');
+}
+@font-face {
+	font-family: 'IBM Plex Mono';
+	font-style: normal;
+	font-weight: 400;
+	font-display: swap;
+	src: url('/assets/fonts/ibm-plex-mono-latin-400-normal.woff2') format('woff2');
+}
+@font-face {
+	font-family: 'IBM Plex Mono';
+	font-style: normal;
+	font-weight: 500;
+	font-display: swap;
+	src: url('/assets/fonts/ibm-plex-mono-latin-500-normal.woff2') format('woff2');
+}
+@font-face {
+	font-family: 'IBM Plex Mono';
+	font-style: normal;
+	font-weight: 600;
+	font-display: swap;
+	src: url('/assets/fonts/ibm-plex-mono-latin-600-normal.woff2') format('woff2');
+}
+
+:root {
+	--background: oklch(1 0 0);
+	--foreground: oklch(0.145 0 0);
+	--card: oklch(1 0 0);
+	--card-foreground: oklch(0.145 0 0);
+	--popover: oklch(1 0 0);
+	--popover-foreground: oklch(0.145 0 0);
+	--primary: oklch(0.205 0 0);
+	--primary-foreground: oklch(0.985 0 0);
+	--secondary: oklch(0.97 0 0);
+	--secondary-foreground: oklch(0.205 0 0);
+	--muted: oklch(0.97 0 0);
+	--muted-foreground: oklch(0.556 0 0);
+	--accent: oklch(0.97 0 0);
+	--accent-foreground: oklch(0.205 0 0);
+	--destructive: oklch(0.577 0.245 27.325);
+	--border: oklch(0.922 0 0);
+	--input: oklch(0.922 0 0);
+	--ring: oklch(0.708 0 0);
+	--chart-1: oklch(0.87 0 0);
+	--chart-2: oklch(0.556 0 0);
+	--chart-3: oklch(0.439 0 0);
+	--chart-4: oklch(0.371 0 0);
+	--chart-5: oklch(0.269 0 0);
+	/* The Lyra style is square. Zero here also squares the app's own frames
+	   (tables, the terminal), which take their radius from this value. */
+	--radius: 0;
+	--sidebar: oklch(0.985 0 0);
+	--sidebar-foreground: oklch(0.145 0 0);
+	--sidebar-primary: oklch(0.205 0 0);
+	--sidebar-primary-foreground: oklch(0.985 0 0);
+	--sidebar-accent: oklch(0.97 0 0);
+	--sidebar-accent-foreground: oklch(0.205 0 0);
+	--sidebar-border: oklch(0.922 0 0);
+	--sidebar-ring: oklch(0.708 0 0);
+	/* Chart series: one hue, one validated step per surface. */
+	--series: #257de0;
+}
+
+.dark {
+	--background: oklch(0.145 0 0);
+	--foreground: oklch(0.985 0 0);
+	--card: oklch(0.205 0 0);
+	--card-foreground: oklch(0.985 0 0);
+	--popover: oklch(0.205 0 0);
+	--popover-foreground: oklch(0.985 0 0);
+	--primary: oklch(0.922 0 0);
+	--primary-foreground: oklch(0.205 0 0);
+	--secondary: oklch(0.269 0 0);
+	--secondary-foreground: oklch(0.985 0 0);
+	--muted: oklch(0.269 0 0);
+	--muted-foreground: oklch(0.708 0 0);
+	--accent: oklch(0.269 0 0);
+	--accent-foreground: oklch(0.985 0 0);
+	--destructive: oklch(0.704 0.191 22.216);
+	--border: oklch(1 0 0 / 10%);
+	--input: oklch(1 0 0 / 15%);
+	--ring: oklch(0.556 0 0);
+	--chart-1: oklch(0.87 0 0);
+	--chart-2: oklch(0.556 0 0);
+	--chart-3: oklch(0.439 0 0);
+	--chart-4: oklch(0.371 0 0);
+	--chart-5: oklch(0.269 0 0);
+	--sidebar: oklch(0.205 0 0);
+	--sidebar-foreground: oklch(0.985 0 0);
+	--sidebar-primary: oklch(0.488 0.243 264.376);
+	--sidebar-primary-foreground: oklch(0.985 0 0);
+	--sidebar-accent: oklch(0.269 0 0);
+	--sidebar-accent-foreground: oklch(0.985 0 0);
+	--sidebar-border: oklch(1 0 0 / 10%);
+	--sidebar-ring: oklch(0.556 0 0);
+	--series: #338ced;
+}
+
+/* Catppuccin, from the official shadcn port (github.com/catppuccin/shadcn-ui,
+   themes/latte/latte-blue.css and themes/mocha/mocha-blue.css, MIT). The port
+   ships bare HSL channels, so each value is wrapped in hsl() here. Latte is the
+   light mode of the palette and Mocha the dark one. mode-watcher sets
+   data-theme next to the .dark class; the two-part selector outranks .dark. */
+[data-theme="catppuccin"] {
+	--radius: 0;
+	--background: hsl(220 23.08% 94.90%); /* base */
+	--foreground: hsl(234 16.02% 35.49%); /* text */
+	--card: hsl(220 23.08% 94.90%); /* base */
+	--card-foreground: hsl(234 16.02% 35.49%); /* text */
+	--popover: hsl(220 23.08% 94.90%); /* base */
+	--popover-foreground: hsl(234 16.02% 35.49%); /* text */
+	--primary: hsl(220 91.49% 53.92%); /* accent - Blue */
+	--primary-foreground: hsl(220 23.08% 94.90%); /* base */
+	--secondary: hsl(223 15.91% 82.75%); /* surface0 */
+	--secondary-foreground: hsl(234 16.02% 35.49%); /* text */
+	--muted: hsl(223 15.91% 82.75%); /* surface0 */
+	--muted-foreground: hsl(233 12.80% 41.37%); /* subtext1 */
+	--accent: hsl(223 15.91% 82.75%); /* surface0 */
+	--accent-foreground: hsl(234 16.02% 35.49%); /* text */
+	--destructive: hsl(347 86.67% 44.12%); /* red */
+	--border: hsl(225 13.56% 76.86%); /* surface1 */
+	--input: hsl(225 13.56% 76.86%); /* surface1 */
+	--ring: hsl(234 16.02% 35.49%); /* text */
+	--chart-1: hsl(345 57.65% 74.12%); /* red */
+	--chart-2: hsl(185 37.25% 70.59%); /* teal */
+	--chart-3: hsl(219 81.96% 78.43%); /* blue */
+	--chart-4: hsl(35 61.18% 76.86%); /* yellow */
+	--chart-5: hsl(113 32.94% 73.33%); /* green */
+	--sidebar: hsl(218 25.10% 93.73%); /* mantle */
+	--sidebar-foreground: hsl(234 16.02% 35.49%); /* text */
+	--sidebar-primary: hsl(220 91.49% 53.92%); /* accent - Blue */
+	--sidebar-primary-foreground: hsl(220 23.08% 94.90%); /* base */
+	--sidebar-accent: hsl(220 23.08% 94.90%); /* surface0 */
+	--sidebar-accent-foreground: hsl(234 16.02% 35.49%); /* text */
+	--sidebar-border: hsl(225 13.56% 76.86%); /* surface1 */
+	--sidebar-ring: hsl(225 13.56% 76.86%); /* surface1 */
+	--series: #1e66f5; /* blue */
+}
+
+[data-theme="catppuccin"].dark {
+	--radius: 0;
+	--background: hsl(240 21.05% 14.90%); /* base */
+	--foreground: hsl(226 63.93% 88.04%); /* text */
+	--card: hsl(240 21.05% 14.90%); /* base */
+	--card-foreground: hsl(226 63.93% 88.04%); /* text */
+	--popover: hsl(240 21.05% 14.90%); /* base */
+	--popover-foreground: hsl(226 63.93% 88.04%); /* text */
+	--primary: hsl(217 91.87% 75.88%); /* accent - Blue */
+	--primary-foreground: hsl(240 21.05% 14.90%); /* base */
+	--secondary: hsl(237 16.24% 22.94%); /* surface0 */
+	--secondary-foreground: hsl(226 63.93% 88.04%); /* text */
+	--muted: hsl(237 16.24% 22.94%); /* surface0 */
+	--muted-foreground: hsl(227 35.29% 80.00%); /* subtext1 */
+	--accent: hsl(237 16.24% 22.94%); /* surface0 */
+	--accent-foreground: hsl(226 63.93% 88.04%); /* text */
+	--destructive: hsl(343 81.25% 74.90%); /* red */
+	--border: hsl(234 13.21% 31.18%); /* surface1 */
+	--input: hsl(234 13.21% 31.18%); /* surface1 */
+	--ring: hsl(226 63.93% 88.04%); /* text */
+	--chart-1: hsl(329 21.57% 37.25%); /* red */
+	--chart-2: hsl(188 18.82% 37.25%); /* teal */
+	--chart-3: hsl(221 27.45% 39.61%); /* blue */
+	--chart-4: hsl(30 9.41% 42.35%); /* yellow */
+	--chart-5: hsl(139 12.94% 38.04%); /* green */
+	--sidebar: hsl(240 21.18% 14.12%); /* mantle */
+	--sidebar-foreground: hsl(226 63.93% 88.04%); /* text */
+	--sidebar-primary: hsl(217 91.87% 75.88%); /* accent - Blue */
+	--sidebar-primary-foreground: hsl(240 21.05% 14.90%); /* base */
+	--sidebar-accent: hsl(240 21.05% 14.90%); /* surface0 */
+	--sidebar-accent-foreground: hsl(226 63.93% 88.04%); /* text */
+	--sidebar-border: hsl(234 13.21% 31.18%); /* surface1 */
+	--sidebar-ring: hsl(234 13.21% 31.18%); /* surface1 */
+	--series: #338ced; /* Mocha blue is too light for a mark */
+}
+
+@theme inline {
+	--color-series: var(--series);
+	--font-sans: 'IBM Plex Sans', ui-sans-serif, system-ui, sans-serif;
+	--font-mono: 'IBM Plex Mono', ui-monospace, monospace;
+	--color-sidebar-ring: var(--sidebar-ring);
+	--color-sidebar-border: var(--sidebar-border);
+	--color-sidebar-accent-foreground: var(--sidebar-accent-foreground);
+	--color-sidebar-accent: var(--sidebar-accent);
+	--color-sidebar-primary-foreground: var(--sidebar-primary-foreground);
+	--color-sidebar-primary: var(--sidebar-primary);
+	--color-sidebar-foreground: var(--sidebar-foreground);
+	--color-sidebar: var(--sidebar);
+	--color-chart-5: var(--chart-5);
+	--color-chart-4: var(--chart-4);
+	--color-chart-3: var(--chart-3);
+	--color-chart-2: var(--chart-2);
+	--color-chart-1: var(--chart-1);
+	--color-ring: var(--ring);
+	--color-input: var(--input);
+	--color-border: var(--border);
+	--color-destructive: var(--destructive);
+	--color-accent-foreground: var(--accent-foreground);
+	--color-accent: var(--accent);
+	--color-muted-foreground: var(--muted-foreground);
+	--color-muted: var(--muted);
+	--color-secondary-foreground: var(--secondary-foreground);
+	--color-secondary: var(--secondary);
+	--color-primary-foreground: var(--primary-foreground);
+	--color-primary: var(--primary);
+	--color-popover-foreground: var(--popover-foreground);
+	--color-popover: var(--popover);
+	--color-card-foreground: var(--card-foreground);
+	--color-card: var(--card);
+	--color-foreground: var(--foreground);
+	--color-background: var(--background);
+	--radius-sm: calc(var(--radius) * 0.6);
+	--radius-md: calc(var(--radius) * 0.8);
+	--radius-lg: var(--radius);
+	--radius-xl: calc(var(--radius) * 1.4);
+	--radius-2xl: calc(var(--radius) * 1.8);
+	--radius-3xl: calc(var(--radius) * 2.2);
+	--radius-4xl: calc(var(--radius) * 2.6);
+}
+
+@layer base {
+	* {
+		@apply border-border outline-ring/50;
+	}
+	body {
+		@apply bg-background text-foreground;
+	}
+	html {
+		@apply font-sans;
+	}
+	/* All text is IBM Plex Sans, headings included. IBM Plex Mono is for
+	   data: a value a user types, copies, or compares, where a transposed
+	   character must show (SPEC 17.3). Mark it with `font-mono`.
+
+	   The type scale, largest first. Each level is one step from the next,
+	   so a heading never looks like the label under it:
+	     page title      h1      text-2xl  semibold
+	     section, group  h2      text-lg   semibold
+	     item in a list  h3      text-base semibold
+	     field label             text-sm   medium
+	     hint, note              text-sm   muted */
+}

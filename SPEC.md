@@ -1753,70 +1753,69 @@ sign-in of its own (section 13.1).
 
 ### 17.1 Stack
 
-The dashboard is server-rendered HTML from `serve`, with
-[Basecoat](https://basecoatui.com) (the Lyra style pack) for components,
-[HTMX](https://htmx.org) for navigation and the few polled fragments,
-[uPlot](https://github.com/leeoniya/uPlot) for the resource charts, and
-[ghostty-web](https://github.com/coder/ghostty-web) for the web terminal of
-section 17.6. Templates are Minijinja files in `crates/api/templates`.
+The dashboard is a single-page app in [Svelte](https://svelte.dev) 5 and
+SvelteKit with the static adapter, built from the
+[shadcn-svelte](https://shadcn-svelte.com) components and blocks. The sidebar,
+the header, the charts, and the instance table start from the
+`dashboard-01` block. Charts use the shadcn-svelte chart component (LayerChart).
+The web terminal of section 17.6 uses
+[ghostty-web](https://github.com/coder/ghostty-web). The source is in
+`crates/dashboard/web`.
 
-Basecoat is the shadcn/ui visual language as plain HTML, CSS, and a little
-vanilla JavaScript. The dashboard needs no React, no Radix, and no Node build.
-The compiled stylesheet and scripts, HTMX, uPlot, ghostty-web, the fonts, and
-the branding are committed under `crates/dashboard/assets`, and `rust-embed`
-puts all of it in the binary. The deployed artifact is one binary with no Node
-runtime. The committed Catppuccin token set is in
-`crates/dashboard/assets/css/app.css`. The upstream theme is a source, not a
-build input. Record the versions of the vendored files in
-`crates/dashboard/assets/README.md`.
+Node and npm are build tools. `make dashboard` builds the app into
+`crates/dashboard/web/build`, and `rust-embed` puts that tree in the binary.
+Every Make target that compiles `bentod` builds the app first, and the crate
+refuses to compile without it. The deployed artifact is one binary with no Node
+runtime. Versions are pinned in `crates/dashboard/web/package-lock.json`.
 
-Every page works without JavaScript: navigation is links, and every change is a
-form that posts and redirects. HTMX adds polling (the instance table, the
-sidebar list, the state badge), boosted navigation, and a redirect header when
-a session ends under a fragment request. The charts and the web terminal are
-the only elements that need JavaScript. A page without charts shows the
-figures as text. A page without the terminal shows the `ssh` command.
+The app reads only the JSON API of section 18.3. `serve` answers every path that
+is not an API route, a login route, or a built file with `index.html`, behind
+the sign-in gate (section 13.3). The page assumes a session. A 401 from the API
+reloads the page, which reaches the gate. Built files under `/_app/immutable/`
+have content-hashed names and are cached for a year; every other answer is
+revalidated on each load.
 
-Keyboard navigation comes from the platform: native `<dialog>` and `<details>`
-and Basecoat's own handling. Pick lists use Basecoat's `select`, and typed
-lookups its `combobox`. Do not replace a control with a plain `div`. An
-infrastructure tool gets used by keyboard.
+The dashboard needs JavaScript. A browser without it sees nothing useful, and
+the command line of section 18.1 is the fallback. The sign-in page and the 503
+page of section 17.5 do not need it.
 
-Pages: `/` (instances and machine cards), `/new`, `/vm/{uuid}` with
-`/settings`, `/sharing`, `/danger`, and `/terminal`, `/settings` (users,
-operators only), `/settings/configuration` (operators only), and
-`/settings/account` (keys).
+Keyboard navigation comes from the components: shadcn-svelte builds on Bits UI,
+which handles focus, menus, dialogs, selects, and tabs. Do not replace a
+control with a plain `div`. An infrastructure tool gets used by keyboard.
+
+Pages: `/` (instances and machines), `/new`, `/images`, `/vm/{uuid}` with
+`/terminal`, `/settings`, `/sharing`, and `/danger`, `/settings/account`
+(identity, SSH keys, appearance), `/settings/users` (operators only), and
+`/settings/configuration` (operators only). Every operation of section 18.1
+that the API carries has a control. `console` has none, because it is a stub
+(section 21.9).
 
 ### 17.2 Color
 
-Use Catppuccin. Latte is the light palette. Mocha is the dark palette.
+Use the stock shadcn-svelte theme: the `lyra` style (square corners, compact
+controls) on the `neutral` base, light and dark, with the corner radius at zero. Also offer Catppuccin from the official port
+(`catppuccin/shadcn-ui`, the `blue` accent): Latte is its light mode and Mocha
+its dark mode. The port ships bare HSL channels; `crates/dashboard/web/src/routes/layout.css`
+wraps each in `hsl()`.
 
 1. Follow the operating system preference on first load.
-2. Give the user a manual override.
-3. Store the override in `localStorage`.
+2. Give the user a manual override of the mode (system, light, dark) and of the
+   theme (default or Catppuccin).
+3. Store both in `localStorage`. `mode-watcher` applies them before the first
+   paint: the mode as the `dark` class, the theme as `data-theme`.
 
-The accent color is Blue. This is a choice, not a requirement of the palette: on the Latte base it is the highest-contrast Catppuccin color that is not already spoken for (Red is destructive). Change it in one place.
-
-Map instance state to a named Catppuccin color. Use the same name in both palettes.
-
-| State | Color |
-| --- | --- |
-| `running` | Green |
-| `starting` | Yellow |
-| `stopped` | Overlay1 |
-| error | Red |
-
-Never use color alone to carry state. Pair each color with a text label. A user with a color vision deficiency reads the label.
-
-Check the contrast ratio of Yellow and Peach on the Latte base. Both are low contrast against a light background. Use a darker text color for a warning in Latte, or move the color to a border instead of the text.
+Never use color alone to carry state. Pair each color with a text label. The
+state badge shows an icon and the state name; the sidebar dot sits beside the
+state name. A user with a color vision deficiency reads the label.
 
 ### 17.3 Typography
 
-Headings use IBM Plex Mono. All other text uses IBM Plex Sans.
+The only change to the stock theme is the font. All text uses IBM Plex Sans,
+headings included.
 
-Also use IBM Plex Mono for any value that a user can type, copy, or compare. These values include instance names, addresses, MAC addresses, checksums, image names, and command examples. A monospace font makes a transposed character visible.
+Use IBM Plex Mono only for data: any value that a user can type, copy, or compare. These values include instance names, addresses, MAC addresses, checksums, image names, and command examples. A monospace font makes a transposed character visible.
 
-Self-host both fonts. Do not load a font from a third-party CDN. A dashboard that reaches an external host on every load contradicts the purpose of a self-hosted tool. Subset the fonts to the Latin range and serve `woff2`.
+Self-host both fonts. Do not load a font from a third-party CDN. A dashboard that reaches an external host on every load contradicts the purpose of a self-hosted tool. Subset the fonts to the Latin range and serve `woff2`. The files live under `/assets/fonts/`, where the sign-in page also finds them.
 
 Declare `font-display: swap`. The dashboard must render before the fonts arrive.
 
@@ -1832,10 +1831,42 @@ memory, and disk. There are no per-user limits. With one machine, each figure is
 shown against that machine's total. With more than one, the figure stands alone:
 a total across machines names a machine that does not exist.
 
-Each machine has a card with its processor chart, its memory chart, and its
-provisioning bars. A card counts only the instances that machine holds. A
-machine the controller cannot reach keeps its card, with the size it last
+Each machine has an entry with its processor chart, its memory chart, and its
+provisioning bars. An entry counts only the instances that machine holds. A
+machine the controller cannot reach keeps its entry, with the size it last
 reported and flat charts.
+
+Do not frame content in cards. A page is one column of sections: a heading and
+the content, with a rule between sections. A section has no description text;
+a control that is off says why in one short line beside it. A setting that
+needs the instance down (the name, the size, nesting, a clone) stays editable while it
+runs. Its button says Apply, and a dialog confirms that applying stops the
+instance and starts it again. Every action that changes an instance asks
+first, from every place it can be started: start, stop, restart, the
+terminal's start, apply, clone, and delete. Cancel sends no request. The page then stops it, makes the change, and
+starts it, also when the change is refused. On an
+instance page the tabs sit in the header row beside the name, and the power
+actions are on the Danger zone tab. A form
+section puts its heading beside the fields on a wide page. Only a table, the
+danger zone, and the two cards of a machine have a border. A machine shows its
+name, then a "Used" card (processor, memory, storage) above a "Provisioned to
+VMs" card (vCPU, memory, disk), so measured and promised figures stay apart. A chart stays inside its column: its value axis
+covers every reading, and its labels fit in fixed padding.
+
+A reading leads as a figure: the name of the measure, the value now, and what it
+is out of, in one unit ("0.6 GiB of 2 GiB"). Its chart sits under the figure. A
+chart plots one series as a 2px line over a light wash of the same hue, with a
+hairline grid, three value ticks at round numbers (0, half, all), and a
+crosshair tooltip that gives the time and the value. Every chart uses one hue,
+`--series`, with one step for each theme; each step passes the lightness,
+chroma, and 3:1 contrast checks against its surface. A ratio with no history
+(disk used, provisioned against a machine) is a thin bar in that hue on a
+lighter track; past the limit it takes the destructive color and the figure
+says so. An instance that is not running shows no reading now.
+
+The instance overview lists its facts in three groups, a name and a value on
+each row: Access (how to reach it), Hardware (what it has), About (where it
+came from). A value a user copies has a copy button.
 
 Every view needs three states beyond the normal one: loading, empty (it says
 what to do next), and error (it names the failure). A destructive action needs a
@@ -1886,7 +1917,7 @@ The WebSocket URL carries the first size as `cols` and `rows` query values. The 
 
 **Records.** Update `last_seen_at` when the guest session opens (section 16.1). Log the user, the instance UUID, the open time, and the close time. Do not log the terminal bytes.
 
-**Client.** Vendor the ES module build of ghostty-web under `crates/dashboard/assets/js/`. That build includes the WebAssembly parser as an inline data URL, so the page loads no second file. Load the module only on the Terminal tab. The terminal uses IBM Plex Mono and the palette of section 17.2. Fit the terminal to its container, and send a resize message when the container size changes.
+**Client.** The app imports the ES module build of ghostty-web from npm. That build includes the WebAssembly parser as an inline data URL, so the page loads no second file. The module loads only on the Terminal tab. The terminal uses IBM Plex Mono and the foreground, card, and muted colors of the theme in effect. It fits its container and sends a resize message when the container size changes. A theme change takes effect at the next connect, and the page says so.
 
 
 ### 17.7 Metrics
@@ -1964,16 +1995,27 @@ and 415 in the handler. A request that changes state obeys section 13.5.
 
 | Route | Purpose |
 | --- | --- |
-| `GET /api/whoami` | Account, with an `operator` flag. |
+| `GET /api/whoami` | Account, with an `operator` flag, the base domain, and the instance domain. |
 | `GET, POST /api/instances` | List and create. |
 | `/api/instances/{uuid}` and `/start`, `/stop`, `/restart`, `/rename`, `/resize`, `/port`, `/visibility` | Read and act. |
+| `POST /api/instances/{uuid}/copy` | Copy a stopped instance (`cp`). Body: `name`, and `disk_gib` to grow the disk. Owner only. |
+| `GET /api/instances/{uuid}/metrics` | The charts of one instance (section 17.7). A share can read them. |
 | `/api/instances/{uuid}/shares` and `/shares/{user}` | Sharing. |
 | `GET /api/images` | Image status (section 7.7). |
+| `GET /api/create-options` | The images that can back a new instance, the fleet architectures, the defaults, and the reserved names. |
+| `GET /api/machines` | One entry for each machine: its size, its charts, and what its instances have provisioned (sections 8.1, 17.4). No total across machines. |
 | `/api/ssh-keys`, `/api/ssh-keys/{id}` | Key management. |
+| `GET /api/users` | Each account and what it holds. Operators only. |
+| `GET /api/config` | The domains, the database path, the defaults, the reserved names, the operators, and every configuration key with the value in effect, secrets redacted. Operators only. |
 | `GET /api/db.sqlite` | Database copy. Operators only. |
 
+A metrics route takes `?window=` in seconds: 3600 by default, from 60 to 86400.
+A series is two arrays of equal length, `at` (Unix seconds) and `value`, oldest
+first.
+
 The control plane also serves `GET /access/{uuid}` to the proxy (section 11.4),
-`/link/{token}` (section 13.2), `/callback` (OIDC), and the dashboard pages.
+`/link/{token}` (section 13.2), `/callback` (OIDC), the terminal socket
+`/vm/{uuid}/terminal/ws` (section 17.6), and the dashboard (section 17.1).
 
 ## 19. Operations
 

@@ -146,27 +146,22 @@ self-hosted runner or a machine with working KVM.
 
 ## Dashboard in a browser
 
-The pages are covered by in-process tests in `crates/api/src/pages/tests.rs`
-over the same fakes as the API. For a look at the real thing, and for the
-JavaScript-only parts (charts, dialogs, the account menu, HTMX polling),
-serve the pages over those fakes and drive them with Playwright. This is a
-development check only. The product needs no Node:
+The JSON API the dashboard reads is covered by the in-process tests in
+`crates/api/src/tests.rs`. `make dashboard-check` type-checks the app with
+`svelte-check`. For a look at the real thing, serve the API and the built app
+over the test fakes:
 
 ```
-BENTO_DEV_PORT=18080 cargo test -p bento-api dev_server -- --nocapture   # leave running
-# To restart after a change, stop only the listener; a bare `lsof -ti tcp:18080`
+make dashboard                                                         # build the app
+BENTO_DEV_PORT=18080 cargo test -p bento-api dev_server -- --nocapture # leave running
+# open http://127.0.0.1:18080/ — signed in as "abby", an operator
+make dashboard-dev                                                     # optional: hot reload on :5173
+# To restart the server, stop only the listener; a bare `lsof -ti tcp:18080`
 # also matches browsers connected to it:
 #   lsof -ti tcp:18080 -sTCP:LISTEN | xargs kill
-cd /tmp && npm init -y && npm install playwright                            # once
-node /path/to/bento/crates/dashboard/dev/check.js                          # from that directory
 ```
 
-`check.js` writes `shots/*.png` (every page, Latte and Mocha, desktop and
-phone) and `shots/report.txt`, which lists console errors, failed
-requests, horizontal overflow, and the result of each scripted
-interaction: the account menu, boosted navigation, the state-badge poll,
-the steppers, creating a machine, the rename confirmation, the typed
-delete, the theme picker, keyboard access, and the phone sidebar.
-
-The dev server also honors `BENTO_PAGE_DUMP=<dir>` on the `dump_pages_for_preview`
-test, which writes each rendered page to a file without serving anything.
+The data is in memory and the charts are generated, so they show the "Sample
+data" badge. The terminal refuses the dev server, because its origin is not the
+base domain (SPEC 17.6); the socket has its own tests in
+`crates/api/src/terminal.rs`.

@@ -10,7 +10,9 @@ use bento_types::{Arch, Checksum, Ipv4Prefix};
 use serde::Deserialize;
 
 mod duration;
+mod view;
 pub use duration::{DurationError, HumanDuration, parse_duration};
+pub use view::{Entry, REDACTED};
 
 /// Defaults from SPEC.md.
 pub mod defaults {

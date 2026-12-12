@@ -134,9 +134,11 @@ under `[[images.sources]]`.
 
 Rust stable, from `rust-toolchain.toml`. The channel is pinned to the
 release that Fedora ships (the `rust` package), so a `dnf` build and a
-`rustup` build use the same compiler. `rustup` picks it up on its own. `make build` produces `target/release/bentod` with the
-dashboard assets embedded, so the deployed artifact is one file and
-needs no Node runtime. The same build produces
+`rustup` build use the same compiler. `rustup` picks it up on its own.
+You also need Node 22 or later with npm to build the dashboard app.
+`make build` builds the app, then produces `target/release/bentod` with
+it embedded, so the deployed artifact is one file and needs no Node
+runtime. The same build produces
 `target/release/bento-monitor`, the terminal screen over the units
 (section 6); the host needs it only if you want it.
 

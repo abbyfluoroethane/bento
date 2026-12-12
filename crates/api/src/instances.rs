@@ -370,6 +370,59 @@ pub(crate) async fn rename_instance(
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+pub(crate) struct CopyRequest {
+    name: String,
+    /// A larger disk for the copy. Absent or zero keeps the source's size; a
+    /// smaller one is refused (SPEC 14.2).
+    #[serde(default)]
+    disk_gib: u64,
+}
+
+/// Clones a stopped instance (SPEC 14.2 `cp`). Only the owner may copy, and
+/// the copy keeps the source's image, architecture, and sizes.
+pub(crate) async fn copy_instance(
+    State(state): State<AppState>,
+    Extension(user): Extension<User>,
+    AxumPath(uuid): AxumPath<String>,
+    request: Request<Body>,
+) -> Result<Response, HandlerError> {
+    let source = owned_instance(&state, &uuid, &user).await?;
+    let request: CopyRequest = decode_json(request).await?;
+    if !valid_name(&request.name) {
+        return Ok(error_response(StatusCode::BAD_REQUEST, BAD_NAME));
+    }
+    if bento_types::is_reserved(&request.name, &state.0.reserved_names) {
+        return Ok(crate::reserved_response(&request.name));
+    }
+    let spec = CreateSpec {
+        name: request.name,
+        image: source.image_name.clone(),
+        // The copy stays on the source's architecture (SPEC 6.2).
+        arch: Some(source.arch),
+        vcpu: source.vcpu,
+        memory_mib: source.memory_mib,
+        disk_gib: if request.disk_gib == 0 {
+            source.disk_gib
+        } else {
+            request.disk_gib
+        },
+        nested: source.nested,
+        ksm: source.ksm,
+    };
+    let instance = state
+        .0
+        .lifecycle
+        .copy(user.clone(), source.uuid, spec)
+        .await?;
+    let mut owners = std::collections::HashMap::from([(user.id, user.name.clone())]);
+    Ok(json_response(
+        StatusCode::CREATED,
+        &instance_json(&state, instance, &user, &mut owners).await,
+    ))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct ResizeRequest {
     #[serde(default)]
     vcpu: u32,
