@@ -3,9 +3,30 @@ CARGO ?= cargo
 # The binaries a release build produces (DEPLOYING.md section 6).
 BINARIES = bentod bento-monitor
 
-.PHONY: build install install-runners monitor test unit script-test e2e clippy fmt fmt-check check clean
+.PHONY: build install install-runners monitor test unit script-test e2e clippy fmt fmt-check check clean dashboard dashboard-check dashboard-dev
 
-build:
+# The dashboard app (SPEC 17.1). Node and npm build it into
+# crates/dashboard/web/build, which bentod embeds. Every target that
+# compiles bentod builds it first; the deployed binary needs no Node.
+WEB = crates/dashboard/web
+
+$(WEB)/node_modules/.package-lock.json: $(WEB)/package-lock.json
+	cd $(WEB) && npm ci
+
+dashboard: $(WEB)/node_modules/.package-lock.json
+	cd $(WEB) && npm run build
+
+# Type-checks the Svelte and TypeScript sources.
+dashboard-check: $(WEB)/node_modules/.package-lock.json
+	cd $(WEB) && npm run check
+
+# The app with hot reload on http://localhost:5173, against the dev server
+# over the test fakes (TESTING.md). Start that first:
+#   BENTO_DEV_PORT=18080 cargo test -p bento-api dev_server -- --nocapture
+dashboard-dev: $(WEB)/node_modules/.package-lock.json
+	cd $(WEB) && npm run dev
+
+build: dashboard
 	$(CARGO) build --release
 	@echo
 	@echo "built:"
@@ -27,14 +48,14 @@ install-runners:
 	@scripts/install-runners.sh $(CURDIR)/target/release
 
 # Start the monitor against this host, without installing it first.
-monitor:
+monitor: dashboard
 	$(CARGO) run --release --bin bento-monitor
 
-test:
+test: dashboard
 	$(CARGO) test --workspace
 
 # Unit tests only, without the integration tests.
-unit:
+unit: dashboard
 	$(CARGO) test --workspace --lib --bins
 
 # The install scripts, against fakes.
@@ -43,10 +64,10 @@ script-test:
 
 # The end-to-end suite (TESTING.md). It runs the real bentod binary, so
 # it needs qemu-img, xorriso, and a /dev/kvm the host check can stat.
-e2e:
+e2e: dashboard
 	$(CARGO) test --package bentod --test e2e -- --nocapture
 
-clippy:
+clippy: dashboard
 	$(CARGO) clippy --workspace --all-targets -- -D warnings
 
 fmt:
@@ -56,7 +77,8 @@ fmt:
 fmt-check:
 	$(CARGO) fmt --all --check
 
-check: fmt-check clippy test script-test
+check: fmt-check dashboard-check clippy test script-test
 
 clean:
 	$(CARGO) clean
+	rm -rf $(WEB)/build $(WEB)/.svelte-kit

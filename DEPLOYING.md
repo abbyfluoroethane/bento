@@ -116,9 +116,10 @@ under `[[images.sources]]`.
 ### Building the binary
 
 Rust nightly, from `rust-toolchain.toml` (a floating `nightly` channel, so
-a new nightly can break the build); `rustup` picks it up on its own. `make build` produces `target/release/bentod` with the
-dashboard assets embedded, so the deployed artifact is one file and
-needs no Node runtime. The same build produces
+a new nightly can break the build); `rustup` picks it up on its own, and
+Node 22 or later with npm to build the dashboard app. `make build` builds
+the app, then produces `target/release/bentod` with it embedded, so the
+deployed artifact is one file and needs no Node runtime. The same build produces
 `target/release/bento-monitor`, the terminal screen over the units
 (section 6); the host needs it only if you want it.
 

@@ -173,6 +173,14 @@ pub trait Lifecycle: Send + Sync + 'static {
     async fn stop(&self, uuid: InstanceId) -> Result<(), BackendError>;
     async fn restart(&self, uuid: InstanceId) -> Result<(), BackendError>;
     async fn rename(&self, uuid: InstanceId, new_name: &str) -> Result<(), BackendError>;
+    /// Clones the stopped instance `source` into a new one owned by `owner`
+    /// (SPEC 14.2 `cp`). The spec keeps the source's image and architecture.
+    async fn copy(
+        &self,
+        owner: User,
+        source: InstanceId,
+        spec: CreateSpec,
+    ) -> Result<Instance, BackendError>;
     async fn resize(&self, uuid: InstanceId, spec: ResizeSpec) -> Result<(), BackendError>;
 
     /// This lives on the lifecycle because a port change must also reload the

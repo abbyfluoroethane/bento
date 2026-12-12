@@ -287,6 +287,26 @@ pub(crate) fn api_lifecycle_error(error: bento_lifecycle::Error) -> ApiError {
 
 #[async_trait]
 impl bento_api::Lifecycle for ApiBackend {
+    async fn copy(
+        &self,
+        owner: User,
+        source: InstanceId,
+        spec: bento_api::CreateSpec,
+    ) -> Result<Instance, ApiError> {
+        let request = self
+            .0
+            .new_request(owner.id, spec)
+            .await
+            .map_err(backend_error)?;
+        let instance = self
+            .0
+            .manager
+            .copy(source, request)
+            .await
+            .map_err(api_lifecycle_error)?;
+        self.0.reload_firewall_after("instance copied").await?;
+        Ok(instance)
+    }
     async fn create(&self, owner: User, spec: bento_api::CreateSpec) -> Result<Instance, ApiError> {
         let request = self
             .0
