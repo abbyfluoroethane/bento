@@ -45,6 +45,7 @@ impl Config {
         put("", "storage_dir", self.storage_dir.clone());
         put("", "db_path", self.db_path.clone());
         put("", "overcommit_ratio", self.overcommit_ratio.to_string());
+        put("", "max_vcpu", self.max_vcpu.to_string());
         put("", "name_cooldown", self.name_cooldown.to_string());
         put(
             "",

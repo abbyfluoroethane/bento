@@ -44,6 +44,8 @@ pub struct Config {
     pub plan: Plan,
     pub storage_dir: PathBuf,
     pub name_cooldown: Duration,
+    /// The most vCPUs one instance may have (SPEC 8.1).
+    pub max_vcpu: u32,
     pub batch_size: usize,
     pub dns: Vec<IpAddr>,
     pub poll_interval: Duration,
@@ -73,6 +75,7 @@ impl Config {
             plan,
             storage_dir,
             name_cooldown: bento_config::defaults::NAME_COOLDOWN,
+            max_vcpu: bento_config::defaults::MAX_VCPU,
             batch_size: bento_config::defaults::RESTORE_BATCH_SIZE as usize,
             dns: bento_network::DEFAULT_DNS.to_vec(),
             poll_interval: DEFAULT_POLL_INTERVAL,
@@ -96,6 +99,7 @@ pub struct Manager {
     pub(crate) plan: Plan,
     pub(crate) storage_dir: PathBuf,
     pub(crate) cooldown: Duration,
+    pub(crate) max_vcpu: u32,
     pub(crate) batch_size: usize,
     pub(crate) dns: Vec<IpAddr>,
     pub(crate) poll_every: Duration,
@@ -125,6 +129,9 @@ impl Manager {
         if config.storage_dir.as_os_str().is_empty() {
             return Err(Error::Config("a storage directory"));
         }
+        if config.max_vcpu == 0 {
+            return Err(Error::Config("a vCPU limit of at least 1"));
+        }
         if config.batch_size == 0 {
             return Err(Error::Config("a batch size of at least 1"));
         }
@@ -150,6 +157,7 @@ impl Manager {
             plan: config.plan,
             storage_dir: config.storage_dir,
             cooldown: config.name_cooldown,
+            max_vcpu: config.max_vcpu,
             batch_size: config.batch_size,
             dns: config.dns,
             poll_every: config.poll_interval,
@@ -159,6 +167,17 @@ impl Manager {
             restoring: Mutex::default(),
             settle: Mutex::default(),
         })
+    }
+
+    /// Refuses a vCPU count above the configured limit (SPEC 8.1).
+    pub(crate) fn check_vcpu(&self, vcpu: u32) -> Result<()> {
+        if vcpu > self.max_vcpu {
+            return Err(Error::TooManyVcpu {
+                requested: vcpu,
+                limit: self.max_vcpu,
+            });
+        }
+        Ok(())
     }
 
     fn lock_for(&self, uuid: InstanceId) -> Arc<tokio::sync::Mutex<()>> {

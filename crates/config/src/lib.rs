@@ -32,6 +32,8 @@ pub mod defaults {
     pub const RUNNER_MAX_CLOCK_SKEW: Duration = Duration::from_secs(60);
     /// SPEC 6.4: no overcommit.
     pub const OVERCOMMIT_RATIO: f64 = 1.0;
+    /// The most vCPUs one instance may have (SPEC 8.1).
+    pub const MAX_VCPU: u32 = 8;
     /// SPEC 10.2. An operator may set `0s` for no cooldown; only an omitted
     /// key selects this value.
     pub const NAME_COOLDOWN: Duration = Duration::from_secs(24 * 3600);
@@ -182,6 +184,9 @@ pub struct Config {
     pub db_path: String,
     /// The memory overcommit ratio (SPEC 6.4).
     pub overcommit_ratio: f64,
+    /// The most vCPUs one instance may have, on a create, a copy, or a
+    /// resize (SPEC 8.1).
+    pub max_vcpu: u32,
     /// How long a released name is held (SPEC 10.2).
     pub name_cooldown: HumanDuration,
     /// The reboot-restore batch size (SPEC 14.5).
@@ -469,6 +474,7 @@ impl Default for Config {
             storage_dir: defaults::STORAGE_DIR.to_string(),
             db_path: defaults::DB_PATH.to_string(),
             overcommit_ratio: defaults::OVERCOMMIT_RATIO,
+            max_vcpu: defaults::MAX_VCPU,
             name_cooldown: HumanDuration(defaults::NAME_COOLDOWN),
             restore_batch_size: defaults::RESTORE_BATCH_SIZE,
             private_range: defaults::PRIVATE_RANGE,
@@ -539,6 +545,7 @@ struct RawConfig {
     storage_dir: Option<String>,
     db_path: Option<String>,
     overcommit_ratio: Option<f64>,
+    max_vcpu: Option<u32>,
     name_cooldown: Option<HumanDuration>,
     restore_batch_size: Option<u32>,
     private_range: Option<Ipv4Prefix>,
@@ -573,6 +580,7 @@ impl RawConfig {
             storage_dir,
             db_path,
             overcommit_ratio,
+            max_vcpu,
             name_cooldown,
             restore_batch_size,
             private_range,
@@ -716,6 +724,22 @@ impl Config {
             return Err(invalid(
                 "overcommit_ratio",
                 format!("must be at least 1.0, got {}", self.overcommit_ratio),
+            ));
+        }
+        if self.max_vcpu < 1 {
+            return Err(invalid(
+                "max_vcpu",
+                format!("must be at least 1, got {}", self.max_vcpu),
+            ));
+        }
+        // An unflagged `new` would otherwise always be refused (SPEC 8.1).
+        if self.defaults.vcpu > self.max_vcpu {
+            return Err(invalid(
+                "defaults.vcpu",
+                format!(
+                    "{} is more than max_vcpu ({})",
+                    self.defaults.vcpu, self.max_vcpu
+                ),
             ));
         }
         if self.restore_batch_size < 1 {
@@ -906,6 +930,7 @@ mod tests {
         assert_eq!(cfg.storage_dir, "/var/lib/bento/storage");
         assert_eq!(cfg.db_path, "/var/lib/bento/bento.db");
         assert_eq!(cfg.overcommit_ratio, 1.0);
+        assert_eq!(cfg.max_vcpu, 8);
         assert_eq!(cfg.cooldown(), Duration::from_secs(24 * 3600));
         assert_eq!(cfg.restore_batch_size, 4);
         assert_eq!(cfg.private_range.to_string(), "10.100.0.0/16");
@@ -1465,6 +1490,7 @@ endpoint = "http://10.0.0.97:10443"
         for (body, want) in [
             ("restore_batch_size = 0", "restore_batch_size"),
             ("overcommit_ratio = 0.0", "overcommit_ratio"),
+            ("max_vcpu = 0", "max_vcpu"),
             ("[listen]\nproxy_port_min = 0", "proxy_port_min"),
             ("[runner]\nmax_clock_skew = \"0s\"", "max_clock_skew"),
             ("[defaults]\nvcpu = 0", "positive"),
@@ -1473,6 +1499,16 @@ endpoint = "http://10.0.0.97:10443"
         ] {
             parse_err(&format!("base_domain = \"b.example\"\n{body}"), want);
         }
+    }
+
+    #[test]
+    fn max_vcpu_is_read_and_bounds_the_default_vcpu() {
+        let cfg = Config::parse("base_domain = \"b.example\"\nmax_vcpu = 16\n").unwrap();
+        assert_eq!(cfg.max_vcpu, 16);
+        parse_err(
+            "base_domain = \"b.example\"\nmax_vcpu = 2\n[defaults]\nvcpu = 4",
+            "defaults.vcpu",
+        );
     }
 
     #[test]

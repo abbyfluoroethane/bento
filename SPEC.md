@@ -285,6 +285,7 @@ older binary does not know stops it. Validation stops startup on these:
 
 - `base_domain` missing, or `dns` empty;
 - `overcommit_ratio` below 1.0, or `restore_batch_size` below 1;
+- `max_vcpu` below 1, or `defaults.vcpu` above `max_vcpu`;
 - `private_range` narrower than `/24`;
 - a runner `endpoint` or `underlay` inside `private_range`;
 - a runner `listen` that is a wildcard or has no port;
@@ -623,8 +624,15 @@ A create or resize is refused if it takes more than the machine holds:
 Both sums count every user's instances on that machine. A resize leaves out
 the current figures of the instance it changes.
 
-**vCPU has no rule.** Processor time is shared. A machine that runs out of
-processor time becomes slow. A machine that runs out of memory or disk fails.
+**vCPU has a limit for each instance, not for each machine.** Processor time
+is shared. A machine that runs out of processor time becomes slow. A machine
+that runs out of memory or disk fails. So the sum of vCPU on a machine has no
+rule. But one instance may not have more than `max_vcpu` vCPU (default 8). A
+guest with many more vCPUs than the machine has cores competes with every
+other guest for all of them, and it runs slower itself. A create, a copy, or
+a resize above the limit is refused with 400. A resize may keep or lower the
+count of an instance that is already above the limit, so a lower limit never
+blocks a memory or disk change.
 
 The ceiling of the controller machine is read from `/proc/meminfo` and the
 storage volume at startup. If Bento cannot read one, it stops. The ceiling of

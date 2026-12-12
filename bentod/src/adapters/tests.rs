@@ -323,6 +323,13 @@ fn client_refusals_from_lifecycle_are_not_server_errors() {
         ),
         (E::ImageRetired("old-os".into()), http::StatusCode::CONFLICT),
         (
+            E::TooManyVcpu {
+                requested: 64,
+                limit: 8,
+            },
+            http::StatusCode::BAD_REQUEST,
+        ),
+        (
             E::DiskShrink {
                 name: "web".into(),
                 current_gib: 40,

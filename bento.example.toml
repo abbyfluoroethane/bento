@@ -41,6 +41,11 @@ base_domain = "bento.example.org"
 # this ratio, for each machine. There is no per-user quota.
 #overcommit_ratio = 1.0
 
+# The most vCPUs one instance may have, on a create, a copy, or a resize
+# (SPEC 8.1). The sum on a machine has no limit. defaults.vcpu must not
+# be more than this.
+#max_vcpu = 8
+
 # How long a released instance name is held before another user may take
 # it (SPEC 10.2). The previous owner may retake it at once.
 #name_cooldown = "24h"

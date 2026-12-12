@@ -108,6 +108,7 @@ impl Manager {
             return Err(Error::Invalid("a new instance needs an image"));
         }
         request.check_sizes("a new instance needs positive vcpu, memory, and disk")?;
+        self.check_vcpu(request.vcpu)?;
         if request.nested {
             self.check_nested()?;
         }

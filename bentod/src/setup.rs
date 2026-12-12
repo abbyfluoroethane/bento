@@ -142,6 +142,7 @@ impl App {
             autostart_clearer: Some(hypervisor.clone()),
             host_id,
             name_cooldown: self.cfg.cooldown(),
+            max_vcpu: self.cfg.max_vcpu,
             batch_size: usize::try_from(self.cfg.restore_batch_size)?,
             dns: self.cfg.dns.clone(),
             ..bento_lifecycle::Config::new(

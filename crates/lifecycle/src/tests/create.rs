@@ -593,3 +593,22 @@ async fn a_kept_row_is_a_plain_stopped_instance_that_restore_does_not_start() {
     f.manager.remove(row.uuid).await.unwrap();
     assert!(f.store.data().instances.is_empty());
 }
+
+#[tokio::test]
+async fn a_create_above_the_vcpu_limit_is_refused_before_any_work() {
+    let f = fixture(false, false);
+    let owner = f.store.add_user(UserId(1), "amber", "10.77.0.0/24");
+    f.store.add_image(Some(0xaa));
+    let mut request = request(owner, "web");
+    request.vcpu = bento_config::defaults::MAX_VCPU + 1;
+    let error = f.manager.create(request).await.unwrap_err();
+    assert!(matches!(
+        error,
+        Error::TooManyVcpu {
+            requested: 9,
+            limit: 8
+        }
+    ));
+    assert!(f.store.data().instances.is_empty());
+    assert!(f.fake.domain("web").is_none());
+}

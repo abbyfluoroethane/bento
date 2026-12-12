@@ -20,6 +20,7 @@ impl Manager {
             return Err(Error::Invalid("a copy needs a target name"));
         }
         request.check_sizes("a copy needs positive vcpu, memory, and disk")?;
+        self.check_vcpu(request.vcpu)?;
         if request.disk_gib < source.disk_gib {
             return Err(Error::DiskShrink {
                 name: source.name,
