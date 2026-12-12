@@ -3,7 +3,7 @@ CARGO ?= cargo
 # The binaries a release build produces (DEPLOYING.md section 6).
 BINARIES = bentod bento-monitor
 
-.PHONY: build install install-runners monitor test unit script-test e2e clippy fmt fmt-check check clean dashboard dashboard-check dashboard-dev
+.PHONY: build binaries install install-runners monitor test unit script-test e2e clippy fmt fmt-check check clean dashboard dashboard-check dashboard-dev
 
 # The dashboard app (SPEC 17.1). Node and npm build it into
 # crates/dashboard/web/build, which bentod embeds. Every target that
@@ -27,6 +27,12 @@ dashboard-dev: $(WEB)/node_modules/.package-lock.json
 	cd $(WEB) && npm run dev
 
 build: dashboard
+	@$(MAKE) --no-print-directory binaries
+
+# The Rust half of `build`, over a dashboard that is already built.
+# install-runners builds the app here and sends it, and each runner runs
+# only this, so a runner needs Rust but not Node (SPEC 6.2, 17.1).
+binaries:
 	$(CARGO) build --release
 	@echo
 	@echo "built:"
@@ -42,10 +48,11 @@ build: dashboard
 install:
 	@scripts/install.sh $(CURDIR)/target/release
 
-# Sends the build to every other runner over SSH and installs it there.
-# Run it as yourself, not with sudo.
+# Sends this tree to every other runner over SSH, builds it there for
+# that machine's architecture, and installs it. Run it as yourself, not
+# with sudo.
 install-runners:
-	@scripts/install-runners.sh $(CURDIR)/target/release
+	@scripts/install-runners.sh
 
 # Start the monitor against this host, without installing it first.
 monitor: dashboard

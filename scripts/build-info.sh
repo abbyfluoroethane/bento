@@ -13,7 +13,9 @@ set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 release=${1:-$root/target/release}
 
-commit=$(git -C "$root" describe --always --dirty 2>/dev/null || echo unknown)
+# A runner builds a copy of the tree with no .git, so install-runners.sh
+# gives it the commit of the tree it sent.
+commit=${BENTO_COMMIT:-$(git -C "$root" describe --always --dirty 2>/dev/null || echo unknown)}
 protocol=$(sed -n 's/^pub const PROTOCOL_VERSION: u32 = \([0-9]*\);$/\1/p' \
     "$root/crates/runner/src/protocol.rs")
 # Only the entries of MIGRATIONS sit at this indent.

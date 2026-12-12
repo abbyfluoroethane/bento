@@ -109,17 +109,36 @@ old one.
 A machine needs KVM for its own architecture. A hosted arm64 CI runner has no
 KVM. A real aarch64 machine does, for example one running Asahi Linux.
 
+Every domain boots UEFI, so a machine needs the firmware for its
+architecture: `edk2-ovmf` on x86_64 and `edk2-aarch64` on aarch64 (Fedora
+package names). `bentod check` does not look for it. On x86_64, libvirt
+chooses the Secure Boot build of OVMF, with the usual keys enrolled. The
+Fedora 44 cloud image boots with it. An image with an unsigned boot
+loader does not.
+
+The packages for a Fedora machine of either architecture: `libvirt-daemon-kvm
+qemu-kvm qemu-img xorriso nftables ksmtuned` and the firmware. `ksmtuned`
+supplies `ksm.service`. If you set the KSM values by hand, disable
+`ksmtuned.service`: it counts page cache as free memory and can turn KSM off.
+The package install enables the modular libvirt sockets but does not start
+them until the next boot: `systemctl start virtqemud.socket
+virtnetworkd.socket`. `pages_to_scan` counts pages, so a 4 KiB-page x86_64
+kernel needs four times the value of a 16 KiB-page Asahi kernel for the same
+scan rate.
+
 An entry that still uses `url` and `checksum` directly is read as the source for
 the architecture of the machine that reads the file, with a warning. Move it
 under `[[images.sources]]`.
 
 ### Building the binary
 
-Rust nightly, from `rust-toolchain.toml` (a floating `nightly` channel, so
-a new nightly can break the build); `rustup` picks it up on its own, and
-Node 22 or later with npm to build the dashboard app. `make build` builds
-the app, then produces `target/release/bentod` with it embedded, so the
-deployed artifact is one file and needs no Node runtime. The same build produces
+Rust stable, from `rust-toolchain.toml`. The channel is pinned to the
+release that Fedora ships (the `rust` package), so a `dnf` build and a
+`rustup` build use the same compiler. `rustup` picks it up on its own.
+You also need Node 22 or later with npm to build the dashboard app.
+`make build` builds the app, then produces `target/release/bentod` with
+it embedded, so the deployed artifact is one file and needs no Node
+runtime. The same build produces
 `target/release/bento-monitor`, the terminal screen over the units
 (section 6); the host needs it only if you want it.
 
@@ -567,7 +586,13 @@ answers with something unexpected.
 **On the new machine**, run `bento-monitor` and work down the Install
 tab, exactly as for a first host:
 
-1. Build and install the binaries.
+1. Build and install the binaries. Install the pinned compiler first
+   (`dnf install rust cargo gcc make` on Fedora). From the controller,
+   `make install-runners` can do the build and the install before the
+   machine is in `bento.toml`: give it a `Host` entry and a file that
+   names only it, for example
+   `BENTO_CONFIG=/tmp/new.toml make install-runners`, where the file holds
+   one `[[runners]]` entry with its `name` and `endpoint`.
 2. Write the configuration. Set `[runner] listen` to this machine's own
    underlay address, and `fence_db` to a path on local disk. The header
    reads `runner` from here on, and the Install and Services tabs then
@@ -678,7 +703,7 @@ then restart the units yourself:
 ```
 make build                 # also writes target/release/BUILD
 sudo make install          # this machine
-make install-runners       # every other runner, over SSH; not with sudo
+make install-runners       # every other runner builds and installs, over SSH; not with sudo
 ```
 
 `sudo make install` does not build. Under sudo, root has no toolchain,
@@ -704,11 +729,11 @@ migration. The install compares it with the build it replaces:
   change. Install every machine, then restart them all together
   (SPEC 15.9).
 
-**`make install-runners` sends one build to every other runner.** It
-reads the `[[runners]]` of `/etc/bento/bento.toml`, skips the entry at
-this machine's own `[runner] listen` address, and connects to each
-other runner **by its name**. Each runner therefore needs a `Host`
-entry in your `~/.ssh/config`:
+**`make install-runners` builds on every other runner.** It reads the
+`[[runners]]` of `/etc/bento/bento.toml`, skips the entry at this
+machine's own `[runner] listen` address, and connects to each other
+runner **by its name**. Each runner therefore needs a `Host` entry in
+your `~/.ssh/config`:
 
 ```
 Host runner-a
@@ -719,11 +744,35 @@ Host runner-a
 
 The SSH details stay out of `bento.toml` on purpose. The configuration
 refuses an unknown key, so a new key there stops an older binary, and
-that is the binary a rollback must start. On each runner, the command
-copies the build and `scripts/install.sh` to a temporary directory and
-runs the script under `sudo`. Then it compares the sha256 of both
-binaries with the local build. Do not compare the file size: two builds
-can have the same size and different contents.
+that is the binary a rollback must start.
+
+A deployment can mix x86_64 and aarch64 machines, and one binary does
+not run on both. So the command does not send a binary. It sends the
+source tree (the files git tracks, and the untracked files git does not
+ignore, without `target/`) to `~/.cache/bento-build/src` on each
+runner, builds it there as you with `make binaries`, and then runs
+`scripts/install.sh` from that tree under `sudo`. The `target/`
+directory stays between runs, so the next build is incremental.
+
+The dashboard app is the same on every architecture, so it is built
+once, here, by `make build`. The command sends
+`crates/dashboard/web/build` with the tree and stops when it is
+missing. `make binaries` is the Rust half of `make build`. Thus a
+runner needs Rust, but not Node.
+
+Each runner needs the compiler that `rust-toolchain.toml` pins, in the
+login environment of your SSH user. On Fedora, `dnf install rust cargo
+gcc make` gives the same release when the pin follows Fedora. A
+`rustup` install also works: it reads the pin from the tree. The command
+stops before it builds when the `rustc` of a runner is another release.
+
+Two builds for two architectures cannot have the same checksum, so the
+check is the `BUILD` file, not the binary. Before it sends the tree, the
+command writes the `BUILD` of that tree. A runner whose build reports
+another commit, protocol, or schema is refused before the install.
+After the install, it checks that `/usr/local/bin` holds the binaries
+that the runner built. A runner that fails stops the run, and the
+runners after it are not touched.
 
 It restarts nothing. At the end it prints one `ssh -t <runner> 'sudo
 systemctl restart bentod-runner'` line for each runner. Restart `serve`

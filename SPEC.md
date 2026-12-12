@@ -2025,7 +2025,10 @@ DEPLOYING.md has the runbook. This section states the rules.
 
 An upgrade is a binary swap. The operator builds as a normal user, then runs
 `sudo make install` on each machine, or `make install-runners` for every other
-runner over SSH. The install keeps a way back in `/var/lib/bento/rollback/`
+runner over SSH. `install-runners` sends the source tree, and each runner builds
+it for its own architecture with the compiler that `rust-toolchain.toml` pins.
+The machines agree on the `BUILD` file (commit, protocol, schema), not on a
+checksum, because two architectures cannot share a binary. The install keeps a way back in `/var/lib/bento/rollback/`
 (the old binaries and, where `serve` runs, a database copy; the newest five
 sets). It prints the restart and rollback commands and restarts nothing.
 
