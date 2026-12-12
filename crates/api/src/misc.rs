@@ -119,6 +119,11 @@ pub(crate) struct WhoamiResponse {
     pub(crate) operator: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) db_path: Option<String>,
+    /// The control plane's domain, for the `ssh` hints a client shows.
+    pub(crate) base_domain: String,
+    /// The domain instances publish under, for `name.<domain>` URLs
+    /// (SPEC 10.1).
+    pub(crate) instance_domain: String,
 }
 
 pub(crate) fn is_operator(state: &AppState, user: &User) -> bool {
@@ -143,6 +148,8 @@ pub(crate) async fn handle_whoami(
             usage: usage.into(),
             operator,
             db_path: operator.then(|| state.0.db_path.clone()),
+            base_domain: state.0.base_domain.clone(),
+            instance_domain: state.0.instance_domain.clone(),
         },
     ))
 }

@@ -107,9 +107,11 @@ configuration page (SPEC 19.6).
 
 ## Development quickstart
 
-You need Rust nightly (`rust-toolchain.toml`) and a C compiler for the
-bundled SQLite. You do not need Node, cmake, or clang. The dashboard is
-server-rendered, and every TLS user is pinned to the `ring` provider.
+You need Rust nightly (`rust-toolchain.toml`), a C compiler for the
+bundled SQLite, and Node 22 or later with npm to build the dashboard app
+(`crates/dashboard/web`). The deployed binary embeds the built app and
+needs no Node. You do not need cmake or clang: every TLS user is pinned
+to the `ring` provider.
 
 ```
 make build       # target/release/bentod and target/release/bento-monitor

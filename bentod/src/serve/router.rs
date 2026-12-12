@@ -82,13 +82,22 @@ pub(super) async fn build(
             memory_mib: app.cfg.defaults.memory_mib,
             disk_gib: app.cfg.defaults.disk_gib,
         },
+        settings: app
+            .cfg
+            .entries()
+            .into_iter()
+            .map(|entry| bento_api::Setting {
+                section: entry.section,
+                key: entry.key,
+                value: entry.value,
+            })
+            .collect(),
     });
 
-    // The dashboard pages assume a session, so a signed-out visitor is
+    // The dashboard app assumes a session, so a signed-out visitor is
     // answered by the gate instead (SPEC 13.3, 17).
-    let dashboard = bento_api::pages(http.clone())
-        .merge(bento_dashboard::router())
-        .layer(axum::middleware::from_fn_with_state(auth.clone(), gate));
+    let dashboard =
+        bento_dashboard::router().layer(axum::middleware::from_fn_with_state(auth.clone(), gate));
     let router = Router::new()
         .merge(bento_api::router(http))
         .merge(auth_routes().with_state(auth))

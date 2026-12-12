@@ -283,6 +283,16 @@ impl FakeLifecycle {
         }
     }
 
+    /// A power action moves the row as the real lifecycle does, so a page
+    /// that stops an instance, changes it, and starts it again sees each
+    /// state.
+    fn set_state(&self, uuid: InstanceId, state: InstanceState, desired: DesiredState) {
+        if let Some(row) = self.store.data.lock().unwrap().instances.get_mut(&uuid) {
+            row.state = state;
+            row.desired_state = desired;
+        }
+    }
+
     fn record(&self, call: String) {
         self.calls.lock().unwrap().push(call);
     }
@@ -364,17 +374,40 @@ impl Lifecycle for FakeLifecycle {
 
     async fn start(&self, uuid: InstanceId) -> Result<(), BackendError> {
         self.record(format!("start {uuid}"));
-        self.error().map_or(Ok(()), Err)
+        self.error().map_or(Ok(()), Err)?;
+        self.set_state(uuid, InstanceState::Running, DesiredState::Running);
+        Ok(())
     }
 
     async fn stop(&self, uuid: InstanceId) -> Result<(), BackendError> {
         self.record(format!("stop {uuid}"));
-        self.error().map_or(Ok(()), Err)
+        self.error().map_or(Ok(()), Err)?;
+        self.set_state(uuid, InstanceState::Stopped, DesiredState::Stopped);
+        Ok(())
     }
 
     async fn restart(&self, uuid: InstanceId) -> Result<(), BackendError> {
         self.record(format!("restart {uuid}"));
         self.error().map_or(Ok(()), Err)
+    }
+
+    async fn copy(
+        &self,
+        owner: User,
+        source: InstanceId,
+        spec: CreateSpec,
+    ) -> Result<Instance, BackendError> {
+        self.record(format!("copy {source} {}", spec.name));
+        let source_row = self.store.instance(source).await?;
+        // The real lifecycle refuses a source that is not stopped (SPEC 14.2).
+        if source_row.state != InstanceState::Stopped {
+            return Err(
+                StatusError::new(StatusCode::CONFLICT, "the source must be stopped").into(),
+            );
+        }
+        let mut copy = self.create(owner, spec).await?;
+        copy.host_id = source_row.host_id;
+        Ok(copy)
     }
 
     async fn rename(&self, uuid: InstanceId, new_name: &str) -> Result<(), BackendError> {
@@ -567,8 +600,6 @@ pub(crate) struct Fixture {
     pub(crate) auth: Arc<FakeAuth>,
     pub(crate) console: Arc<FakeConsole>,
     pub(crate) app: Router,
-    /// The server-rendered dashboard over the same fakes.
-    pub(crate) pages: Router,
     pub(crate) alice: User,
     pub(crate) bob: User,
 }
@@ -578,6 +609,11 @@ pub(crate) fn fixture() -> Fixture {
 }
 
 pub(crate) fn fixture_with_metrics(metrics: Arc<dyn Metrics>) -> Fixture {
+    fixture_with(metrics, &["alice"])
+}
+
+/// The fixture with chosen metrics and operator names.
+pub(crate) fn fixture_with(metrics: Arc<dyn Metrics>, operators: &[&str]) -> Fixture {
     let alice = user(1, "alice", "alice@example.com", 1000);
     let bob = user(2, "bob", "bob@example.com", 0);
     let store = Arc::new(FakeStore::default());
@@ -623,7 +659,7 @@ pub(crate) fn fixture_with_metrics(metrics: Arc<dyn Metrics>) -> Fixture {
         store: store.clone(),
         lifecycle: lifecycle.clone(),
         auth: auth.clone(),
-        operators: ["alice".to_owned()].into(),
+        operators: operators.iter().map(|name| (*name).to_owned()).collect(),
         db_path: "/var/lib/bento/bento.db".to_string(),
         metrics,
         console: console.clone(),
@@ -635,16 +671,19 @@ pub(crate) fn fixture_with_metrics(metrics: Arc<dyn Metrics>) -> Fixture {
             memory_mib: 2048,
             disk_gib: 20,
         },
+        settings: vec![Setting {
+            section: "oidc".to_string(),
+            key: "client_id".to_string(),
+            value: "bento".to_string(),
+        }],
     });
-    let app = router(config.clone());
-    let pages = crate::pages(config);
+    let app = router(config);
     Fixture {
         store,
         lifecycle,
         auth,
         console,
         app,
-        pages,
         alice,
         bob,
     }
@@ -706,6 +745,7 @@ async fn authentication_is_required_on_every_route() {
         (Method::POST, format!("{id}/stop")),
         (Method::POST, format!("{id}/restart")),
         (Method::POST, format!("{id}/rename")),
+        (Method::POST, format!("{id}/copy")),
         (Method::POST, format!("{id}/resize")),
         (Method::POST, format!("{id}/port")),
         (Method::POST, format!("{id}/visibility")),
@@ -718,6 +758,11 @@ async fn authentication_is_required_on_every_route() {
         (Method::POST, "/api/ssh-keys".to_owned()),
         (Method::DELETE, "/api/ssh-keys/1".to_owned()),
         (Method::GET, "/api/db.sqlite".to_owned()),
+        (Method::GET, format!("{id}/metrics")),
+        (Method::GET, "/api/create-options".to_owned()),
+        (Method::GET, "/api/machines".to_owned()),
+        (Method::GET, "/api/users".to_owned()),
+        (Method::GET, "/api/config".to_owned()),
     ];
     for (method, path) in routes {
         let response = request(&fixture.app, method, &path, "").await;
@@ -759,6 +804,8 @@ async fn whoami_reports_identity_usage_and_operator_fields() {
     assert_eq!(body.usage.disk_gib, 20);
     assert!(body.operator);
     assert_eq!(body.db_path.as_deref(), Some("/var/lib/bento/bento.db"));
+    assert_eq!(body.base_domain, "bento.example");
+    assert_eq!(body.instance_domain, "bento.example");
 
     *fixture.auth.0.lock().unwrap() = Some(fixture.bob.clone());
     let response = request(&fixture.app, Method::GET, "/api/whoami", "").await;
@@ -1407,6 +1454,7 @@ async fn database_download_is_a_consistent_operator_only_snapshot() {
             memory_mib: 2048,
             disk_gib: 20,
         },
+        settings: Vec::new(),
     }));
     *fixture.auth.0.lock().unwrap() = Some(fixture.alice.clone());
     let response = request(&app, Method::GET, "/api/db.sqlite", "").await;
@@ -1426,10 +1474,6 @@ async fn handler_error_maps_through_error_parts() {
         plain.into_response().status(),
         StatusCode::INTERNAL_SERVER_ERROR
     );
-
-    // A rendered page passes through untouched.
-    let page: HandlerError = error_response(StatusCode::FORBIDDEN, "no").into();
-    assert_eq!(page.into_response().status(), StatusCode::FORBIDDEN);
 }
 
 #[test]
@@ -1560,4 +1604,237 @@ fn a_server_fault_answers_with_its_whole_cause_chain() {
     let (status, message) = error_parts(&BackendError::other(outer));
     assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
     assert_eq!(message, "write the overlay: no space left");
+}
+
+/// Two machines, so a test can see that each card counts only its own
+/// instances (SPEC 8.1).
+struct TwoMachines;
+
+#[async_trait]
+impl Metrics for TwoMachines {
+    async fn hosts(&self, window: Duration) -> Result<Vec<HostMetrics>, BackendError> {
+        let mut hosts = crate::PlaceholderMetrics.hosts(window).await?;
+        let mut second = hosts[0].clone();
+        second.host_id = HostId(2);
+        second.host_name = "runner-b.example.org".to_string();
+        second.cpu_count = 4;
+        hosts.push(second);
+        Ok(hosts)
+    }
+
+    async fn instance(
+        &self,
+        uuid: InstanceId,
+        window: Duration,
+    ) -> Result<InstanceMetrics, BackendError> {
+        crate::PlaceholderMetrics.instance(uuid, window).await
+    }
+
+    async fn user(&self, user_id: UserId) -> Result<UserMetrics, BackendError> {
+        crate::PlaceholderMetrics.user(user_id).await
+    }
+}
+
+#[tokio::test]
+async fn machines_list_one_card_each_counting_only_its_own_instances() {
+    let fixture = fixture_with_metrics(Arc::new(TwoMachines));
+    let db: InstanceId = "00000000-0000-0000-0000-0000000166c7".parse().unwrap();
+    fixture
+        .store
+        .data
+        .lock()
+        .unwrap()
+        .instances
+        .get_mut(&db)
+        .unwrap()
+        .host_id = HostId(2);
+
+    let response = request(&fixture.app, Method::GET, "/api/machines?window=600", "").await;
+    assert_eq!(response.status, StatusCode::OK);
+    let machines: Vec<MachineJson> = decode(&response);
+    assert_eq!(machines.len(), 2);
+    let (a, b) = (&machines[0], &machines[1]);
+    assert_eq!((a.host_id, b.host_id), (HostId(1), HostId(2)));
+    assert_eq!(b.name, "runner-b.example.org");
+    assert_eq!(b.cpu_count, 4);
+    // "web" (2 vCPU, 2 GiB, 20 GiB) is on the first machine, "db" on the second.
+    assert_eq!(
+        (
+            a.provisioned.instances,
+            a.provisioned.vcpu,
+            a.provisioned.memory_mib,
+            a.provisioned.disk_gib
+        ),
+        (1, 2, 2048, 20)
+    );
+    assert_eq!(
+        (
+            b.provisioned.instances,
+            b.provisioned.vcpu,
+            b.provisioned.memory_mib,
+            b.provisioned.disk_gib
+        ),
+        (1, 1, 1024, 10)
+    );
+    assert!(a.placeholder);
+    assert_eq!(a.cpu_pct.at.len(), a.cpu_pct.value.len());
+    // 600 s at one point per 30 s, both ends included.
+    assert!(
+        (20..=22).contains(&a.cpu_pct.at.len()),
+        "{}",
+        a.cpu_pct.at.len()
+    );
+    // No deployment total anywhere in the answer (SPEC 8.1).
+    assert!(!String::from_utf8_lossy(&response.body).contains("total_provisioned"));
+}
+
+#[tokio::test]
+async fn instance_metrics_follow_read_access() {
+    let fixture = fixture();
+    let web = "/api/instances/00000000-0000-0000-0000-0000017b573f/metrics";
+    let db = "/api/instances/00000000-0000-0000-0000-0000000166c7/metrics";
+
+    let response = request(&fixture.app, Method::GET, web, "").await;
+    assert_eq!(response.status, StatusCode::OK);
+    let metrics: InstanceMetricsJson = decode(&response);
+    assert_eq!(metrics.memory_total_mib, 2048);
+    assert!(metrics.placeholder);
+    assert!(!metrics.cpu_pct.at.is_empty());
+
+    // Alice reads "db" through a share.
+    let response = request(&fixture.app, Method::GET, db, "").await;
+    assert_eq!(response.status, StatusCode::OK);
+
+    // Bob is a stranger to "web": the same answer as an unknown UUID.
+    *fixture.auth.0.lock().unwrap() = Some(fixture.bob.clone());
+    for path in [
+        web,
+        "/api/instances/00000000-0000-0000-0000-00000000ffff/metrics",
+        "/api/instances/not-a-uuid/metrics",
+    ] {
+        let response = request(&fixture.app, Method::GET, path, "").await;
+        assert_eq!(response.status, StatusCode::NOT_FOUND, "{path}");
+    }
+}
+
+#[tokio::test]
+async fn create_options_offer_live_images_every_arch_and_the_defaults() {
+    let fixture = fixture();
+    {
+        let mut data = fixture.store.data.lock().unwrap();
+        data.images = vec![
+            Image {
+                name: "debian-13".to_string(),
+                sources: vec![bento_types::ImageSource {
+                    arch: Arch::X86_64,
+                    url: "https://example.org/d13.qcow2".to_string(),
+                    pinned: None,
+                }],
+            },
+            Image {
+                name: "web-os".to_string(),
+                sources: Vec::new(),
+            },
+        ];
+        data.fleet_arches = vec![Arch::X86_64, Arch::Aarch64];
+    }
+    // Bob is not an operator; the form is for everyone.
+    *fixture.auth.0.lock().unwrap() = Some(fixture.bob.clone());
+    let response = request(&fixture.app, Method::GET, "/api/create-options", "").await;
+    assert_eq!(response.status, StatusCode::OK);
+    let options: CreateOptionsJson = decode(&response);
+    // A retired image cannot back a new instance (SPEC 7.1).
+    assert_eq!(options.images, ["debian-13"]);
+    assert_eq!(options.arches, [Arch::X86_64, Arch::Aarch64]);
+    assert_eq!(
+        (
+            options.defaults.vcpu,
+            options.defaults.memory_mib,
+            options.defaults.disk_gib
+        ),
+        (2, 2048, 20)
+    );
+    assert_eq!(options.reserved_names, ["www", "bento"]);
+}
+
+#[tokio::test]
+async fn users_list_every_account_for_operators_only() {
+    let fixture = fixture();
+    let response = request(&fixture.app, Method::GET, "/api/users", "").await;
+    assert_eq!(response.status, StatusCode::OK);
+    let users: Vec<UserRowJson> = decode(&response);
+    let names: Vec<&str> = users.iter().map(|user| user.name.as_str()).collect();
+    assert_eq!(names, ["alice", "bob"]);
+    assert!(users[0].operator);
+    assert!(!users[1].operator);
+    assert_eq!(users[1].email, "bob@example.com");
+    assert_eq!(
+        (users[1].provisioned.instances, users[1].provisioned.vcpu),
+        (1, 1)
+    );
+    assert!(users[0].placeholder);
+    assert!(!String::from_utf8_lossy(&response.body).contains("quota"));
+
+    *fixture.auth.0.lock().unwrap() = Some(fixture.bob.clone());
+    let response = request(&fixture.app, Method::GET, "/api/users", "").await;
+    assert_eq!(response.status, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn config_shows_the_settings_to_operators_only() {
+    let fixture = fixture();
+    let response = request(&fixture.app, Method::GET, "/api/config", "").await;
+    assert_eq!(response.status, StatusCode::OK);
+    let config: ConfigJson = decode(&response);
+    assert_eq!(config.db_path, "/var/lib/bento/bento.db");
+    assert_eq!(config.base_domain, "bento.example");
+    assert_eq!(config.operators, ["alice"]);
+    assert_eq!(config.defaults.memory_mib, 2048);
+    assert_eq!(config.settings[0].key, "client_id");
+
+    *fixture.auth.0.lock().unwrap() = Some(fixture.bob.clone());
+    let response = request(&fixture.app, Method::GET, "/api/config", "").await;
+    assert_eq!(response.status, StatusCode::FORBIDDEN);
+    let body: ErrorBody = decode(&response);
+    assert_eq!(body.error, "operator only");
+}
+
+#[tokio::test]
+async fn copy_clones_a_stopped_instance_for_its_owner_only() {
+    let fixture = fixture();
+    let web = "/api/instances/00000000-0000-0000-0000-0000017b573f/copy";
+    let db = "/api/instances/00000000-0000-0000-0000-0000000166c7/copy";
+
+    // "web" runs: the lifecycle refuses and the status passes through.
+    let response = request(&fixture.app, Method::POST, web, r#"{"name":"web2"}"#).await;
+    assert_eq!(response.status, StatusCode::CONFLICT);
+
+    // A bad or reserved name stops at the edge, before the lifecycle.
+    for name in ["Bad Name", "www"] {
+        let body = serde_json::json!({ "name": name }).to_string();
+        let response = request(&fixture.app, Method::POST, web, &body).await;
+        assert_eq!(response.status, StatusCode::BAD_REQUEST, "{name}");
+    }
+
+    // Alice reads "db" through a share but may not copy it.
+    let response = request(&fixture.app, Method::POST, db, r#"{"name":"db2"}"#).await;
+    assert_eq!(response.status, StatusCode::FORBIDDEN);
+
+    // Bob owns "db", which is stopped. The copy keeps its image, arch, and
+    // sizes, and grows the disk when asked.
+    *fixture.auth.0.lock().unwrap() = Some(fixture.bob.clone());
+    let response = request(
+        &fixture.app,
+        Method::POST,
+        db,
+        r#"{"name":"db2","disk_gib":30}"#,
+    )
+    .await;
+    assert_eq!(response.status, StatusCode::CREATED);
+    let copy: InstanceJson = decode(&response);
+    assert_eq!(copy.name, "db2");
+    assert_eq!(copy.owner, "bob");
+    assert_eq!((copy.vcpu, copy.memory_mib, copy.disk_gib), (1, 1024, 30));
+    let calls = fixture.lifecycle.calls.lock().unwrap();
+    assert!(calls.iter().any(|call| call.ends_with(" db2")), "{calls:?}");
 }

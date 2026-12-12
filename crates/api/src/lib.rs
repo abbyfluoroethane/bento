@@ -1,26 +1,29 @@
-//! The control plane's HTTP surface: the JSON API and the server-rendered
-//! dashboard (SPEC 17).
+//! The control plane's HTTP surface: the JSON API and the web terminal
+//! socket (SPEC 17, 18.3).
 //!
-//! The dashboard exposes every operation represented by its section 15
-//! controls, so the API carries instance CRUD and lifecycle actions, rename,
-//! resize, port, visibility, shares, images, SSH keys, whoami, and the database
-//! download of SPEC 16.3. The pages in [`pages`] render the same operations
-//! as HTML over the same adapters; both routers share one [`Config`].
+//! The dashboard is a single-page app in `bento-dashboard` that reads only
+//! this API, so the API carries every operation the dashboard offers:
+//! instance CRUD, lifecycle actions, rename, copy, resize, port, visibility,
+//! shares, images, machines, metrics, SSH keys, whoami, the operator pages,
+//! and the database download of SPEC 16.3.
 
+mod fleet;
 mod instances;
 mod interfaces;
 mod misc;
 mod origin;
-mod pages;
 mod placeholder;
+mod terminal;
 
+pub(crate) use fleet::*;
 pub(crate) use instances::*;
 pub use interfaces::*;
 pub(crate) use misc::*;
 pub use origin::guard_origin;
-pub use pages::router as pages;
 pub use placeholder::PlaceholderMetrics;
 
+#[cfg(test)]
+mod dev;
 #[cfg(test)]
 pub(crate) mod tests;
 
@@ -68,14 +71,27 @@ pub struct Config {
     pub reserved_names: Vec<String>,
     /// The operator defaults a new instance starts from (SPEC 18.1 `new`).
     pub defaults: CreateDefaults,
+    /// Every configuration key as `serve` read it, secrets redacted, for the
+    /// operator's configuration page (SPEC 19.6).
+    pub settings: Vec<Setting>,
+}
+
+/// One configuration key and its value as text. The binary builds the list
+/// and redacts every secret before it reaches this crate.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Setting {
+    /// The TOML table, such as `oidc`, or empty for a top-level key.
+    pub section: String,
+    pub key: String,
+    pub value: String,
 }
 
 #[derive(Clone)]
 pub(crate) struct AppState(pub(crate) Arc<Config>);
 
-/// Builds the `/api/` router. It carries every route under its full `/api`
-/// path and can therefore be merged directly with the pages router and
-/// `bento_dashboard::router()`.
+/// Builds the `/api/` router and the web terminal socket. It carries every
+/// route under its full path and can therefore be merged directly with
+/// `bento_dashboard::router()`, which answers every other dashboard path.
 pub fn router(config: Arc<Config>) -> Router {
     let state = AppState(config);
     let routes = Router::new()
@@ -85,10 +101,12 @@ pub fn router(config: Arc<Config>) -> Router {
             "/api/instances/{uuid}",
             get(get_instance).delete(delete_instance),
         )
+        .route("/api/instances/{uuid}/metrics", get(instance_metrics))
         .route("/api/instances/{uuid}/start", post(start_instance))
         .route("/api/instances/{uuid}/stop", post(stop_instance))
         .route("/api/instances/{uuid}/restart", post(restart_instance))
         .route("/api/instances/{uuid}/rename", post(rename_instance))
+        .route("/api/instances/{uuid}/copy", post(copy_instance))
         .route("/api/instances/{uuid}/resize", post(resize_instance))
         .route("/api/instances/{uuid}/port", post(set_port))
         .route("/api/instances/{uuid}/visibility", post(set_visibility))
@@ -98,9 +116,16 @@ pub fn router(config: Arc<Config>) -> Router {
         )
         .route("/api/instances/{uuid}/shares/{user}", delete(remove_share))
         .route("/api/images", get(list_images))
+        .route("/api/create-options", get(create_options))
+        .route("/api/machines", get(list_machines))
+        .route("/api/users", get(list_users))
+        .route("/api/config", get(show_config))
         .route("/api/ssh-keys", get(list_ssh_keys).post(add_ssh_key))
         .route("/api/ssh-keys/{id}", delete(delete_ssh_key))
         .route("/api/db.sqlite", get(dump_db))
+        // The terminal sits under the page path it serves, not under /api
+        // (SPEC 17.6). It needs the session like every route here.
+        .route("/vm/{uuid}/terminal/ws", get(terminal::socket))
         .route("/api/", any(not_found))
         .route("/api/{*path}", any(not_found))
         .layer(middleware::from_fn_with_state(state.clone(), authenticate));
@@ -172,7 +197,7 @@ pub(crate) fn error_parts(error: &BackendError) -> (StatusCode, String) {
                 StatusCode::CONFLICT,
                 format!(
                     "the name {name} was released by another user and is in cooldown for about {} more",
-                    pages::cooldown_text(remaining.as_secs())
+                    cooldown_text(remaining.as_secs())
                 ),
             ),
         },
@@ -188,6 +213,17 @@ pub(crate) fn error_parts(error: &BackendError) -> (StatusCode, String) {
             tracing::error!(error = %message, "request failed with 500");
             (StatusCode::INTERNAL_SERVER_ERROR, message)
         }
+    }
+}
+
+/// "3 h", "12 min", "40 s": a cooldown, rounded up.
+pub(crate) fn cooldown_text(seconds: u64) -> String {
+    if seconds >= 3600 {
+        format!("{} h", seconds.div_ceil(3600))
+    } else if seconds >= 60 {
+        format!("{} min", seconds.div_ceil(60))
+    } else {
+        format!("{seconds} s")
     }
 }
 
@@ -284,14 +320,12 @@ fn bad_body(error: impl std::fmt::Display) -> HandlerError {
 
 /// What a handler returns in its `Err` arm, so that it can use `?`.
 ///
-/// The JSON handlers carry a [`BackendError`], which [`IntoResponse`] maps
-/// through [`mapped_error`] and so through [`error_parts`], the one place
-/// an error becomes a status. The page handlers carry a page they already
-/// rendered, such as an error inside the dashboard shell.
+/// It carries a [`BackendError`], which [`IntoResponse`] maps through
+/// [`mapped_error`] and so through [`error_parts`], the one place an error
+/// becomes a status.
 #[derive(Debug)]
 pub(crate) enum HandlerError {
     Failure(BackendError),
-    Page(Box<Response>),
 }
 
 impl From<BackendError> for HandlerError {
@@ -306,17 +340,10 @@ impl From<StatusError> for HandlerError {
     }
 }
 
-impl From<Response> for HandlerError {
-    fn from(response: Response) -> Self {
-        Self::Page(Box::new(response))
-    }
-}
-
 impl IntoResponse for HandlerError {
     fn into_response(self) -> Response {
         match self {
             Self::Failure(error) => mapped_error(error),
-            Self::Page(response) => *response,
         }
     }
 }

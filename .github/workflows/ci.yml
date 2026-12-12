@@ -71,6 +71,16 @@ jobs:
           fi
           ls -l /dev/kvm
 
+      # bentod embeds the dashboard app, which Node builds (SPEC 17.1).
+      - uses: actions/setup-node@v5
+        with:
+          node-version-file: crates/dashboard/web/package.json
+          cache: npm
+          cache-dependency-path: crates/dashboard/web/package-lock.json
+
+      - name: Build and type-check the dashboard
+        run: make dashboard dashboard-check
+
       - name: Check formatting
         run: cargo fmt --all --check
 

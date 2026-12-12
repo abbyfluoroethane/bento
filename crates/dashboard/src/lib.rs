@@ -1,10 +1,12 @@
-//! Static assets for the dashboard (SPEC 17): the Basecoat stylesheet and
-//! scripts, HTMX, uPlot, the self-hosted IBM Plex fonts (SPEC 17.3), and the
-//! branding. `bento_api::pages` renders the pages that link to them.
+//! The dashboard (SPEC 17): a Svelte single-page app, built from `web/` into
+//! `web/build` by `make dashboard` and embedded here at compile time. The
+//! deployed artifact stays one binary with no Node runtime (SPEC 17.1).
 //!
-//! The tree is embedded at compile time, so the deployed artifact stays one
-//! binary with no Node runtime (SPEC 17.1). The sign-in gate skips paths that
-//! look like files, so anyone can fetch these; none carries session meaning.
+//! The router answers every path the API does not. A file in the build is
+//! served as itself; any other path whose last segment has no dot is a
+//! client route and gets `index.html`. The sign-in gate in `bentod` sits in
+//! front and skips paths that look like files, so anyone can fetch the
+//! built files; none carries session meaning.
 
 use std::borrow::Cow;
 use std::sync::Arc;
@@ -16,9 +18,10 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use rust_embed::RustEmbed;
 
-/// The asset tree, checked in under `crates/dashboard/assets`.
+/// The built app. `build.rs` stops the compile with advice when it is
+/// missing.
 #[derive(RustEmbed)]
-#[folder = "assets"]
+#[folder = "web/build"]
 struct Dist;
 
 /// A source of asset bytes. Tests substitute an in-memory map so the routing
@@ -38,21 +41,25 @@ impl Assets for Embedded {
     }
 }
 
-/// The URL prefix every asset lives under.
-pub const PREFIX: &str = "/assets/";
-
 /// Browsers ask for `/favicon.ico` whatever the link tags say.
-const FAVICON: &str = "branding/favicon.png";
+const FAVICON: &str = "assets/branding/favicon.png";
 
-/// Serves the embedded assets under [`PREFIX`].
+/// The page every client route loads.
+const INDEX: &str = "index.html";
+
+/// SvelteKit puts content-hashed files here. A new build gets new names, so
+/// a browser may keep these for good.
+const IMMUTABLE: &str = "_app/immutable/";
+
+/// Serves the embedded app.
 pub fn router() -> Router {
     router_from(Embedded)
 }
 
-/// Serves an asset tree from any [`Assets`]. Assets are not content hashed,
-/// so each answer carries an entity tag over its bytes and is revalidated on
-/// every load: a new deploy takes effect at once, and an unchanged file costs
-/// one small round trip.
+/// Serves an app from any [`Assets`]. A hashed file under [`IMMUTABLE`] is
+/// cached for a year. Every other answer carries an entity tag over its bytes
+/// and is revalidated on every load: a new deploy takes effect at once, and
+/// an unchanged file costs one small round trip.
 pub fn router_from(assets: impl Assets) -> Router {
     let assets = Arc::new(assets);
     let for_icon = Arc::clone(&assets);
@@ -64,15 +71,36 @@ pub fn router_from(assets: impl Assets) -> Router {
             }),
         )
         .fallback(move |request: Request<Body>| async move {
-            let path = asset_path(request.uri());
+            let path = asset_path(request.uri()).and_then(|path| {
+                if assets.get(&path).is_some() {
+                    Some(path)
+                } else if is_client_route(&path) {
+                    Some(INDEX.to_owned())
+                } else {
+                    None
+                }
+            });
             respond(assets.as_ref(), &request, path)
         })
 }
 
-/// The asset path a request names: the prefix removed and `.` and `..`
-/// segments resolved, so nothing escapes the tree. `None` means no file.
+/// A path the app routes itself, such as `vm/{uuid}/settings`: the last
+/// segment has no dot, and it is not under `/api/`, whose unknown paths
+/// answer JSON 404 from the API router. The root is the home page.
+fn is_client_route(path: &str) -> bool {
+    !path.starts_with("api/")
+        && path != "api"
+        && path
+            .rsplit('/')
+            .next()
+            .is_none_or(|last| !last.contains('.'))
+}
+
+/// The file path a request names: the leading slash removed and `.` and
+/// `..` segments resolved, so nothing escapes the tree. The root is
+/// `index.html`.
 fn asset_path(uri: &Uri) -> Option<String> {
-    let rest = uri.path().strip_prefix(PREFIX)?;
+    let rest = uri.path().strip_prefix('/')?;
     let mut parts: Vec<&str> = Vec::new();
     for segment in rest.split('/') {
         match segment {
@@ -83,7 +111,11 @@ fn asset_path(uri: &Uri) -> Option<String> {
             other => parts.push(other),
         }
     }
-    (!parts.is_empty()).then(|| parts.join("/"))
+    Some(if parts.is_empty() {
+        INDEX.to_owned()
+    } else {
+        parts.join("/")
+    })
 }
 
 fn respond(assets: &dyn Assets, request: &Request<Body>, path: Option<String>) -> Response {
@@ -97,7 +129,14 @@ fn respond(assets: &dyn Assets, request: &Request<Body>, path: Option<String>) -
         return (StatusCode::NOT_FOUND, "not found").into_response();
     };
     let tag = etag(&body);
-    let no_cache = (header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    let no_cache = (
+        header::CACHE_CONTROL,
+        HeaderValue::from_static(if path.starts_with(IMMUTABLE) {
+            "public, max-age=31536000, immutable"
+        } else {
+            "no-cache"
+        }),
+    );
     if request
         .headers()
         .get(header::IF_NONE_MATCH)
@@ -138,17 +177,6 @@ mod tests {
 
     struct Fake(HashMap<String, Cow<'static, [u8]>>);
 
-    impl Fake {
-        fn new(files: &[(&str, &str)]) -> Self {
-            Fake(
-                files
-                    .iter()
-                    .map(|(p, b)| ((*p).to_owned(), Cow::Owned(b.as_bytes().to_vec())))
-                    .collect(),
-            )
-        }
-    }
-
     impl Assets for Fake {
         fn get(&self, path: &str) -> Option<Cow<'static, [u8]>> {
             self.0.get(path).cloned()
@@ -156,24 +184,27 @@ mod tests {
     }
 
     fn app() -> Router {
-        router_from(Fake::new(&[
-            ("css/app.css", "body{}"),
-            ("js/app.js", "console.log(1)"),
-            ("branding/favicon.svg", "<svg/>"),
-            ("branding/favicon.png", "<png>"),
-        ]))
+        let files = [
+            ("index.html", "<app>"),
+            ("_app/immutable/entry/start.abc123.js", "start()"),
+            ("_app/version.json", "{}"),
+            ("assets/fonts/plex.woff2", "font"),
+            ("assets/branding/favicon.png", "<png>"),
+        ];
+        router_from(Fake(
+            files
+                .iter()
+                .map(|(p, b)| ((*p).to_owned(), Cow::Owned(b.as_bytes().to_vec())))
+                .collect(),
+        ))
     }
 
-    async fn get(
-        app: Router,
-        path: &str,
-        if_none_match: Option<&str>,
-    ) -> (StatusCode, HeaderMap, String) {
+    async fn get(path: &str, if_none_match: Option<&str>) -> (StatusCode, HeaderMap, String) {
         let mut builder = Request::builder().uri(path);
         if let Some(tag) = if_none_match {
             builder = builder.header(header::IF_NONE_MATCH, tag);
         }
-        let res = app
+        let res = app()
             .oneshot(builder.body(Body::empty()).unwrap())
             .await
             .unwrap();
@@ -184,55 +215,77 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn serves_files_with_type_and_etag() {
-        let (status, headers, body) = get(app(), "/assets/css/app.css", None).await;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(body, "body{}");
+    async fn every_client_route_loads_the_app() {
+        for path in [
+            "/",
+            "/new",
+            "/vm/00000000-0000-0000-0000-0000017b573f",
+            "/vm/00000000-0000-0000-0000-0000017b573f/settings",
+            "/settings/account",
+        ] {
+            let (status, headers, body) = get(path, None).await;
+            assert_eq!((status, body.as_str()), (StatusCode::OK, "<app>"), "{path}");
+            assert!(
+                headers[header::CONTENT_TYPE]
+                    .to_str()
+                    .unwrap()
+                    .starts_with("text/html")
+            );
+            // A deploy must reach an open tab on its next load.
+            assert_eq!(headers[header::CACHE_CONTROL], "no-cache", "{path}");
+        }
+    }
+
+    #[tokio::test]
+    async fn hashed_files_are_immutable_and_others_revalidate() {
+        let (status, headers, body) = get("/_app/immutable/entry/start.abc123.js", None).await;
+        assert_eq!((status, body.as_str()), (StatusCode::OK, "start()"));
         assert!(
-            headers[header::CONTENT_TYPE]
+            headers[header::CACHE_CONTROL]
                 .to_str()
                 .unwrap()
-                .starts_with("text/css")
+                .contains("immutable")
         );
+        let (_, headers, _) = get("/_app/version.json", None).await;
         assert_eq!(headers[header::CACHE_CONTROL], "no-cache");
         assert!(headers[header::ETAG].to_str().unwrap().starts_with("W/\""));
     }
 
     #[tokio::test]
     async fn revalidation_answers_304() {
-        let (_, headers, _) = get(app(), "/assets/js/app.js", None).await;
+        let (_, headers, _) = get("/assets/fonts/plex.woff2", None).await;
         let tag = headers[header::ETAG].to_str().unwrap().to_string();
-        let (status, _, body) = get(app(), "/assets/js/app.js", Some(&tag)).await;
-        assert_eq!(status, StatusCode::NOT_MODIFIED);
-        assert_eq!(body, "");
-        let (status, _, _) = get(app(), "/assets/js/app.js", Some("W/\"stale\"")).await;
+        let (status, _, body) = get("/assets/fonts/plex.woff2", Some(&tag)).await;
+        assert_eq!((status, body.as_str()), (StatusCode::NOT_MODIFIED, ""));
+        let (status, _, _) = get("/assets/fonts/plex.woff2", Some("W/\"stale\"")).await;
         assert_eq!(status, StatusCode::OK);
     }
 
     #[tokio::test]
-    async fn missing_and_escaping_paths_are_404() {
+    async fn a_missing_file_and_an_api_path_are_404() {
+        for path in [
+            "/assets/missing.js",
+            "/_app/immutable/gone.js",
+            "/api",
+            "/api/nope",
+            // `..` cannot climb out to a file beside the tree.
+            "/../Cargo.toml",
+        ] {
+            let (status, _, body) = get(path, None).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{path}");
+            assert_ne!(body, "<app>", "{path}");
+        }
+        // `..` cannot climb above the tree: this resolves inside it.
         assert_eq!(
-            get(app(), "/assets/js/missing.js", None).await.0,
-            StatusCode::NOT_FOUND
-        );
-        assert_eq!(get(app(), "/assets/", None).await.0, StatusCode::NOT_FOUND);
-        assert_eq!(
-            get(app(), "/assets/../etc/passwd", None).await.0,
-            StatusCode::NOT_FOUND
-        );
-        assert_eq!(get(app(), "/other", None).await.0, StatusCode::NOT_FOUND);
-        // `..` cannot climb above the tree: this resolves to css/app.css.
-        assert_eq!(
-            get(app(), "/assets/js/../css/app.css", None).await.0,
+            get("/assets/branding/../fonts/plex.woff2", None).await.0,
             StatusCode::OK
         );
     }
 
     #[tokio::test]
     async fn favicon_ico_is_the_png() {
-        let (status, headers, body) = get(app(), "/favicon.ico", None).await;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(body, "<png>");
+        let (status, headers, body) = get("/favicon.ico", None).await;
+        assert_eq!((status, body.as_str()), (StatusCode::OK, "<png>"));
         assert!(
             headers[header::CONTENT_TYPE]
                 .to_str()
@@ -247,7 +300,7 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .method(Method::POST)
-                    .uri("/assets/css/app.css")
+                    .uri("/new")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -257,20 +310,23 @@ mod tests {
     }
 
     #[test]
-    fn embedded_tree_carries_the_essentials() {
+    fn the_embedded_build_has_the_app_and_the_sign_in_assets() {
+        // The sign-in page in bento-auth links the fonts and the branding
+        // by these paths.
         for path in [
-            "css/basecoat-lyra.min.css",
-            "css/uplot.min.css",
-            "css/app.css",
-            "js/basecoat.min.js",
-            "js/htmx.min.js",
-            "js/uplot.min.js",
-            "js/app.js",
-            "fonts/ibm-plex-sans-latin-400-normal.woff2",
-            "fonts/ibm-plex-mono-latin-400-normal.woff2",
-            "branding/favicon.svg",
+            "index.html",
+            "assets/fonts/ibm-plex-sans-latin-400-normal.woff2",
+            "assets/fonts/ibm-plex-sans-latin-500-normal.woff2",
+            "assets/fonts/ibm-plex-mono-latin-600-normal.woff2",
+            "assets/branding/favicon.svg",
+            "assets/branding/favicon.png",
+            "assets/branding/wordmark.png",
         ] {
-            assert!(Embedded.get(path).is_some(), "missing asset {path}");
+            assert!(Embedded.get(path).is_some(), "missing {path}");
         }
+        assert!(
+            Dist::iter().any(|path| path.starts_with(IMMUTABLE)),
+            "no built scripts"
+        );
     }
 }
