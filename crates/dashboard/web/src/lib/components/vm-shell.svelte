@@ -36,10 +36,12 @@
 
 	$effect(() => {
 		const tabLabel = tabs.find((t) => t.id === tab)?.label ?? 'Overview';
+		// On the VM's own Overview tab the trail ends at its name, so the
+		// word "Overview" is not there twice.
 		setCrumbs(
-			{ label: 'VMs', href: '/' },
+			{ label: 'Overview', href: '/' },
 			{ label: vm?.name ?? '…', href: base, mono: true },
-			{ label: tabLabel }
+			...(tab === 'overview' ? [] : [{ label: tabLabel }])
 		);
 	});
 </script>
@@ -52,7 +54,7 @@
 				<Empty.Title>VM not found</Empty.Title>
 				<Empty.Description>This VM may have been deleted, or you may not have access to it.</Empty.Description>
 			</Empty.Header>
-			<Empty.Content><Button href="/">Go to your VMs</Button></Empty.Content>
+			<Empty.Content><Button href="/">Go to Overview</Button></Empty.Content>
 		</Empty.Root>
 	</div>
 {:else}

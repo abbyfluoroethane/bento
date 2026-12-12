@@ -3,7 +3,6 @@
 	import * as Sidebar from '#lib/components/ui/sidebar/index.js';
 	import NavMain from './nav-main.svelte';
 	import NavVms from './nav-vms.svelte';
-	import NavSecondary from './nav-secondary.svelte';
 	import NavUser from './nav-user.svelte';
 	import { session } from '#lib/session.svelte.js';
 
@@ -12,22 +11,14 @@
 
 <Sidebar.Root collapsible="offcanvas" {...restProps}>
 	<Sidebar.Header>
-		<Sidebar.Menu>
-			<Sidebar.MenuItem>
-				<Sidebar.MenuButton class="h-10 data-[slot=sidebar-menu-button]:p-1.5!">
-					{#snippet child({ props })}
-						<a href="/" {...props} aria-label="bento, home">
-							<!-- The wordmark is a black image; as a mask it takes the text
-							     color, so it follows every theme. -->
-							<span
-								class="block h-5 bg-current"
-								style="aspect-ratio: 722 / 136; mask: url('/assets/branding/wordmark.png') no-repeat center / contain; -webkit-mask: url('/assets/branding/wordmark.png') no-repeat center / contain;"
-							></span>
-						</a>
-					{/snippet}
-				</Sidebar.MenuButton>
-			</Sidebar.MenuItem>
-		</Sidebar.Menu>
+		<!-- The wordmark is a black image; as a mask it takes the text color,
+		     so it follows every theme. It is a mark, not a control. -->
+		<span
+			class="m-1.5 block h-5 bg-current"
+			role="img"
+			aria-label="bento"
+			style="aspect-ratio: 722 / 136; mask: url('/assets/branding/wordmark.png') no-repeat left / contain; -webkit-mask: url('/assets/branding/wordmark.png') no-repeat left / contain;"
+		></span>
 	</Sidebar.Header>
 	<Sidebar.Content>
 		<NavMain />
@@ -35,7 +26,6 @@
 		{#if session.shared.length}
 			<NavVms title="Shared with you" instances={session.shared} />
 		{/if}
-		<NavSecondary class="mt-auto" />
 	</Sidebar.Content>
 	<Sidebar.Footer>
 		{#if session.me}

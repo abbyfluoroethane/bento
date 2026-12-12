@@ -6,7 +6,7 @@
 	import * as Sidebar from '#lib/components/ui/sidebar/index.js';
 
 	const items = [
-		{ title: 'VMs', url: '/', icon: ServerIcon },
+		{ title: 'Overview', url: '/', icon: ServerIcon },
 		{ title: 'Images', url: '/images', icon: DiscIcon }
 	];
 </script>

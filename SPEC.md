@@ -1836,6 +1836,9 @@ provisioning bars. An entry counts only the instances that machine holds. A
 machine the controller cannot reach keeps its entry, with the size it last
 reported and flat charts.
 
+The dashboard calls a machine a "node". This document and the code say
+"machine".
+
 Do not frame content in cards. A page is one column of sections: a heading and
 the content, with a rule between sections. A section has no description text;
 a control that is off says why in one short line beside it. A setting that

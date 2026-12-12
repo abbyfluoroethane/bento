@@ -23,7 +23,7 @@
 	import { session } from '#lib/session.svelte.js';
 	import { setCrumbs } from '#lib/crumbs.svelte.js';
 
-	setCrumbs({ label: 'VMs', href: '/' }, { label: 'New VM' });
+	setCrumbs({ label: 'Overview', href: '/' }, { label: 'New VM' });
 
 	let options = $state<CreateOptions | null>(null);
 	let loadError = $state<string | null>(null);
@@ -173,7 +173,7 @@
 											{/each}
 										</Select.Content>
 									</Select.Root>
-									<Field.Description>Any lets Bento pick the machine with room.</Field.Description>
+									<Field.Description>Any lets Bento pick a node with room.</Field.Description>
 								</Field.Field>
 							{/if}
 						</div>

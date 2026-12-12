@@ -1,12 +1,7 @@
 <script lang="ts">
-	import SunIcon from 'phosphor-svelte/lib/Sun';
-	import MoonIcon from 'phosphor-svelte/lib/Moon';
 	import * as Sidebar from '#lib/components/ui/sidebar/index.js';
 	import * as Breadcrumb from '#lib/components/ui/breadcrumb/index.js';
-	import * as DropdownMenu from '#lib/components/ui/dropdown-menu/index.js';
-	import { Button } from '#lib/components/ui/button/index.js';
 	import { Separator } from '#lib/components/ui/separator/index.js';
-	import AppearanceItems from './appearance-items.svelte';
 	import { crumbs } from '#lib/crumbs.svelte.js';
 </script>
 
@@ -30,22 +25,5 @@
 				{/each}
 			</Breadcrumb.List>
 		</Breadcrumb.Root>
-		<div class="ms-auto flex items-center gap-2">
-			<DropdownMenu.Root>
-				<DropdownMenu.Trigger>
-					{#snippet child({ props })}
-						<Button {...props} variant="ghost" size="icon" aria-label="Appearance">
-							<SunIcon class="scale-100 rotate-0 transition-all dark:scale-0 dark:-rotate-90" />
-							<MoonIcon
-								class="absolute scale-0 rotate-90 transition-all dark:scale-100 dark:rotate-0"
-							/>
-						</Button>
-					{/snippet}
-				</DropdownMenu.Trigger>
-				<DropdownMenu.Content align="end" class="min-w-44">
-					<AppearanceItems />
-				</DropdownMenu.Content>
-			</DropdownMenu.Root>
-		</div>
 	</div>
 </header>

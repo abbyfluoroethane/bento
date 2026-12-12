@@ -13,7 +13,7 @@
 			<Empty.Description>{page.error?.message}</Empty.Description>
 		</Empty.Header>
 		<Empty.Content>
-			<Button href="/">Go to your VMs</Button>
+			<Button href="/">Go to Overview</Button>
 		</Empty.Content>
 	</Empty.Root>
 </div>

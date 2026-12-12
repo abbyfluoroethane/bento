@@ -108,10 +108,7 @@ async fn dev_server() {
     let app = fx.app.clone().merge(bento_dashboard::router()).route(
         "/dev/sign-in",
         axum::routing::get(|| async {
-            axum::response::Html(bento_auth::sign_in_page(
-                Some("id.example.org"),
-                "bento.example.org",
-            ))
+            axum::response::Html(bento_auth::sign_in_page(Some("id.example.org")))
         }),
     );
     let listener = tokio::net::TcpListener::bind(format!("127.0.0.1:{port}"))
