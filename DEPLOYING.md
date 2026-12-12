@@ -750,9 +750,15 @@ A deployment can mix x86_64 and aarch64 machines, and one binary does
 not run on both. So the command does not send a binary. It sends the
 source tree (the files git tracks, and the untracked files git does not
 ignore, without `target/`) to `~/.cache/bento-build/src` on each
-runner, builds it there as you with `make build`, and then runs
+runner, builds it there as you with `make binaries`, and then runs
 `scripts/install.sh` from that tree under `sudo`. The `target/`
 directory stays between runs, so the next build is incremental.
+
+The dashboard app is the same on every architecture, so it is built
+once, here, by `make build`. The command sends
+`crates/dashboard/web/build` with the tree and stops when it is
+missing. `make binaries` is the Rust half of `make build`. Thus a
+runner needs Rust, but not Node.
 
 Each runner needs the compiler that `rust-toolchain.toml` pins, in the
 login environment of your SSH user. On Fedora, `dnf install rust cargo

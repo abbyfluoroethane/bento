@@ -174,7 +174,7 @@ case "\$*" in
 *"tar -xzf"*) cat > "$work/sent.tar.gz" ;;
 *"rustc --version"*) echo "\${REMOTE_RUSTC:-rustc $channel (0000000 2026-01-01)}" ;;
 *"uname -m"*) echo x86_64 ;;
-*"make build"*) echo "compiling" ;;
+*"make binaries"*) echo "compiling" ;;
 *"cat "*BUILD) cat "\${REMOTE_BUILD:-$work/expected/BUILD}" ;;
 *install.sh*) echo "installed abc1234 (was aaa1111)"; echo "  restart   sudo systemctl restart bentod-runner" ;;
 *sha256sum*) echo "aaaa  built"; echo "\${SUMS_DIFFER:-aaaa}  installed" ;;
@@ -196,16 +196,20 @@ grep -q "compiling" "$work/stderr.log" || fail "the build output is kept in the 
 grep -q "installed abc1234" "$work/stderr.log" || fail "the install output is kept in the log"
 expect "== tsukasa" "$out" "the other runner"
 refuse "konata" "$log" "this machine is not a target"
-tar -tzf "$work/sent.tar.gz" | grep -qx "scripts/install.sh" || fail "the tree goes over"
-tar -tzf "$work/sent.tar.gz" | grep -q "^target/" && fail "target/ stays here"
-expect "BENTO_COMMIT=$(sed -n 's/^commit=//p' "$work/expected/BUILD") make build" "$log" "the runner builds the commit sent"
+# A list first: grep -q stops reading early, and under pipefail the
+# SIGPIPE that tar then gets fails the check.
+tar -tzf "$work/sent.tar.gz" > "$work/sent.list"
+grep -qx "scripts/install.sh" "$work/sent.list" || fail "the tree goes over"
+grep -q "^target/" "$work/sent.list" && fail "target/ stays here"
+grep -qx "crates/dashboard/web/build/index.html" "$work/sent.list" || fail "the built dashboard goes over"
+expect "BENTO_COMMIT=$(sed -n 's/^commit=//p' "$work/expected/BUILD") make binaries" "$log" "the runner builds the commit sent"
 expect "/.cache/bento-build/src/scripts/install.sh" "$log" "the install runs there"
 expect "holds the x86_64 build of" "$out" "checksum check"
 expect "ssh -t tsukasa 'sudo systemctl restart bentod-runner'" "$out" "restart summary"
 
 out=$(REMOTE_RUSTC="rustc 1.1.0 (0000000 2020-01-01)" runners) && fail "another compiler must fail"
 expect "tsukasa has rustc 1.1.0" "$out" "compiler mismatch"
-grep -q "make build" "$work/ssh.log" && fail "no build with the wrong compiler"
+grep -q "make binaries" "$work/ssh.log" && fail "no build with the wrong compiler"
 
 printf 'commit=other\nprotocol=0\nschema=0\n' > "$work/other-BUILD"
 out=$(REMOTE_BUILD=$work/other-BUILD runners) && fail "another BUILD must fail"

@@ -94,6 +94,13 @@ git -C "$root" ls-files -z --cached --others --exclude-standard |
     while IFS= read -r -d '' file; do
         [ -e "$root/$file" ] && printf '%s\0' "$file"
     done > "$work/files"
+# The built dashboard goes too. It is the same bytes on every
+# architecture, and git ignores it, so without it a runner would need
+# Node and npm to build the app again (SPEC 17.1).
+dashboard=crates/dashboard/web/build
+[ -f "$root/$dashboard/index.html" ] ||
+    die "$dashboard is missing; run make build first"
+(cd "$root" && find "$dashboard" -type f -print0) >> "$work/files"
 tar -C "$root" --null -T "$work/files" -czf "$work/source.tar.gz"
 
 # Each remote command runs in the operator's login environment, where a
@@ -127,7 +134,7 @@ for target in "${targets[@]}"; do
 
     # As the operator: a build as root would leave target/ owned by
     # root. The build log goes to stderr, and to the screen.
-    "$ssh" "$target" "$remote_env cd $build_dir/src && BENTO_COMMIT=$commit make build" >&2 ||
+    "$ssh" "$target" "$remote_env cd $build_dir/src && BENTO_COMMIT=$commit make binaries" >&2 ||
         die "the build on $target failed; the runners after it were not touched"
 
     remote_build=$("$ssh" "$target" cat "$build_dir/src/target/release/BUILD")
