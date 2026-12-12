@@ -255,3 +255,21 @@ async fn a_copy_holds_the_row_provisioning_until_it_ends() {
         State::Running
     );
 }
+
+#[tokio::test]
+async fn a_copy_above_the_vcpu_limit_is_refused() {
+    let f = fixture(false, false);
+    let source = setup(&f).await;
+    f.manager.stop(source.uuid).await.unwrap();
+    let owner = f.store.user_by_id(UserId(1)).await.unwrap();
+    let mut request = copy_request(owner, "clone");
+    request.vcpu = 64;
+    assert!(matches!(
+        f.manager.copy(source.uuid, request).await,
+        Err(Error::TooManyVcpu {
+            requested: 64,
+            limit: 8
+        })
+    ));
+    assert_eq!(f.store.data().instances.len(), 1);
+}

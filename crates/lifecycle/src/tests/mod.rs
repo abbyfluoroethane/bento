@@ -811,6 +811,19 @@ fn nested_off() -> Arc<dyn NestedProbe> {
 }
 
 fn fixture(with_definer: bool, with_clearer: bool) -> Fixture {
+    build_fixture(with_definer, with_clearer, |_| {})
+}
+
+/// A fixture whose manager settings `tune` changes first.
+fn fixture_with(tune: impl FnOnce(&mut Config)) -> Fixture {
+    build_fixture(true, false, tune)
+}
+
+fn build_fixture(
+    with_definer: bool,
+    with_clearer: bool,
+    tune: impl FnOnce(&mut Config),
+) -> Fixture {
     let fake = Arc::new(Fake::default());
     let store = Arc::new(TestStore::default());
     let iso = Arc::new(TestIso::default());
@@ -823,7 +836,7 @@ fn fixture(with_definer: bool, with_clearer: bool) -> Fixture {
         iso.clone(),
         temp.path().to_path_buf(),
     ));
-    let manager = Manager::new(Config {
+    let mut config = Config {
         definer: with_definer.then(|| definer.clone() as Arc<dyn Definer>),
         autostart_clearer: with_clearer.then(|| clearer.clone() as Arc<dyn AutostartClearer>),
         host_id: HostId(1),
@@ -837,8 +850,9 @@ fn fixture(with_definer: bool, with_clearer: bool) -> Fixture {
             Plan::new("10.77.0.0/16").unwrap(),
             temp.path().to_path_buf(),
         )
-    })
-    .unwrap();
+    };
+    tune(&mut config);
+    let manager = Manager::new(config).unwrap();
     Fixture {
         manager,
         fake,
