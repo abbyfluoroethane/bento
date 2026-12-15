@@ -23,7 +23,6 @@
 	import * as Tabs from '#lib/components/ui/tabs/index.js';
 	import * as Empty from '#lib/components/ui/empty/index.js';
 	import * as InputGroup from '#lib/components/ui/input-group/index.js';
-	import { Badge } from '#lib/components/ui/badge/index.js';
 	import { Button } from '#lib/components/ui/button/index.js';
 	import { Label } from '#lib/components/ui/label/index.js';
 	import { Skeleton } from '#lib/components/ui/skeleton/index.js';
@@ -131,14 +130,11 @@
 			</Select.Content>
 		</Select.Root>
 		<Tabs.List
-			class="hidden **:data-[slot=badge]:size-5 **:data-[slot=badge]:rounded-full **:data-[slot=badge]:bg-muted-foreground/30 **:data-[slot=badge]:px-1 @4xl/main:flex"
+			class="hidden @4xl/main:flex"
 		>
 			{#each views as v (v.id)}
 				<Tabs.Trigger value={v.id}>
 					{v.label}
-					{#if v.rows.length > 0}
-						<Badge variant="secondary">{v.rows.length}</Badge>
-					{/if}
 				</Tabs.Trigger>
 			{/each}
 		</Tabs.List>

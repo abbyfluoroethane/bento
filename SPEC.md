@@ -1043,7 +1043,7 @@ for `*.*.example.org`, which does not exist.
 | Value | Behavior |
 | --- | --- |
 | `off` | HTTP 404 on every port. The firewall opens no HTTP port. |
-| `private` | The default port and the high ports require a session of the owner or a user with a share. An unauthenticated request is redirected to the login page. A user without access gets the same 404 as a missing name. |
+| `private` | The default port and the high ports require a session of the owner or a user with a share at any level (section 13.6). An unauthenticated request is redirected to the login page. A user without access gets the same 404 as a missing name. |
 | `public` | The default port forwards without authentication. High ports stay private. |
 
 `off` is the default. Ports 3000 to 9999 are always private, and they are
@@ -1079,7 +1079,8 @@ The frontend does the following:
 3. Offer an unknown key a link instead of a session (section 13.2).
 4. Read the SSH user name as the instance name.
 5. Resolve the name to a UUID.
-6. Check that the user owns the instance or has a share for the UUID.
+6. Check that the user owns the instance or has a share for the UUID at
+   `connect` or above (section 13.6).
 7. Start the instance if its observed state is `stopped`.
 8. Wait for `sshd` in the instance to accept a connection.
 9. Open a second SSH connection to the instance on its address.
@@ -1208,6 +1209,43 @@ others get 403. One layer on the control-plane router checks this, and the web
 terminal uses the same function. A JSON API handler requires `Content-Type:
 application/json` and answers 415 otherwise.
 
+### 13.6 Sharing
+
+The owner of an instance can share it with another user, or with every account
+on the deployment. A share has a level. Each level includes the levels before
+it.
+
+| Level | Dashboard name | What it opens |
+| --- | --- | --- |
+| `visit` | Can visit | The instance's website when its visibility is `private` (section 11.4). Nothing else: the instance is not in the user's lists. |
+| `connect` | Can connect | Also the instance in the dashboard and the command line, its charts, a shell over SSH, and the web terminal. |
+| `manage` | Can manage | Also every change to it: start, stop, restart, rename, resize, port, visibility, and copy. A copy belongs to the user who made it. |
+
+Only the owner can delete the instance and change its shares. No level gives
+either.
+
+**The share with everyone.** An instance has at most one. It gives every
+account its level. An instance shared with everyone at `connect` or above is in
+every user's lists, as an instance shared with that user is.
+
+**The level a user holds** is the higher of the user's own share and the share
+with everyone. `Store::has_level` is the one check: it passes the owner, and it
+passes a user who holds at least the level asked for. The proxy asks for
+`visit`. The SSH frontend, the web terminal, and a read through the API or the
+command line ask for `connect`. A change asks for `manage`.
+
+**What a refusal says.** A user who cannot see the instance gets the same answer
+as for an instance that does not exist. A user who can see it and asks for more
+than the level allows gets 403 from the API, and a message that names the
+missing level from the command line.
+
+**Finding a user.** `GET /api/user-names` gives every account name to any
+signed-in user, so that a share can name one. It gives names only.
+
+A share made before levels existed opened the website and a shell and changed
+nothing. Migration 14 gives every such share `connect`, and a share request
+that names no level gets `connect`.
+
 
 ## 14. Instance lifecycle
 
@@ -1282,7 +1320,7 @@ only after the runner reports success.
 
 1. Destroy and undefine the domain.
 2. Delete the overlay and the seed.
-3. Delete every share for the UUID.
+3. Delete every share for the UUID, and the share with everyone.
 4. Insert the name into `released_names`.
 
 The last two share one transaction. `rm` asks for confirmation, and `--force`
@@ -1640,7 +1678,8 @@ SQLite with write-ahead logging. The default path is `/var/lib/bento/bento.db`.
 | `image_versions` | `checksum`, `image_name`, `arch`, `size`, `virtual_size`, `fetched_at` |
 | `host_images` | `host_id`, `image_name`, `checksum`, `verified_at`, `current` |
 | `instances` | `uuid`, `name`, `owner_id`, `host_id`, `slot`, `image_name`, `base_checksum`, `arch`, `state`, `desired_state`, `address`, `mac`, `vcpu`, `memory`, `disk`, `nested`, `ksm`, `http_port`, `visibility`, `created_at`, `last_seen_at` |
-| `shares` | `instance_uuid`, `user_id`, `created_at` |
+| `shares` | `instance_uuid`, `user_id`, `created_at`, `level` |
+| `everyone_shares` | `instance_uuid`, `level`, `created_at` |
 | `released_names` | `name`, `previous_owner_id`, `released_at` |
 | `tokens` | `id`, `user_id`, `hash`, `expires_at` (nullable) |
 | `deployment` | `id`, `runner_prefix` |
@@ -1701,6 +1740,7 @@ an applied migration. Add the next number.
 | 11 | `host_network_result` | `network_error`, `network_checked_at`. |
 | 12 | `retire_oci_images` | Ends the former container-image kind. Section 19.5. |
 | 13 | `image_architectures` | Per-architecture sources, per-machine versions, instance architecture. |
+| 14 | `share_levels` | A level on each share, `connect` for the shares that exist, and the share with everyone. Section 13.6. |
 
 **Migration 13.** It rebuilds the image tables. A version takes the
 architecture observed on a machine that holds it, else the architecture of the
@@ -1836,6 +1876,9 @@ provisioning bars. An entry counts only the instances that machine holds. A
 machine the controller cannot reach keeps its entry, with the size it last
 reported and flat charts.
 
+The dashboard calls a machine a "node". This document and the code say
+"machine".
+
 Do not frame content in cards. A page is one column of sections: a heading and
 the content, with a rule between sections. A section has no description text;
 a control that is off says why in one short line beside it. A setting that
@@ -1892,7 +1935,7 @@ The Terminal tab of an instance gives a shell in the browser. **The web terminal
 1. Find the user from the session. Refuse a request with no session.
 2. Compare the `Origin` header with `https://` and the base domain. Refuse a request with a different or missing `Origin`.
 3. Resolve the UUID to an instance.
-4. Check that the user owns the instance or has a share for the UUID. This is section 12 step 6.
+4. Check that the user owns the instance or has a share for the UUID at `connect` or above. This is section 12 step 6.
 
 Step 2 is necessary. A browser does not apply the same-origin policy to a WebSocket. The session cookie is `SameSite=Lax` and its domain covers the instance domain (section 13.3). A page on an instance subdomain is therefore same-site, and the browser sends the cookie with its WebSocket request. Without step 2, a `public` instance could open a shell on every instance of each visitor.
 
@@ -1960,10 +2003,14 @@ The form is `ssh bento.example.org <command> [arguments]`.
 | `console <name>` | A stub. It fails with `the serial console is not available; connect with ssh instead` (section 21.9). |
 | `port <name> <port>` | Set the default HTTP port. |
 | `visibility <name> <off\|private\|public>` | Set the visibility. |
-| `share [--revoke] <name> [<user>]` | Grant, revoke, or list access. |
+| `share [--revoke] [--everyone] [--level <visit\|connect\|manage>] <name> [<user>]` | Grant, revoke, or list access (section 13.6). Without `--level` a share is `connect`. `--everyone` shares with every account and takes no user. Flags come before the names. |
 | `images` | List each image by architecture, the machines that hold it, and instances on an older version. |
 | `ssh-key [add\|list\|remove]` | Manage SSH keys. |
 | `whoami` | Show the account, the email, and the subnet. |
+
+`rm` and `share` need the owner. `start`, `stop`, `restart`, `rename`, `cp`,
+`resize`, `port`, and `visibility` need the owner or a `manage` share. The rest
+need `connect` (section 13.6).
 
 A `new` fails when it names a released name that another user holds. The error
 gives the remaining cooldown. `--arch` asks for one architecture. Without it,
@@ -1997,10 +2044,12 @@ and 415 in the handler. A request that changes state obeys section 13.5.
 | --- | --- |
 | `GET /api/whoami` | Account, with an `operator` flag, the base domain, and the instance domain. |
 | `GET, POST /api/instances` | List and create. |
-| `/api/instances/{uuid}` and `/start`, `/stop`, `/restart`, `/rename`, `/resize`, `/port`, `/visibility` | Read and act. |
+| `/api/instances/{uuid}` and `/start`, `/stop`, `/restart`, `/rename`, `/resize`, `/port`, `/visibility` | Read and act. A read needs `connect`, an action needs `manage`, and `DELETE` needs the owner (section 13.6). Each row carries `access`: `owner`, `manage`, or `connect`. |
 | `POST /api/instances/{uuid}/copy` | Copy a stopped instance (`cp`). Body: `name`, and `disk_gib` to grow the disk. Owner only. |
-| `GET /api/instances/{uuid}/metrics` | The charts of one instance (section 17.7). A share can read them. |
-| `/api/instances/{uuid}/shares` and `/shares/{user}` | Sharing. |
+| `GET /api/instances/{uuid}/metrics` | The charts of one instance (section 17.7). A share at `connect` or above can read them. |
+| `/api/instances/{uuid}/shares` and `/shares/{user}` | Sharing with a user (section 13.6). `GET` gives `everyone` and `users`, each user with a `level`. `POST` takes `user` and `level`, and changes the level of a share that exists. Owner only. |
+| `PUT /api/instances/{uuid}/everyone` | The share with everyone: `{"level": "connect"}`, or `null` to end it. Owner only. |
+| `GET /api/user-names` | Every account name, for the user picker. Any signed-in user. |
 | `GET /api/images` | Image status (section 7.7). |
 | `GET /api/create-options` | The images that can back a new instance, the fleet architectures, the defaults, and the reserved names. |
 | `GET /api/machines` | One entry for each machine: its size, its charts, and what its instances have provisioned (sections 8.1, 17.4). No total across machines. |

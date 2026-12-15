@@ -3,7 +3,7 @@
 
 use std::io::Read;
 
-use bento_types::{Instance, Visibility};
+use bento_types::{Access, Instance, Visibility};
 use russh::keys::ssh_key::{HashAlg, PublicKey, authorized_keys::Entry};
 
 use crate::parse::{ago, parse_flags};
@@ -79,7 +79,7 @@ impl Cli {
         }
         let name = env.args[0].clone();
         let port_text = env.args[1].clone();
-        let Some(instance) = self.resolve_owned(env, &name).await else {
+        let Some(instance) = self.resolve_managed(env, &name).await else {
             return 1;
         };
         let port = match port_text.parse::<u16>() {
@@ -109,7 +109,7 @@ impl Cli {
         }
         let name = env.args[0].clone();
         let value = env.args[1].clone();
-        let Some(instance) = self.resolve_owned(env, &name).await else {
+        let Some(instance) = self.resolve_managed(env, &name).await else {
             return 1;
         };
         let visibility = match value.as_str() {
@@ -146,24 +146,64 @@ impl Cli {
     }
 
     pub(crate) async fn share(&self, env: &mut Env<'_>) -> i32 {
-        let flags = match parse_flags(env.args, &[], &["revoke"]) {
+        const USAGE: &str =
+            "share [--revoke] [--everyone] [--level <visit|connect|manage>] <name> [<user>]";
+        let flags = match parse_flags(env.args, &["level"], &["revoke", "everyone"]) {
             Ok(flags) => flags,
             Err(error) => {
                 let _ = writeln!(env.err, "{error}");
                 return 2;
             }
         };
-        if !(1..=2).contains(&flags.positionals.len()) {
-            return env.usage("share [--revoke] <name> [<user>]");
+        let revoke = flags.booleans.get("revoke").copied().unwrap_or(false);
+        let everyone = flags.booleans.get("everyone").copied().unwrap_or(false);
+        // With --everyone the instance is the only name; otherwise a user
+        // may follow it.
+        let names = if everyone { 1..=1 } else { 1..=2 };
+        if !names.contains(&flags.positionals.len()) {
+            return env.usage(USAGE);
         }
+        let level = match flags.values.get("level") {
+            // A level makes no sense on a revoke.
+            Some(_) if revoke => return env.usage(USAGE),
+            Some(text) => match text.parse::<Access>() {
+                Ok(level) => level,
+                Err(_) => {
+                    return env.fail_message(format!(
+                        "share: {text} is not a level; use visit, connect, or manage"
+                    ));
+                }
+            },
+            // What a share granted before levels existed (SPEC 13.6).
+            None => Access::Connect,
+        };
         let name = flags.positionals[0].clone();
         let Some(instance) = self.resolve_owned(env, &name).await else {
             return 1;
         };
-        let revoke = flags.booleans.get("revoke").copied().unwrap_or(false);
+        if everyone {
+            let granted = (!revoke).then_some(level);
+            if let Err(error) = self.store.set_everyone_share(instance.uuid, granted).await {
+                return env.fail(error);
+            }
+            let _ = match granted {
+                Some(level) => writeln!(
+                    env.out,
+                    "share: everyone {} {}",
+                    level_phrase(level),
+                    instance.name
+                ),
+                None => writeln!(
+                    env.out,
+                    "share: {} is no longer shared with everyone",
+                    instance.name
+                ),
+            };
+            return 0;
+        }
         if flags.positionals.len() == 1 {
-            if revoke {
-                return env.usage("share --revoke <name> <user>");
+            if revoke || flags.values.contains_key("level") {
+                return env.usage(USAGE);
             }
             return self.list_shares(env, instance).await;
         }
@@ -195,13 +235,15 @@ impl Cli {
         if target.id == env.user.id {
             return env.fail_message(format!("share: you own {} already", instance.name));
         }
-        if let Err(error) = self.store.add_share(instance.uuid, target.id).await {
+        if let Err(error) = self.store.add_share(instance.uuid, target.id, level).await {
             return env.fail(error);
         }
         let _ = writeln!(
             env.out,
-            "share: {} can now use {}",
-            target.name, instance.name
+            "share: {} {} {}",
+            target.name,
+            level_phrase(level),
+            instance.name
         );
         0
     }
@@ -211,18 +253,29 @@ impl Cli {
             Ok(shares) => shares,
             Err(error) => return env.fail(error),
         };
-        if shares.is_empty() {
+        let everyone = match self.store.everyone_share(instance.uuid).await {
+            Ok(everyone) => everyone,
+            Err(error) => return env.fail(error),
+        };
+        if shares.is_empty() && everyone.is_none() {
             let _ = writeln!(env.out, "share: {} is shared with nobody", instance.name);
             return 0;
         }
-        let mut rows = vec![cells(&["USER", "SINCE"])];
+        let mut rows = vec![cells(&["USER", "LEVEL", "SINCE"])];
+        if let Some(level) = everyone {
+            rows.push(cells(&["(everyone)", level.as_str(), "-"]));
+        }
         for share in shares {
             let name = self
                 .store
                 .user_by_id(share.user_id)
                 .await
                 .map_or_else(|_| format!("user-{}", share.user_id), |user| user.name);
-            rows.push(vec![name, share.created_at.date().to_string()]);
+            rows.push(vec![
+                name,
+                share.level.to_string(),
+                share.created_at.date().to_string(),
+            ]);
         }
         render_table(env.out, &rows);
         0
@@ -402,4 +455,14 @@ fn parse_authorized_key(input: &str) -> Option<PublicKey> {
         }
         line.parse::<Entry>().ok().map(Into::into)
     })
+}
+
+/// "can visit", "can connect to", "can manage": what a level lets its
+/// holder do, as the dashboard names it.
+fn level_phrase(level: Access) -> &'static str {
+    match level {
+        Access::Visit => "can visit",
+        Access::Connect => "can connect to",
+        Access::Manage => "can manage",
+    }
 }

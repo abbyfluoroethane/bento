@@ -675,12 +675,28 @@ mod checksum_tests {
     }
 }
 
+wire_enum! {
+    /// What a share grants (SPEC 13.6). Each level includes the ones before
+    /// it, and the declaration order is that order, so levels compare.
+    #[derive(PartialOrd, Ord)]
+    pub enum Access("access level") {
+        /// Open the instance's website when its visibility is `private`.
+        Visit = "visit",
+        /// Also see the instance in the dashboard and open a shell on it.
+        Connect = "connect",
+        /// Also change it: power, settings, and copy. Not delete, and not
+        /// its shares; those stay with the owner.
+        Manage = "manage",
+    }
+}
+
 /// Grants a second user access to an instance. Shares key on the instance
 /// UUID, never on the name (SPEC 10.2, 16.1).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Share {
     pub instance_uuid: InstanceId,
     pub user_id: UserId,
+    pub level: Access,
     #[serde(with = "time::serde::rfc3339")]
     pub created_at: OffsetDateTime,
 }

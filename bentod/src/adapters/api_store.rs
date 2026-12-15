@@ -84,8 +84,33 @@ impl bento_api::Store for ApiStore {
     async fn instances(&self) -> Result<Vec<Instance>, ApiError> {
         self.0.instances().await.api()
     }
-    async fn add_share(&self, instance_uuid: InstanceId, user_id: UserId) -> Result<(), ApiError> {
-        self.0.add_share(instance_uuid, user_id).await.api()
+    async fn access_for(
+        &self,
+        instance_uuid: InstanceId,
+        user_id: UserId,
+    ) -> Result<Option<bento_types::Access>, ApiError> {
+        self.0.access_for(instance_uuid, user_id).await.api()
+    }
+    async fn add_share(
+        &self,
+        instance_uuid: InstanceId,
+        user_id: UserId,
+        level: bento_types::Access,
+    ) -> Result<(), ApiError> {
+        self.0.add_share(instance_uuid, user_id, level).await.api()
+    }
+    async fn set_everyone_share(
+        &self,
+        instance_uuid: InstanceId,
+        level: Option<bento_types::Access>,
+    ) -> Result<(), ApiError> {
+        self.0.set_everyone_share(instance_uuid, level).await.api()
+    }
+    async fn everyone_share(
+        &self,
+        instance_uuid: InstanceId,
+    ) -> Result<Option<bento_types::Access>, ApiError> {
+        self.0.everyone_share(instance_uuid).await.api()
     }
     async fn remove_share(
         &self,

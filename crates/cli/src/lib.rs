@@ -157,7 +157,7 @@ impl Command {
                 "set who can reach the instance URL",
             ),
             Self::Share => (
-                "share [--revoke] <name> [<user>]",
+                "share [--revoke] [--everyone] [--level <visit|connect|manage>] <name> [<user>]",
                 "grant, revoke, or list access",
             ),
             Self::Images => ("images", "list the allowed images"),
@@ -281,6 +281,32 @@ impl Cli {
         }
     }
 
+    /// Resolves an instance the user may change: the owner, or a user with
+    /// a `manage` share (SPEC 13.6). A user who can only connect is told
+    /// what is missing.
+    async fn resolve_managed(&self, env: &mut Env<'_>, name: &str) -> Option<Instance> {
+        let instance = self.resolve(env, name).await?;
+        if instance.owner_id == env.user.id {
+            return Some(instance);
+        }
+        match self.store.access_for(instance.uuid, env.user.id).await {
+            Ok(Some(bento_types::Access::Manage)) => Some(instance),
+            Ok(_) => {
+                let _ = writeln!(
+                    env.err,
+                    "bento: you need manage access to {name} to run this command"
+                );
+                None
+            }
+            Err(error) => {
+                env.fail(error);
+                None
+            }
+        }
+    }
+
+    /// Resolves an instance for what only its owner may do: delete it and
+    /// change its shares (SPEC 13.6).
     async fn resolve_owned(&self, env: &mut Env<'_>, name: &str) -> Option<Instance> {
         let instance = self.resolve(env, name).await?;
         if instance.owner_id != env.user.id {

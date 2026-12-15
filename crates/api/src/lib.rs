@@ -37,7 +37,7 @@ use axum::extract::State;
 use axum::http::{HeaderValue, Request, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{any, delete, get, post};
+use axum::routing::{any, delete, get, post, put};
 #[cfg(test)]
 use bento_store::Usage;
 use bento_types::InstanceId;
@@ -115,6 +115,8 @@ pub fn router(config: Arc<Config>) -> Router {
             get(list_shares).post(add_share),
         )
         .route("/api/instances/{uuid}/shares/{user}", delete(remove_share))
+        .route("/api/instances/{uuid}/everyone", put(set_everyone_share))
+        .route("/api/user-names", get(list_user_names))
         .route("/api/images", get(list_images))
         .route("/api/create-options", get(create_options))
         .route("/api/machines", get(list_machines))

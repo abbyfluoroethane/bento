@@ -12,7 +12,7 @@
 	import { session } from '#lib/session.svelte.js';
 	import { setCrumbs } from '#lib/crumbs.svelte.js';
 
-	setCrumbs({ label: 'VMs' });
+	setCrumbs({ label: 'Overview' });
 
 	let windowSeconds = $state(3600);
 	const machines = new Poll(() => api.machines(windowSeconds));
@@ -34,15 +34,15 @@
 		<InstancesTable instances={session.instances} loading={!session.loaded} />
 	</section>
 
-	<Section title="Machines" class="@container/card">
+	<Section title="Nodes" class="@container/card">
 		{#snippet actions()}<WindowSelect bind:value={windowSeconds} />{/snippet}
 		{#if machines.error}
-			<ErrorAlert title="Failed to load machines" message={machines.error} retry={() => machines.refresh()} />
+			<ErrorAlert title="Failed to load nodes" message={machines.error} retry={() => machines.refresh()} />
 		{:else if machines.loading}
 			<Skeleton class="h-48 w-full" />
 		{:else if machines.value?.length === 0}
 			<p class="text-sm text-muted-foreground">
-				No machines have reported in yet. Data should appear within a minute of startup.
+				No nodes have reported in yet. Data should appear within a minute of startup.
 			</p>
 		{:else}
 			<div class="flex flex-col gap-10">

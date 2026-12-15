@@ -180,7 +180,18 @@ CREATE TABLE IF NOT EXISTS shares (
     instance_uuid TEXT    NOT NULL REFERENCES instances(uuid) ON DELETE CASCADE,
     user_id       INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
     created_at    TEXT    NOT NULL,
+    -- What the share grants (SPEC 13.6).
+    level         TEXT    NOT NULL DEFAULT 'connect'
+                  CHECK (level IN ('visit', 'connect', 'manage')),
     PRIMARY KEY (instance_uuid, user_id)
+);
+
+-- A share with every account on this deployment (SPEC 13.6). At most one
+-- row for each instance.
+CREATE TABLE IF NOT EXISTS everyone_shares (
+    instance_uuid TEXT    PRIMARY KEY REFERENCES instances(uuid) ON DELETE CASCADE,
+    level         TEXT    NOT NULL CHECK (level IN ('visit', 'connect', 'manage')),
+    created_at    TEXT    NOT NULL
 );
 
 -- Cooldown record (SPEC 10.2). Rows are kept after the cooldown expires;

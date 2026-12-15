@@ -137,7 +137,7 @@ impl Cli {
             return env.usage("start <name>");
         }
         let name = env.args[0].clone();
-        let Some(instance) = self.resolve(env, &name).await else {
+        let Some(instance) = self.resolve_managed(env, &name).await else {
             return 1;
         };
         if instance.state == State::Running {
@@ -157,7 +157,7 @@ impl Cli {
             return env.usage("stop <name>");
         }
         let name = env.args[0].clone();
-        let Some(instance) = self.resolve(env, &name).await else {
+        let Some(instance) = self.resolve_managed(env, &name).await else {
             return 1;
         };
         let name = instance.name.clone();
@@ -188,7 +188,7 @@ impl Cli {
             return env.usage("restart <name>");
         }
         let name = env.args[0].clone();
-        let Some(instance) = self.resolve(env, &name).await else {
+        let Some(instance) = self.resolve_managed(env, &name).await else {
             return 1;
         };
         let name = instance.name.clone();
@@ -205,7 +205,7 @@ impl Cli {
         }
         let old_name = env.args[0].clone();
         let new_name = env.args[1].clone();
-        let Some(instance) = self.resolve_owned(env, &old_name).await else {
+        let Some(instance) = self.resolve_managed(env, &old_name).await else {
             return 1;
         };
         if let Err(error) = validate_name(&new_name, &self.options.reserved_names) {
@@ -242,7 +242,7 @@ impl Cli {
         }
         let source_name = env.args[0].clone();
         let target = env.args[1].clone();
-        let Some(source) = self.resolve(env, &source_name).await else {
+        let Some(source) = self.resolve_managed(env, &source_name).await else {
             return 1;
         };
         // SPEC 14.2: cp copies a stopped instance.
@@ -298,7 +298,7 @@ impl Cli {
             return env.usage("resize: --nested and --no-nested exclude each other");
         }
         let name = flags.positionals[0].clone();
-        let Some(instance) = self.resolve_owned(env, &name).await else {
+        let Some(instance) = self.resolve_managed(env, &name).await else {
             return 1;
         };
         let mut request = ResizeRequest::default();

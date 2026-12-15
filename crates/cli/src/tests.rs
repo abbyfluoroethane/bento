@@ -7,7 +7,7 @@ use async_trait::async_trait;
 use bento_hypervisor::StopResult;
 use bento_store::Error as StoreError;
 use bento_types::{
-    Arch, ArchStatus, Checksum, DesiredState, HostId, ImageHolder, ImageStatus, Instance,
+    Access, Arch, ArchStatus, Checksum, DesiredState, HostId, ImageHolder, ImageStatus, Instance,
     InstanceId, MacAddr, Share, SshKey, State, User, UserId, Visibility,
 };
 use russh::keys::ssh_key::{HashAlg, PublicKey};
@@ -21,10 +21,13 @@ struct StoreData {
     instances: Vec<Instance>,
     shared: Vec<Instance>,
     access: HashMap<InstanceId, Vec<UserId>>,
+    /// The level of a user in `access`, where it is not `connect`.
+    levels: HashMap<(InstanceId, UserId), Access>,
+    everyone: HashMap<InstanceId, Access>,
     shares: HashMap<InstanceId, Vec<Share>>,
     keys: Vec<SshKey>,
     images: Vec<ImageStatus>,
-    added_shares: Vec<(InstanceId, UserId)>,
+    added_shares: Vec<(InstanceId, UserId, Access)>,
     removed_shares: Vec<(InstanceId, UserId)>,
     added_keys: Vec<SshKey>,
     deleted_keys: Vec<i64>,
@@ -107,9 +110,54 @@ impl Store for FakeStore {
                 .is_some_and(|ids| ids.contains(&user_id)))
     }
 
-    async fn add_share(&self, uuid: InstanceId, user_id: UserId) -> Result<(), BackendError> {
-        self.0.lock().unwrap().added_shares.push((uuid, user_id));
+    async fn access_for(
+        &self,
+        uuid: InstanceId,
+        user_id: UserId,
+    ) -> Result<Option<Access>, BackendError> {
+        let data = self.0.lock().unwrap();
+        let own = data
+            .access
+            .get(&uuid)
+            .is_some_and(|ids| ids.contains(&user_id))
+            .then(|| {
+                data.levels
+                    .get(&(uuid, user_id))
+                    .copied()
+                    .unwrap_or(Access::Connect)
+            });
+        Ok(own.max(data.everyone.get(&uuid).copied()))
+    }
+
+    async fn add_share(
+        &self,
+        uuid: InstanceId,
+        user_id: UserId,
+        level: Access,
+    ) -> Result<(), BackendError> {
+        self.0
+            .lock()
+            .unwrap()
+            .added_shares
+            .push((uuid, user_id, level));
         Ok(())
+    }
+
+    async fn set_everyone_share(
+        &self,
+        uuid: InstanceId,
+        level: Option<Access>,
+    ) -> Result<(), BackendError> {
+        let mut data = self.0.lock().unwrap();
+        match level {
+            Some(level) => data.everyone.insert(uuid, level),
+            None => data.everyone.remove(&uuid),
+        };
+        Ok(())
+    }
+
+    async fn everyone_share(&self, uuid: InstanceId) -> Result<Option<Access>, BackendError> {
+        Ok(self.0.lock().unwrap().everyone.get(&uuid).copied())
     }
 
     async fn remove_share(&self, uuid: InstanceId, user_id: UserId) -> Result<(), BackendError> {
@@ -686,14 +734,26 @@ async fn authorization() {
             vec!["rm", "--force", "theirs"],
             "only the owner",
         ),
+        // Alice can connect to "theirs". Changing it takes manage
+        // (SPEC 13.6); deleting and sharing it take the owner.
         (
             user(1, "alice"),
             vec!["rename", "theirs", "mine"],
-            "only the owner",
+            "you need manage access",
         ),
         (
             user(1, "alice"),
             vec!["visibility", "theirs", "public"],
+            "you need manage access",
+        ),
+        (
+            user(1, "alice"),
+            vec!["start", "theirs"],
+            "you need manage access",
+        ),
+        (
+            user(1, "alice"),
+            vec!["share", "theirs", "bob"],
             "only the owner",
         ),
     ] {
@@ -707,8 +767,22 @@ async fn authorization() {
 }
 
 #[tokio::test]
-async fn shared_user_can_start() {
-    let (_, lifecycle, cli) = fixture();
+async fn a_user_with_manage_can_start_but_not_delete_or_share() {
+    let (store, lifecycle, cli) = fixture();
+    store
+        .0
+        .lock()
+        .unwrap()
+        .levels
+        .insert((test_uuid("theirs"), UserId(1)), Access::Manage);
+    for args in [
+        vec!["rm", "--force", "theirs"],
+        vec!["share", "theirs", "bob"],
+    ] {
+        let (code, _, error) = run(&cli, user(1, "alice"), "", &args).await;
+        assert_eq!(code, 1, "{args:?}");
+        assert!(error.contains("only the owner"), "{error}");
+    }
     let (code, output, error) = run(&cli, user(1, "alice"), "", &["start", "theirs"]).await;
     assert_eq!(code, 0, "{error}");
     assert_eq!(lifecycle.0.lock().unwrap().started, ["theirs"]);
@@ -925,11 +999,79 @@ async fn share() {
     let (store, _, cli) = fixture();
     let (code, output, error) = run(&cli, user(1, "alice"), "", &["share", "web", "bob"]).await;
     assert_eq!(code, 0, "{error}");
+    // Without --level a share is what it was before levels: connect.
     assert_eq!(
         store.0.lock().unwrap().added_shares,
-        [(test_uuid("web"), UserId(2))]
+        [(test_uuid("web"), UserId(2), Access::Connect)]
     );
-    assert!(output.contains("bob can now use web"));
+    assert!(output.contains("bob can connect to web"), "{output}");
+
+    let (store, _, cli) = fixture();
+    let (code, output, error) = run(
+        &cli,
+        user(1, "alice"),
+        "",
+        &["share", "--level", "manage", "web", "bob"],
+    )
+    .await;
+    assert_eq!(code, 0, "{error}");
+    assert_eq!(
+        store.0.lock().unwrap().added_shares,
+        [(test_uuid("web"), UserId(2), Access::Manage)]
+    );
+    assert!(output.contains("bob can manage web"), "{output}");
+    let (code, _, error) = run(
+        &cli,
+        user(1, "alice"),
+        "",
+        &["share", "--level", "root", "web", "bob"],
+    )
+    .await;
+    assert_eq!(code, 1);
+    assert!(error.contains("not a level"), "{error}");
+
+    // Everyone: set, list, and end.
+    let (store, _, cli) = fixture();
+    let (code, output, error) = run(
+        &cli,
+        user(1, "alice"),
+        "",
+        &["share", "--everyone", "--level", "visit", "web"],
+    )
+    .await;
+    assert_eq!(code, 0, "{error}");
+    assert!(output.contains("everyone can visit web"), "{output}");
+    assert_eq!(
+        store.0.lock().unwrap().everyone.get(&test_uuid("web")),
+        Some(&Access::Visit)
+    );
+    let (_, output, _) = run(&cli, user(1, "alice"), "", &["share", "web"]).await;
+    assert!(
+        output.contains("(everyone)") && output.contains("visit"),
+        "{output}"
+    );
+    let (code, output, _) = run(
+        &cli,
+        user(1, "alice"),
+        "",
+        &["share", "--revoke", "--everyone", "web"],
+    )
+    .await;
+    assert_eq!(code, 0);
+    assert!(
+        output.contains("no longer shared with everyone"),
+        "{output}"
+    );
+    assert!(store.0.lock().unwrap().everyone.is_empty());
+    // --everyone takes no user name.
+    let (code, _, _) = run(
+        &cli,
+        user(1, "alice"),
+        "",
+        &["share", "--everyone", "web", "bob"],
+    )
+    .await;
+    assert_eq!(code, 2);
 
     let (store, _, cli) = fixture();
     store.0.lock().unwrap().shares.insert(
@@ -937,6 +1079,7 @@ async fn share() {
         vec![Share {
             instance_uuid: test_uuid("web"),
             user_id: UserId(2),
+            level: Access::Connect,
             created_at: test_time(),
         }],
     );

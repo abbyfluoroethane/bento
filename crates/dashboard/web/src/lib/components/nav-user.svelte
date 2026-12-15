@@ -2,6 +2,8 @@
 	import EllipsisVerticalIcon from 'phosphor-svelte/lib/DotsThreeVertical';
 	import LogOutIcon from 'phosphor-svelte/lib/SignOut';
 	import UserIcon from 'phosphor-svelte/lib/UserCircle';
+	import UsersIcon from 'phosphor-svelte/lib/Users';
+	import SlidersIcon from 'phosphor-svelte/lib/SlidersHorizontal';
 	import PaletteIcon from 'phosphor-svelte/lib/Palette';
 	import * as Avatar from '#lib/components/ui/avatar/index.js';
 	import * as DropdownMenu from '#lib/components/ui/dropdown-menu/index.js';
@@ -13,6 +15,18 @@
 
 	const sidebar = Sidebar.useSidebar();
 	const initials = $derived(me.user.name.slice(0, 2).toUpperCase());
+
+	// The settings pages live in this menu. Users and Configuration are the
+	// operator pages (SPEC 19.6).
+	const pages = $derived([
+		{ title: 'Account', url: '/settings/account', icon: UserIcon },
+		...(me.operator
+			? [
+					{ title: 'Users', url: '/settings/users', icon: UsersIcon },
+					{ title: 'Configuration', url: '/settings/configuration', icon: SlidersIcon }
+				]
+			: [])
+	]);
 </script>
 
 <Sidebar.Menu>
@@ -55,18 +69,21 @@
 				</DropdownMenu.Label>
 				<DropdownMenu.Separator />
 				<DropdownMenu.Group>
-					<DropdownMenu.Item>
-						{#snippet child({ props })}
-							<a href="/settings/account" {...props}><UserIcon /> Account</a>
-						{/snippet}
-					</DropdownMenu.Item>
-					<DropdownMenu.Sub>
-						<DropdownMenu.SubTrigger><PaletteIcon /> Appearance</DropdownMenu.SubTrigger>
-						<DropdownMenu.SubContent class="min-w-44">
-							<AppearanceItems />
-						</DropdownMenu.SubContent>
-					</DropdownMenu.Sub>
+					{#each pages as item (item.url)}
+						<DropdownMenu.Item>
+							{#snippet child({ props })}
+								<a href={item.url} {...props}><item.icon /> {item.title}</a>
+							{/snippet}
+						</DropdownMenu.Item>
+					{/each}
 				</DropdownMenu.Group>
+				<DropdownMenu.Separator />
+				<DropdownMenu.Sub>
+					<DropdownMenu.SubTrigger><PaletteIcon /> Appearance</DropdownMenu.SubTrigger>
+					<DropdownMenu.SubContent class="min-w-44">
+						<AppearanceItems />
+					</DropdownMenu.SubContent>
+				</DropdownMenu.Sub>
 				<DropdownMenu.Separator />
 				<DropdownMenu.Item onSelect={signOut}>
 					<LogOutIcon />

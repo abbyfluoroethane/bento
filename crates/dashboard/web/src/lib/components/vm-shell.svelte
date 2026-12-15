@@ -27,19 +27,23 @@
 	const tab = $derived(page.url.pathname.slice(base.length).replace(/^\//, '') || 'overview');
 
 	const tabs = [
-		{ id: 'overview', label: 'Overview', owner: false },
-		{ id: 'terminal', label: 'Terminal', owner: false },
-		{ id: 'settings', label: 'Settings', owner: true },
-		{ id: 'sharing', label: 'Sharing', owner: true },
-		{ id: 'danger', label: 'Danger zone', owner: true }
+		// `needs` is what the viewer must hold to see the tab (SPEC 13.6):
+		// anyone who can see the VM, a manager, or the owner alone.
+		{ id: 'overview', label: 'Overview', needs: 'connect' },
+		{ id: 'terminal', label: 'Terminal', needs: 'connect' },
+		{ id: 'settings', label: 'Settings', needs: 'manage' },
+		{ id: 'sharing', label: 'Sharing', needs: 'owner' },
+		{ id: 'danger', label: 'Danger zone', needs: 'manage' }
 	];
 
 	$effect(() => {
 		const tabLabel = tabs.find((t) => t.id === tab)?.label ?? 'Overview';
+		// On the VM's own Overview tab the trail ends at its name, so the
+		// word "Overview" is not there twice.
 		setCrumbs(
-			{ label: 'VMs', href: '/' },
+			{ label: 'Overview', href: '/' },
 			{ label: vm?.name ?? '…', href: base, mono: true },
-			{ label: tabLabel }
+			...(tab === 'overview' ? [] : [{ label: tabLabel }])
 		);
 	});
 </script>
@@ -52,7 +56,7 @@
 				<Empty.Title>VM not found</Empty.Title>
 				<Empty.Description>This VM may have been deleted, or you may not have access to it.</Empty.Description>
 			</Empty.Header>
-			<Empty.Content><Button href="/">Go to your VMs</Button></Empty.Content>
+			<Empty.Content><Button href="/">Go to Overview</Button></Empty.Content>
 		</Empty.Root>
 	</div>
 {:else}
@@ -67,7 +71,9 @@
 					<h1 class="font-mono text-2xl font-semibold">{vm.name}</h1>
 					<StateBadge state={vm.state} />
 					{#if vm.shared_with_me}
-						<Badge variant="secondary">shared by {vm.owner}</Badge>
+						<Badge variant="secondary">
+							shared by {vm.owner} · {vm.access === 'manage' ? 'can manage' : 'can connect'}
+						</Badge>
 					{/if}
 				</div>
 			{:else}
@@ -75,7 +81,7 @@
 			{/if}
 			<div class="max-w-full overflow-x-auto">
 				<Tabs.List>
-					{#each tabs.filter((t) => !t.owner || vmPage.owner) as t (t.id)}
+					{#each tabs.filter((t) => t.needs === 'connect' || (t.needs === 'manage' && vmPage.manage) || vmPage.owner) as t (t.id)}
 						<Tabs.Trigger value={t.id}>
 							{#snippet child({ props })}
 								<a {...props} href={t.id === 'overview' ? base : `${base}/${t.id}`}>{t.label}</a>

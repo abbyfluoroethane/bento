@@ -29,11 +29,13 @@
 	</div>
 </Section>
 
+{#if vmPage.owner}
 <Section title="Delete" side>
 	<div>
 		<Button variant="destructive" onclick={() => (confirm = true)}><TrashIcon /> Delete {vm.name}</Button>
 	</div>
 </Section>
+{/if}
 
 <ConfirmDialog destructive bind:open={confirm} title="Delete {vm.name}?" action="Delete VM" typeToConfirm={vm.name} onConfirm={() => remove(vm)}>
 	{#snippet description()}

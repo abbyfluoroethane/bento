@@ -111,6 +111,12 @@ const MIGRATIONS: &[Migration] = &[
         run: image_architectures,
         foreign_keys_off: true,
     },
+    Migration {
+        version: 14,
+        name: "share_levels",
+        run: share_levels,
+        foreign_keys_off: false,
+    },
 ];
 
 /// Records which migrations a database has. Created before any of them
@@ -403,6 +409,28 @@ fn runners_and_slots(tx: &Transaction<'_>) -> rusqlite::Result<()> {
         ))?;
     }
     Ok(())
+}
+
+/// Gives each share a level and adds the share with everyone (SPEC 13.6).
+///
+/// A share made before levels existed let its user open the website and a
+/// shell, and change nothing. That is `connect`, so the column defaults to
+/// it and every existing row keeps what it granted. `schema.sql` has both
+/// changes for a new database; such a database only records the version.
+fn share_levels(tx: &Transaction<'_>) -> rusqlite::Result<()> {
+    if !has_column(tx, "shares", "level")? {
+        tx.execute_batch(
+            "ALTER TABLE shares ADD COLUMN level TEXT NOT NULL DEFAULT 'connect' \
+             CHECK (level IN ('visit', 'connect', 'manage'));",
+        )?;
+    }
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS everyone_shares (
+             instance_uuid TEXT    PRIMARY KEY REFERENCES instances(uuid) ON DELETE CASCADE,
+             level         TEXT    NOT NULL CHECK (level IN ('visit', 'connect', 'manage')),
+             created_at    TEXT    NOT NULL
+         );",
+    )
 }
 
 /// Adds the table that records what a runner last said (SPEC 15.7).
@@ -1709,5 +1737,51 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM image_versions", [], |row| row.get(0))
             .unwrap();
         assert_eq!(versions, 1);
+    }
+
+    /// A share made before levels existed keeps what it granted, and the
+    /// migration can meet a database that already has the change.
+    #[test]
+    fn share_levels_keep_old_shares_at_connect_and_run_twice() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE instances (uuid TEXT PRIMARY KEY);
+             CREATE TABLE shares (
+                 instance_uuid TEXT    NOT NULL REFERENCES instances(uuid) ON DELETE CASCADE,
+                 user_id       INTEGER NOT NULL,
+                 created_at    TEXT    NOT NULL,
+                 PRIMARY KEY (instance_uuid, user_id)
+             );
+             INSERT INTO instances (uuid) VALUES ('a');
+             INSERT INTO shares (instance_uuid, user_id, created_at) VALUES ('a', 7, 'then');",
+        )
+        .unwrap();
+        for _ in 0..2 {
+            let tx = conn.transaction().unwrap();
+            share_levels(&tx).unwrap();
+            tx.commit().unwrap();
+        }
+        let level: String = conn
+            .query_row("SELECT level FROM shares WHERE user_id = 7", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(level, "connect");
+        // The new table is there, empty, and refuses a level that is not one.
+        let rows: i64 = conn
+            .query_row("SELECT COUNT(*) FROM everyone_shares", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(rows, 0);
+        assert!(
+            conn.execute(
+                "INSERT INTO everyone_shares (instance_uuid, level, created_at) VALUES ('a', 'root', 'now')",
+                [],
+            )
+            .is_err()
+        );
+        assert!(
+            conn.execute("UPDATE shares SET level = 'root' WHERE user_id = 7", [])
+                .is_err()
+        );
     }
 }

@@ -85,7 +85,8 @@ pub(crate) struct AuthAccess(pub(crate) Store);
 #[async_trait]
 impl bento_auth::AccessStore for AuthAccess {
     async fn has_access(&self, uuid: InstanceId, user_id: UserId) -> Result<bool, BackendError> {
-        self.0.has_access(uuid, user_id).await.map_err(backend)
+        // The website is the lowest level: any share opens it (SPEC 13.6).
+        self.0.may_visit(uuid, user_id).await.map_err(backend)
     }
 }
 

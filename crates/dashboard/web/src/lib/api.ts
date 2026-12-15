@@ -5,6 +5,8 @@
 export type State = 'provisioning' | 'starting' | 'running' | 'stopped';
 export type Visibility = 'off' | 'private' | 'public';
 export type Arch = 'x86_64' | 'aarch64';
+/** What a share grants (SPEC 13.6). Each level includes the ones before it. */
+export type Access = 'visit' | 'connect' | 'manage';
 
 export interface Usage {
 	instances: number;
@@ -43,6 +45,8 @@ export interface Instance {
 	created_at: string;
 	last_seen_at: string;
 	shared_with_me: boolean;
+	/** What the viewer may do. A listed VM is at least `connect`. */
+	access: 'owner' | 'manage' | 'connect';
 }
 
 export interface Series {
@@ -73,7 +77,14 @@ export interface InstanceMetrics {
 
 export interface Share {
 	user: string;
+	level: Access;
 	created_at: string;
+}
+
+export interface Shares {
+	/** The level every account holds, or null when not shared with everyone. */
+	everyone: Access | null;
+	users: Share[];
 }
 
 export interface ImageStatus {
@@ -218,9 +229,13 @@ export const api = {
 			`/api/instances/${enc(uuid)}/metrics?window=${windowSeconds}`
 		),
 
-	shares: (uuid: string) => call<Share[]>('GET', `/api/instances/${enc(uuid)}/shares`),
-	addShare: (uuid: string, user: string) =>
-		call<Share>('POST', `/api/instances/${enc(uuid)}/shares`, { user }),
+	shares: (uuid: string) => call<Shares>('GET', `/api/instances/${enc(uuid)}/shares`),
+	/** Shares with a user, or changes the level of the share they have. */
+	addShare: (uuid: string, user: string, level: Access) =>
+		call<Share>('POST', `/api/instances/${enc(uuid)}/shares`, { user, level }),
+	setEveryone: (uuid: string, level: Access | null) =>
+		call<{ level: Access | null }>('PUT', `/api/instances/${enc(uuid)}/everyone`, { level }),
+	userNames: () => call<string[]>('GET', '/api/user-names'),
 	removeShare: (uuid: string, user: string) =>
 		call<void>('DELETE', `/api/instances/${enc(uuid)}/shares/${enc(user)}`),
 

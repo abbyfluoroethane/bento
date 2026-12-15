@@ -4,7 +4,7 @@ use axum::http::{Request, StatusCode};
 use axum::response::{IntoResponse, Response};
 use bento_store::Usage;
 use bento_types::{
-    Arch, Checksum, DesiredState, Instance, InstanceId, MacAddr, User, UserId, Visibility,
+    Access, Arch, Checksum, DesiredState, Instance, InstanceId, MacAddr, User, UserId, Visibility,
 };
 use serde::{Deserialize, Serialize};
 use std::net::Ipv4Addr;
@@ -36,6 +36,9 @@ pub(crate) struct InstanceJson {
     pub(crate) created_at: String,
     pub(crate) last_seen_at: String,
     pub(crate) shared_with_me: bool,
+    /// What the viewer may do: `owner`, or the level a share gives
+    /// (SPEC 13.6). A listed instance is at least `connect`.
+    pub(crate) access: String,
 }
 
 pub(crate) async fn instance_json(
@@ -44,6 +47,21 @@ pub(crate) async fn instance_json(
     viewer: &User,
     owners: &mut std::collections::HashMap<UserId, String>,
 ) -> InstanceJson {
+    let access = if instance.owner_id == viewer.id {
+        "owner".to_owned()
+    } else {
+        state
+            .0
+            .store
+            .access_for(instance.uuid, viewer.id)
+            .await
+            .ok()
+            .flatten()
+            // A row only reaches here after a read check, so the floor is
+            // connect when the lookup fails.
+            .unwrap_or(Access::Connect)
+            .to_string()
+    };
     let owner = if let Some(owner) = owners.get(&instance.owner_id) {
         owner.clone()
     } else {
@@ -78,6 +96,7 @@ pub(crate) async fn instance_json(
         created_at: rfc3339(instance.created_at),
         last_seen_at: optional_rfc3339(instance.last_seen_at),
         shared_with_me: instance.owner_id != viewer.id,
+        access,
     }
 }
 
@@ -131,16 +150,26 @@ pub(crate) async fn list_instances(
     ))
 }
 
-pub(crate) async fn can_read_instance(state: &AppState, instance: &Instance, user: &User) -> bool {
-    if instance.owner_id == user.id {
-        return true;
-    }
+/// The level the user holds on the instance through shares, or `None`.
+/// A store failure reads as no share: the check fails closed.
+async fn share_level(state: &AppState, instance: &Instance, user: &User) -> Option<Access> {
     state
         .0
         .store
-        .shares_for(instance.uuid)
+        .access_for(instance.uuid, user.id)
         .await
-        .is_ok_and(|shares| shares.iter().any(|share| share.user_id == user.id))
+        .ok()
+        .flatten()
+}
+
+/// Whether the user may see the instance in the dashboard and open its
+/// terminal: the owner, or `connect` and above (SPEC 13.6). A `visit`
+/// share opens the website only.
+pub(crate) async fn can_read_instance(state: &AppState, instance: &Instance, user: &User) -> bool {
+    instance.owner_id == user.id
+        || share_level(state, instance, user)
+            .await
+            .is_some_and(|level| level >= Access::Connect)
 }
 
 pub(crate) async fn get_instance(
@@ -159,6 +188,9 @@ pub(crate) async fn get_instance(
     ))
 }
 
+/// The instance, for what only its owner may do: delete it and change its
+/// shares (SPEC 13.6). A user who can see it gets 403; anyone else gets the
+/// 404 of an unknown UUID.
 pub(crate) async fn owned_instance(
     state: &AppState,
     uuid: &str,
@@ -168,11 +200,31 @@ pub(crate) async fn owned_instance(
     if instance.owner_id == user.id {
         return Ok(instance);
     }
-    match state.0.store.shares_for(instance.uuid).await {
-        Ok(shares) if shares.iter().any(|share| share.user_id == user.id) => {
-            Err(StatusError::new(StatusCode::FORBIDDEN, "only the owner may do this").into())
+    if can_read_instance(state, &instance, user).await {
+        Err(StatusError::new(StatusCode::FORBIDDEN, "only the owner may do this").into())
+    } else {
+        Err(not_found().into())
+    }
+}
+
+/// The instance, for a change to it: power, settings, and copy. The owner
+/// and a `manage` share pass. A user who can only connect gets 403; anyone
+/// else gets the 404 of an unknown UUID (SPEC 13.6).
+pub(crate) async fn managed_instance(
+    state: &AppState,
+    uuid: &str,
+    user: &User,
+) -> Result<Instance, HandlerError> {
+    let instance = state.0.store.instance(crate::instance_id(uuid)?).await?;
+    if instance.owner_id == user.id {
+        return Ok(instance);
+    }
+    match share_level(state, &instance, user).await {
+        Some(Access::Manage) => Ok(instance),
+        Some(Access::Connect) => {
+            Err(StatusError::new(StatusCode::FORBIDDEN, "you need manage access to do this").into())
         }
-        _ => Err(not_found().into()),
+        Some(Access::Visit) | None => Err(not_found().into()),
     }
 }
 
@@ -290,7 +342,7 @@ pub(crate) async fn lifecycle_action(
     uuid: String,
     action: Action,
 ) -> Result<Response, HandlerError> {
-    let instance = owned_instance(&state, &uuid, &user).await?;
+    let instance = managed_instance(&state, &uuid, &user).await?;
     action.run(&*state.0.lifecycle, instance.uuid).await?;
     Ok(json_response(
         StatusCode::ACCEPTED,
@@ -352,7 +404,7 @@ pub(crate) async fn rename_instance(
     AxumPath(uuid): AxumPath<String>,
     request: Request<Body>,
 ) -> Result<Response, HandlerError> {
-    let instance = owned_instance(&state, &uuid, &user).await?;
+    let instance = managed_instance(&state, &uuid, &user).await?;
     let request: RenameRequest = decode_json(request).await?;
     if !valid_name(&request.new_name) {
         return Ok(error_response(StatusCode::BAD_REQUEST, BAD_NAME));
@@ -386,7 +438,7 @@ pub(crate) async fn copy_instance(
     AxumPath(uuid): AxumPath<String>,
     request: Request<Body>,
 ) -> Result<Response, HandlerError> {
-    let source = owned_instance(&state, &uuid, &user).await?;
+    let source = managed_instance(&state, &uuid, &user).await?;
     let request: CopyRequest = decode_json(request).await?;
     if !valid_name(&request.name) {
         return Ok(error_response(StatusCode::BAD_REQUEST, BAD_NAME));
@@ -439,7 +491,7 @@ pub(crate) async fn resize_instance(
     AxumPath(uuid): AxumPath<String>,
     request: Request<Body>,
 ) -> Result<Response, HandlerError> {
-    let instance = owned_instance(&state, &uuid, &user).await?;
+    let instance = managed_instance(&state, &uuid, &user).await?;
     let request: ResizeRequest = decode_json(request).await?;
     let spec = ResizeSpec {
         vcpu: if request.vcpu == 0 {
@@ -489,7 +541,7 @@ pub(crate) async fn set_port(
     AxumPath(uuid): AxumPath<String>,
     request: Request<Body>,
 ) -> Result<Response, HandlerError> {
-    let instance = owned_instance(&state, &uuid, &user).await?;
+    let instance = managed_instance(&state, &uuid, &user).await?;
     let request: PortRequest = decode_json(request).await?;
     let port = request.port;
     if port == 0 {
@@ -514,7 +566,7 @@ pub(crate) async fn set_visibility(
     AxumPath(uuid): AxumPath<String>,
     request: Request<Body>,
 ) -> Result<Response, HandlerError> {
-    let instance = owned_instance(&state, &uuid, &user).await?;
+    let instance = managed_instance(&state, &uuid, &user).await?;
     let request: VisibilityRequest = decode_json(request).await?;
     let visibility = match request.visibility.as_str() {
         "off" => Visibility::Off,

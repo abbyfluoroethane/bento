@@ -15,7 +15,13 @@ export class VmPage {
 	constructor(readonly uuid: string) {}
 
 	get owner() {
-		return this.vm !== null && !this.vm.shared_with_me;
+		return this.vm?.access === 'owner';
+	}
+
+	/** May change the VM: the owner, or a share at the manage level
+	 *  (SPEC 13.6). Delete and sharing stay with the owner. */
+	get manage() {
+		return this.vm?.access === 'owner' || this.vm?.access === 'manage';
 	}
 
 	async refresh() {

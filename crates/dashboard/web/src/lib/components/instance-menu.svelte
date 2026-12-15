@@ -21,7 +21,9 @@
 
 	let { vm }: { vm: Instance } = $props();
 	let confirmDelete = $state(false);
-	const owner = $derived(!vm.shared_with_me);
+	// Power and settings need manage; delete needs the owner (SPEC 13.6).
+	const owner = $derived(vm.access === 'owner');
+	const manage = $derived(owner || vm.access === 'manage');
 
 	async function copySsh() {
 		if (await copyText(session.ssh(vm.name))) toast.success('SSH command copied');
@@ -38,7 +40,7 @@
 		{/snippet}
 	</DropdownMenu.Trigger>
 	<DropdownMenu.Content align="end" class="w-48">
-		{#if owner}
+		{#if manage}
 			{#if vm.state === 'stopped'}
 				<DropdownMenu.Item onSelect={() => power(vm, 'start')}><PlayIcon /> Start</DropdownMenu.Item>
 			{:else}
@@ -64,12 +66,14 @@
 				{/snippet}
 			</DropdownMenu.Item>
 		{/if}
-		{#if owner}
+		{#if manage}
 			<DropdownMenu.Item>
 				{#snippet child({ props })}
 					<a href="/vm/{vm.uuid}/settings" {...props}><SettingsIcon /> Settings</a>
 				{/snippet}
 			</DropdownMenu.Item>
+			{/if}
+		{#if owner}
 			<DropdownMenu.Separator />
 			<DropdownMenu.Item variant="destructive" onSelect={() => (confirmDelete = true)}>
 				<TrashIcon /> Delete

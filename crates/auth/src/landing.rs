@@ -108,7 +108,7 @@ impl Service {
     /// The sign-in page. It carries its own styling because it is served
     /// without a session.
     pub(crate) fn splash_page(&self) -> String {
-        crate::page::sign_in_page(self.provider_name.as_deref(), &self.base_domain)
+        crate::page::sign_in_page(self.provider_name.as_deref())
     }
 
     /// The splash for a refused probe, with the cookies that stop a repeat.
@@ -272,9 +272,7 @@ mod tests {
         let body = test.service.splash_page();
         assert!(body.contains("wordmark.png"), "{body}");
         assert!(body.contains(r#"href="/login">Sign in</a>"#));
-        assert!(
-            splash("Sign in with id.example", "b.example").contains(">Sign in with id.example</a>")
-        );
+        assert!(splash("Sign in with id.example").contains(">Sign in with id.example</a>"));
     }
 
     /// Signing out of Bento leaves the provider's session alone, so a

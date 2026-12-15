@@ -744,7 +744,14 @@ mod tests {
             .create_instance(instance.clone(), Duration::ZERO, Capacity::unbounded())
             .await
             .unwrap();
-        store.add_share(instance.uuid, other.id).await.unwrap();
+        store
+            .add_share(instance.uuid, other.id, bento_types::Access::Connect)
+            .await
+            .unwrap();
+        store
+            .set_everyone_share(instance.uuid, Some(bento_types::Access::Visit))
+            .await
+            .unwrap();
         let deleted = store.delete_instance(instance.uuid).await.unwrap();
         assert_eq!(deleted.uuid, instance.uuid);
         assert_eq!(deleted.name, "web");
@@ -753,6 +760,9 @@ mod tests {
             Err(Error::NotFound)
         ));
         assert!(store.shares_for(instance.uuid).await.unwrap().is_empty());
+        // The share with everyone goes with the instance too (SPEC 14.2).
+        assert!(store.everyone_share(instance.uuid).await.unwrap().is_none());
+        assert!(!store.may_visit(instance.uuid, other.id).await.unwrap());
         assert_eq!(
             store.released_name("web").await.unwrap().previous_owner_id,
             owner.id

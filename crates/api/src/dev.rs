@@ -108,10 +108,7 @@ async fn dev_server() {
     let app = fx.app.clone().merge(bento_dashboard::router()).route(
         "/dev/sign-in",
         axum::routing::get(|| async {
-            axum::response::Html(bento_auth::sign_in_page(
-                Some("id.example.org"),
-                "bento.example.org",
-            ))
+            axum::response::Html(bento_auth::sign_in_page(Some("id.example.org")))
         }),
     );
     let listener = tokio::net::TcpListener::bind(format!("127.0.0.1:{port}"))
@@ -218,6 +215,19 @@ fn seed_demo(fx: &crate::tests::Fixture) {
             0,
             5,
         ),
+        // Zack's, shared with everyone, so it is in every user's lists.
+        (
+            "wiki",
+            fx.bob.id,
+            InstanceState::Running,
+            "10.100.2.3",
+            "debian-13",
+            (2, 2048, 20),
+            Visibility::Private,
+            80,
+            0,
+            6,
+        ),
     ];
     for (name, owner, state, address, image, resources, visibility, port, days_seen, days_old) in
         rows
@@ -251,9 +261,19 @@ fn seed_demo(fx: &crate::tests::Fixture) {
         vec![bento_types::Share {
             instance_uuid: "00000000-0000-0000-017d-4494a146f8ee".parse().unwrap(),
             user_id: fx.alice.id,
+            // The viewer can manage this one, so its Settings tab shows.
+            level: bento_types::Access::Manage,
             created_at: now - Duration::days(4),
         }],
     );
+    // The viewer reaches "wiki" only through the share with everyone.
+    data.everyone
+        .insert(test_uuid("wiki"), bento_types::Access::Connect);
+    // More accounts, so the user picker on the sharing page has a list.
+    for (id, name) in [(3, "mei"), (4, "sol"), (5, "kit"), (6, "noor")] {
+        let account = crate::tests::user(id, name, &format!("{name}@example.org"), 0);
+        data.users.insert(account.id, account);
+    }
 }
 
 /// An image with two architectures and a retired one, for the pages that
