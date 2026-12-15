@@ -5,7 +5,7 @@ use async_trait::async_trait;
 use bento_hypervisor::StopResult;
 use bento_store::Error as StoreError;
 use bento_types::{
-    Arch, ImageStatus, Instance, InstanceId, Share, SshKey, User, UserId, Visibility,
+    Access, Arch, ImageStatus, Instance, InstanceId, Share, SshKey, User, UserId, Visibility,
 };
 
 /// Why a call across a CLI integration seam failed. The command line words a
@@ -45,11 +45,27 @@ pub trait Store: Send + Sync {
         instance_uuid: InstanceId,
         user_id: UserId,
     ) -> Result<bool, BackendError>;
+    /// The level shares give the user on the instance, ignoring ownership.
+    async fn access_for(
+        &self,
+        instance_uuid: InstanceId,
+        user_id: UserId,
+    ) -> Result<Option<Access>, BackendError>;
     async fn add_share(
         &self,
         instance_uuid: InstanceId,
         user_id: UserId,
+        level: Access,
     ) -> Result<(), BackendError>;
+    async fn set_everyone_share(
+        &self,
+        instance_uuid: InstanceId,
+        level: Option<Access>,
+    ) -> Result<(), BackendError>;
+    async fn everyone_share(
+        &self,
+        instance_uuid: InstanceId,
+    ) -> Result<Option<Access>, BackendError>;
     async fn remove_share(
         &self,
         instance_uuid: InstanceId,
@@ -95,12 +111,33 @@ impl Store for bento_store::Store {
     ) -> Result<bool, BackendError> {
         Ok(self.has_access(instance_uuid, user_id).await?)
     }
+    async fn access_for(
+        &self,
+        instance_uuid: InstanceId,
+        user_id: UserId,
+    ) -> Result<Option<Access>, BackendError> {
+        Ok(self.access_for(instance_uuid, user_id).await?)
+    }
     async fn add_share(
         &self,
         instance_uuid: InstanceId,
         user_id: UserId,
+        level: Access,
     ) -> Result<(), BackendError> {
-        Ok(self.add_share(instance_uuid, user_id).await?)
+        Ok(self.add_share(instance_uuid, user_id, level).await?)
+    }
+    async fn set_everyone_share(
+        &self,
+        instance_uuid: InstanceId,
+        level: Option<Access>,
+    ) -> Result<(), BackendError> {
+        Ok(self.set_everyone_share(instance_uuid, level).await?)
+    }
+    async fn everyone_share(
+        &self,
+        instance_uuid: InstanceId,
+    ) -> Result<Option<Access>, BackendError> {
+        Ok(self.everyone_share(instance_uuid).await?)
     }
     async fn remove_share(
         &self,

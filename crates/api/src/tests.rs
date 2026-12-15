@@ -5,8 +5,8 @@ use std::time::Duration;
 
 use axum::http::{HeaderMap, Method};
 use bento_types::{
-    Arch, ArchStatus, Checksum, DesiredState, HostId, Image, ImageHolder, ImageStatus, MacAddr,
-    State as InstanceState, UserId,
+    Access, Arch, ArchStatus, Checksum, DesiredState, HostId, Image, ImageHolder, ImageStatus,
+    MacAddr, State as InstanceState, UserId,
 };
 use tower::ServiceExt;
 
@@ -17,6 +17,7 @@ pub(crate) struct FakeData {
     pub(crate) users: HashMap<UserId, User>,
     pub(crate) instances: HashMap<InstanceId, Instance>,
     pub(crate) shares: HashMap<InstanceId, Vec<Share>>,
+    pub(crate) everyone: HashMap<InstanceId, Access>,
     pub(crate) keys: HashMap<UserId, Vec<SshKey>>,
     pub(crate) images: Vec<Image>,
     pub(crate) statuses: Vec<ImageStatus>,
@@ -48,6 +49,17 @@ pub(crate) fn test_uuid(name: &str) -> InstanceId {
         name.bytes()
             .fold(1u128, |id, byte| id * 257 + u128::from(byte)),
     )
+}
+
+/// The level shares give a user: the higher of the user's own share and
+/// the share with everyone.
+fn level_in(data: &FakeData, uuid: InstanceId, user_id: UserId) -> Option<Access> {
+    let own = data
+        .shares
+        .get(&uuid)
+        .and_then(|shares| shares.iter().find(|share| share.user_id == user_id))
+        .map(|share| share.level);
+    own.max(data.everyone.get(&uuid).copied())
 }
 
 fn not_found_error() -> BackendError {
@@ -122,12 +134,17 @@ impl Store for FakeStore {
     }
 
     async fn instances_shared_with(&self, user_id: UserId) -> Result<Vec<Instance>, BackendError> {
+        // As the store does: connect and above, through the user's own
+        // share or the share with everyone, and never the user's own.
         let data = self.data.lock().unwrap();
         Ok(data
-            .shares
-            .iter()
-            .filter(|(_, shares)| shares.iter().any(|share| share.user_id == user_id))
-            .filter_map(|(uuid, _)| data.instances.get(uuid).cloned())
+            .instances
+            .values()
+            .filter(|instance| instance.owner_id != user_id)
+            .filter(|instance| {
+                level_in(&data, instance.uuid, user_id).is_some_and(|l| l >= Access::Connect)
+            })
+            .cloned()
             .collect())
     }
 
@@ -142,21 +159,58 @@ impl Store for FakeStore {
             .collect())
     }
 
+    async fn access_for(
+        &self,
+        instance_uuid: InstanceId,
+        user_id: UserId,
+    ) -> Result<Option<Access>, BackendError> {
+        Ok(level_in(&self.data.lock().unwrap(), instance_uuid, user_id))
+    }
+
     async fn add_share(
         &self,
         instance_uuid: InstanceId,
         user_id: UserId,
+        level: Access,
     ) -> Result<(), BackendError> {
         let mut data = self.data.lock().unwrap();
         let shares = data.shares.entry(instance_uuid).or_default();
-        if !shares.iter().any(|share| share.user_id == user_id) {
-            shares.push(Share {
+        match shares.iter_mut().find(|share| share.user_id == user_id) {
+            Some(share) => share.level = level,
+            None => shares.push(Share {
                 instance_uuid,
                 user_id,
+                level,
                 created_at: OffsetDateTime::UNIX_EPOCH,
-            });
+            }),
         }
         Ok(())
+    }
+
+    async fn set_everyone_share(
+        &self,
+        instance_uuid: InstanceId,
+        level: Option<Access>,
+    ) -> Result<(), BackendError> {
+        let mut data = self.data.lock().unwrap();
+        match level {
+            Some(level) => data.everyone.insert(instance_uuid, level),
+            None => data.everyone.remove(&instance_uuid),
+        };
+        Ok(())
+    }
+
+    async fn everyone_share(
+        &self,
+        instance_uuid: InstanceId,
+    ) -> Result<Option<Access>, BackendError> {
+        Ok(self
+            .data
+            .lock()
+            .unwrap()
+            .everyone
+            .get(&instance_uuid)
+            .copied())
     }
 
     async fn remove_share(
@@ -648,6 +702,7 @@ pub(crate) fn fixture_with(metrics: Arc<dyn Metrics>, operators: &[&str]) -> Fix
             vec![Share {
                 instance_uuid: "00000000-0000-0000-0000-0000000166c7".parse().unwrap(),
                 user_id: alice.id,
+                level: Access::Connect,
                 created_at: OffsetDateTime::UNIX_EPOCH,
             }],
         );
@@ -752,6 +807,8 @@ async fn authentication_is_required_on_every_route() {
         (Method::GET, format!("{id}/shares")),
         (Method::POST, format!("{id}/shares")),
         (Method::DELETE, format!("{id}/shares/bob")),
+        (Method::PUT, format!("{id}/everyone")),
+        (Method::GET, "/api/user-names".to_owned()),
         (Method::GET, "/api/images".to_owned()),
         (Method::POST, "/api/images".to_owned()),
         (Method::GET, "/api/ssh-keys".to_owned()),
@@ -1195,7 +1252,7 @@ async fn shares_can_be_added_listed_and_removed_only_by_the_owner() {
         "",
     )
     .await;
-    let shares: Vec<ShareJson> = decode(&response);
+    let shares = decode::<SharesJson>(&response).users;
     assert_eq!(shares.len(), 1);
     assert_eq!(shares[0].user, "bob");
     let response = request(
@@ -1213,7 +1270,7 @@ async fn shares_can_be_added_listed_and_removed_only_by_the_owner() {
         "",
     )
     .await;
-    assert!(decode::<Vec<ShareJson>>(&response).is_empty());
+    assert!(decode::<SharesJson>(&response).users.is_empty());
 
     let fixture = self::fixture();
     let response = request(
@@ -1837,4 +1894,194 @@ async fn copy_clones_a_stopped_instance_for_its_owner_only() {
     assert_eq!((copy.vcpu, copy.memory_mib, copy.disk_gib), (1, 1024, 30));
     let calls = fixture.lifecycle.calls.lock().unwrap();
     assert!(calls.iter().any(|call| call.ends_with(" db2")), "{calls:?}");
+}
+
+/// What each level opens through the API (SPEC 13.6). "db" is Bob's; Alice
+/// acts on it with each level in turn, through her own share and through
+/// the share with everyone.
+#[tokio::test]
+async fn each_share_level_opens_what_it_names_and_no_more() {
+    let db: InstanceId = "00000000-0000-0000-0000-0000000166c7".parse().unwrap();
+    let path = "/api/instances/00000000-0000-0000-0000-0000000166c7";
+    // (level, sees it, may change it)
+    let cases = [
+        (None, false, false),
+        (Some(Access::Visit), false, false),
+        (Some(Access::Connect), true, false),
+        (Some(Access::Manage), true, true),
+    ];
+    for through_everyone in [false, true] {
+        for (level, sees, changes) in cases {
+            let fixture = fixture();
+            {
+                let mut data = fixture.store.data.lock().unwrap();
+                data.shares.clear();
+                match (level, through_everyone) {
+                    (Some(level), true) => {
+                        data.everyone.insert(db, level);
+                    }
+                    (Some(level), false) => data.shares.entry(db).or_default().push(Share {
+                        instance_uuid: db,
+                        user_id: fixture.alice.id,
+                        level,
+                        created_at: OffsetDateTime::UNIX_EPOCH,
+                    }),
+                    (None, _) => {}
+                }
+            }
+            let case = format!("{level:?}, everyone: {through_everyone}");
+            let app = &fixture.app;
+
+            // Seeing it: the row, the list, and the charts.
+            let seen = if sees {
+                StatusCode::OK
+            } else {
+                StatusCode::NOT_FOUND
+            };
+            assert_eq!(
+                request(app, Method::GET, path, "").await.status,
+                seen,
+                "{case}"
+            );
+            let metrics = request(app, Method::GET, &format!("{path}/metrics"), "").await;
+            assert_eq!(metrics.status, seen, "{case}");
+            let list: InstanceListResponse =
+                decode(&request(app, Method::GET, "/api/instances", "").await);
+            assert_eq!(
+                list.instances.iter().any(|i| i.name == "db"),
+                sees,
+                "{case}"
+            );
+            if let Some(row) = list.instances.iter().find(|i| i.name == "db") {
+                assert_eq!(row.access, level.unwrap().as_str(), "{case}");
+                assert!(row.shared_with_me, "{case}");
+            }
+
+            // Changing it: power, settings, and copy. A user who can only
+            // see it is told so; one who cannot see it gets the 404 of an
+            // unknown instance.
+            let refused = if sees {
+                StatusCode::FORBIDDEN
+            } else {
+                StatusCode::NOT_FOUND
+            };
+            for (action, body, ok) in [
+                ("start", "", StatusCode::ACCEPTED),
+                ("stop", "", StatusCode::ACCEPTED),
+                ("restart", "", StatusCode::ACCEPTED),
+                ("port", r#"{"port":8080}"#, StatusCode::OK),
+                ("visibility", r#"{"visibility":"private"}"#, StatusCode::OK),
+                ("resize", r#"{"vcpu":2}"#, StatusCode::OK),
+                ("rename", r#"{"new_name":"db9"}"#, StatusCode::OK),
+            ] {
+                let response = request(app, Method::POST, &format!("{path}/{action}"), body).await;
+                let expected = if changes { ok } else { refused };
+                assert_eq!(response.status, expected, "{case}: {action}");
+            }
+            // The copy belongs to the user who made it.
+            let copy = request(
+                app,
+                Method::POST,
+                &format!("{path}/copy"),
+                r#"{"name":"db-copy"}"#,
+            )
+            .await;
+            if changes {
+                assert_eq!(copy.status, StatusCode::CREATED, "{case}");
+                assert_eq!(decode::<InstanceJson>(&copy).owner, "alice", "{case}");
+            } else {
+                assert_eq!(copy.status, refused, "{case}");
+            }
+
+            // Never, at any level: delete it or change who it is shared with.
+            for (method, tail, body) in [
+                (Method::DELETE, "", ""),
+                (Method::GET, "/shares", ""),
+                (
+                    Method::POST,
+                    "/shares",
+                    r#"{"user":"alice","level":"manage"}"#,
+                ),
+                (Method::DELETE, "/shares/alice", ""),
+                (Method::PUT, "/everyone", r#"{"level":"manage"}"#),
+            ] {
+                let response = request(app, method.clone(), &format!("{path}{tail}"), body).await;
+                assert_eq!(response.status, refused, "{case}: {method} {tail}");
+            }
+            assert!(
+                fixture
+                    .store
+                    .data
+                    .lock()
+                    .unwrap()
+                    .instances
+                    .contains_key(&db),
+                "{case}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_owner_sets_levels_for_a_user_and_for_everyone() {
+    let fixture = fixture();
+    let web = "/api/instances/00000000-0000-0000-0000-0000017b573f";
+
+    // A share with a level, then the same user at another level: one row.
+    for level in ["visit", "manage"] {
+        let body = format!(r#"{{"user":"bob","level":"{level}"}}"#);
+        let response = request(&fixture.app, Method::POST, &format!("{web}/shares"), &body).await;
+        assert_eq!(response.status, StatusCode::CREATED, "{level}");
+    }
+    // Without a level a share is what it was before levels: connect.
+    let response = request(
+        &fixture.app,
+        Method::POST,
+        &format!("{web}/shares"),
+        r#"{"user":"bob"}"#,
+    )
+    .await;
+    assert_eq!(decode::<ShareJson>(&response).level, Access::Connect);
+    let response = request(
+        &fixture.app,
+        Method::POST,
+        &format!("{web}/shares"),
+        r#"{"user":"bob","level":"root"}"#,
+    )
+    .await;
+    assert_eq!(response.status, StatusCode::BAD_REQUEST);
+
+    // Everyone: set, read back, change, and end.
+    for (body, expected) in [
+        (r#"{"level":"visit"}"#, Some(Access::Visit)),
+        (r#"{"level":"connect"}"#, Some(Access::Connect)),
+        (r#"{"level":null}"#, None),
+    ] {
+        let response = request(&fixture.app, Method::PUT, &format!("{web}/everyone"), body).await;
+        assert_eq!(response.status, StatusCode::OK, "{body}");
+        let shares: SharesJson =
+            decode(&request(&fixture.app, Method::GET, &format!("{web}/shares"), "").await);
+        assert_eq!(shares.everyone, expected, "{body}");
+        assert_eq!(shares.users.len(), 1);
+        assert_eq!(shares.users[0].level, Access::Connect);
+    }
+    let response = request(
+        &fixture.app,
+        Method::PUT,
+        &format!("{web}/everyone"),
+        r#"{"level":"root"}"#,
+    )
+    .await;
+    assert_eq!(response.status, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn any_user_can_list_the_account_names_and_nothing_more() {
+    let fixture = fixture();
+    // Bob is not an operator.
+    *fixture.auth.0.lock().unwrap() = Some(fixture.bob.clone());
+    let response = request(&fixture.app, Method::GET, "/api/user-names", "").await;
+    assert_eq!(response.status, StatusCode::OK);
+    assert_eq!(decode::<Vec<String>>(&response), ["alice", "bob"]);
+    assert!(!String::from_utf8_lossy(&response.body).contains('@'));
 }

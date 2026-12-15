@@ -2,7 +2,7 @@ use axum::body::Body;
 use axum::extract::{Extension, Path as AxumPath, State};
 use axum::http::{HeaderValue, Request, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use bento_types::{SshKey, User, UserId};
+use bento_types::{Access, SshKey, User, UserId};
 use russh::keys::{HashAlg, PublicKey};
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
@@ -15,7 +15,17 @@ use crate::{
 #[derive(Debug, Serialize, Deserialize)]
 pub(crate) struct ShareJson {
     pub(crate) user: String,
+    pub(crate) level: Access,
     pub(crate) created_at: String,
+}
+
+/// Who an instance is shared with (SPEC 13.6).
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) struct SharesJson {
+    /// The level every account holds, or `null` when it is not shared with
+    /// everyone.
+    pub(crate) everyone: Option<Access>,
+    pub(crate) users: Vec<ShareJson>,
 }
 
 pub(crate) async fn list_shares(
@@ -25,7 +35,7 @@ pub(crate) async fn list_shares(
 ) -> Result<Response, HandlerError> {
     let instance = owned_instance(&state, &uuid, &user).await?;
     let shares = state.0.store.shares_for(instance.uuid).await?;
-    let mut response = Vec::with_capacity(shares.len());
+    let mut users = Vec::with_capacity(shares.len());
     for share in shares {
         let name = state
             .0
@@ -34,20 +44,38 @@ pub(crate) async fn list_shares(
             .await
             .map(|user| user.name)
             .unwrap_or_default();
-        response.push(ShareJson {
+        users.push(ShareJson {
             user: name,
+            level: share.level,
             created_at: rfc3339(share.created_at),
         });
     }
-    Ok(json_response(StatusCode::OK, &response))
+    users.sort_by(|left, right| left.user.cmp(&right.user));
+    Ok(json_response(
+        StatusCode::OK,
+        &SharesJson {
+            everyone: state.0.store.everyone_share(instance.uuid).await?,
+            users,
+        },
+    ))
+}
+
+/// What a share granted before levels existed, for a request that names
+/// none (SPEC 13.6).
+fn default_level() -> Access {
+    Access::Connect
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ShareRequest {
     user: String,
+    #[serde(default = "default_level")]
+    level: Access,
 }
 
+/// Shares an instance with a user, or changes the level of the share that
+/// user has. Only the owner may (SPEC 13.6).
 pub(crate) async fn add_share(
     State(state): State<AppState>,
     Extension(user): Extension<User>,
@@ -73,14 +101,68 @@ pub(crate) async fn add_share(
             "you already own this instance",
         ));
     }
-    state.0.store.add_share(instance.uuid, target.id).await?;
+    state
+        .0
+        .store
+        .add_share(instance.uuid, target.id, request.level)
+        .await?;
     Ok(json_response(
         StatusCode::CREATED,
         &ShareJson {
             user: target.name,
+            level: request.level,
             created_at: String::new(),
         },
     ))
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct EveryoneRequest {
+    /// The level for every account, or `null` to stop sharing with
+    /// everyone.
+    level: Option<Access>,
+}
+
+/// Sets what every account on this deployment may do with an instance, or
+/// ends that. Only the owner may (SPEC 13.6).
+pub(crate) async fn set_everyone_share(
+    State(state): State<AppState>,
+    Extension(user): Extension<User>,
+    AxumPath(uuid): AxumPath<String>,
+    request: Request<Body>,
+) -> Result<Response, HandlerError> {
+    let instance = owned_instance(&state, &uuid, &user).await?;
+    let request: EveryoneRequest = decode_json(request).await?;
+    state
+        .0
+        .store
+        .set_everyone_share(instance.uuid, request.level)
+        .await?;
+    Ok(json_response(
+        StatusCode::OK,
+        &EveryoneRequest {
+            level: request.level,
+        },
+    ))
+}
+
+/// Every account name, sorted, for the picker on the sharing page. Any
+/// signed-in user may read it: a share names a user, so a user must be
+/// able to find one. It carries names only (SPEC 13.6).
+pub(crate) async fn list_user_names(
+    State(state): State<AppState>,
+    Extension(_user): Extension<User>,
+) -> Result<Response, HandlerError> {
+    let names: Vec<String> = state
+        .0
+        .store
+        .users()
+        .await?
+        .into_iter()
+        .map(|user| user.name)
+        .collect();
+    Ok(json_response(StatusCode::OK, &names))
 }
 
 pub(crate) async fn remove_share(

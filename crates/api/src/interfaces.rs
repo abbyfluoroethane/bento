@@ -5,7 +5,7 @@ use std::pin::Pin;
 use async_trait::async_trait;
 use axum::http::{HeaderMap, StatusCode};
 use bento_store::Usage;
-use bento_types::{HostId, Instance, InstanceId, Share, SshKey, User, UserId, Visibility};
+use bento_types::{Access, HostId, Instance, InstanceId, Share, SshKey, User, UserId, Visibility};
 
 /// Why a call through a consumer-side interface failed. The producer picks
 /// the variant; [`crate::error_parts`] maps each to one HTTP status.
@@ -103,11 +103,30 @@ pub trait Store: Send + Sync + 'static {
     async fn instances_shared_with(&self, user_id: UserId) -> Result<Vec<Instance>, BackendError>;
     async fn instances(&self) -> Result<Vec<Instance>, BackendError>;
 
+    /// The level shares give the user on the instance: the higher of the
+    /// user's own share and the share with everyone. It ignores ownership.
+    async fn access_for(
+        &self,
+        instance_uuid: InstanceId,
+        user_id: UserId,
+    ) -> Result<Option<Access>, BackendError>;
+    /// Grants a level, or changes the level of a share that exists.
     async fn add_share(
         &self,
         instance_uuid: InstanceId,
         user_id: UserId,
+        level: Access,
     ) -> Result<(), BackendError>;
+    /// Shares with every account at a level, or with `None` ends that.
+    async fn set_everyone_share(
+        &self,
+        instance_uuid: InstanceId,
+        level: Option<Access>,
+    ) -> Result<(), BackendError>;
+    async fn everyone_share(
+        &self,
+        instance_uuid: InstanceId,
+    ) -> Result<Option<Access>, BackendError>;
     async fn remove_share(
         &self,
         instance_uuid: InstanceId,
