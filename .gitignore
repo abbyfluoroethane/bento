@@ -4,3 +4,6 @@
 .worktrees
 .claude
 
+
+# macOS Finder metadata
+.DS_Store
