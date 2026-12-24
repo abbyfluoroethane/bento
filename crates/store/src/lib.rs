@@ -29,6 +29,7 @@ mod sshkeys;
 mod tokens;
 mod users;
 
+pub use dump::{Replaced, restore_file};
 pub use oauth::{OauthFilter, OauthRecord, OauthTx};
 pub use observations::{HostSeen, NetworkResult, Observation};
 pub use placement::Placement;
@@ -116,6 +117,13 @@ pub enum Error {
     /// unchanged.
     #[error("restore failed before the swap, the live database is unchanged")]
     RestoreNotApplied(#[source] Box<Error>),
+    /// The checked copy could not take the place of the live file.
+    #[error("replace database {path}")]
+    ReplaceLive {
+        path: String,
+        #[source]
+        source: std::io::Error,
+    },
     /// The prepared copy failed a check. Only seen inside
     /// [`Error::RestoreNotApplied`].
     #[error("the restored copy failed {0}")]
