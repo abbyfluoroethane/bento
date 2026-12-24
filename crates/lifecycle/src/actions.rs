@@ -169,6 +169,12 @@ impl Manager {
                 "resize needs positive vcpu, memory, and disk",
             ));
         }
+        // An instance already above the limit keeps its count, or comes
+        // down, so a lower limit never blocks a memory or disk change
+        // (SPEC 8.1).
+        if request.vcpu > instance.vcpu {
+            self.check_vcpu(request.vcpu)?;
+        }
         if request.disk_gib < instance.disk_gib {
             return Err(Error::DiskShrink {
                 name: instance.name,

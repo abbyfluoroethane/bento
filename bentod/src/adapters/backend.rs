@@ -259,7 +259,7 @@ pub(crate) fn api_lifecycle_error(error: bento_lifecycle::Error) -> ApiError {
         | E::StillProvisioning(_)
         | E::ImageRetired(_)
         | E::NoImageOnHost { .. } => Some(StatusCode::CONFLICT),
-        E::DiskShrink { .. } | E::DiskTooSmall { .. } | E::Invalid(_) => {
+        E::DiskShrink { .. } | E::DiskTooSmall { .. } | E::TooManyVcpu { .. } | E::Invalid(_) => {
             Some(StatusCode::BAD_REQUEST)
         }
         _ => None,

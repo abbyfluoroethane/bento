@@ -43,6 +43,9 @@ pub enum Error {
         image_name: String,
         arch: Option<Arch>,
     },
+    /// More vCPUs than one instance may have (SPEC 8.1).
+    #[error("an instance may have at most {limit} vCPU, requested {requested}")]
+    TooManyVcpu { requested: u32, limit: u32 },
     /// The disk cannot hold the image (SPEC 7.6).
     #[error("disk must be at least {min_gib} GiB for {image_name}")]
     DiskTooSmall { image_name: String, min_gib: u64 },

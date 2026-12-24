@@ -487,3 +487,97 @@ async fn a_remove_works_on_a_provisioning_row_with_no_domain() {
 
     assert!(f.store.data().instances.is_empty());
 }
+
+#[tokio::test]
+async fn a_resize_above_the_vcpu_limit_changes_nothing() {
+    let f = fixture(true, false);
+    let instance = setup(&f).await;
+    let error = f
+        .manager
+        .resize(ResizeRequest {
+            uuid: instance.uuid,
+            vcpu: 9,
+            memory_mib: 2048,
+            disk_gib: 30,
+            nested: false,
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        error,
+        Error::TooManyVcpu {
+            requested: 9,
+            limit: 8
+        }
+    ));
+    assert_eq!(f.store.instance(instance.uuid).await.unwrap().vcpu, 2);
+    assert!(f.resizer.calls.lock().unwrap().is_empty());
+    assert!(f.definer.xml.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn an_instance_above_the_vcpu_limit_may_keep_or_lower_its_count() {
+    let f = fixture(true, false);
+    let instance = setup(&f).await;
+    f.store.data().instances[0].vcpu = 64;
+    // A memory change keeps the 64 that predates the limit.
+    f.manager
+        .resize(ResizeRequest {
+            uuid: instance.uuid,
+            vcpu: 64,
+            memory_mib: 4096,
+            disk_gib: 20,
+            nested: false,
+        })
+        .await
+        .unwrap();
+    // Coming down is allowed even while still above the limit.
+    f.manager
+        .resize(ResizeRequest {
+            uuid: instance.uuid,
+            vcpu: 16,
+            memory_mib: 4096,
+            disk_gib: 20,
+            nested: false,
+        })
+        .await
+        .unwrap();
+    assert_eq!(f.store.instance(instance.uuid).await.unwrap().vcpu, 16);
+    // Going back up past the limit is not.
+    assert!(matches!(
+        f.manager
+            .resize(ResizeRequest {
+                uuid: instance.uuid,
+                vcpu: 32,
+                memory_mib: 4096,
+                disk_gib: 20,
+                nested: false,
+            })
+            .await,
+        Err(Error::TooManyVcpu {
+            requested: 32,
+            limit: 8
+        })
+    ));
+}
+
+#[tokio::test]
+async fn the_vcpu_limit_is_configurable() {
+    let f = fixture_with(|config| config.max_vcpu = 2);
+    let instance = setup(&f).await;
+    assert!(matches!(
+        f.manager
+            .resize(ResizeRequest {
+                uuid: instance.uuid,
+                vcpu: 3,
+                memory_mib: 2048,
+                disk_gib: 20,
+                nested: false,
+            })
+            .await,
+        Err(Error::TooManyVcpu {
+            requested: 3,
+            limit: 2
+        })
+    ));
+}
