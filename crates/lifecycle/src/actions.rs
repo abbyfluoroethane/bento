@@ -95,7 +95,10 @@ impl Manager {
         // already runs the domain, and libvirt refuses to start a running
         // domain. libvirt is authoritative. Any other answer
         // falls through to the start, which reports it.
-        if matches!(hyp.state(&instance.name).await, Ok(State::Running)) {
+        if matches!(
+            hyp.state(&instance.name, instance.uuid).await,
+            Ok(State::Running)
+        ) {
             return Ok(());
         }
         self.start_domain(&hyp, &instance).await?;
@@ -104,7 +107,7 @@ impl Manager {
     }
 
     async fn start_domain(&self, hyp: &Arc<dyn Hypervisor>, instance: &Instance) -> Result<()> {
-        hyp.start(&instance.name)
+        hyp.start(&instance.name, instance.uuid)
             .await
             .map_err(|source| Error::hypervisor("start", &instance.name, source))?;
         // The poll may not have seen the domain off since the resize.
@@ -131,7 +134,12 @@ impl Manager {
 
     /// Whether the domain runs now. The row can be one poll old.
     async fn is_running(&self, instance: &Instance) -> Result<bool> {
-        match self.hyp_for(instance).await?.state(&instance.name).await {
+        match self
+            .hyp_for(instance)
+            .await?
+            .state(&instance.name, instance.uuid)
+            .await
+        {
             Ok(state) => Ok(state != State::Stopped),
             Err(HypervisorError::DomainNotFound(_)) => Ok(false),
             Err(source) => Err(Error::hypervisor("state", &instance.name, source)),
@@ -145,7 +153,7 @@ impl Manager {
         let result = self
             .hyp_for(instance)
             .await?
-            .stop(&instance.name)
+            .stop(&instance.name, instance.uuid)
             .await
             .map_err(|source| Error::hypervisor("stop", &instance.name, source))?;
         instance.state = self
@@ -175,7 +183,7 @@ impl Manager {
         let result = self
             .hyp_for(&instance)
             .await?
-            .stop(&instance.name)
+            .stop(&instance.name, instance.uuid)
             .await
             .map_err(|source| Error::hypervisor("stop", &instance.name, source))?;
         self.record_observed(&instance, ObservedCause::StopEnded)
@@ -197,7 +205,7 @@ impl Manager {
         }
         self.hyp_for(&instance)
             .await?
-            .reboot(&instance.name)
+            .reboot(&instance.name, instance.uuid)
             .await
             .map_err(|source| Error::hypervisor("restart", &instance.name, source))?;
         self.record_desired(uuid, DesiredCause::Restart).await
@@ -211,7 +219,10 @@ impl Manager {
         // tolerated: this is how the user cleans up. The lock
         // makes a remove wait for a create of the same instance to end.
         let (_guard, instance) = self.locked_instance(uuid).await?;
-        match self.hyp_for(&instance).await?.remove(&instance.name).await {
+        let hyp = self.hyp_for(&instance).await?;
+        // A domain that only shares the name reads as missing here, so a
+        // row whose own domain is gone never takes another guest with it.
+        match hyp.remove(&instance.name, instance.uuid).await {
             Ok(()) | Err(HypervisorError::DomainNotFound(_)) => {}
             Err(source) => return Err(Error::hypervisor("remove", &instance.name, source)),
         }

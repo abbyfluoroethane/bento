@@ -344,7 +344,7 @@ impl Manager {
         if !domains.iter().any(|domain| domain.uuid == instance.uuid) {
             return Ok(());
         }
-        match hyp.remove(&instance.name).await {
+        match hyp.remove(&instance.name, instance.uuid).await {
             Ok(()) | Err(bento_hypervisor::Error::DomainNotFound(_)) => Ok(()),
             Err(source) => Err(Error::hypervisor("remove", &instance.name, source)),
         }

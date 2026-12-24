@@ -209,7 +209,7 @@ impl Manager {
                 tracing::warn!(instance = %instance.name, error = %error_chain(&error), "starting state not recorded");
             }
         }
-        if let Err(error) = hyp.start(&instance.name).await {
+        if let Err(error) = hyp.start(&instance.name, instance.uuid).await {
             tracing::warn!(instance = %instance.name, error = %error_chain(&error), "did not start");
             self.sync_observed(hyp, &instance).await;
             return None;
@@ -219,7 +219,7 @@ impl Manager {
 
     /// Waits for a started instance to reach `running` and records it.
     async fn settle_started(&self, hyp: &Arc<dyn Hypervisor>, instance: &Instance) {
-        match self.wait_running(hyp, &instance.name).await {
+        match self.wait_running(hyp, instance).await {
             Ok(()) => {
                 if let Err(error) = self
                     .record_observed(instance, ObservedCause::RestoreRunning)
@@ -235,12 +235,13 @@ impl Manager {
         }
     }
 
-    async fn wait_running(&self, hyp: &Arc<dyn Hypervisor>, name: &str) -> Result<()> {
+    async fn wait_running(&self, hyp: &Arc<dyn Hypervisor>, instance: &Instance) -> Result<()> {
+        let name = &instance.name;
         let attempts = (self.start_wait.as_nanos() / self.start_poll.as_nanos()).max(1);
         let mut last = State::Stopped;
         for attempt in 0..attempts {
             last = hyp
-                .state(name)
+                .state(name, instance.uuid)
                 .await
                 .map_err(|source| Error::hypervisor("state", name, source))?;
             if last == State::Running {
@@ -259,7 +260,10 @@ impl Manager {
 
     /// Records the state libvirt shows after a start that failed.
     async fn sync_observed(&self, hyp: &Arc<dyn Hypervisor>, instance: &Instance) {
-        let state = hyp.state(&instance.name).await.unwrap_or(State::Stopped);
+        let state = hyp
+            .state(&instance.name, instance.uuid)
+            .await
+            .unwrap_or(State::Stopped);
         let cause = if instance.state == State::Starting {
             ObservedCause::RestoreFailed(state)
         } else {
