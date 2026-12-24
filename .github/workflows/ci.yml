@@ -78,8 +78,8 @@ jobs:
           cache: npm
           cache-dependency-path: crates/dashboard/web/package-lock.json
 
-      - name: Build and type-check the dashboard
-        run: make dashboard dashboard-check
+      - name: Build, type-check, and test the dashboard
+        run: make dashboard dashboard-check dashboard-test
 
       - name: Check formatting
         run: cargo fmt --all --check

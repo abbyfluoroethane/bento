@@ -124,7 +124,7 @@
 			} finally {
 				if (wasUp) await api.action(vm.uuid, 'start');
 			}
-			session.put(copy);
+			session.changed(copy);
 			toast.success(`Created ${copy.name} from ${vm.name}`);
 			await goto(`/vm/${copy.uuid}`);
 		} catch (error) {

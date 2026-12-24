@@ -3,6 +3,7 @@
 // (SPEC 17.4).
 
 import { api, message, type Instance, type Usage, type Whoami } from './api.js';
+import { Latest } from './latest.js';
 
 const POLL_MS = 10_000;
 
@@ -15,20 +16,27 @@ class Session {
 	/** True once the first list arrived. */
 	loaded = $state(false);
 
+	/** Loads of `me` and `usage`, and separately of the list: a change to a
+	 *  row outdates only the list a poll in flight will bring. */
+	#loads = new Latest();
+	#lists = new Latest();
 	#timer: ReturnType<typeof setInterval> | null = null;
 
 	async refresh() {
+		const current = this.#loads.begin();
+		const listCurrent = this.#lists.begin();
 		try {
 			const [me, list] = await Promise.all([api.whoami(), api.instances()]);
+			if (!current()) return;
 			this.me = me;
-			this.instances = list.instances;
 			this.usage = list.usage;
+			if (listCurrent()) this.instances = list.instances;
 			this.error = null;
 		} catch (error) {
+			if (!current()) return;
 			this.error = message(error);
-		} finally {
-			this.loaded = true;
 		}
+		this.loaded = true;
 	}
 
 	/** Starts polling and returns the function that stops it. */
@@ -43,13 +51,21 @@ class Session {
 		};
 	}
 
-	/** Puts a changed row into the list without waiting for the poll. */
+	/** Puts a row the user just changed into the list. A poll sent before the
+	 *  change must not bring the old row back. */
+	changed(instance: Instance) {
+		this.#lists.supersede();
+		this.put(instance);
+	}
+
+	/** Puts a polled row into the list. */
 	put(instance: Instance) {
 		const rest = this.instances.filter((row) => row.uuid !== instance.uuid);
 		this.instances = [...rest, instance].sort((a, b) => a.name.localeCompare(b.name));
 	}
 
 	drop(uuid: string) {
+		this.#lists.supersede();
 		this.instances = this.instances.filter((row) => row.uuid !== uuid);
 	}
 

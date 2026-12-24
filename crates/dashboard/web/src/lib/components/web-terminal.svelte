@@ -1,6 +1,7 @@
 <script lang="ts">
 	// The web terminal (SPEC 17.6): ghostty-web joined to a guest SSH session
 	// through a WebSocket. It is the same as `ssh`, not a serial console.
+	import { untrack } from 'svelte';
 	import PlugIcon from 'phosphor-svelte/lib/Plug';
 	import RotateCwIcon from 'phosphor-svelte/lib/ArrowClockwise';
 	import { mode } from 'mode-watcher';
@@ -9,20 +10,12 @@
 	import type { Instance } from '#lib/api.js';
 	import { appearance } from '#lib/theme.js';
 	import { confirm } from '#lib/confirm.svelte.js';
+	import { CLOSE, idle, next, view, type Event, type Phase } from '#lib/terminal-state.js';
 
 	let { vm }: { vm: Instance } = $props();
 
-	// Close codes of SPEC 17.6.
-	const NORMAL = 1000;
-	const ABNORMAL = 1006;
-	const ACCESS_ENDED = 1008;
-	const FAILURE = 1011;
-	const NOT_RUNNING = 4409;
-
-	type Status = 'idle' | 'connecting' | 'connected' | 'closed';
-	let status = $state<Status>('idle');
-	let note = $state('');
-	let button = $state<'start' | 'reconnect' | null>(null);
+	let phase = $state.raw<Phase>(idle);
+	const shown = $derived(view(phase, vm));
 	let screen: HTMLDivElement;
 
 	type Ghostty = typeof import('ghostty-web');
@@ -76,28 +69,10 @@
 		};
 	}
 
-	function describe(event: CloseEvent): string {
-		const reason = (event.reason || '').trim().replace(/[.\s]+$/, '');
-		switch (event.code) {
-			case NORMAL:
-				return reason ? `Session ended (exit code ${reason}).` : 'Session ended.';
-			case NOT_RUNNING:
-				return 'This VM is not running.';
-			case ACCESS_ENDED:
-				return 'You no longer have access to this VM.';
-			case FAILURE:
-				return reason ? `Failed to open a session: ${reason}.` : 'Failed to open a session.';
-			case ABNORMAL:
-				return 'Connection failed. Make sure you have access to this VM and try again.';
-			default:
-				return reason || `The connection closed (code ${event.code}).`;
-		}
-	}
-
 	function close(reason: string) {
 		const s = socket;
 		socket = null;
-		if (s && s.readyState < WebSocket.CLOSING) s.close(NORMAL, reason);
+		if (s && s.readyState < WebSocket.CLOSING) s.close(CLOSE.normal, reason);
 	}
 
 	function dispose() {
@@ -106,22 +81,32 @@
 		screen?.replaceChildren();
 	}
 
-	async function connect(start: boolean) {
-		const mine = ++generation;
-		close('reconnect');
+	/** Ends whatever is open and makes its late events stale. */
+	function hangUp(reason: string) {
+		generation++;
+		close(reason);
 		dispose();
-		button = null;
-		status = 'connecting';
-		note = start && vm.state !== 'running' ? `Starting ${vm.name}…` : 'Connecting…';
+	}
+
+	/** Moves the state machine and does what the new phase asks for. */
+	function send(event: Event) {
+		const before = phase;
+		phase = next(before, event);
+		if (phase === before) return;
+		if (phase.at === 'connecting') void connect(phase.starting);
+		else if (phase.at === 'idle') hangUp('the VM stopped');
+	}
+
+	async function connect(start: boolean) {
+		hangUp('reconnect');
+		const mine = generation;
 
 		let module: Ghostty;
 		try {
 			module = await load();
 		} catch (error) {
 			if (mine !== generation) return;
-			status = 'closed';
-			note = `Failed to load the terminal: ${error instanceof Error ? error.message : error}`;
-			button = 'reconnect';
+			send({ type: 'load-failed', message: error instanceof Error ? error.message : String(error) });
 			return;
 		}
 		if (mine !== generation) return;
@@ -167,40 +152,31 @@
 
 		ws.addEventListener('open', () => {
 			if (socket !== ws) return;
-			status = 'connected';
-			note = '';
+			send({ type: 'open' });
 			sendSize(t.cols, t.rows);
 			t.focus();
 		});
 		ws.addEventListener('message', (event) => {
 			if (socket === ws && event.data instanceof ArrayBuffer) t.write(new Uint8Array(event.data));
 		});
-		// No automatic reconnect (SPEC 17.6): say why, offer a button.
 		ws.addEventListener('close', (event) => {
 			if (socket !== ws) return;
 			socket = null;
 			t.options.disableStdin = true;
-			status = 'closed';
-			note = describe(event);
-			button = event.code === NOT_RUNNING ? 'start' : 'reconnect';
+			send({ type: 'close', code: event.code, reason: event.reason || '' });
 		});
 	}
 
-	// A page load must not start a VM (SPEC 17.6): connect by itself only
-	// when it runs.
+	// A page load must not start a VM: connect by itself only when it runs.
+	// Every poll replaces `vm`, so the effect depends on this one fact and
+	// reads nothing else. An effect that read `vm` would run on each poll and
+	// cut the session.
+	const running = $derived(vm.state === 'running');
 	$effect(() => {
-		if (vm.state === 'running') void connect(false);
-		else {
-			status = 'idle';
-			note = `${vm.name} is ${vm.state}.`;
-			button = 'start';
-		}
-		return () => {
-			generation++;
-			close('page left');
-			dispose();
-		};
+		const event = { type: 'vm', running } as const;
+		untrack(() => send(event));
 	});
+	$effect(() => () => hangUp('page left'));
 
 	// ghostty-web does not recolor an open terminal. A theme change takes
 	// effect at the next connect; say so instead of reconnecting by surprise.
@@ -209,7 +185,7 @@
 	let themeChanged = $state(false);
 	$effect(() => {
 		if (!firstKey) firstKey = themeKey;
-		themeChanged = themeKey !== firstKey && status === 'connected';
+		themeChanged = themeKey !== firstKey && phase.at === 'connected';
 	});
 </script>
 
@@ -222,32 +198,30 @@
 
 <div class="flex flex-col gap-3">
 	<div class="flex flex-wrap items-center gap-2 text-sm">
-		<Badge variant={status === 'connected' ? 'default' : 'outline'}>
-			{status === 'connected' ? 'Connected' : status === 'connecting' ? 'Connecting' : 'Disconnected'}
-		</Badge>
-		<span class="text-muted-foreground" aria-live="polite">{note}</span>
+		<Badge variant={phase.at === 'connected' ? 'default' : 'outline'}>{shown.badge}</Badge>
+		<span class="text-muted-foreground" aria-live="polite">{shown.note}</span>
 		{#if themeChanged}
 			<span class="text-muted-foreground">Reconnect to use the new theme.</span>
 		{/if}
 		<div class="ms-auto flex gap-2">
-			{#if button === 'start'}
+			{#if shown.button === 'start'}
 				<Button
 					size="sm"
 					onclick={() =>
-						vm.state === 'running'
-							? connect(true)
+						running
+							? send({ type: 'connect', running })
 							: confirm.ask({
 									title: `Start ${vm.name}?`,
 									body: 'This VM will be started so the terminal can connect.',
 									action: 'Start and connect',
-									run: () => connect(true)
+									run: async () => send({ type: 'connect', running })
 								})}
 				>
 					<PlugIcon />
-					{vm.state === 'running' ? 'Connect' : 'Start and connect'}
+					{running ? 'Connect' : 'Start and connect'}
 				</Button>
-			{:else if button === 'reconnect' || themeChanged}
-				<Button size="sm" variant="outline" onclick={() => connect(vm.state !== 'running')}>
+			{:else if shown.button === 'reconnect' || themeChanged}
+				<Button size="sm" variant="outline" onclick={() => send({ type: 'connect', running })}>
 					<RotateCwIcon /> Reconnect
 				</Button>
 			{/if}

@@ -74,7 +74,7 @@
 
 <Page>
 	<Section title="Account" side>
-	{#snippet actions()}<Badge variant="secondary">operator</Badge>{/snippet}
+	{#snippet actions()}{#if session.me?.operator}<Badge variant="secondary">operator</Badge>{/if}{/snippet}
 <div class="flex max-w-2xl flex-col gap-4">
 {#if session.me}
 				{@const me = session.me}

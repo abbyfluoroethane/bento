@@ -81,10 +81,10 @@
 				nested,
 				ksm
 			});
-			session.put(vm);
+			session.changed(vm);
 			if (visibility !== 'off') {
 				try {
-					session.put(await api.setVisibility(vm.uuid, visibility));
+					session.changed(await api.setVisibility(vm.uuid, visibility));
 				} catch (error) {
 					toast.warning(`Created ${vm.name}, but could not make it ${visibility}`, {
 						description: message(error)

@@ -3,7 +3,7 @@ CARGO ?= cargo
 # The binaries a release build produces (DEPLOYING.md section 6).
 BINARIES = bentod bento-monitor
 
-.PHONY: build binaries install install-runners monitor test unit script-test e2e clippy fmt fmt-check check clean dashboard dashboard-check dashboard-dev
+.PHONY: build binaries install install-runners monitor test unit script-test e2e clippy fmt fmt-check check clean dashboard dashboard-check dashboard-test dashboard-dev
 
 # The dashboard app (SPEC 17.1). Node and npm build it into
 # crates/dashboard/web/build, which bentod embeds. Every target that
@@ -19,6 +19,10 @@ dashboard: $(WEB)/node_modules/.package-lock.json
 # Type-checks the Svelte and TypeScript sources.
 dashboard-check: $(WEB)/node_modules/.package-lock.json
 	cd $(WEB) && npm run check
+
+# The dashboard's state machines, in Node. No browser and no build.
+dashboard-test: $(WEB)/node_modules/.package-lock.json
+	cd $(WEB) && npm test
 
 # The app with hot reload on http://localhost:5173, against the dev server
 # over the test fakes (TESTING.md). Start that first:
@@ -84,7 +88,7 @@ fmt:
 fmt-check:
 	$(CARGO) fmt --all --check
 
-check: fmt-check dashboard-check clippy test script-test
+check: fmt-check dashboard-check dashboard-test clippy test script-test
 
 clean:
 	$(CARGO) clean

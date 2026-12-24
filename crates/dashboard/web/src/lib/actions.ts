@@ -8,9 +8,9 @@ import { session } from './session.svelte.js';
 import { confirm } from './confirm.svelte.js';
 
 const verbs = {
-	start: ['Starting', 'started'],
-	stop: ['Stopping', 'stopped'],
-	restart: ['Restarting', 'restarted']
+	start: ['Starting', 'Started'],
+	stop: ['Stopping', 'Stopped'],
+	restart: ['Restarting', 'Restarted']
 } as const;
 
 const questions = {
@@ -26,11 +26,11 @@ export function power(vm: Instance, action: 'start' | 'stop' | 'restart') {
 }
 
 async function runPower(vm: Instance, action: 'start' | 'stop' | 'restart') {
-	const [doing] = verbs[action];
+	const [doing, done] = verbs[action];
 	const id = toast.loading(`${doing} ${vm.name}…`);
 	try {
 		await api.action(vm.uuid, action);
-		toast.success(`${doing} ${vm.name}`, { id });
+		toast.success(`${done} ${vm.name}`, { id });
 		void session.refresh();
 	} catch (error) {
 		toast.error(`Failed to ${action} ${vm.name}`, { id, description: message(error) });
