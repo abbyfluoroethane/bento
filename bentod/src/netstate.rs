@@ -205,7 +205,7 @@ mod tests {
             .observe_host(
                 tsukasa.id,
                 HostSeen {
-                    machine_id: Some(TSUKASA.into()),
+                    machine_id: TSUKASA.into(),
                     ..HostSeen::default()
                 },
             )

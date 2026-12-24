@@ -587,7 +587,7 @@ mod tests {
                     .observe_host(
                         host.id,
                         HostSeen {
-                            machine_id: Some(machine.to_string()),
+                            machine_id: machine.to_string(),
                             arch: Some(arch),
                             ..HostSeen::default()
                         },

@@ -281,7 +281,7 @@ mod tests {
 
     fn seen(machine_id: &str, memory_total_mib: u64, storage_available_gib: u64) -> HostSeen {
         HostSeen {
-            machine_id: Some(machine_id.to_string()),
+            machine_id: machine_id.to_string(),
             accepted_epoch: 1,
             arch: Some(Arch::Aarch64),
             cpu_count: Some(8),
@@ -289,7 +289,6 @@ mod tests {
             storage_total_gib: Some(storage_available_gib + 10),
             storage_available_gib: Some(storage_available_gib),
             hypervisor_version: Some("QEMU".into()),
-            error: None,
         }
     }
 
@@ -371,7 +370,7 @@ mod tests {
         // Take the controller's own host out, so bravo is the only
         // candidate.
         store
-            .observe_host(alpha, HostSeen::default())
+            .observe_failure(alpha, "connection refused")
             .await
             .unwrap();
         assert_eq!(
@@ -425,7 +424,7 @@ mod tests {
     async fn the_controllers_own_host_is_never_refused_for_its_network() {
         let (store, alpha, bravo) = two_runners().await;
         store
-            .observe_host(bravo, HostSeen::default())
+            .observe_failure(bravo, "connection refused")
             .await
             .unwrap();
         store
@@ -606,13 +605,7 @@ mod tests {
     async fn an_unreachable_runner_is_not_chosen() {
         let (store, alpha, bravo) = two_runners().await;
         store
-            .observe_host(
-                bravo,
-                HostSeen {
-                    error: Some("connection refused".into()),
-                    ..HostSeen::default()
-                },
-            )
+            .observe_failure(bravo, "connection refused")
             .await
             .unwrap();
         let chosen = store.choose_host(want(1024, 1), 1.0).await.unwrap();

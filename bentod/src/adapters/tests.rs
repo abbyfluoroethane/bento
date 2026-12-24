@@ -404,7 +404,7 @@ async fn placement_adapter_passes_the_configured_overcommit_ratio() {
         .observe_host(
             host.id,
             bento_store::HostSeen {
-                machine_id: Some(machine_id.into()),
+                machine_id: machine_id.into(),
                 memory_total_mib: Some(4096),
                 storage_total_gib: Some(100),
                 storage_available_gib: Some(100),
@@ -453,7 +453,7 @@ async fn capacity_of_runner_reporting(
         .observe_host(
             host.id,
             bento_store::HostSeen {
-                machine_id: Some(machine_id.into()),
+                machine_id: machine_id.into(),
                 memory_total_mib,
                 storage_total_gib,
                 ..Default::default()

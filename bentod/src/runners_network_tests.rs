@@ -74,7 +74,7 @@ async fn setup_with_store() -> (
         .observe_host(
             runner.id,
             HostSeen {
-                machine_id: Some(TSUKASA.into()),
+                machine_id: TSUKASA.into(),
                 ..HostSeen::default()
             },
         )

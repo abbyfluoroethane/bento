@@ -325,7 +325,7 @@ mod tests {
 
     fn seen(machine_id: &str) -> crate::HostSeen {
         crate::HostSeen {
-            machine_id: Some(machine_id.into()),
+            machine_id: machine_id.into(),
             ..crate::HostSeen::default()
         }
     }

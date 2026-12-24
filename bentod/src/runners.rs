@@ -1,7 +1,7 @@
 //! The controller's view of the runners: health polls, image sync, network
 //! sync, restore, and first-boot cleanup (SPEC 15, 17.7).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
@@ -914,9 +914,8 @@ pub(crate) struct PollTask {
 #[derive(Default)]
 struct Sweep {
     image_tasks: JoinSet<(HostId, Result<()>)>,
-    syncing: HashSet<HostId>,
-    /// Which host each image task works for, so a task that panics still
-    /// frees its host.
+    /// Which host each image task works for. A host here is not synced
+    /// again, and a task that panics still frees it.
     running: HashMap<tokio::task::Id, HostId>,
     restore_tasks: JoinSet<(HostId, Result<()>)>,
     restore_running: HashMap<tokio::task::Id, HostId>,
@@ -980,7 +979,7 @@ impl PollTask {
                     return;
                 },
                 Some(result) = sweep.image_tasks.join_next_with_id(), if !sweep.image_tasks.is_empty() => {
-                    finish_image_task(result, &mut sweep.running, &mut sweep.syncing);
+                    finish_image_task(result, &mut sweep.running);
                 }
                 Some(result) = sweep.restore_tasks.join_next_with_id(), if !sweep.restore_tasks.is_empty() => {
                     self.finish_restore(result, &mut sweep);
@@ -1035,7 +1034,7 @@ impl PollTask {
                     .spawn(async move { (host_id, restore.restore_host(host_id).await) });
                 sweep.restore_running.insert(task.id(), host_id);
             }
-            if sweep.syncing.insert(host.id) {
+            if !sweep.running.values().any(|busy| *busy == host.id) {
                 let sync = image_sync.clone();
                 let host_id = host.id;
                 let task = sweep
@@ -1106,8 +1105,11 @@ impl PollTask {
             .await?
             .map_or(HostHealth::Unknown, |seen| seen.health);
         let PolledHost { seen, boot_id } = self.poll_health(&host).await;
-        let healthy = seen.error.is_none();
-        let after = self.store.observe_host(host.id, seen).await?;
+        let healthy = seen.is_ok();
+        let after = match seen {
+            Ok(seen) => self.store.observe_host(host.id, seen).await?,
+            Err(error) => self.store.observe_failure(host.id, error).await?,
+        };
         // First contact can fold this entry's row into the controller's own
         // row (SPEC 3.4); the next poll finds that row.
         match self.store.host(host.id).await {
@@ -1174,8 +1176,8 @@ impl PollTask {
             Err(error) => return PolledHost::failed(error),
         };
         PolledHost {
-            seen: HostSeen {
-                machine_id: Some(health.machine_id),
+            seen: Ok(HostSeen {
+                machine_id: health.machine_id,
                 accepted_epoch: health.accepted_epoch,
                 arch: Some(capabilities.arch),
                 cpu_count: Some(capabilities.cpu_count),
@@ -1183,8 +1185,7 @@ impl PollTask {
                 storage_total_gib: Some(capabilities.storage_total_gib),
                 storage_available_gib: Some(capabilities.storage_available_gib),
                 hypervisor_version: Some(capabilities.hypervisor_version),
-                error: None,
-            },
+            }),
             boot_id: health.boot_id,
         }
     }
@@ -1297,20 +1298,16 @@ impl PollTask {
 
 /// What one health and capability poll of a machine found.
 struct PolledHost {
-    seen: HostSeen,
+    /// What it said, or why it said nothing.
+    seen: std::result::Result<HostSeen, String>,
     /// `None` when the runner did not answer or reports none.
     boot_id: Option<String>,
 }
 
 impl PolledHost {
-    /// Empty figures keep the last good report in the store; the error
-    /// changes only reachability (SPEC 15.7).
     fn failed(error: impl std::fmt::Display) -> Self {
         Self {
-            seen: HostSeen {
-                error: Some(error.to_string()),
-                ..HostSeen::default()
-            },
+            seen: Err(error.to_string()),
             boot_id: None,
         }
     }
@@ -1343,24 +1340,20 @@ async fn send(
 }
 
 /// Frees the host of a finished image task, also when the task panicked or
-/// was cancelled. A host left in `syncing` would never sync again.
+/// was cancelled. A host left in `running` would never sync again.
 fn finish_image_task(
     result: std::result::Result<(tokio::task::Id, (HostId, Result<()>)), tokio::task::JoinError>,
     running: &mut HashMap<tokio::task::Id, HostId>,
-    syncing: &mut HashSet<HostId>,
 ) {
     match result {
         Ok((id, (host_id, outcome))) => {
             running.remove(&id);
-            syncing.remove(&host_id);
             if let Err(error) = outcome {
                 tracing::warn!(runner_id = host_id.0, error = %format!("{error:#}"), "runner image sync stopped");
             }
         }
         Err(error) => {
-            if let Some(host_id) = running.remove(&error.id()) {
-                syncing.remove(&host_id);
-            }
+            running.remove(&error.id());
             tracing::warn!(%error, "runner image sync task failed");
         }
     }
@@ -1753,7 +1746,7 @@ mod tests {
             .observe_host(
                 host.id,
                 HostSeen {
-                    machine_id: Some("167eeb6836c44115aa084e7780e4328c".into()),
+                    machine_id: "167eeb6836c44115aa084e7780e4328c".into(),
                     ..HostSeen::default()
                 },
             )
@@ -1826,7 +1819,7 @@ mod tests {
             .observe_host(
                 host.id,
                 HostSeen {
-                    machine_id: Some("167eeb6836c44115aa084e7780e4328c".into()),
+                    machine_id: "167eeb6836c44115aa084e7780e4328c".into(),
                     ..HostSeen::default()
                 },
             )
@@ -1994,7 +1987,7 @@ mod tests {
             .observe_host(
                 pending.id,
                 HostSeen {
-                    machine_id: Some(MACHINE_ID.into()),
+                    machine_id: MACHINE_ID.into(),
                     arch: Some(arch),
                     ..HostSeen::default()
                 },
@@ -2102,17 +2095,14 @@ mod tests {
     async fn a_panicked_image_task_frees_its_host() {
         let mut tasks: JoinSet<(HostId, Result<()>)> = JoinSet::new();
         let mut running = HashMap::new();
-        let mut syncing = HashSet::new();
-        syncing.insert(HostId(7));
         let task = tasks.spawn(async { panic!("image sync broke") });
         running.insert(task.id(), HostId(7));
 
         let result = tasks.join_next_with_id().await.unwrap();
         assert!(result.is_err());
-        finish_image_task(result, &mut running, &mut syncing);
+        finish_image_task(result, &mut running);
 
-        assert!(syncing.is_empty(), "the host must be free again");
-        assert!(running.is_empty());
+        assert!(running.is_empty(), "the host must be free again");
     }
 
     #[tokio::test]
