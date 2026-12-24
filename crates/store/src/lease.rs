@@ -53,16 +53,14 @@ impl LeaseState {
         })
     }
 
-    /// The state after `who` renews. Only the holder of an unexpired lease
-    /// may; the epoch stays, because a renewal is the same controller still
-    /// alive.
+    /// The state after `who` renews. Only the holder may, also after the
+    /// expiry: a lease nobody else took is still this controller's, and a
+    /// clock step must not take it away. A later controller
+    /// replaces the holder, and that is what loses the lease. The epoch
+    /// stays, because a renewal is the same controller still alive.
     fn renew(&self, who: &str, now: OffsetDateTime, ttl: Duration) -> Result<Self> {
         match self {
-            Self::Held {
-                holder,
-                epoch,
-                expires_at,
-            } if holder == who && *expires_at > now => Ok(Self::Held {
+            Self::Held { holder, epoch, .. } if holder == who => Ok(Self::Held {
                 holder: holder.clone(),
                 epoch: *epoch,
                 expires_at: now + ttl,
@@ -264,17 +262,18 @@ mod tests {
     }
 
     #[test]
-    fn renewal_keeps_the_epoch_and_needs_a_live_lease_of_the_same_holder() {
+    fn renewal_keeps_the_epoch_and_needs_the_same_holder() {
         let state = held("a", 3, NOW + TTL);
         assert_eq!(
             state.renew("a", NOW + TTL / 2, TTL).unwrap(),
             held("a", 3, NOW + TTL / 2 + TTL)
         );
         assert!(matches!(state.renew("b", NOW, TTL), Err(Error::LeaseLost)));
-        assert!(matches!(
-            state.renew("a", NOW + TTL, TTL),
-            Err(Error::LeaseLost)
-        ));
+        // Expired, and still nobody else's.
+        assert_eq!(
+            state.renew("a", NOW + TTL * 2, TTL).unwrap(),
+            held("a", 3, NOW + TTL * 3)
+        );
         assert!(matches!(
             LeaseState::Free { epoch: 3 }.renew("a", NOW, TTL),
             Err(Error::LeaseLost)
@@ -325,12 +324,22 @@ mod tests {
         let store = new_test_store_with_clock(clock.clone()).await;
         store.acquire_lease("a", TTL).await.unwrap();
         clock.advance(time::Duration::seconds(11));
+        assert_eq!(store.acquire_lease("b", TTL).await.unwrap().epoch, 2);
         assert!(matches!(
             store.renew_lease("a", TTL).await,
             Err(Error::LeaseLost)
         ));
-        assert_eq!(store.acquire_lease("b", TTL).await.unwrap().epoch, 2);
     }
+
+    #[tokio::test]
+    async fn a_clock_step_does_not_take_the_lease_from_its_only_holder() {
+        let clock = test_clock();
+        let store = new_test_store_with_clock(clock.clone()).await;
+        store.acquire_lease("a", TTL).await.unwrap();
+        clock.advance(time::Duration::hours(1));
+        assert_eq!(store.renew_lease("a", TTL).await.unwrap().epoch, 1);
+    }
+
     #[tokio::test]
     async fn a_dispatch_generation_never_repeats_across_processes() {
         // `serve` and the SSH frontend both change instances. Two
