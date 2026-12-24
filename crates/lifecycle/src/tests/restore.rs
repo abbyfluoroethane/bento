@@ -40,28 +40,48 @@ impl Hypervisor for SlowHypervisor {
     async fn create(&self, xml: &str) -> std::result::Result<(), HypervisorError> {
         self.fake.create(xml).await
     }
-    async fn start(&self, name: &str) -> std::result::Result<(), HypervisorError> {
+    async fn start(
+        &self,
+        name: &str,
+        uuid: InstanceId,
+    ) -> std::result::Result<(), HypervisorError> {
         if self.never_running {
             Ok(())
         } else {
-            self.fake.start(name).await
+            self.fake.start(name, uuid).await
         }
     }
-    async fn stop(&self, name: &str) -> std::result::Result<StopResult, HypervisorError> {
-        self.fake.stop(name).await
+    async fn stop(
+        &self,
+        name: &str,
+        uuid: InstanceId,
+    ) -> std::result::Result<StopResult, HypervisorError> {
+        self.fake.stop(name, uuid).await
     }
-    async fn reboot(&self, name: &str) -> std::result::Result<(), HypervisorError> {
-        self.fake.reboot(name).await
+    async fn reboot(
+        &self,
+        name: &str,
+        uuid: InstanceId,
+    ) -> std::result::Result<(), HypervisorError> {
+        self.fake.reboot(name, uuid).await
     }
-    async fn remove(&self, name: &str) -> std::result::Result<(), HypervisorError> {
-        self.fake.remove(name).await
+    async fn remove(
+        &self,
+        name: &str,
+        uuid: InstanceId,
+    ) -> std::result::Result<(), HypervisorError> {
+        self.fake.remove(name, uuid).await
     }
     async fn list(&self) -> std::result::Result<Vec<DomainInfo>, HypervisorError> {
         self.fake.list().await
     }
-    async fn state(&self, name: &str) -> std::result::Result<State, HypervisorError> {
+    async fn state(
+        &self,
+        name: &str,
+        uuid: InstanceId,
+    ) -> std::result::Result<State, HypervisorError> {
         *self.checks.lock().unwrap() += 1;
-        self.fake.state(name).await
+        self.fake.state(name, uuid).await
     }
 }
 
@@ -123,7 +143,7 @@ async fn restore_skips_a_row_without_a_domain() {
     let f = fixture(false, false);
     let (log, _guard) = capture_logs();
     let instances = seed_restore(&f, 1).await;
-    f.fake.remove("vm0").await.unwrap();
+    f.fake.virsh_remove("vm0").unwrap();
     let before = f.store.data().mutations.len();
 
     f.manager.restore().await.unwrap();
@@ -216,7 +236,7 @@ async fn restore_stops_a_provisioning_row_that_has_no_domain_and_warns() {
     let (log, _guard) = capture_logs();
     let instance = setup(&f).await;
     leave_provisioning(&f, &instance).await;
-    f.fake.remove("web").await.unwrap();
+    f.fake.virsh_remove("web").unwrap();
 
     f.manager.restore().await.unwrap();
 
@@ -271,7 +291,7 @@ async fn restore_host_skips_a_row_with_no_domain() {
     let f = fixture(false, false);
     let instances = seed_restore(&f, 1).await;
     move_to_runner(&f);
-    f.fake.remove("vm0").await.unwrap();
+    f.fake.virsh_remove("vm0").unwrap();
 
     f.manager.restore_host(HostId(2)).await.unwrap();
 

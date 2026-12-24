@@ -135,13 +135,13 @@ impl Definer for FakeDefiner {
             .and_then(|(_, rest)| rest.split_once("</name>"))
             .map(|(name, _)| name)
             .ok_or_else(|| bento_hypervisor::Error::Remote("missing name".into()))?;
-        let replacing = self.0.state(name).await.is_ok();
+        let replacing = self.0.domain(name).is_some();
         if replacing {
-            self.0.remove(name).await?;
+            self.0.virsh_remove(name)?;
         }
         self.0.create(xml).await?;
         if !replacing {
-            self.0.stop(name).await?;
+            self.0.virsh_stop(name)?;
         }
         Ok(())
     }
@@ -539,7 +539,7 @@ async fn ssh_starter_starts_through_the_manager_and_keeps_desired_state() {
         .await
         .unwrap();
 
-    assert_eq!(env.hypervisor.state("web").await.unwrap(), State::Running);
+    assert_eq!(env.hypervisor.domain("web").unwrap().state, State::Running);
     let row = env.store.instance(instance.uuid).await.unwrap();
     assert_eq!(row.desired_state, DesiredState::Stopped);
 }
@@ -614,7 +614,7 @@ async fn a_dropped_request_does_not_leave_the_instance_off() {
     })
     .await
     .expect("the resize did not go on");
-    assert_eq!(env.hypervisor.state("web").await.unwrap(), State::Running);
+    assert_eq!(env.hypervisor.domain("web").unwrap().state, State::Running);
     let power: Vec<_> = env
         .hypervisor
         .calls()

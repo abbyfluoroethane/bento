@@ -105,7 +105,7 @@ impl RunnerFleet {
         // and let the poller correct it.
         Ok(self
             .hypervisor
-            .state(&spec.instance.name)
+            .state(&spec.instance.name, uuid)
             .await
             .unwrap_or(State::Stopped))
     }

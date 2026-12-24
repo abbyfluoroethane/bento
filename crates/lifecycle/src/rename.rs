@@ -17,7 +17,7 @@ impl Manager {
         }
         let old_name = instance.name.clone();
         let hyp = self.hyp_for(&instance).await?;
-        let domain_gone = match hyp.state(&old_name).await {
+        let domain_gone = match hyp.state(&old_name, uuid).await {
             Ok(State::Stopped) => false,
             Ok(state) => {
                 return Err(Error::RenameNeedsStop {
@@ -54,7 +54,7 @@ impl Manager {
             Ok(xml) => xml,
             Err(error) => return Err(self.unwind_rename(&instance, &old_name, error).await),
         };
-        match hyp.remove(&old_name).await {
+        match hyp.remove(&old_name, uuid).await {
             Ok(()) | Err(HypervisorError::DomainNotFound(_)) => {}
             Err(source) => {
                 let error = Error::hypervisor("undefine", &old_name, source);

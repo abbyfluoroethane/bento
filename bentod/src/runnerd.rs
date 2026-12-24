@@ -95,7 +95,7 @@ impl LocalHost {
     /// vanished between the action and this read reads as stopped: the
     /// action itself worked.
     async fn observed(&self, instance: &InstanceRef) -> State {
-        match self.hypervisor.state(&instance.name).await {
+        match self.hypervisor.state(&instance.name, instance.uuid).await {
             Ok(state) => state,
             Err(error) => {
                 tracing::debug!(name = %instance.name, %error, "state after an action");
@@ -428,7 +428,7 @@ impl Host for LocalHost {
 
     async fn start(&self, instance: &InstanceRef) -> Result<State, HostError> {
         self.hypervisor
-            .start(&instance.name)
+            .start(&instance.name, instance.uuid)
             .await
             .map_err(failed(format!("start {}", instance.name)))?;
         Ok(self.observed(instance).await)
@@ -437,7 +437,7 @@ impl Host for LocalHost {
     async fn stop(&self, instance: &InstanceRef) -> Result<State, HostError> {
         // The controller stores the observed state, not how the stop went.
         self.hypervisor
-            .stop(&instance.name)
+            .stop(&instance.name, instance.uuid)
             .await
             .map_err(failed(format!("stop {}", instance.name)))?;
         Ok(self.observed(instance).await)
@@ -445,7 +445,7 @@ impl Host for LocalHost {
 
     async fn reboot(&self, instance: &InstanceRef) -> Result<State, HostError> {
         self.hypervisor
-            .reboot(&instance.name)
+            .reboot(&instance.name, instance.uuid)
             .await
             .map_err(failed(format!("reboot {}", instance.name)))?;
         Ok(self.observed(instance).await)
@@ -456,7 +456,7 @@ impl Host for LocalHost {
         // them.
         remove_instance(
             self.hypervisor.as_ref(),
-            &instance.name,
+            instance,
             &[
                 self.overlay_path(instance.uuid),
                 self.seed_iso_path(instance.uuid),
@@ -494,7 +494,7 @@ impl Host for LocalHost {
         rename_domain(
             self.hypervisor.as_ref(),
             self.hypervisor.as_ref(),
-            previous,
+            &old,
             &xml,
             old_xml,
         )
@@ -555,10 +555,10 @@ fn paths(failures: &[(PathBuf, std::io::Error)]) -> String {
 /// only after the domain is undefined, so nothing still writes to them.
 async fn remove_instance(
     hypervisor: &dyn Hypervisor,
-    name: &str,
+    instance: &InstanceRef,
     files: &[PathBuf],
 ) -> Result<(), RemoveError> {
-    match hypervisor.remove(name).await {
+    match hypervisor.remove(&instance.name, instance.uuid).await {
         Ok(()) | Err(bento_hypervisor::Error::DomainNotFound(_)) => {}
         Err(error) => return Err(RemoveError::Domain(error)),
     }
@@ -672,7 +672,10 @@ async fn runner_inner(app: &App) -> Result<()> {
         arch,
         hostname,
         storage_dir: PathBuf::from(&app.cfg.storage_dir),
-        images: Arc::new(bento_images::Store::standalone(&app.cfg.image_dir)),
+        images: Arc::new(
+            bento_images::Store::standalone(&app.cfg.image_dir)
+                .with_overlay_dir(&app.cfg.storage_dir),
+        ),
         seeds: Arc::new(bento_cloudinit::Builder::default()),
         resizer: Arc::new(bento_lifecycle::QemuImgResizer::default()),
         firewall: Arc::new(bento_network::NftApplier::default()),
@@ -727,20 +730,19 @@ enum RenameError {
 async fn rename_domain(
     hypervisor: &dyn Hypervisor,
     definer: &dyn Definer,
-    previous: &str,
+    old: &InstanceRef,
     xml: &str,
     old_xml: Result<String, HostError>,
 ) -> Result<(), RenameError> {
-    match hypervisor.state(previous).await {
-        Ok(State::Stopped) => {
-            hypervisor
-                .remove(previous)
-                .await
-                .map_err(|source| RenameError::Undefine {
-                    name: previous.to_owned(),
-                    source,
-                })?
-        }
+    let previous = old.name.as_str();
+    match hypervisor.state(previous, old.uuid).await {
+        Ok(State::Stopped) => hypervisor
+            .remove(previous, old.uuid)
+            .await
+            .map_err(|source| RenameError::Undefine {
+                name: previous.to_owned(),
+                source,
+            })?,
         Ok(state) => {
             return Err(RenameError::NotStopped {
                 name: previous.to_owned(),
@@ -808,6 +810,13 @@ mod tests {
         }
     }
 
+    fn web() -> InstanceRef {
+        InstanceRef {
+            uuid: "00000000-0000-0000-0000-0000000000a1".parse().unwrap(),
+            name: "web".into(),
+        }
+    }
+
     fn domain(name: &str, state: State) -> bento_hypervisor::FakeDomain {
         bento_hypervisor::FakeDomain {
             name: name.to_owned(),
@@ -849,7 +858,7 @@ mod tests {
         std::fs::write(&overlay, b"guest data").unwrap();
         let fake = bento_hypervisor::Fake::default();
 
-        remove_instance(&fake, "web", &[overlay.clone(), seed.clone()])
+        remove_instance(&fake, &web(), &[overlay.clone(), seed.clone()])
             .await
             .unwrap();
 
@@ -873,7 +882,7 @@ mod tests {
         let fake = bento_hypervisor::Fake::default();
         fake.set_domain(domain("web", State::Stopped));
 
-        let error = remove_instance(&fake, "web", &[overlay.clone(), seed.clone()])
+        let error = remove_instance(&fake, &web(), &[overlay.clone(), seed.clone()])
             .await
             .unwrap_err();
 
@@ -920,7 +929,7 @@ mod tests {
             refuse: None,
         };
 
-        rename_domain(fake.as_ref(), &definer, "web", &xml("api"), Ok(xml("web")))
+        rename_domain(fake.as_ref(), &definer, &web(), &xml("api"), Ok(xml("web")))
             .await
             .unwrap();
 
@@ -941,7 +950,7 @@ mod tests {
             refuse: None,
         };
 
-        let error = rename_domain(fake.as_ref(), &definer, "web", &xml("api"), Ok(xml("web")))
+        let error = rename_domain(fake.as_ref(), &definer, &web(), &xml("api"), Ok(xml("web")))
             .await
             .unwrap_err();
 
@@ -960,7 +969,7 @@ mod tests {
         };
 
         assert!(
-            rename_domain(fake.as_ref(), &definer, "web", &xml("api"), Ok(xml("web")))
+            rename_domain(fake.as_ref(), &definer, &web(), &xml("api"), Ok(xml("web")))
                 .await
                 .is_err()
         );

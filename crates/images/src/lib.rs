@@ -1,6 +1,7 @@
 //! The content-addressed image store of one machine: fetching the source for
 //! its architecture and creating qcow2 overlays.
 
+mod backing;
 mod fetch;
 mod overlay;
 mod store;
