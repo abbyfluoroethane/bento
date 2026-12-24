@@ -4,7 +4,8 @@ use axum::http::{Request, StatusCode};
 use axum::response::{IntoResponse, Response};
 use bento_store::Usage;
 use bento_types::{
-    Access, Arch, Checksum, DesiredState, Instance, InstanceId, MacAddr, User, UserId, Visibility,
+    Access, Arch, Checksum, DesiredState, HardwareState, Instance, InstanceId, MacAddr, User,
+    UserId, Visibility,
 };
 use serde::{Deserialize, Serialize};
 use std::net::Ipv4Addr;
@@ -21,6 +22,7 @@ pub(crate) struct InstanceJson {
     pub(crate) owner: String,
     pub(crate) state: bento_types::State,
     pub(crate) desired_state: DesiredState,
+    pub(crate) hardware: HardwareState,
     pub(crate) address: Ipv4Addr,
     pub(crate) mac: MacAddr,
     pub(crate) image: String,
@@ -36,8 +38,7 @@ pub(crate) struct InstanceJson {
     pub(crate) created_at: String,
     pub(crate) last_seen_at: String,
     pub(crate) shared_with_me: bool,
-    /// What the viewer may do: `owner`, or the level a share gives
-    /// (SPEC 13.6). A listed instance is at least `connect`.
+    /// What the viewer may do: `owner`, or the level a share gives. A listed instance is at least `connect`.
     pub(crate) access: String,
 }
 
@@ -81,6 +82,7 @@ pub(crate) async fn instance_json(
         owner,
         state: instance.state,
         desired_state: instance.desired_state,
+        hardware: instance.hardware,
         address: instance.address,
         mac: instance.mac,
         image: instance.image_name,
@@ -125,9 +127,9 @@ pub(crate) struct InstanceListResponse {
     pub(crate) usage: UsageJson,
 }
 
-/// Answers the primary dashboard view (SPEC 17.4): owned and shared
+/// Answers the primary dashboard view: owned and shared
 /// instances sorted by name, plus what the viewer has provisioned. There
-/// is no per-user limit to report against it (SPEC 8.1).
+/// is no per-user limit to report against it.
 pub(crate) async fn list_instances(
     State(state): State<AppState>,
     Extension(user): Extension<User>,
@@ -163,7 +165,7 @@ async fn share_level(state: &AppState, instance: &Instance, user: &User) -> Opti
 }
 
 /// Whether the user may see the instance in the dashboard and open its
-/// terminal: the owner, or `connect` and above (SPEC 13.6). A `visit`
+/// terminal: the owner, or `connect` and above. A `visit`
 /// share opens the website only.
 pub(crate) async fn can_read_instance(state: &AppState, instance: &Instance, user: &User) -> bool {
     instance.owner_id == user.id
@@ -189,7 +191,7 @@ pub(crate) async fn get_instance(
 }
 
 /// The instance, for what only its owner may do: delete it and change its
-/// shares (SPEC 13.6). A user who can see it gets 403; anyone else gets the
+/// shares. A user who can see it gets 403; anyone else gets the
 /// 404 of an unknown UUID.
 pub(crate) async fn owned_instance(
     state: &AppState,
@@ -209,7 +211,7 @@ pub(crate) async fn owned_instance(
 
 /// The instance, for a change to it: power, settings, and copy. The owner
 /// and a `manage` share pass. A user who can only connect gets 403; anyone
-/// else gets the 404 of an unknown UUID (SPEC 13.6).
+/// else gets the 404 of an unknown UUID.
 pub(crate) async fn managed_instance(
     state: &AppState,
     uuid: &str,
@@ -425,12 +427,12 @@ pub(crate) async fn rename_instance(
 pub(crate) struct CopyRequest {
     name: String,
     /// A larger disk for the copy. Absent or zero keeps the source's size; a
-    /// smaller one is refused (SPEC 14.2).
+    /// smaller one is refused.
     #[serde(default)]
     disk_gib: u64,
 }
 
-/// Clones a stopped instance (SPEC 14.2 `cp`). Only the owner may copy, and
+/// Clones a stopped instance. Only the owner may copy, and
 /// the copy keeps the source's image, architecture, and sizes.
 pub(crate) async fn copy_instance(
     State(state): State<AppState>,
@@ -449,7 +451,7 @@ pub(crate) async fn copy_instance(
     let spec = CreateSpec {
         name: request.name,
         image: source.image_name.clone(),
-        // The copy stays on the source's architecture (SPEC 6.2).
+        // The copy stays on the source's architecture.
         arch: Some(source.arch),
         vcpu: source.vcpu,
         memory_mib: source.memory_mib,
@@ -483,6 +485,10 @@ pub(crate) struct ResizeRequest {
     #[serde(default)]
     disk_gib: u64,
     nested: Option<bool>,
+    /// Stops a running instance for the change and starts it again. Without
+    /// it the new size waits for the next restart.
+    #[serde(default)]
+    restart: bool,
 }
 
 pub(crate) async fn resize_instance(
@@ -510,6 +516,7 @@ pub(crate) async fn resize_instance(
             request.disk_gib
         },
         nested: request.nested.unwrap_or(instance.nested),
+        restart: request.restart,
     };
     if spec.vcpu < 1 || spec.memory_mib < 1 {
         return Ok(error_response(
@@ -517,7 +524,7 @@ pub(crate) async fn resize_instance(
             "vcpu and memory_mib must be positive",
         ));
     }
-    // A qcow2 overlay only grows (SPEC 14.2); catching a shrink here gives a
+    // A qcow2 overlay only grows; catching a shrink here gives a
     // clear message instead of a qemu-img failure.
     if spec.disk_gib < instance.disk_gib {
         return Ok(error_response(
@@ -580,7 +587,7 @@ pub(crate) async fn set_visibility(
         }
     };
     // Through the lifecycle, not the store: visibility alters published
-    // ports, and SPEC 9.7 reloads the nftables table on every change.
+    // ports, and every change reloads the nftables table.
     state
         .0
         .lifecycle

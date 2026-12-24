@@ -5,6 +5,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use bento_api::Lifecycle as _;
@@ -175,8 +176,7 @@ impl Env {
             bento_lifecycle::Manager::new(bento_lifecycle::Config {
                 definer: Some(Arc::new(FakeDefiner(hypervisor.clone()))),
                 // The manager and the backend must agree which machine
-                // this is. A copy checks that its source runs here
-                // (SPEC 14.2), and a mismatch would refuse a copy
+                // this is. A copy checks that its source runs here, and a mismatch would refuse a copy
                 // of an instance that is in fact local.
                 host_id: host.id,
                 nested: Arc::new(bento_lifecycle::FixedNested(
@@ -403,7 +403,7 @@ async fn placement_adapter_passes_the_configured_overcommit_ratio() {
         .observe_host(
             host.id,
             bento_store::HostSeen {
-                machine_id: Some(machine_id.into()),
+                machine_id: machine_id.into(),
                 memory_total_mib: Some(4096),
                 storage_total_gib: Some(100),
                 storage_available_gib: Some(100),
@@ -435,7 +435,7 @@ async fn placement_adapter_passes_the_configured_overcommit_ratio() {
 }
 
 /// A runner whose report lacks a figure must not read as a host with no
-/// ceiling (SPEC 8.1).
+/// ceiling.
 async fn capacity_of_runner_reporting(
     memory_total_mib: Option<u64>,
     storage_total_gib: Option<u64>,
@@ -452,7 +452,7 @@ async fn capacity_of_runner_reporting(
         .observe_host(
             host.id,
             bento_store::HostSeen {
-                machine_id: Some(machine_id.into()),
+                machine_id: machine_id.into(),
                 memory_total_mib,
                 storage_total_gib,
                 ..Default::default()
@@ -584,6 +584,47 @@ async fn cli_backend_resize_fills_unchanged_fields() {
 }
 
 #[tokio::test]
+async fn a_dropped_request_does_not_leave_the_instance_off() {
+    let env = Env::new().await;
+    let owner = env.add_user("amber").await;
+    env.add_image().await;
+    let backend = env.backend("");
+    let instance = env.create(&backend, &owner, "web").await;
+    let uuid = instance.uuid;
+    let request = bento_cli::ResizeRequest {
+        memory_mib: Some(4096),
+        restart: true,
+        ..Default::default()
+    };
+    // The browser tab closes as soon as the request is in.
+    let asked = tokio::time::timeout(Duration::ZERO, backend.resize(instance, request)).await;
+    assert!(
+        asked.is_err(),
+        "the resize ended before it could be dropped"
+    );
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let row = env.store.instance(uuid).await.unwrap();
+            if row.memory_mib == 4096 && row.state == State::Running {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the resize did not go on");
+    assert_eq!(env.hypervisor.state("web").await.unwrap(), State::Running);
+    let power: Vec<_> = env
+        .hypervisor
+        .calls()
+        .into_iter()
+        .filter(|call| call == "stop web" || call == "start web")
+        .collect();
+    assert_eq!(power, ["stop web", "start web"]);
+}
+
+#[tokio::test]
 async fn cli_backend_copy_and_remove() {
     let env = Env::new().await;
     let owner = env.add_user("amber").await;
@@ -634,6 +675,7 @@ async fn cli_backend_console_unavailable() {
                 arch: crate::test_fixtures::host_arch(),
                 state: State::Stopped,
                 desired_state: DesiredState::Stopped,
+                hardware: bento_types::HardwareState::Current,
                 address: std::net::Ipv4Addr::UNSPECIFIED,
                 mac: bento_types::MacAddr::from_octets([0; 6]),
                 vcpu: 0,
@@ -699,7 +741,7 @@ async fn provisioning_allocates_a_subnet_and_network_but_no_key() {
     assert!(ensured[0].1.contains("bento0"));
 }
 
-/// The whole of SPEC 13 over one real store: an unknown SSH key gets a
+/// The whole key link over one real store: an unknown SSH key gets a
 /// link, the link sends a first-time user through OIDC, that login creates
 /// the account, confirming attaches the key, and the waiting SSH session
 /// sees it. Each half is covered in its own crate; only here do they meet.
@@ -754,7 +796,7 @@ async fn a_first_time_user_gets_an_account_from_oidc_and_a_key_from_the_link() {
         format!("/login?next={next}").as_str()
     );
 
-    // 3. Login through the provider creates the account (SPEC 13).
+    // 3. Login through the provider creates the account.
     let login = service.login_response(&format!("/login?next={next}").parse().unwrap());
     let (state, nonce) = exchanger.seen();
     verifier.allow(bento_auth::Claims {
@@ -1003,7 +1045,7 @@ async fn api_and_cli_changes_reload_firewall() {
         .unwrap();
     {
         let applied = applier.0.lock().unwrap();
-        // Every reload applies (SPEC 9.7): the create, the port, the
+        // Every reload applies: the create, the port, the
         // visibility. The port shows only when the instance is public.
         assert_eq!(applied.len(), 3);
         assert!(applied[2].contains("8080"));
@@ -1089,8 +1131,7 @@ async fn cli_runner_writes_output_from_inside_the_runtime() {
 }
 
 /// A guest on another machine is not in this machine's libvirt, so its
-/// charts stay empty unless the controller asks the machine that runs it
-/// (SPEC 17.7).
+/// charts stay empty unless the controller asks the machine that runs it.
 #[tokio::test]
 async fn the_sampler_charts_a_machine_and_a_guest_it_cannot_see_locally() {
     use bento_runner::{CpuTimeSample, DomainUsage, HostSample, Samples};
@@ -1158,6 +1199,7 @@ async fn the_sampler_charts_a_machine_and_a_guest_it_cannot_see_locally() {
                 arch: crate::test_fixtures::host_arch(),
                 state: State::Running,
                 desired_state: DesiredState::Running,
+                hardware: bento_types::HardwareState::Current,
                 address: "10.100.0.2".parse().unwrap(),
                 mac: "ba:c9:e6:00:00:09".parse().unwrap(),
                 vcpu: 2,
@@ -1171,7 +1213,7 @@ async fn the_sampler_charts_a_machine_and_a_guest_it_cannot_see_locally() {
                 last_seen_at: None,
                 // No slot: this test is about reading a machine, not
                 // about allocation, and a row from before subdivision
-                // looks exactly like this (SPEC 9.1).
+                // looks exactly like this.
                 slot: None,
             },
             std::time::Duration::from_secs(0),
@@ -1301,7 +1343,7 @@ fn the_error_chain_helper_joins_each_layer_once() {
 
 /// Two `ssh` runs with one new key leave two pairings. After the first
 /// is linked, the second must answer "key taken" and not an opaque error,
-/// and must stay unclaimed (SPEC 13).
+/// and must stay unclaimed.
 #[tokio::test]
 async fn a_second_pairing_for_a_linked_key_reports_key_taken() {
     use bento_auth::{LinkOutcome, PairingStore};
@@ -1334,7 +1376,7 @@ async fn a_second_pairing_for_a_linked_key_reports_key_taken() {
 
 /// A request with a session cookie of one user and a bearer token of
 /// another must resolve to the token's user on every path, as
-/// `require_session_or_token` does (SPEC 13).
+/// `require_session_or_token` does.
 #[tokio::test]
 async fn a_bearer_token_wins_over_a_session_cookie_everywhere() {
     use bento_api::Authenticator as _;

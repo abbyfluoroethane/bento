@@ -1,10 +1,10 @@
-//! Lifecycle commands from SPEC 18.1: `new`, `rm`, `start`, `stop`, `restart`,
+//! Lifecycle commands: `new`, `rm`, `start`, `stop`, `restart`,
 //! `rename`, `cp`, `resize`, and `console`.
 
 use std::io::{Read, Write};
 
 use bento_hypervisor::StopResult;
-use bento_types::State;
+use bento_types::{HardwareState, State};
 
 use crate::parse::{parse_disk_gib, parse_flags, parse_memory_mib, validate_name};
 use crate::{Cli, CreateRequest, Env, ResizeRequest, confirm};
@@ -109,8 +109,8 @@ impl Cli {
         let Some(instance) = self.resolve_owned(env, &name).await else {
             return 1;
         };
-        // SPEC 14.2: rm asks for confirmation; --force is for scripts. The
-        // prompt names the instance (SPEC 17.4).
+        // Rm asks for confirmation; --force is for scripts. The
+        // prompt names the instance.
         if !flags.booleans.get("force").copied().unwrap_or(false)
             && !confirm(
                 env.input,
@@ -165,7 +165,7 @@ impl Cli {
             Ok(result) => result,
             Err(error) => return env.fail(error),
         };
-        // SPEC 14.2: report which path the stop took.
+        // Report which path the stop took.
         match result {
             StopResult::Graceful => {
                 let _ = writeln!(env.out, "stop: {name} shut down after the ACPI request");
@@ -211,7 +211,7 @@ impl Cli {
         if let Err(error) = validate_name(&new_name, &self.options.reserved_names) {
             return env.fail_message(error);
         }
-        // SPEC 10.3: confirm when visibility is public, stating two facts: the
+        // Confirm when visibility is public, stating two facts: the
         // old URL stops working (no redirect), and the SSH user name changes.
         if instance.visibility == bento_types::Visibility::Public {
             let prompt = format!(
@@ -245,7 +245,7 @@ impl Cli {
         let Some(source) = self.resolve_managed(env, &source_name).await else {
             return 1;
         };
-        // SPEC 14.2: cp copies a stopped instance.
+        // Cp copies a stopped instance.
         if source.state != State::Stopped {
             return env.fail_message(format!(
                 "cp: the source {:?} must be stopped, its state is {}",
@@ -259,7 +259,7 @@ impl Cli {
             owner_id: env.user.id,
             name: target,
             image: source.image_name.clone(),
-            // The copy stays on the source's architecture (SPEC 6.2).
+            // The copy stays on the source's architecture.
             arch: Some(source.arch),
             vcpu: source.vcpu,
             memory_mib: source.memory_mib,
@@ -284,13 +284,14 @@ impl Cli {
         let flags = match parse_flags(
             env.args,
             &["memory", "cpu", "disk"],
-            &["nested", "no-nested"],
+            &["nested", "no-nested", "restart"],
         ) {
             Ok(flags) => flags,
             Err(error) => return flag_error(env, error),
         };
         if flags.positionals.len() != 1 {
-            return env.usage("resize <name> [--memory --cpu --disk --nested|--no-nested]");
+            return env
+                .usage("resize <name> [--memory --cpu --disk --nested|--no-nested] [--restart]");
         }
         let nested = flags.booleans.get("nested").copied().unwrap_or(false);
         let no_nested = flags.booleans.get("no-nested").copied().unwrap_or(false);
@@ -335,16 +336,24 @@ impl Cli {
                 "resize: name at least one of --memory, --cpu, --disk, --nested, --no-nested",
             );
         }
-        // SPEC 14.2: tell the user before the change that a restart is needed.
+        request.restart = flags.booleans.get("restart").copied().unwrap_or(false);
+        let restarts = request.restart && instance.state != State::Stopped;
         let name = instance.name.clone();
-        let _ = writeln!(
-            env.out,
-            "resize: the change takes effect after a restart of {name}"
-        );
-        if let Err(error) = self.lifecycle.resize(instance, request).await {
-            return env.fail(error);
+        if restarts {
+            let _ = writeln!(env.out, "resize: restarting {name} with its new size");
         }
-        let _ = writeln!(env.out, "resize: {name} updated; run: restart {name}");
+        match self.lifecycle.resize(instance, request).await {
+            Ok(HardwareState::Current) => {
+                let _ = writeln!(env.out, "resize: {name} updated");
+            }
+            Ok(HardwareState::RestartPending) => {
+                let _ = writeln!(
+                    env.out,
+                    "resize: {name} updated; it keeps its old size until you run: restart {name}"
+                );
+            }
+            Err(error) => return env.fail(error),
+        }
         0
     }
 
@@ -375,7 +384,7 @@ fn cpu_flag(env: &mut Env<'_>, value: &str) -> Result<u32, i32> {
         Ok(count) => Ok(count),
         Err(_) => Err(flag_error(
             env,
-            format!("invalid value {value:?} for flag -cpu"),
+            format!("invalid value {value:?} for --cpu"),
         )),
     }
 }

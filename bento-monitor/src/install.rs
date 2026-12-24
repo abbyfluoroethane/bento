@@ -19,7 +19,7 @@ pub const DEFAULT_CONFIG: &str = "/etc/bento/bento.toml";
 pub const UNIT_DIR: &str = "/etc/systemd/system";
 
 /// Why the unit and enable steps wait while the configuration exists and
-/// does not parse. The role comes from that file (SPEC 3.4), so a runner
+/// does not parse. The role comes from that file, so a runner
 /// with a typo would read as a controller and be offered its units.
 pub const CONFIG_DOES_NOT_LOAD: &str = "configuration does not load";
 
@@ -228,8 +228,7 @@ fn directories(paths: &Paths) -> Vec<PathBuf> {
 /// Reports each step from the host facts. `units` is the last
 /// `systemctl show` reading, which is what says whether a unit file is
 /// installed and enabled. `role` says which units this machine is meant
-/// to have, so a runner is not reported as a half-installed controller
-/// (SPEC 3.4).
+/// to have, so a runner is not reported as a half-installed controller.
 pub fn steps(
     paths: &Paths,
     facts: &HostFacts,
@@ -847,7 +846,7 @@ mod tests {
     #[test]
     fn a_runner_with_its_one_unit_reports_every_step_done() {
         // The same machine read as a controller is three units short.
-        // This is the whole reason the role exists (SPEC 3.4).
+        // This is the whole reason the role exists.
         let parsed = vec![installed_unit(RUNNER, true)];
         let runner = merge_units(&parsed, Role::Runner);
         let steps = steps(&paths(None), &ready(), &runner, Some(true), Role::Runner);

@@ -8,8 +8,7 @@ use rusqlite::{Connection, OpenFlags, TransactionBehavior};
 use crate::{Clock, Error, Result, Store, migrate, path_text};
 
 impl Store {
-    /// Writes a consistent snapshot with SQLite's online backup API (SPEC
-    /// 16.3); a raw file copy is unsafe under WAL. The destination must not
+    /// Writes a consistent snapshot with SQLite's online backup API; a raw file copy is unsafe under WAL. The destination must not
     /// exist.
     pub async fn dump_db(&self, destination: impl AsRef<Path>) -> Result<()> {
         let destination = destination.as_ref().to_path_buf();
@@ -43,7 +42,7 @@ impl Store {
 
 impl Store {
     /// Replaces this database with the one at `source`, brought up to the
-    /// current schema (SPEC 16.4).
+    /// current schema.
     ///
     /// The work happens on a temporary copy beside the live database:
     ///
@@ -85,7 +84,7 @@ fn restore_into(target: &mut Connection, source: &Path, clock: &Clock) -> Result
             }
         })?;
     // A copy that a later build migrated is refused before anything is
-    // written (SPEC 16.2).
+    // written.
     migrate::check_source(&from)?;
     let (live_epoch, live_generations) = read_fences(target)?;
     let live_path = target
@@ -128,7 +127,7 @@ fn prepare_copy(
 
     // Keep the higher epoch and generations: a runner refuses an epoch
     // below the one it accepted, so a lower one would fence the controller
-    // out (SPEC 15.4, 16.4). The copy may carry a holder from when it was
+    // out. The copy may carry a holder from when it was
     // taken; the units are stopped, so none is valid.
     let tx = copy.transaction_with_behavior(TransactionBehavior::Immediate)?;
     tx.execute(
@@ -539,7 +538,7 @@ mod tests {
             })
             .await
             .unwrap();
-        assert_eq!(version, 14);
+        assert_eq!(version, 15);
         assert_eq!(store.hosts().await.unwrap()[0].name, "linux");
         let lease = store.acquire_lease("b", ttl).await.unwrap();
         assert!(lease.epoch > 3, "epoch went back to {}", lease.epoch);

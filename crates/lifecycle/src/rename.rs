@@ -6,8 +6,7 @@ use crate::{Error, Manager, Result};
 impl Manager {
     /// Changes an instance label without moving its UUID-derived disk or
     /// seed. The stopped domain is undefined under the old name and defined
-    /// under the new one; the old name enters cooldown with no alias
-    /// (SPEC 10.2, 10.3).
+    /// under the new one; the old name enters cooldown with no alias.
     pub async fn rename(&self, uuid: InstanceId, new_name: &str) -> Result<()> {
         // The lock covers the stopped check and the undefine, so a start
         // cannot land between them and lose a running guest.
@@ -84,7 +83,7 @@ impl Manager {
     /// undefines the old name and defines the new one in a single redefine
     /// and keeps the disk. The local path must not run here: on another
     /// machine, `Hypervisor::remove` deletes the overlay and the seed image
-    /// with the domain (SPEC 14.2).
+    /// with the domain.
     async fn rename_elsewhere(
         &self,
         mut instance: Instance,

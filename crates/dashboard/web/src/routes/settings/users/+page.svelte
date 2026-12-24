@@ -1,7 +1,7 @@
 <script lang="ts">
 	// Every account and what it holds. There are no per-user limits
 	// (issue #22); a figure stands against one machine only when there is
-	// one (SPEC 8.1).
+	// one.
 	import Page from '#lib/components/page.svelte';
 	import Section from '#lib/components/section.svelte';
 	import * as Table from '#lib/components/ui/table/index.js';

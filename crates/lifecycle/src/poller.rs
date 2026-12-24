@@ -5,19 +5,19 @@ use bento_types::{Instance, InstanceId, State, error_chain};
 use tokio::time::Instant;
 
 use crate::manager::lock;
-use crate::state::{SeedSettle, poll_observation};
+use crate::state::poll_observation;
 use crate::{Error, Manager, Result};
 
 impl Manager {
-    /// Runs one observed-state poll of this machine (SPEC 14.6): updates all
+    /// Runs one observed-state poll of this machine: updates all
     /// rows together, then finishes first boot for running instances whose
-    /// seed has settled (SPEC 14.7).
+    /// seed has settled.
     pub async fn poll_once(&self) -> Result<()> {
         let domains = match self.hyp.list().await {
             Ok(domains) => domains,
             Err(source) => {
-                // No answer is no proof of an unbroken run (SPEC 14.7).
-                lock(&self.settle).clear();
+                // No answer is no proof of an unbroken run.
+                lock(&self.settle).forget_all();
                 return Err(Error::HypervisorHost {
                     action: "list domains",
                     source,
@@ -50,7 +50,7 @@ impl Manager {
             .await
             .map_err(Error::Store)?;
 
-        // libvirt is authoritative (SPEC 14.1). A row with no listed domain
+        // libvirt is authoritative. A row with no listed domain
         // is not running, whatever it says. The list is a moment old, so
         // libvirt is asked about that one domain before the row changes: a
         // domain that a start or a create made since is not a missing one.
@@ -78,29 +78,26 @@ impl Manager {
     }
 
     /// Advances the seed settle table with this poll and cleans up the
-    /// instances that settled (SPEC 14.7).
+    /// instances that settled.
     async fn finish_settled_first_boots(
         &self,
         instances: &[Instance],
         listed: &HashMap<InstanceId, State>,
     ) {
-        let now = Instant::now();
-        let mut due = Vec::new();
-        {
-            let mut table = lock(&self.settle);
-            table.retain_rows(&instances.iter().map(|row| row.uuid).collect::<HashSet<_>>());
-            for row in instances {
-                let running = row.state != State::Provisioning
-                    && listed.get(&row.uuid) == Some(&State::Running);
-                let seed_present = self.seed_iso_path(row.uuid).exists();
-                if table.observe(row.uuid, seed_present, running, now) == SeedSettle::Settled {
-                    due.push(row);
-                }
-            }
-        }
-        for instance in due {
+        let polled = instances
+            .iter()
+            .filter(|row| row.state != State::Provisioning)
+            .map(|row| {
+                let running = listed.get(&row.uuid) == Some(&State::Running);
+                (row.uuid, running, self.seed_iso_path(row.uuid).exists())
+            });
+        let due: HashSet<InstanceId> = lock(&self.settle)
+            .observe(polled, Instant::now())
+            .into_iter()
+            .collect();
+        for instance in instances.iter().filter(|row| due.contains(&row.uuid)) {
             match self.finish_first_boot(instance).await {
-                Ok(true) => lock(&self.settle).set(instance.uuid, SeedSettle::Untracked),
+                Ok(true) => lock(&self.settle).forget(instance.uuid),
                 Ok(false) => {}
                 Err(error) => tracing::warn!(
                     instance = %instance.name,
@@ -132,7 +129,7 @@ impl Manager {
     }
 
     /// Detaches and deletes the owner's public-key seed after a settled
-    /// first boot (SPEC 6.3, 14.7). Redefinition changes the persistent
+    /// first boot. Redefinition changes the persistent
     /// domain; the live device stays until the guest stops. Returns whether
     /// the cleanup is complete: `false` means an action holds the instance or
     /// the row is `provisioning`, and the next poll tries again.
@@ -153,7 +150,7 @@ impl Manager {
             .instance(snapshot.uuid)
             .await
             .map_err(Error::Store)?;
-        // A row a crash left `provisioning` has no settled boot (SPEC 14.4).
+        // A row a crash left `provisioning` has no settled boot.
         if instance.state == State::Provisioning {
             return Ok(false);
         }

@@ -1,4 +1,4 @@
-// The three share levels as the dashboard names them (SPEC 13.6). Each one
+// The three share levels as the dashboard names them. Each one
 // includes the ones before it.
 
 import type { Access } from './api.js';

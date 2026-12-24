@@ -12,7 +12,7 @@ use tokio::io::AsyncWriteExt;
 use crate::store::{Error, Result, Store, dependency, io_error, joined};
 
 /// The temporary name of a download in progress. A runner removes leftovers
-/// at start (SPEC 7.3).
+/// at start.
 pub const DOWNLOAD_PREFIX: &str = "download-";
 
 /// One version this machine now holds.
@@ -28,7 +28,7 @@ pub struct Fetched {
 
 impl Store {
     /// Fetches the source for `arch` of every allowlisted image, then
-    /// collects unused versions (SPEC 7.3, 7.5). An image with no source
+    /// collects unused versions. An image with no source
     /// for `arch` is skipped. The store lock never covers a download.
     pub async fn fetch_images(&self, arch: Arch) -> Result<()> {
         tokio::fs::create_dir_all(&self.dir)
@@ -77,7 +77,7 @@ impl Store {
 
     /// Fetches one source and makes the result this machine's current
     /// version. An unpinned source whose content changed is stored under
-    /// its new checksum and a warning names both (SPEC 7.3).
+    /// its new checksum and a warning names both.
     async fn fetch_current(&self, name: &str, arch: Arch, source: &ImageSource) -> Result<()> {
         let fetched = self.fetch(source).await?;
         let previous = self
@@ -114,7 +114,7 @@ impl Store {
 
     /// Keeps `have` when this machine holds it, otherwise fetches what the
     /// source serves now. A held version stays because overlays are backed
-    /// by it (SPEC 7.5).
+    /// by it.
     pub async fn ensure(&self, source: &ImageSource, have: Option<&Checksum>) -> Result<Fetched> {
         if let Some(have) = have {
             let path = self.path(have);
@@ -202,7 +202,7 @@ impl Store {
     }
 
     /// Moves a finished download to its content address, under the store
-    /// lock (SPEC 7.5).
+    /// lock.
     async fn commit(
         &self,
         temporary_path: TempPath,
@@ -256,8 +256,7 @@ impl Store {
 
     /// Deletes the versions this machine no longer needs: not current and
     /// not the base of an instance. It holds the lock for the whole pass,
-    /// so a concurrent overlay create cannot lose its backing file
-    /// (SPEC 7.5).
+    /// so a concurrent overlay create cannot lose its backing file.
     async fn collect(&self) -> Result<()> {
         let _guard = self.acquire_lock().await?;
         let unused = self
@@ -288,7 +287,7 @@ impl Store {
     }
 
     /// Deletes one version file on a machine that has no database; the
-    /// controller decided it is unused (SPEC 7.5). Returns whether a file
+    /// controller decided it is unused. Returns whether a file
     /// was there. It takes the store lock, so an overlay create cannot lose
     /// its backing file.
     pub async fn release_file(&self, checksum: &Checksum) -> Result<bool> {
@@ -630,7 +629,7 @@ mod tests {
     }
 
     // The store lock guards version creation and deletion only, never a
-    // download (SPEC 7.5): an overlay create must succeed while a download
+    // download: an overlay create must succeed while a download
     // is in flight.
     #[tokio::test]
     async fn fetching_does_not_hold_the_lock_during_the_download() {

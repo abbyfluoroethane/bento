@@ -5,8 +5,7 @@ use crate::{Error, Result, Store, format_time, parse_time};
 
 impl Store {
     /// Grants `user_id` a level of access to an instance, or changes the
-    /// level of a share that exists. Shares key on UUID, never name
-    /// (SPEC 10.2, 13.6, 16.1).
+    /// level of a share that exists. Shares key on UUID, never name.
     pub async fn add_share(
         &self,
         instance_uuid: InstanceId,
@@ -55,7 +54,7 @@ impl Store {
     }
 
     /// Shares an instance with every account at `level`, or with `None`
-    /// ends that share (SPEC 13.6). Ending a share that does not exist is
+    /// ends that share. Ending a share that does not exist is
     /// not an error: the result is the state that was asked for.
     pub async fn set_everyone_share(
         &self,
@@ -97,8 +96,7 @@ impl Store {
 
     /// Lists the instances a user can see without owning them: those shared
     /// with the user or with everyone at `connect` or above, oldest first.
-    /// A `visit` share opens the website only, so it lists nothing
-    /// (SPEC 13.6).
+    /// A `visit` share opens the website only, so it lists nothing.
     pub async fn instances_shared_with(
         &self,
         user_id: UserId,
@@ -139,8 +137,7 @@ impl Store {
     }
 
     /// Reports whether `user_id` owns the instance or holds at least
-    /// `level` on it. Every authorization check comes through here
-    /// (SPEC 13.6).
+    /// `level` on it. Every authorization check comes through here.
     pub async fn has_level(
         &self,
         instance_uuid: InstanceId,
@@ -170,15 +167,14 @@ impl Store {
 
     /// Reports whether `user_id` may open a shell on the instance and see
     /// it in the dashboard: the owner, or `connect` and above. The SSH
-    /// frontend and the command line run this check on every request
-    /// (SPEC 12, 13.1).
+    /// frontend and the command line run this check on every request.
     pub async fn has_access(&self, instance_uuid: InstanceId, user_id: UserId) -> Result<bool> {
         self.has_level(instance_uuid, user_id, Access::Connect)
             .await
     }
 
     /// Reports whether `user_id` may open the instance's website: the
-    /// owner, or any share (SPEC 11.4).
+    /// owner, or any share.
     pub async fn may_visit(&self, instance_uuid: InstanceId, user_id: UserId) -> Result<bool> {
         self.has_level(instance_uuid, user_id, Access::Visit).await
     }
@@ -249,7 +245,7 @@ mod tests {
     }
 
     /// Each level opens what it names and nothing above it, for a share
-    /// with one user and for the share with everyone alike (SPEC 13.6).
+    /// with one user and for the share with everyone alike.
     #[tokio::test]
     async fn each_level_grants_itself_and_the_levels_below() {
         let store = new_test_store().await;

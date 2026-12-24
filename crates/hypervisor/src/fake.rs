@@ -13,7 +13,7 @@ pub struct FakeDomain {
     pub uuid: InstanceId,
     pub xml: String,
     pub state: State,
-    /// Create always clears this flag (SPEC 14.5), so it remains false
+    /// Create always clears this flag, so it remains false
     /// unless a test seeds another value.
     pub autostart: bool,
 }
@@ -68,7 +68,7 @@ impl Fake {
     }
 
     /// Seeds a domain directly for tests that need a preexisting state,
-    /// such as host-reboot restoration (SPEC 14.5).
+    /// such as host-reboot restoration.
     pub fn set_domain(&self, domain: FakeDomain) {
         self.lock().domains.insert(domain.name.clone(), domain);
     }

@@ -1,5 +1,5 @@
 //! Libvirt domain management, fixed domain XML generation, and the nested
-//! virtualization probe (SPEC sections 4.2, 5, and 11).
+//! virtualization probe.
 
 mod arch;
 mod client;

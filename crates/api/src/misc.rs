@@ -19,7 +19,7 @@ pub(crate) struct ShareJson {
     pub(crate) created_at: String,
 }
 
-/// Who an instance is shared with (SPEC 13.6).
+/// Who an instance is shared with.
 #[derive(Debug, Serialize, Deserialize)]
 pub(crate) struct SharesJson {
     /// The level every account holds, or `null` when it is not shared with
@@ -61,7 +61,7 @@ pub(crate) async fn list_shares(
 }
 
 /// What a share granted before levels existed, for a request that names
-/// none (SPEC 13.6).
+/// none.
 fn default_level() -> Access {
     Access::Connect
 }
@@ -75,7 +75,7 @@ pub(crate) struct ShareRequest {
 }
 
 /// Shares an instance with a user, or changes the level of the share that
-/// user has. Only the owner may (SPEC 13.6).
+/// user has. Only the owner may.
 pub(crate) async fn add_share(
     State(state): State<AppState>,
     Extension(user): Extension<User>,
@@ -125,7 +125,7 @@ pub(crate) struct EveryoneRequest {
 }
 
 /// Sets what every account on this deployment may do with an instance, or
-/// ends that. Only the owner may (SPEC 13.6).
+/// ends that. Only the owner may.
 pub(crate) async fn set_everyone_share(
     State(state): State<AppState>,
     Extension(user): Extension<User>,
@@ -149,7 +149,7 @@ pub(crate) async fn set_everyone_share(
 
 /// Every account name, sorted, for the picker on the sharing page. Any
 /// signed-in user may read it: a share names a user, so a user must be
-/// able to find one. It carries names only (SPEC 13.6).
+/// able to find one. It carries names only.
 pub(crate) async fn list_user_names(
     State(state): State<AppState>,
     Extension(_user): Extension<User>,
@@ -203,8 +203,7 @@ pub(crate) struct WhoamiResponse {
     pub(crate) db_path: Option<String>,
     /// The control plane's domain, for the `ssh` hints a client shows.
     pub(crate) base_domain: String,
-    /// The domain instances publish under, for `name.<domain>` URLs
-    /// (SPEC 10.1).
+    /// The domain instances publish under, for `name.<domain>` URLs.
     pub(crate) instance_domain: String,
 }
 
@@ -240,7 +239,7 @@ pub(crate) async fn handle_whoami(
 pub(crate) struct ImageJson {
     pub(crate) name: String,
     /// An image with no source: existing instances keep working, but it
-    /// cannot back a new one (SPEC 7.1).
+    /// cannot back a new one.
     pub(crate) retired: bool,
     pub(crate) arches: Vec<bento_types::ArchStatus>,
 }
@@ -351,7 +350,7 @@ pub(crate) async fn delete_ssh_key(
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
-/// Serves a consistent database snapshot (SPEC 16.3). The store writes it
+/// Serves a consistent database snapshot. The store writes it
 /// through SQLite's backup mechanism — never a file copy, which is unsafe
 /// under WAL — into a temporary directory removed after the response is built.
 pub(crate) async fn dump_db(

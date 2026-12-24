@@ -1,4 +1,4 @@
-//! The controller lease and dispatch generations (SPEC 15.4, 15.5).
+//! The controller lease and dispatch generations.
 //!
 //! The lease is the fence. A runner records the highest controller epoch it
 //! accepted and refuses every lower one, so a second controller cannot
@@ -174,14 +174,14 @@ impl Store {
     /// Reads the lease without taking it, or `None` when it is free.
     ///
     /// A process that is not the controller names the current controller
-    /// and epoch when it sends a runner a change (SPEC 15.4). An expired
+    /// and epoch when it sends a runner a change. An expired
     /// lease still reads as held until someone acquires over it.
     pub async fn lease(&self) -> Result<Option<Lease>> {
         self.with_conn(|conn| Ok(LeaseState::read(conn)?.held()))
             .await
     }
 
-    /// The next generation to dispatch for one object (SPEC 15.5).
+    /// The next generation to dispatch for one object.
     ///
     /// It increases across every process that dispatches: `serve` and the
     /// SSH frontend both change instances, so two in-memory counters would
@@ -336,8 +336,7 @@ mod tests {
         // `serve` and the SSH frontend both change instances. Two
         // in-memory counters would both start at one and give the same
         // generation to two different orders, which a runner refuses as a
-        // conflict because it cannot tell which is right
-        // (SPEC 15.5).
+        // conflict because it cannot tell which is right.
         let store = new_test_store().await;
         let mut seen = std::collections::HashSet::new();
         for _ in 0..5 {

@@ -1,4 +1,4 @@
-//! Operator commands (SPEC 18.2).
+//! Operator commands.
 
 mod db;
 mod images;
@@ -15,13 +15,13 @@ pub(crate) use db::{run_dump_db, run_restore_db};
 pub(crate) use images::{run_fetch_images, run_images, run_sync_images, sync_image_allowlist};
 pub(crate) use slots::run_slots;
 
-/// Reports disagreement between libvirt and the database (SPEC 8.3). It
+/// Reports disagreement between libvirt and the database. It
 /// changes nothing; an operator corrects the discrepancy by hand.
 pub(crate) async fn run_reconcile(config: &Path, _args: &[OsString]) -> Result<()> {
     let app = App::new(config).await?;
     let result = async {
         let hypervisor = app.connect_libvirt().await?;
-        // Compare local libvirt with only this machine's rows (SPEC 8.3).
+        // Compare local libvirt with only this machine's rows.
         let host = app.local_host().await?;
         let manager = app.manager(hypervisor.clone(), host.id)?;
         let report = tokio::select! {

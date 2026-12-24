@@ -29,7 +29,7 @@ async fn new_instance() {
 #[tokio::test]
 async fn a_new_instance_records_the_slot_its_address_came_from() {
     // Slot ownership is deployment-wide, so the address alone says which
-    // machine runs the instance (SPEC 9.1). At /24 there is one
+    // machine runs the instance. At /24 there is one
     // slot and the guest still gets a /24 address.
     let f = fixture(false, false);
     let instance = setup(&f).await;
@@ -40,8 +40,7 @@ async fn a_new_instance_records_the_slot_its_address_came_from() {
 #[tokio::test]
 async fn a_new_instance_allocates_inside_its_machines_slot() {
     // At /25 the machine owning slot 1 hands out .129 upwards, never an
-    // address from slot 0, and never the .128 subprefix boundary
-    // (SPEC 9.1).
+    // address from slot 0, and never the .128 subprefix boundary.
     let f = fixture(false, false);
     {
         let mut data = f.store.data();
@@ -57,7 +56,7 @@ async fn a_new_instance_allocates_inside_its_machines_slot() {
     assert_eq!(instance.slot, Some(SlotNumber(1)));
 
     // The guest is still configured /24 and keeps the .1 gateway, so it
-    // treats the whole user network as on-link (SPEC 9.3).
+    // treats the whole user network as on-link.
     let seed = f.iso.seeds.lock().unwrap()[&f.manager.seed_iso_path(instance.uuid)].clone();
     assert_eq!(
         (seed.address_cidr.to_string(), seed.gateway.to_string()),
@@ -70,7 +69,7 @@ async fn one_machine_keeps_using_itself_without_asking_placement() {
     // A single-machine deployment need not run a runner service, so it
     // has no health observation to place against. Asking a placement
     // question with one possible answer would make every create depend on
-    // a poll that deployment does not run (SPEC 8.2).
+    // a poll that deployment does not run.
     let f = fixture(false, false);
     f.store.data().placeable_hosts = 1;
     f.store.data().chosen_host = None; // placement would refuse if asked
@@ -83,7 +82,7 @@ async fn one_machine_keeps_using_itself_without_asking_placement() {
 #[tokio::test]
 async fn a_second_machine_receives_the_instance_placement_chose() {
     // The whole point of a fleet: the create names no machine, and the
-    // instance is built on the one placement picked (SPEC 8.2).
+    // instance is built on the one placement picked.
     let f = fixture(false, false);
     {
         let mut data = f.store.data();
@@ -108,14 +107,14 @@ async fn a_second_machine_receives_the_instance_placement_chose() {
         "the work went to the wrong machine"
     );
     // The address came from the slot that machine owns, so the address
-    // alone says where the instance runs (SPEC 9.1).
+    // alone says where the instance runs.
     assert_eq!(instance.address, Ipv4Addr::new(10, 77, 0, 129));
     assert_eq!(instance.slot, Some(SlotNumber(1)));
 }
 
 #[tokio::test]
 async fn a_full_machine_does_not_refuse_a_create_bound_for_an_empty_one() {
-    // Capacity belongs to a host (SPEC 8.2). Weighing a create
+    // Capacity belongs to a host. Weighing a create
     // against the controller's ceiling, or against the whole
     // deployment's usage, refuses work that the machine it is bound for
     // has ample room for. That reads to a user as "the host has no room"
@@ -198,8 +197,7 @@ async fn a_create_that_no_machine_can_take_is_refused() {
 #[tokio::test]
 async fn a_failure_on_the_far_machine_leaves_no_row_behind() {
     // The machine cleans up its own files and reports why. This side
-    // removes the row, which is the only thing it can reach
-    // (SPEC 15.6).
+    // removes the row, which is the only thing it can reach.
     let f = fixture(false, false);
     {
         let mut data = f.store.data();
@@ -223,7 +221,7 @@ async fn a_failure_on_the_far_machine_leaves_no_row_behind() {
 async fn a_machine_with_no_slot_cannot_take_an_instance() {
     // A machine that has joined the fleet but has not been given a slot
     // has no address range, so placement onto it is refused rather than
-    // silently borrowing another machine's addresses (SPEC 9.1).
+    // silently borrowing another machine's addresses.
     let f = fixture(false, false);
     f.store.data().slots[0].owner_host_id = HostId(2);
     let owner = f.store.add_user(UserId(1), "amber", "10.77.0.0/24");
@@ -240,7 +238,7 @@ async fn a_machine_with_no_slot_cannot_take_an_instance() {
 #[tokio::test]
 async fn a_draining_slot_takes_no_new_address() {
     // Draining keeps the owner authoritative but permits no new
-    // allocation (SPEC 9.1).
+    // allocation.
     let f = fixture(false, false);
     f.store.data().slots[0].state = SlotState::Draining;
     let owner = f.store.add_user(UserId(1), "amber", "10.77.0.0/24");
@@ -431,7 +429,7 @@ async fn new_capacity_error_stops_everything() {
 #[tokio::test]
 async fn create_and_resize_hand_the_store_the_configured_capacity() {
     // The store runs the check inside its own transaction, so the only
-    // thing the manager can get wrong is the number it passes (SPEC 8.1).
+    // thing the manager can get wrong is the number it passes.
     let f = fixture(false, false);
     let owner = f.store.add_user(UserId(1), "a", "10.77.0.0/24");
     f.store.add_image(Some(0xaa));
@@ -447,6 +445,7 @@ async fn create_and_resize_hand_the_store_the_configured_capacity() {
             memory_mib: 2048,
             disk_gib: 20,
             nested: false,
+            apply: Apply::AtRestart,
         })
         .await
         .unwrap();
@@ -481,7 +480,7 @@ async fn new_unwind() {
 async fn a_lost_reply_from_a_runner_does_not_leave_a_domain_without_a_row() {
     // The runner can finish a create after the controller gave up on its
     // reply. Deleting the row then leaves a running domain that nothing
-    // owns (SPEC 14.4).
+    // owns.
     let f = fixture(false, false);
     place_on_runner(&f);
     *f.images.lose_reply.lock().unwrap() = true;
@@ -496,8 +495,7 @@ async fn a_lost_reply_from_a_runner_does_not_leave_a_domain_without_a_row() {
 
 #[tokio::test]
 async fn an_unreachable_runner_keeps_the_row_of_a_failed_create() {
-    // Bento must not erase the only record of a domain that may exist
-    // (SPEC 14.4).
+    // Bento must not erase the only record of a domain that may exist.
     let f = fixture(false, false);
     place_on_runner(&f);
     *f.images.error.lock().unwrap() = Some("timed out".into());
@@ -535,7 +533,7 @@ async fn a_failed_create_never_removes_a_domain_that_is_not_its_own() {
     assert!(f.store.data().instances.is_empty());
 }
 
-// ---- the `provisioning` state (SPEC 14.4) ----
+// ---- the `provisioning` state ----
 
 #[tokio::test]
 async fn a_create_holds_the_row_provisioning_until_it_ends() {
@@ -571,8 +569,7 @@ async fn a_create_holds_the_row_provisioning_until_it_ends() {
 
 #[tokio::test]
 async fn a_kept_row_is_a_plain_stopped_instance_that_restore_does_not_start() {
-    // A failed create on a machine that cannot be reached keeps its row
-    // (SPEC 14.4). The row must not be started by a later restore,
+    // A failed create on a machine that cannot be reached keeps its row. The row must not be started by a later restore,
     // and the user must be able to remove it.
     let f = fixture(false, false);
     place_on_runner(&f);

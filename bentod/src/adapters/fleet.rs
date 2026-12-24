@@ -11,7 +11,7 @@ use bento_types::{Arch, HostId, Instance, InstanceId, State};
 
 use crate::runners::InstanceSync;
 
-/// Builds an instance on whichever machine will run it (SPEC 14.2). The
+/// Builds an instance on whichever machine will run it. The
 /// controller's own machine is built in-process; any other is reached
 /// through its runner.
 pub(crate) struct RunnerFleet {
@@ -102,7 +102,7 @@ impl RunnerFleet {
             return Err(error);
         }
         // The domain was just created; if libvirt cannot say, read it as stopped
-        // and let the poller correct it (SPEC 14.6).
+        // and let the poller correct it.
         Ok(self
             .hypervisor
             .state(&spec.instance.name)
@@ -231,8 +231,7 @@ enum FleetError {
     LocalResize,
 }
 
-/// Restores the instances of one runner through the lifecycle manager
-/// (SPEC 14.5).
+/// Restores the instances of one runner through the lifecycle manager.
 pub(crate) struct RunnerRestore(pub(crate) Arc<bento_lifecycle::Manager>);
 
 #[async_trait]

@@ -1,5 +1,5 @@
 //! Per-user libvirt networks, address allocation, MAC assignment, and
-//! the Bento nftables table (SPEC 9).
+//! the Bento nftables table.
 
 mod apply;
 mod libvirt;

@@ -149,7 +149,7 @@ pub(crate) trait SessionExit: Send + Sync {
 
     /// Ends a session the frontend could not join; the message is already on
     /// stderr. SSH exits 1; the web terminal reports the message so the page
-    /// can tell a failure from a guest exit status (SPEC 17.6).
+    /// can tell a failure from a guest exit status.
     async fn fail(&self, message: &str) {
         let _ = message;
         self.exit(1).await;
@@ -157,6 +157,15 @@ pub(crate) trait SessionExit: Send + Sync {
 }
 
 impl SessionParts {
+    /// Tells the user what the frontend is doing. It goes to stderr: stdout
+    /// belongs to the guest's command, and may be a file or a pipe.
+    async fn notice(&mut self, message: &str) {
+        let _ = self
+            .stderr
+            .write_all(format!("bento: {message}\r\n").as_bytes())
+            .await;
+    }
+
     /// Tells the client why the session cannot join the guest, then ends it
     /// as failed.
     async fn refuse(&mut self, message: String) {
@@ -174,11 +183,11 @@ pub(crate) struct SessionParts {
     pub(crate) command: Vec<String>,
     pub(crate) pty: Option<PtyRequest>,
     /// The latest window size. A sender never waits, so a session that does
-    /// not read sizes (CLI, link offer) cannot stall the forwarder (SPEC 12).
+    /// not read sizes (CLI, link offer) cannot stall the forwarder.
     pub(crate) windows: watch::Receiver<Option<Window>>,
     /// Fires on Close or connection end, not on EOF: `ssh host cmd < file`
     /// sends EOF and still wants the output. `None` for the web terminal,
-    /// which drops the whole session instead (SPEC 17.6).
+    /// which drops the whole session instead.
     pub(crate) client_gone: Option<oneshot::Receiver<()>>,
     pub(crate) stdin: SessionInput,
     pub(crate) stdout: SessionOutput,
@@ -366,7 +375,7 @@ pub(crate) async fn process_channel(
 /// Routes one session. An accessible instance name is forwarded; any other
 /// known-user session runs the CLI, which tolerates a stock client's local
 /// login name and reveals no instance names. An unknown key is always
-/// offered a link (SPEC 13).
+/// offered a link.
 async fn dispatch(server: &Server, authenticated: Authenticated, session: Box<dyn TermSession>) {
     let parts = session.into_parts();
     match authenticated {
@@ -403,7 +412,7 @@ async fn dispatch(server: &Server, authenticated: Authenticated, session: Box<dy
     }
 }
 
-/// Implements SPEC 12 steps 4-6: the SSH user name is the instance name,
+/// Finds the instance a session names: the SSH user name is its name,
 /// resolved to a UUID, and the connecting user must own it or hold a share on
 /// that UUID.
 async fn resolve_instance(server: &Server, name: &str, user_id: UserId) -> Option<Instance> {
@@ -417,11 +426,10 @@ async fn resolve_instance(server: &Server, name: &str, user_id: UserId) -> Optio
     }
 }
 
-/// Implements SPEC 12 steps 7-10 for one resolved connection.
+/// Starts the instance if it is off, waits for its sshd, and joins the two.
 ///
 /// `user_id` is rechecked after the sshd wait, which can last minutes while
-/// the instance is removed, unshared, or its address reused (SPEC 12 steps
-/// 5-6). The web terminal passes `None`: its caller checked access, so only
+/// the instance is removed, unshared, or its address reused. The web terminal passes `None`: its caller checked access, so only
 /// the identity is compared.
 pub(crate) async fn proxy(
     server: &Server,
@@ -429,13 +437,10 @@ pub(crate) async fn proxy(
     user_id: Option<UserId>,
     mut session: SessionParts,
 ) {
-    // Step 7 starts a stopped instance without changing desired state. The
-    // Starter interface has no operation that could change it (SPEC 14.2).
+    // The start does not change the desired state: a connection is not a
+    // request to keep the instance running.
     if instance.state == State::Stopped {
-        let _ = session
-            .stdout
-            .write_all(format!("bento: starting {}\r\n", instance.name).as_bytes())
-            .await;
+        session.notice(&format!("starting {}", instance.name)).await;
         if let Err(error) = server.starter.start_instance(instance.clone()).await {
             session
                 .refuse(format!(
@@ -448,13 +453,11 @@ pub(crate) async fn proxy(
         }
     }
 
-    // Step 8 waits for sshd in the guest, for 120 seconds by default.
-    let address = std::net::SocketAddr::new(instance.address.into(), 22).to_string();
     let timeout = server.start_timeout;
-    let interval = server.dial_interval;
-    let connection = match wait_ssh(server, &address, timeout, interval).await {
-        Ok(connection) => connection,
-        Err(error) => {
+    let mut typed = TypeAhead::default();
+    let connection = match wait_guest(server, &instance, &mut session, &mut typed).await {
+        GuestWait::Answered(connection) => connection,
+        GuestWait::GaveUp(error) => {
             session
                 .refuse(format!(
                     "bento: {} did not accept an SSH connection within {}: {error}",
@@ -464,11 +467,28 @@ pub(crate) async fn proxy(
                 .await;
             return;
         }
+        GuestWait::Interrupted => {
+            session
+                .notice(&format!(
+                    "stopped waiting; {} keeps starting",
+                    instance.name
+                ))
+                .await;
+            session.exit.exit(EXIT_INTERRUPTED).await;
+            return;
+        }
+        GuestWait::ClientLeft => {
+            session.exit.exit(1).await;
+            return;
+        }
     };
+    // What the user typed while waiting reaches the guest first.
+    let stdin = std::mem::replace(&mut session.stdin, Box::pin(tokio::io::empty()));
+    session.stdin = Box::pin(io::Cursor::new(typed.bytes).chain(stdin));
 
     // Re-read the instance: same UUID, address, and access, or a reused
     // address could join this user to another instance. One message for
-    // every cause (SPEC 12 steps 5-6).
+    // every cause.
     if !still_the_same(server, &instance, user_id).await {
         session
             .refuse(format!("bento: {} was not found", instance.name))
@@ -476,11 +496,99 @@ pub(crate) async fn proxy(
         return;
     }
 
-    // SPEC 16.1: last_seen_at records the last SSH connection.
+    // Last_seen_at records the last SSH connection.
     let _ = server.instances.touch_last_seen(instance.uuid).await;
 
-    // Steps 9 and 10 open the guest session and join both directions.
     join(server, &instance, connection, session).await;
+}
+
+/// The exit status of a shell command that Control-C ended.
+const EXIT_INTERRUPTED: u32 = 130;
+
+/// How often a waiting terminal is told that the wait goes on.
+const NOTICE_EVERY: Duration = Duration::from_secs(10);
+
+/// How the wait for sshd in the guest ended.
+enum GuestWait {
+    Answered(crate::BoxedIo),
+    /// The time ran out; this is the last failure.
+    GaveUp(io::Error),
+    /// The user pressed Control-C.
+    Interrupted,
+    /// The client closed the channel or the connection.
+    ClientLeft,
+}
+
+/// What a terminal user types before the guest listens. A raw terminal sends
+/// Control-C as a byte, so the wait has to read the keyboard to see it, and
+/// everything else it reads belongs to the guest.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct TypeAhead {
+    bytes: Vec<u8>,
+    ended: bool,
+}
+
+impl TypeAhead {
+    /// Takes one read; an empty one is the end of the input. Returns true
+    /// when the user interrupted the wait.
+    fn take(&mut self, read: &[u8]) -> bool {
+        const CONTROL_C: u8 = 0x03;
+        if read.is_empty() {
+            self.ended = true;
+        }
+        self.bytes.extend_from_slice(read);
+        read.contains(&CONTROL_C)
+    }
+
+    /// Whether to keep reading. A full buffer leaves the rest in the channel.
+    fn wants_more(&self) -> bool {
+        !self.ended && self.bytes.len() < MAX_PENDING_INPUT
+    }
+}
+
+/// Waits for sshd in the guest, for as long as the client wants to.
+async fn wait_guest(
+    server: &Server,
+    instance: &Instance,
+    session: &mut SessionParts,
+    typed: &mut TypeAhead,
+) -> GuestWait {
+    let address = std::net::SocketAddr::new(instance.address.into(), 22).to_string();
+    let timeout = server.start_timeout;
+    let answer = wait_ssh(server, &address, timeout, server.dial_interval);
+    tokio::pin!(answer);
+    // Without a terminal the input is data for the command, not keys, and
+    // nobody reads the progress.
+    let interactive = session.pty.is_some();
+    let started = Instant::now();
+    let mut notices = tokio::time::interval_at(started + NOTICE_EVERY, NOTICE_EVERY);
+    let mut buffer = [0_u8; 1024];
+    loop {
+        tokio::select! {
+            biased;
+            result = &mut answer => {
+                return match result {
+                    Ok(connection) => GuestWait::Answered(connection),
+                    Err(error) => GuestWait::GaveUp(error),
+                };
+            }
+            () = wait_client_gone(&mut session.client_gone) => return GuestWait::ClientLeft,
+            read = session.stdin.read(&mut buffer), if interactive && typed.wants_more() => {
+                if typed.take(&buffer[..read.unwrap_or(0)]) {
+                    return GuestWait::Interrupted;
+                }
+            }
+            _ = notices.tick(), if interactive => {
+                let line = format!(
+                    "waiting for {} to accept SSH, {} of {}; Control-C to stop",
+                    instance.name,
+                    display_duration(Duration::from_secs(started.elapsed().as_secs())),
+                    display_duration(timeout),
+                );
+                session.notice(&line).await;
+            }
+        }
+    }
 }
 
 async fn still_the_same(server: &Server, snapshot: &Instance, user_id: Option<UserId>) -> bool {
@@ -532,7 +640,7 @@ async fn wait_ssh(
     }
 }
 
-/// The step of joining a guest that failed (SPEC 12 steps 9-10).
+/// The step of joining a guest that failed.
 #[derive(Clone, Copy, Debug)]
 enum JoinStep {
     Connect,
@@ -769,7 +877,7 @@ async fn wait_request_reply(channel: &mut Channel<russh::client::Msg>) -> Result
 /// How often the waiting session asks whether the link has been used.
 const LINK_POLL_INTERVAL: Duration = Duration::from_secs(2);
 
-/// Runs the SPEC 13 flow for an unknown key: mint a link, print it, and wait
+/// Offers an unknown key a link: mint a link, print it, and wait
 /// for a browser to confirm the fingerprint. Nothing is created for the key
 /// before then; the session waits so the user sees whether the click worked.
 async fn offer_link(server: &Server, request: PairingRequest, mut session: SessionParts) {
@@ -981,7 +1089,7 @@ mod tests {
 
     use super::{
         Authenticated, ChannelSetup, MAX_PENDING_INPUT, PtyRequest, SessionExit, SessionParts,
-        SetupStep, TermSession, Window, dispatch, wait_ssh,
+        SetupStep, TermSession, TypeAhead, Window, dispatch, wait_ssh,
     };
     use crate::server::{
         BoxedIo, CliRunner, Dialer, InstanceStore, KeyLinker, KeyStore, PairingRequest,
@@ -1268,6 +1376,7 @@ mod tests {
             arch: bento_types::Arch::X86_64,
             state,
             desired_state: DesiredState::Running,
+            hardware: bento_types::HardwareState::Current,
             address: "10.100.0.2".parse().unwrap(),
             mac: "52:54:00:00:00:02".parse().unwrap(),
             vcpu: 2,
@@ -1391,7 +1500,7 @@ mod tests {
         let fake = fake_session("web", "", false).await;
         dispatch(&server, Authenticated::User(user("frank")), fake.term).await;
         assert_eq!(starter.started.lock().unwrap().as_slice(), &["web"]);
-        assert!(fake.stdout.text().contains("bento: starting web"));
+        assert!(fake.stderr.text().contains("bento: starting web"));
         assert!(
             fake.stderr
                 .text()
@@ -1399,6 +1508,151 @@ mod tests {
         );
         assert_eq!(*fake.exit.0.lock().unwrap(), Some(1));
         assert!(instances.touched.lock().unwrap().is_empty());
+    }
+
+    /// A session on a VM that never answers SSH, with both ends of the
+    /// client still open.
+    struct WaitingSession {
+        server: Server,
+        fake: FakeSession,
+        keyboard: tokio::io::DuplexStream,
+        gone: oneshot::Sender<()>,
+    }
+
+    async fn waiting_session(state: State, pty: bool) -> WaitingSession {
+        let instances = Arc::new(FakeInstances::default());
+        instances
+            .by_name
+            .lock()
+            .unwrap()
+            .insert("web".to_owned(), web_instance(state));
+        instances
+            .access
+            .lock()
+            .unwrap()
+            .insert(InstanceId::from_u128(1), vec![UserId(1)]);
+        let mut server = test_server(
+            instances,
+            Arc::new(FakeStarter::default()),
+            Arc::new(FakeCli::default()),
+        );
+        server.dial_interval = crate::DEFAULT_DIAL_INTERVAL;
+        let mut fake = fake_session("web", "", pty).await;
+        let mut parts = fake.term.into_parts();
+        let (keyboard, stdin) = tokio::io::duplex(4096);
+        let (gone, client_gone) = oneshot::channel();
+        parts.stdin = Box::pin(stdin);
+        parts.client_gone = Some(client_gone);
+        fake.term = Box::new(FakeTerm(Some(parts)));
+        WaitingSession {
+            server,
+            fake,
+            keyboard,
+            gone,
+        }
+    }
+
+    #[tokio::test]
+    async fn control_c_ends_the_wait_for_a_guest_at_once() {
+        let mut session = waiting_session(State::Stopped, true).await;
+        tokio::time::pause();
+        let started = tokio::time::Instant::now();
+        let (stdout, stderr) = (session.fake.stdout.clone(), session.fake.stderr.clone());
+        let press = async {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            session.keyboard.write_all(b"ls\r\x03").await.unwrap();
+        };
+        tokio::join!(
+            dispatch(
+                &session.server,
+                Authenticated::User(user("frank")),
+                session.fake.term,
+            ),
+            press
+        );
+        let waited = started.elapsed() - Duration::from_secs(5);
+        assert!(waited < Duration::from_secs(1), "ended after {waited:?}");
+        assert_eq!(*session.fake.exit.0.lock().unwrap(), Some(130));
+        let shown = stdout.text() + &stderr.text();
+        assert!(shown.contains("web keeps starting"), "{shown}");
+        drop(session.gone);
+    }
+
+    #[tokio::test]
+    async fn a_client_that_leaves_ends_the_wait_for_a_guest() {
+        let session = waiting_session(State::Running, false).await;
+        tokio::time::pause();
+        let started = tokio::time::Instant::now();
+        let gone = session.gone;
+        let leave = async {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            gone.send(()).unwrap();
+        };
+        tokio::join!(
+            dispatch(
+                &session.server,
+                Authenticated::User(user("frank")),
+                session.fake.term,
+            ),
+            leave
+        );
+        let waited = started.elapsed() - Duration::from_secs(5);
+        assert!(waited < Duration::from_secs(1), "ended after {waited:?}");
+        drop(session.keyboard);
+    }
+
+    #[tokio::test]
+    async fn a_waiting_terminal_hears_how_long_it_has_waited() {
+        let session = waiting_session(State::Running, true).await;
+        tokio::time::pause();
+        dispatch(
+            &session.server,
+            Authenticated::User(user("frank")),
+            session.fake.term,
+        )
+        .await;
+        let shown = session.fake.stderr.text();
+        assert!(
+            shown.contains("bento: waiting for web to accept SSH, 10s of 2m0s; Control-C to stop"),
+            "{shown}"
+        );
+        assert!(shown.contains("1m50s of 2m0s"), "{shown}");
+        assert!(shown.contains("did not accept an SSH connection within 2m0s"));
+        drop((session.keyboard, session.gone));
+    }
+
+    #[test]
+    fn type_ahead_keeps_every_byte_and_notices_control_c() {
+        let mut typed = TypeAhead::default();
+        assert!(!typed.take(b"ls\r"));
+        assert!(typed.wants_more());
+        assert!(!typed.take(b"top\r\x04"), "Control-D is for the guest");
+        assert_eq!(typed.bytes, b"ls\rtop\r\x04");
+        assert!(typed.take(b"x\x03"));
+
+        let mut full = TypeAhead::default();
+        full.take(&vec![b'a'; MAX_PENDING_INPUT]);
+        assert!(!full.wants_more());
+
+        let mut ended = TypeAhead::default();
+        assert!(!ended.take(b""), "end of input is not a request to stop");
+        assert!(!ended.wants_more());
+    }
+
+    #[tokio::test]
+    async fn a_command_gets_clean_stdout_while_the_vm_starts() {
+        // `ssh web cat file > copy` must not put a notice in the copy.
+        let session = waiting_session(State::Stopped, false).await;
+        tokio::time::pause();
+        dispatch(
+            &session.server,
+            Authenticated::User(user("frank")),
+            session.fake.term,
+        )
+        .await;
+        assert_eq!(session.fake.stdout.text(), "");
+        assert!(session.fake.stderr.text().contains("bento: starting web"));
+        drop((session.keyboard, session.gone));
     }
 
     #[tokio::test]
@@ -1836,7 +2090,7 @@ mod tests {
         }
     }
 
-    /// SPEC 12 steps 5-6: the access check and the address both belong to
+    /// The access check and the address both belong to
     /// the instance the user named, so a change during the wait ends the
     /// session before any dial result is used.
     #[tokio::test]

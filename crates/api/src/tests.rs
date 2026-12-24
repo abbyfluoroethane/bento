@@ -261,7 +261,7 @@ impl Store for FakeStore {
         comment: &str,
     ) -> Result<i64, BackendError> {
         let mut data = self.data.lock().unwrap();
-        // Like the store: a fingerprint is registered once (SPEC 13).
+        // Like the store: a fingerprint is registered once.
         if data
             .keys
             .values()
@@ -393,6 +393,7 @@ impl Lifecycle for FakeLifecycle {
             base_checksum: Checksum::filled(0xaa),
             state: InstanceState::Starting,
             desired_state: DesiredState::Running,
+            hardware: bento_types::HardwareState::Current,
             address: Ipv4Addr::UNSPECIFIED,
             mac: MacAddr::from_octets([0; 6]),
             vcpu: spec.vcpu,
@@ -453,7 +454,7 @@ impl Lifecycle for FakeLifecycle {
     ) -> Result<Instance, BackendError> {
         self.record(format!("copy {source} {}", spec.name));
         let source_row = self.store.instance(source).await?;
-        // The real lifecycle refuses a source that is not stopped (SPEC 14.2).
+        // The real lifecycle refuses a source that is not stopped.
         if source_row.state != InstanceState::Stopped {
             return Err(
                 StatusError::new(StatusCode::CONFLICT, "the source must be stopped").into(),
@@ -482,8 +483,8 @@ impl Lifecycle for FakeLifecycle {
 
     async fn resize(&self, uuid: InstanceId, spec: ResizeSpec) -> Result<(), BackendError> {
         self.record(format!(
-            "resize {uuid} vcpu={} mem={} disk={} nested={}",
-            spec.vcpu, spec.memory_mib, spec.disk_gib, spec.nested
+            "resize {uuid} vcpu={} mem={} disk={} nested={} restart={}",
+            spec.vcpu, spec.memory_mib, spec.disk_gib, spec.nested, spec.restart
         ));
         if let Some(error) = self.error() {
             return Err(error);
@@ -576,6 +577,7 @@ pub(crate) fn instance(
         base_checksum: Checksum::filled(0xaa),
         state,
         desired_state,
+        hardware: bento_types::HardwareState::Current,
         address: if name == "web" {
             "10.42.0.2".parse().unwrap()
         } else {
@@ -600,7 +602,7 @@ pub(crate) fn instance(
 }
 
 /// A guest shell that echoes the keyboard and reports each resize, so a
-/// test can see both directions of the web terminal (SPEC 17.6).
+/// test can see both directions of the web terminal.
 #[derive(Default)]
 pub(crate) struct FakeConsole {
     /// One entry per attach: the UUID, the first size, and the start flag.
@@ -869,7 +871,7 @@ async fn whoami_reports_identity_usage_and_operator_fields() {
     let body: WhoamiResponse = decode(&response);
     assert!(!body.operator);
     assert!(body.db_path.is_none());
-    // The response carries no per-user limit at all (SPEC 8.1).
+    // The response carries no per-user limit at all.
     assert!(!String::from_utf8_lossy(&response.body).contains("quota"));
 }
 
@@ -1145,7 +1147,9 @@ async fn resize_fills_partial_specs_rejects_shrink_and_accepts_nested_toggle() {
     assert_eq!(response.status, StatusCode::OK);
     assert_eq!(
         fixture.lifecycle.calls.lock().unwrap().as_slice(),
-        &["resize 00000000-0000-0000-0000-0000017b573f vcpu=2 mem=4096 disk=20 nested=false"]
+        &[
+            "resize 00000000-0000-0000-0000-0000017b573f vcpu=2 mem=4096 disk=20 nested=false restart=false"
+        ]
     );
 
     let fixture = self::fixture();
@@ -1664,7 +1668,7 @@ fn a_server_fault_answers_with_its_whole_cause_chain() {
 }
 
 /// Two machines, so a test can see that each card counts only its own
-/// instances (SPEC 8.1).
+/// instances.
 struct TwoMachines;
 
 #[async_trait]
@@ -1741,7 +1745,7 @@ async fn machines_list_one_card_each_counting_only_its_own_instances() {
         "{}",
         a.cpu_pct.at.len()
     );
-    // No deployment total anywhere in the answer (SPEC 8.1).
+    // No deployment total anywhere in the answer.
     assert!(!String::from_utf8_lossy(&response.body).contains("total_provisioned"));
 }
 
@@ -1800,7 +1804,7 @@ async fn create_options_offer_live_images_every_arch_and_the_defaults() {
     let response = request(&fixture.app, Method::GET, "/api/create-options", "").await;
     assert_eq!(response.status, StatusCode::OK);
     let options: CreateOptionsJson = decode(&response);
-    // A retired image cannot back a new instance (SPEC 7.1).
+    // A retired image cannot back a new instance.
     assert_eq!(options.images, ["debian-13"]);
     assert_eq!(options.arches, [Arch::X86_64, Arch::Aarch64]);
     assert_eq!(
@@ -1896,7 +1900,7 @@ async fn copy_clones_a_stopped_instance_for_its_owner_only() {
     assert!(calls.iter().any(|call| call.ends_with(" db2")), "{calls:?}");
 }
 
-/// What each level opens through the API (SPEC 13.6). "db" is Bob's; Alice
+/// What each level opens through the API. "db" is Bob's; Alice
 /// acts on it with each level in turn, through her own share and through
 /// the share with everyone.
 #[tokio::test]

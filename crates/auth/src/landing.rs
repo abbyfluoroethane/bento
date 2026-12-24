@@ -1,4 +1,4 @@
-//! What a signed-out visitor to the base domain gets (SPEC 13, 17).
+//! What a signed-out visitor to the base domain gets.
 //!
 //! The dashboard bundle assumes a session, so a request that would reach it is
 //! intercepted here. A visitor already signed in to the identity provider gets

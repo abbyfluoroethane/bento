@@ -81,8 +81,8 @@ async fn dev_server() {
         let mut data = fx.store.data.lock().unwrap();
         seed_images(&mut data);
         // The second node is an arm64 machine, so the fleet is mixed: the
-        // create form offers an architecture (SPEC 17.4), and each machine
-        // counts only the instances it holds (SPEC 8.1).
+        // create form offers an architecture, and each machine
+        // counts only the instances it holds.
         data.fleet_arches = vec![bento_types::Arch::X86_64, bento_types::Arch::Aarch64];
         for name in ["ci-runner", "matrix"] {
             let row = data.instances.get_mut(&test_uuid(name)).unwrap();

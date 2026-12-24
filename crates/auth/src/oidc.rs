@@ -19,7 +19,7 @@ use crate::{
 };
 
 /// The ID token claims Bento uses. The subject maps to the
-/// `users.oidc_subject` column (SPEC 13).
+/// `users.oidc_subject` column.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 pub struct Claims {
     #[serde(rename = "sub", default)]
@@ -47,7 +47,7 @@ pub struct NewAccount {
     pub oidc_subject: String,
 }
 
-/// Creates the account behind an OIDC identity (SPEC 13): the users row, the
+/// Creates the account behind an OIDC identity: the users row, the
 /// subnet, and the libvirt network. Without one, signups are closed.
 #[async_trait]
 pub trait Provisioner: Send + Sync {
@@ -587,7 +587,7 @@ impl Service {
     /// the ID token and nonce, maps the subject to a users row, and issues
     /// the base-domain session cookie. A verified login with no matching
     /// users row creates the account when a [`Provisioner`] is wired, and
-    /// otherwise gets 403 (SPEC 13).
+    /// otherwise gets 403.
     pub async fn callback_response(&self, headers: &HeaderMap, uri: &Uri) -> crate::HttpResponse {
         let Some(oidc) = self.oidc() else {
             return text_response(
@@ -698,8 +698,7 @@ impl Service {
 
     /// Returns `next` when it is a same-site relative path or an absolute
     /// HTTPS URL on the base domain or a subdomain, otherwise `/`. The
-    /// subdomain form is what the proxy sends for a private instance
-    /// (SPEC 11.4, 13).
+    /// subdomain form is what the proxy sends for a private instance.
     fn safe_next(&self, next: &str) -> String {
         if next.is_empty() {
             return "/".into();
@@ -727,7 +726,7 @@ impl Service {
             return next.into();
         }
         // Exactly one label under the instance domain. A deeper name is not
-        // an instance, and the proxy would not route it either (SPEC 11.2).
+        // an instance, and the proxy would not route it either.
         match host.strip_suffix(&format!(".{}", self.instance_domain)) {
             Some(label) if !label.contains('.') && bento_types::valid_name(label) => next.into(),
             _ => "/".into(),
@@ -736,7 +735,7 @@ impl Service {
 
     /// The post-login redirect: `safe_next` settles the shape, and a host
     /// under the instance domain must name a real instance, since the suffix
-    /// alone would leave an open redirect (SPEC 13).
+    /// alone would leave an open redirect.
     async fn checked_next(&self, next: &str) -> String {
         let next = self.safe_next(next);
         if next.starts_with('/') {
@@ -1212,7 +1211,7 @@ mod tests {
     }
 
     /// A host under the instance domain is allowed only when it names a real
-    /// instance. The zone can hold names that point elsewhere (SPEC 13).
+    /// instance. The zone can hold names that point elsewhere.
     #[tokio::test]
     async fn checked_next_requires_a_real_instance() {
         use crate::test_support::FakeInstanceNames;

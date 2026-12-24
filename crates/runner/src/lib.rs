@@ -1,4 +1,4 @@
-//! The runner service: what one machine does for the controller (SPEC 15).
+//! The runner service: what one machine does for the controller.
 //!
 //! This crate holds what does not touch the host: the wire types, the fence
 //! that decides whether a request may act, and the HTTP transport. What a
@@ -8,7 +8,6 @@
 pub mod client;
 pub mod fence;
 pub mod protocol;
-pub mod seed;
 pub mod server;
 pub mod store;
 
@@ -34,12 +33,12 @@ pub trait Host: Send + Sync {
     async fn ensure_image(&self, image: &ImageRequest) -> Result<Reply, HostError>;
     /// Deletes a version file. Returns whether a file was there.
     async fn release_image(&self, checksum: &Checksum) -> Result<bool, HostError>;
-    /// Idempotent: the same state applied twice changes nothing (SPEC 9.8).
+    /// Idempotent: the same state applied twice changes nothing.
     async fn apply_network(
         &self,
         network: &bento_network::MachineNetwork,
     ) -> Result<Reply, HostError>;
-    /// Builds overlay, seed image, and domain (SPEC 15.6).
+    /// Builds overlay, seed image, and domain.
     async fn provision(&self, request: &ProvisionRequest) -> Result<Reply, HostError>;
     /// The power actions answer with the state the machine observed after.
     async fn start(&self, instance: &InstanceRef) -> Result<State, HostError>;
@@ -51,7 +50,7 @@ pub trait Host: Send + Sync {
     async fn redefine(&self, request: &RedefineRequest) -> Result<State, HostError>;
     /// Redefines without the seed CD-ROM, then deletes the seed file.
     async fn remove_seed(&self, request: &RedefineRequest) -> Result<State, HostError>;
-    /// Grows the overlay to `disk_gib`; it never shrinks (SPEC 14.2).
+    /// Grows the overlay to `disk_gib`; it never shrinks.
     async fn resize_disk(&self, instance: &InstanceRef, disk_gib: u64) -> Result<State, HostError>;
 }
 
@@ -97,7 +96,7 @@ pub async fn serve_one(
     envelope: Envelope,
 ) -> Result<Outcome, HostError> {
     // One change at a time for each object, from admission to the record
-    // of its outcome (SPEC 15.5). A read has no object to wait for.
+    // of its outcome. A read has no object to wait for.
     let _guard = match (&envelope.object, envelope.op.mutates()) {
         (Some(object), true) => Some(fence.lock_object(&object.object_id).await),
         _ => None,
@@ -108,7 +107,7 @@ pub async fn serve_one(
         Admission::Allowed => {
             let reply = execute(host, &envelope.op).await?;
             // Recorded before the answer leaves, so a retry after a lost
-            // reply is answered from memory (SPEC 15.5).
+            // reply is answered from memory.
             if envelope.op.mutates() {
                 let recorded = serde_json::to_string(&reply).map_err(HostError::Encode)?;
                 fence.finish(&envelope.request_id, &recorded)?;

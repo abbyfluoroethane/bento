@@ -5,7 +5,8 @@ use async_trait::async_trait;
 use bento_hypervisor::StopResult;
 use bento_store::Error as StoreError;
 use bento_types::{
-    Access, Arch, ImageStatus, Instance, InstanceId, Share, SshKey, User, UserId, Visibility,
+    Access, Arch, HardwareState, ImageStatus, Instance, InstanceId, Share, SshKey, User, UserId,
+    Visibility,
 };
 
 /// Why a call across a CLI integration seam failed. The command line words a
@@ -185,17 +186,18 @@ pub struct CreateRequest {
     pub ksm: bool,
 }
 
-/// Carries the changed values of a `resize`; `None` means unchanged (SPEC
-/// 14.2).
+/// Carries the changed values of a `resize`; `None` means unchanged.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ResizeRequest {
     pub vcpu: Option<u32>,
     pub memory_mib: Option<u64>,
     pub disk_gib: Option<u64>,
     pub nested: Option<bool>,
+    /// Stops a running instance for the change and starts it again.
+    pub restart: bool,
 }
 
-/// The consumer-side view of the instance lifecycle actions (SPEC 14).
+/// The consumer-side view of the instance lifecycle actions.
 /// Implementations own the capacity check, the name cooldown, desired-state
 /// bookkeeping, and hypervisor calls.
 #[async_trait]
@@ -209,9 +211,9 @@ pub trait Lifecycle: Send + Sync {
     async fn stop(&self, instance: Instance) -> Result<StopResult, BackendError>;
     /// Reboots the instance.
     async fn restart(&self, instance: Instance) -> Result<(), BackendError>;
-    /// Runs the four `rm` steps of SPEC 14.2 in order.
+    /// Deletes the domain, its files, and its shares, then releases the name.
     async fn remove(&self, instance: Instance) -> Result<(), BackendError>;
-    /// Renames the instance; the old name enters cooldown (SPEC 10.2). No
+    /// Renames the instance; the old name enters cooldown. No
     /// alias or redirect is created.
     async fn rename(&self, instance: Instance, new_name: &str) -> Result<(), BackendError>;
     /// Clones a stopped source into a new instance (`cp`).
@@ -221,15 +223,20 @@ pub trait Lifecycle: Send + Sync {
         request: CreateRequest,
     ) -> Result<Instance, BackendError>;
     /// Applies a resize; the change needs a restart.
-    async fn resize(&self, instance: Instance, request: ResizeRequest) -> Result<(), BackendError>;
+    /// Returns whether the new size waits for a restart.
+    async fn resize(
+        &self,
+        instance: Instance,
+        request: ResizeRequest,
+    ) -> Result<HardwareState, BackendError>;
     /// Attaches the serial console until the stream or console closes.
     async fn console(&self, instance: Instance, rw: &mut dyn ReadWrite)
     -> Result<(), BackendError>;
     /// Sets the default HTTP port. Published ports feed the nftables table,
-    /// and SPEC 9.7 reloads the whole table on every change.
+    /// and every change reloads the whole table.
     async fn set_http_port(&self, instance: Instance, port: u16) -> Result<(), BackendError>;
     /// Sets visibility, which also changes the published ports; the same
-    /// SPEC 9.7 reload applies.
+    /// reload applies.
     async fn set_visibility(
         &self,
         instance: Instance,

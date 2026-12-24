@@ -18,12 +18,12 @@ export default defineConfig({
 					filename.split(/[/\\]/).includes('node_modules') ? undefined : true
 			},
 			// A single-page app: `serve` answers every dashboard path with
-			// index.html (SPEC 17.1).
+			// index.html.
 			adapter: adapter({ fallback: 'index.html' })
 		})
 	],
 	build: {
-		// ghostty-web inlines its WebAssembly parser (SPEC 17.6). Its chunk is
+		// ghostty-web inlines its WebAssembly parser. Its chunk is
 		// large and loads only on the Terminal tab.
 		chunkSizeWarningLimit: 700
 	},

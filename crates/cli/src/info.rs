@@ -1,9 +1,9 @@
-//! Read and settings commands from SPEC 18.1: `ls`, `port`, `visibility`,
+//! Read and settings commands: `ls`, `port`, `visibility`,
 //! `share`, `images`, `ssh-key`, and `whoami`.
 
 use std::io::Read;
 
-use bento_types::{Access, Instance, Visibility};
+use bento_types::{Access, HardwareState, Instance, Visibility};
 use russh::keys::ssh_key::{HashAlg, PublicKey, authorized_keys::Entry};
 
 use crate::parse::{ago, parse_flags};
@@ -44,6 +44,15 @@ impl Cli {
                 ]
             }));
             render_table(env.out, &rows);
+            for instance in &own {
+                if instance.hardware == HardwareState::RestartPending {
+                    let _ = writeln!(
+                        env.out,
+                        "{0} runs with its old size until you run: restart {0}",
+                        instance.name
+                    );
+                }
+            }
         }
 
         let mut shared = match self.store.instances_shared_with(env.user.id).await {
@@ -90,8 +99,7 @@ impl Cli {
                 ));
             }
         };
-        // Through the lifecycle: a port change reloads the nftables table
-        // (SPEC 9.7), so it must not wait for the convergence tick.
+        // Through the lifecycle: a port change reloads the nftables table, so it must not wait for the convergence tick.
         let name = instance.name.clone();
         if let Err(error) = self.lifecycle.set_http_port(instance, port).await {
             return env.fail(error);
@@ -119,7 +127,7 @@ impl Cli {
             _ => return env.usage("visibility <name> <off|private|public>"),
         };
         // Through the lifecycle: published ports follow visibility, and every
-        // change reloads the nftables table (SPEC 9.7).
+        // change reloads the nftables table.
         let name = instance.name.clone();
         if let Err(error) = self.lifecycle.set_visibility(instance, visibility).await {
             return env.fail(error);
@@ -174,7 +182,7 @@ impl Cli {
                     ));
                 }
             },
-            // What a share granted before levels existed (SPEC 13.6).
+            // What a share granted before levels existed.
             None => Access::Connect,
         };
         let name = flags.positionals[0].clone();
@@ -290,7 +298,7 @@ impl Cli {
             Err(error) => return env.fail(error),
         };
         images.sort_by(|left, right| left.name.cmp(&right.name));
-        // SPEC 7.7: one row per image and architecture, with the machines
+        // One row per image and architecture, with the machines
         // that hold the current version and the instances on older ones.
         let mut rows = vec![cells(&[
             "IMAGE", "ARCH", "SOURCE", "PIN", "HOLDERS", "OLDER",

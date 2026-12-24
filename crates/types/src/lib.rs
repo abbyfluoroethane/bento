@@ -1,7 +1,6 @@
 //! Core domain types shared across the Bento crates.
 //!
-//! The definitions follow SPEC.md sections 14 and 16. This crate holds
-//! types only, no behavior beyond parsing and rendering the identifiers and
+//! This crate holds types only, no behavior beyond parsing and rendering the identifiers and
 //! string enums that reach SQLite, the JSON API, and the command line
 //! interface.
 
@@ -50,21 +49,21 @@ pub fn error_chain(error: &(dyn std::error::Error + 'static)) -> String {
 
 wire_enum! {
     /// The observed state of an instance. libvirt is authoritative for this
-    /// value (SPEC 14.1).
+    /// value.
     pub enum State("state") {
         Running = "running",
         Stopped = "stopped",
         Starting = "starting",
         /// The row exists but the domain does not yet. A `create` or `copy`
         /// owns the row until it finishes; the poll must not overwrite this
-        /// value and restore must not start the row (SPEC 14.5).
+        /// value and restore must not start the row.
         Provisioning = "provisioning",
     }
 }
 
 wire_enum! {
     /// The state the last user action asked for. Bento is authoritative for
-    /// this value (SPEC 14.1). It never holds `starting`.
+    /// this value. It never holds `starting`.
     pub enum DesiredState("desired state") {
         Running = "running",
         Stopped = "stopped",
@@ -72,7 +71,20 @@ wire_enum! {
 }
 
 wire_enum! {
-    /// How the HTTP proxy treats requests for an instance name (SPEC 11.4).
+    /// Whether the guest has the hardware its row names. libvirt reads a
+    /// domain's definition only when it starts the domain from off, and a
+    /// reboot keeps the running one. A resize of a running instance is
+    /// therefore stored but not in effect until a full stop and start.
+    #[derive(Default)]
+    pub enum HardwareState("hardware state") {
+        #[default]
+        Current = "current",
+        RestartPending = "restart-pending",
+    }
+}
+
+wire_enum! {
+    /// How the HTTP proxy treats requests for an instance name.
     #[derive(Default)]
     pub enum Visibility("visibility") {
         #[default]
@@ -85,7 +97,7 @@ wire_enum! {
 wire_enum! {
     /// A CPU architecture, spelled as libvirt and `std::env::consts::ARCH`
     /// spell it. Bento runs KVM guests only, so a guest has the architecture
-    /// of the runner that hosts it (SPEC 6.2).
+    /// of the runner that hosts it.
     #[derive(PartialOrd, Ord)]
     pub enum Arch("architecture") {
         X86_64 = "x86_64",
@@ -138,7 +150,7 @@ mod arch_tests {
 }
 
 /// One virtual machine. One instance is one libvirt domain. The UUID is
-/// the identifier; the name is a label that can change (SPEC 10.2).
+/// the identifier; the name is a label that can change.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Instance {
     pub uuid: InstanceId,
@@ -147,10 +159,11 @@ pub struct Instance {
     pub host_id: HostId,
     pub image_name: String,
     pub base_checksum: Checksum,
-    /// The architecture the guest runs, fixed at creation (SPEC 6.2).
+    /// The architecture the guest runs, fixed at creation.
     pub arch: Arch,
     pub state: State,
     pub desired_state: DesiredState,
+    pub hardware: HardwareState,
     pub address: Ipv4Addr,
     pub mac: MacAddr,
     pub vcpu: u32,
@@ -163,15 +176,15 @@ pub struct Instance {
     #[serde(with = "time::serde::rfc3339")]
     pub created_at: OffsetDateTime,
     /// The last SSH connection or HTTP request. Bento never acts on this
-    /// column; it only helps a user find a forgotten instance (SPEC 16.1).
+    /// column; it only helps a user find a forgotten instance.
     #[serde(with = "time::serde::rfc3339::option")]
     pub last_seen_at: Option<OffsetDateTime>,
-    /// The runner slot that supplied `address` (SPEC 11.3). `None` until
+    /// The runner slot that supplied `address`. `None` until
     /// `bentod reconcile` places an instance from an older database.
     pub slot: Option<SlotNumber>,
 }
 
-/// The guest port that receives HTTP when an instance sets none (SPEC 11.3).
+/// The guest port that receives HTTP when an instance sets none.
 pub const DEFAULT_HTTP_PORT: u16 = 80;
 
 impl Instance {
@@ -186,22 +199,22 @@ impl Instance {
     }
 }
 
-/// A person with a Bento account (SPEC 16.1).
+/// A person with a Bento account.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct User {
     pub id: UserId,
     pub name: String,
     pub email: String,
     /// Set by the operator by hand; until then the user has no dashboard
-    /// login (SPEC 13).
+    /// login.
     pub oidc_subject: Option<String>,
-    /// The `/24` of the user (SPEC 9.2).
+    /// The `/24` of the user.
     pub subnet: Ipv4Prefix,
     #[serde(with = "time::serde::rfc3339")]
     pub created_at: OffsetDateTime,
 }
 
-/// One resource ceiling of a host (SPEC 8.1). `Limit(0)` means no room at
+/// One resource ceiling of a host. `Limit(0)` means no room at
 /// all. Only `Unbounded` skips a check, and no number reads as it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Ceiling {
@@ -231,7 +244,7 @@ impl std::fmt::Display for Ceiling {
     }
 }
 
-/// What the host can hold (SPEC 8.1). Bento has no per-user limit, so
+/// What the host can hold. Bento has no per-user limit, so
 /// these two ceilings are the only bound on a create or a resize. The
 /// binary reads them from the host once at startup. There is no default:
 /// a caller names each ceiling, or names [`Capacity::unbounded`].
@@ -240,7 +253,7 @@ impl std::fmt::Display for Ceiling {
 /// virtual processors than it has cores.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Capacity {
-    /// Host memory times the operator's overcommit ratio (SPEC 6.4).
+    /// Host memory times the operator's overcommit ratio.
     pub memory_mib: Ceiling,
     /// The size of the storage volume, against virtual disk size.
     pub disk_gib: Ceiling,
@@ -248,7 +261,7 @@ pub struct Capacity {
 
 impl Capacity {
     /// Applies the deployment's memory allowance to one host's physical
-    /// figures, shared by placement and the final capacity check (SPEC 8.1).
+    /// figures, shared by placement and the final capacity check.
     pub fn from_host(memory_mib: u64, disk_gib: u64, overcommit_ratio: f64) -> Self {
         Self::limited(
             overcommitted_memory_mib(memory_mib, overcommit_ratio),
@@ -274,7 +287,7 @@ impl Capacity {
     }
 }
 
-/// Host memory times the operator's overcommit ratio (SPEC 6.4).
+/// Host memory times the operator's overcommit ratio.
 pub fn overcommitted_memory_mib(memory_mib: u64, overcommit_ratio: f64) -> u64 {
     // A float scale has no exact integer form; `as` saturates, so a
     // negative or NaN ratio gives 0 and an overflow gives `u64::MAX`.
@@ -302,7 +315,7 @@ pub fn mib_from_gib(gib: f64) -> u64 {
 }
 
 /// One public key registered by a user. The SSH frontend looks keys up by
-/// fingerprint on every connection (SPEC 13.2).
+/// fingerprint on every connection.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SshKey {
     pub id: i64,
@@ -314,23 +327,22 @@ pub struct SshKey {
     pub created_at: OffsetDateTime,
 }
 
-/// A machine that runs libvirtd and holds instances (SPEC 16.1).
+/// A machine that runs libvirtd and holds instances.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Host {
     pub id: HostId,
     /// The durable identity of the machine, from `/etc/machine-id`. This
-    /// is the key; `name` is a label (SPEC 16.1). It is `None` only
+    /// is the key; `name` is a label. It is `None` only
     /// for a row carried over from an older database that no machine has
     /// claimed.
     pub machine_id: Option<String>,
     pub name: String,
     pub libvirt_uri: String,
-    /// Where the controller reaches this host's runner service
-    /// (SPEC 15.2). `None` for the controller machine, which the controller
+    /// Where the controller reaches this host's runner service. `None` for the controller machine, which the controller
     /// drives through its own libvirt socket.
     pub endpoint: Option<String>,
     /// The next hop other machines use to reach this machine's guest
-    /// slots (SPEC 9.5).
+    /// slots.
     ///
     /// It is separate from `endpoint` because management traffic and
     /// guest data need not share a path: a deployment can keep management
@@ -346,7 +358,7 @@ pub struct Host {
 }
 
 wire_enum! {
-    /// Whether a host takes new instances (SPEC 21.5).
+    /// Whether a host takes new instances.
     #[derive(Default)]
     pub enum Placement("placement") {
         #[default]
@@ -382,7 +394,7 @@ impl HostHealth {
 }
 
 /// What a new instance needs from a machine, so placement can weigh
-/// every machine against it (SPEC 8.2).
+/// every machine against it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Placing {
     pub vcpu: u32,
@@ -393,13 +405,13 @@ pub struct Placing {
     pub arch: Option<Arch>,
 }
 
-/// One runner slot: the same subprefix of every user `/24` (SPEC 11.3).
+/// One runner slot: the same subprefix of every user `/24`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Slot {
     pub number: SlotNumber,
     pub owner_host_id: HostId,
     /// Increases every time the slot changes hands. A runner refuses an
-    /// ownership claim older than the one it holds (SPEC 15.4).
+    /// ownership claim older than the one it holds.
     pub ownership_epoch: i64,
     pub state: SlotState,
 }
@@ -411,7 +423,7 @@ pub enum SlotState {
     Active,
     /// Still routed to its owner, which is being emptied.
     Draining,
-    /// Has no single owner, so no machine gets a route to it (SPEC 11.3).
+    /// Has no single owner, so no machine gets a route to it.
     Moving(Handover),
 }
 
@@ -470,7 +482,7 @@ impl Slot {
     }
 }
 
-/// The controller lease (SPEC 15.4). Only its holder may dispatch.
+/// The controller lease. Only its holder may dispatch.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Lease {
     /// Random, one for each controller process.
@@ -481,7 +493,7 @@ pub struct Lease {
     pub expires_at: OffsetDateTime,
 }
 
-/// Settings that belong to the deployment (SPEC 4.3).
+/// Settings that belong to the deployment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Deployment {
     /// 24, 25, 26, or 27.
@@ -502,7 +514,7 @@ impl Deployment {
 }
 
 /// A named entry in the operator allowlist: one source for each
-/// architecture the image is offered for (SPEC 7).
+/// architecture the image is offered for.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Image {
     pub name: String,
@@ -533,7 +545,7 @@ pub struct ImageSource {
 }
 
 /// One downloaded file for an image, identified by its checksum. Each
-/// machine derives the path from its own image directory (SPEC 7).
+/// machine derives the path from its own image directory.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ImageVersion {
     pub checksum: Checksum,
@@ -548,7 +560,7 @@ pub struct ImageVersion {
 
 /// What the `images` views show for one allowlist entry: each
 /// architecture's source, who holds which current version, and how many
-/// instances run an older one (SPEC 7.1). No arches means retired.
+/// instances run an older one. No arches means retired.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ImageStatus {
     pub name: String,
@@ -676,7 +688,7 @@ mod checksum_tests {
 }
 
 wire_enum! {
-    /// What a share grants (SPEC 13.6). Each level includes the ones before
+    /// What a share grants. Each level includes the ones before
     /// it, and the declaration order is that order, so levels compare.
     #[derive(PartialOrd, Ord)]
     pub enum Access("access level") {
@@ -691,7 +703,7 @@ wire_enum! {
 }
 
 /// Grants a second user access to an instance. Shares key on the instance
-/// UUID, never on the name (SPEC 10.2, 16.1).
+/// UUID, never on the name.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Share {
     pub instance_uuid: InstanceId,
@@ -701,7 +713,7 @@ pub struct Share {
     pub created_at: OffsetDateTime,
 }
 
-/// A name released by a delete or a rename, for the cooldown in SPEC 10.2.
+/// A name released by a delete or a rename, for its cooldown.
 /// Rows are kept after the cooldown expires.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReleasedName {
@@ -711,7 +723,7 @@ pub struct ReleasedName {
     pub released_at: OffsetDateTime,
 }
 
-/// A pending request to link one SSH public key to an account (SPEC 13).
+/// A pending request to link one SSH public key to an account.
 ///
 /// The SSH frontend creates one of these when it meets a key it does not
 /// know, and creates nothing else: an unknown key allocates no account,
@@ -733,7 +745,7 @@ pub struct Pairing {
     pub linked_user_id: Option<UserId>,
 }
 
-/// Programmatic access. Only the hash of the token is stored (SPEC 13).
+/// Programmatic access. Only the hash of the token is stored.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Token {
     pub id: i64,
@@ -744,7 +756,7 @@ pub struct Token {
     pub expires_at: Option<OffsetDateTime>,
 }
 
-/// The shape rule for an instance name (SPEC 10.2).
+/// The shape rule for an instance name.
 ///
 /// A name is one DNS label: lower-case letters, digits, and inner hyphens,
 /// 1 to 63 characters. The name becomes a host name and an SSH user name,
@@ -759,8 +771,7 @@ pub fn valid_name(name: &str) -> bool {
         && bytes.iter().all(|byte| label_char(*byte) || *byte == b'-')
 }
 
-/// Whether `name` is reserved and so cannot become an instance name
-/// (SPEC 10.4). Both a create and a rename consult this.
+/// Whether `name` is reserved and so cannot become an instance name. Both a create and a rename consult this.
 pub fn is_reserved(name: &str, reserved: &[String]) -> bool {
     reserved.iter().any(|entry| entry == name)
 }
@@ -768,7 +779,7 @@ pub fn is_reserved(name: &str, reserved: &[String]) -> bool {
 /// The refusal text for a name that breaks the shape rule.
 pub const BAD_NAME: &str = "instance name must be a DNS label: lower-case letters, digits, and hyphens, up to 63 characters";
 
-/// The refusal text for a reserved name (SPEC 10.4).
+/// The refusal text for a reserved name.
 pub fn reserved_name_message(name: &str) -> String {
     format!("the name {name:?} is reserved")
 }
@@ -827,6 +838,7 @@ mod tests {
             arch: Arch::X86_64,
             state: State::Stopped,
             desired_state: DesiredState::Stopped,
+            hardware: HardwareState::Current,
             address: Ipv4Addr::new(10, 0, 0, 2),
             mac: MacAddr::from_octets([0; 6]),
             vcpu: 1,
@@ -909,7 +921,7 @@ mod tests {
     #[test]
     fn desired_state_rejects_starting() {
         // The desired state comes from a user action and never holds the
-        // transitional value (SPEC 14.1).
+        // transitional value.
         assert!("starting".parse::<DesiredState>().is_err());
     }
 

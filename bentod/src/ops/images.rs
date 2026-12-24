@@ -1,4 +1,4 @@
-//! Image commands: fetch, sync to runners, and list (SPEC 7, 18.1).
+//! Image commands: fetch, sync to runners, and list.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
@@ -15,7 +15,7 @@ use crate::setup::{App, shutdown_signal};
 
 const IMAGE_SYNC_LEASE_TTL: Duration = Duration::from_secs(31 * 60);
 
-/// Makes the stored allowlist equal the configured one (SPEC 7.1).
+/// Makes the stored allowlist equal the configured one.
 pub(crate) async fn sync_image_allowlist(app: &App) -> Result<()> {
     for entry in app.cfg.images.iter().filter(|entry| entry.legacy_form) {
         tracing::warn!(
@@ -47,7 +47,7 @@ pub(crate) async fn sync_image_allowlist(app: &App) -> Result<()> {
 }
 
 /// Downloads, verifies, and stores each allowlisted image for this machine's
-/// architecture, then collects unreferenced versions (SPEC 7.3, 7.5).
+/// architecture, then collects unreferenced versions.
 pub(crate) async fn run_fetch_images(config: &Path, _args: &[OsString]) -> Result<()> {
     let app = App::new(config).await?;
     let result = async {
@@ -79,7 +79,7 @@ async fn sync_images(app: &App) -> Result<()> {
     app.register_runners().await?;
 
     // A running `serve` holds the lease. Speak under it, as `sshd` does,
-    // rather than take a second one and raise the epoch (SPEC 15.4).
+    // rather than take a second one and raise the epoch.
     let held = app
         .store
         .lease()
@@ -126,7 +126,7 @@ async fn sync_images_with_lease(app: &App, lease: LeaseSource) -> Result<()> {
             let (sync, image, host) = (sync.clone(), image.clone(), host.clone());
             tasks.spawn(async move {
                 // `None` makes the runner fetch the source again: the operator's
-                // update action (SPEC 7.3).
+                // update action.
                 let result = sync.ensure(&host, &image, None).await;
                 (image.name, host.name, result)
             });
@@ -177,7 +177,7 @@ async fn sync_images_with_lease(app: &App, lease: LeaseSource) -> Result<()> {
 }
 
 /// Lists each image by architecture with the versions machines hold and
-/// the instances on an older one (SPEC 18.1).
+/// the instances on an older one.
 pub(crate) async fn run_images(config: &Path, _args: &[OsString]) -> Result<()> {
     let app = App::new(config).await?;
     let result = async {

@@ -1,5 +1,5 @@
 <script lang="ts">
-	// Who else can use this VM, and how much (SPEC 13.6): every account at
+	// Who else can use this VM, and how much: every account at
 	// once, and people one by one. Only the owner sees this tab.
 	import UserPlusIcon from 'phosphor-svelte/lib/UserPlus';
 	import UsersThreeIcon from 'phosphor-svelte/lib/UsersThree';

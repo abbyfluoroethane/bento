@@ -1,11 +1,11 @@
-// The JSON API of SPEC 18.3. Every call sends the session cookie. A state
-// change sends `Content-Type: application/json` (SPEC 13.5), which a
+// The JSON API. Every call sends the session cookie. A state
+// change sends `Content-Type: application/json`, which a
 // cross-site form cannot.
 
 export type State = 'provisioning' | 'starting' | 'running' | 'stopped';
 export type Visibility = 'off' | 'private' | 'public';
 export type Arch = 'x86_64' | 'aarch64';
-/** What a share grants (SPEC 13.6). Each level includes the ones before it. */
+/** What a share grants. Each level includes the ones before it. */
 export type Access = 'visit' | 'connect' | 'manage';
 
 export interface Usage {
@@ -30,6 +30,8 @@ export interface Instance {
 	owner: string;
 	state: State;
 	desired_state: 'running' | 'stopped';
+	/** `restart-pending`: it runs with an old size until a restart. */
+	hardware: 'current' | 'restart-pending';
 	address: string;
 	mac: string;
 	image: string;
@@ -170,7 +172,7 @@ async function call<T>(method: string, path: string, body?: unknown): Promise<T>
 		throw new ApiError(0, "Can't reach Bento. Check your connection.");
 	}
 	if (response.status === 401) {
-		// The session ended. A page load reaches the sign-in gate (SPEC 13.3).
+		// The session ended. A page load reaches the sign-in gate.
 		location.reload();
 		throw new ApiError(401, 'Your session has expired. Please sign in again.');
 	}
@@ -217,7 +219,8 @@ export const api = {
 			name,
 			disk_gib: diskGib ?? 0
 		}),
-	resize: (uuid: string, spec: Partial<Defaults> & { nested?: boolean }) =>
+	/** `restart` stops a running VM for the change and starts it again. */
+	resize: (uuid: string, spec: Partial<Defaults> & { nested?: boolean; restart?: boolean }) =>
 		call<Instance>('POST', `/api/instances/${enc(uuid)}/resize`, spec),
 	setPort: (uuid: string, port: number) =>
 		call<Instance>('POST', `/api/instances/${enc(uuid)}/port`, { port }),
@@ -253,7 +256,7 @@ export const api = {
 	config: () => call<Config>('GET', '/api/config')
 };
 
-/** Ends the session (SPEC 13.3). The server answers with a redirect. */
+/** Ends the session. The server answers with a redirect. */
 export async function signOut() {
 	await fetch('/logout', { method: 'POST', credentials: 'same-origin' }).catch(() => {});
 	location.assign('/');

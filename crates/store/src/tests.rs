@@ -112,6 +112,7 @@ pub(crate) fn test_instance(number: usize, name: &str, owner: &User, host: &Host
         arch: Arch::X86_64,
         state: State::Stopped,
         desired_state: DesiredState::Running,
+        hardware: bento_types::HardwareState::Current,
         address: Ipv4Addr::new(10, 100, 0, u8::try_from(number + 2).unwrap()),
         mac: MacAddr::from_octets([0x52, 0x54, 0, 0, 0, u8::try_from(number + 1).unwrap()]),
         vcpu: 1,

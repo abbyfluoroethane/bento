@@ -14,14 +14,14 @@ use bento_hypervisor::{
 };
 use bento_network::Plan;
 use bento_types::{
-    Arch, Capacity, Checksum, Deployment, DesiredState, HostId, Image, ImageSource, ImageVersion,
-    Instance, InstanceId, Placing, Slot, SlotNumber, SlotState, State, User, UserId,
+    Arch, Capacity, Checksum, Deployment, DesiredState, HardwareState, HostId, Image, ImageSource,
+    ImageVersion, Instance, InstanceId, Placing, Slot, SlotNumber, SlotState, State, User, UserId,
 };
 use tempfile::TempDir;
 use time::macros::datetime;
 
+use crate::first_boot::{FirstBoot, SETTLE};
 use crate::manager::lock;
-use crate::state::FIRST_BOOT_SETTLE;
 use crate::*;
 
 mod actions;
@@ -37,8 +37,7 @@ fn boxed(message: &str) -> SeamError {
 }
 
 struct StoreData {
-    /// The deployment slot division and who owns each slot
-    /// (SPEC 9.1 and 7.2). The default matches a single-machine
+    /// The deployment slot division and who owns each slot. The default matches a single-machine
     /// deployment: one `/24`-wide slot owned by host 1.
     runner_prefix: u8,
     slots: Vec<Slot>,
@@ -146,6 +145,14 @@ fn version(byte: u8, arch: Arch) -> ImageVersion {
         size: 1,
         virtual_size: Some(2 << 30),
         fetched_at: datetime!(2026-08-10 12:00 UTC),
+    }
+}
+
+/// Like the real store: a domain that is off has no old hardware.
+fn set_state(item: &mut Instance, state: State) {
+    item.state = state;
+    if state == State::Stopped {
+        item.hardware = HardwareState::Current;
     }
 }
 
@@ -396,11 +403,26 @@ impl Store for TestStore {
     ) -> std::result::Result<(), SeamError> {
         let mut data = self.data();
         data.mutations.push(format!("observed {uuid} {state}"));
+        let item = data
+            .instances
+            .iter_mut()
+            .find(|item| item.uuid == uuid)
+            .ok_or_else(|| boxed("not found"))?;
+        set_state(item, state);
+        Ok(())
+    }
+    async fn set_hardware_state(
+        &self,
+        uuid: InstanceId,
+        hardware: HardwareState,
+    ) -> std::result::Result<(), SeamError> {
+        let mut data = self.data();
+        data.mutations.push(format!("hardware {uuid} {hardware}"));
         data.instances
             .iter_mut()
             .find(|item| item.uuid == uuid)
             .ok_or_else(|| boxed("not found"))?
-            .state = state;
+            .hardware = hardware;
         Ok(())
     }
     async fn update_observed_states(
@@ -412,11 +434,11 @@ impl Store for TestStore {
             .push(format!("observed-batch {}", states.len()));
         for item in &mut data.instances {
             // Like the real store, the poll write leaves a row that a
-            // create still owns alone (SPEC 14.4).
+            // create still owns alone.
             if item.state != State::Provisioning
                 && let Some(state) = states.get(&item.uuid)
             {
-                item.state = *state;
+                set_state(item, *state);
             }
         }
         Ok(())
@@ -445,7 +467,7 @@ struct TestImages {
     /// Makes a remote disk resize fail.
     disk_error: Mutex<Option<String>>,
     /// Makes `provision` create the domain and then report an error, as a
-    /// runner does when its reply is lost (SPEC 14.4).
+    /// runner does when its reply is lost.
     lose_reply: Mutex<bool>,
     /// Makes `provision` announce itself and wait, so a test can run
     /// another action while a create is in flight.
@@ -454,7 +476,7 @@ struct TestImages {
     /// the hypervisor, as with the real one.
     fake: Arc<Fake>,
     /// The seed image is written by the machine that builds the
-    /// instance, so this fake writes it (SPEC 14.7).
+    /// instance, so this fake writes it.
     iso: Arc<TestIso>,
     storage_dir: PathBuf,
 }
@@ -559,7 +581,7 @@ impl Fleet for TestImages {
         }
         // One fake machine stands for the whole fleet here, so an action
         // aimed anywhere reaches the same domains the manager reads. Its
-        // `remove` deletes the files, as a runner's does (SPEC 15.6).
+        // `remove` deletes the files, as a runner's does.
         Some(Arc::new(RunnerLike {
             fake: self.fake.clone(),
             storage_dir: self.storage_dir.clone(),
@@ -611,7 +633,7 @@ impl Fleet for TestImages {
 
 /// The hypervisor of another machine, reached through its runner. It is
 /// the shared fake, except that `remove` also deletes the overlay and the
-/// seed image, because a runner's `RemoveInstance` does (SPEC 15.6).
+/// seed image, because a runner's `RemoveInstance` does.
 /// A rename that undefines through it loses the disk, which is the bug
 /// these tests guard against.
 struct RunnerLike {
@@ -917,6 +939,7 @@ fn grow_to_30(uuid: InstanceId) -> ResizeRequest {
         memory_mib: 2048,
         disk_gib: 30,
         nested: false,
+        apply: Apply::AtRestart,
     }
 }
 

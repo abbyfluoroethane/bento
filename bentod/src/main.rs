@@ -1,6 +1,5 @@
-//! The Bento binary. One binary holds every process as a subcommand
-//! (SPEC 3): the control plane (`serve`), the HTTP proxy (`proxy`),
-//! and the SSH frontend (`sshd`), plus the operator commands from SPEC 18.1.
+//! The Bento binary. One binary holds every process as a subcommand: the control plane (`serve`), the HTTP proxy (`proxy`),
+//! and the SSH frontend (`sshd`), plus the operator commands.
 
 mod adapters;
 mod check;

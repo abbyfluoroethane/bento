@@ -229,6 +229,7 @@ fn running_instance(name: &str, visibility: Visibility) -> Instance {
         arch: bento_types::Arch::X86_64,
         state: State::Running,
         desired_state: DesiredState::Running,
+        hardware: bento_types::HardwareState::Current,
         address: Ipv4Addr::new(10, 42, 1, 2),
         mac: "02:00:00:00:00:01".parse().unwrap(),
         vcpu: 2,
@@ -277,8 +278,7 @@ async fn base_domain_routing() {
     assert_eq!(status, StatusCode::NOT_FOUND);
 }
 
-/// The operator can publish instances under a parent of the base domain
-/// (SPEC 10.1). The control plane keeps the base domain, instances answer one
+/// The operator can publish instances under a parent of the base domain. The control plane keeps the base domain, instances answer one
 /// label under the instance domain, and the apex belongs to neither.
 #[tokio::test]
 async fn split_control_and_instance_domains() {
@@ -331,7 +331,7 @@ async fn split_control_and_instance_domains() {
 
 /// A name that never existed, a name in release cooldown, an instance with
 /// visibility off, and an invalid nested label produce byte-identical
-/// responses (SPEC 11.4).
+/// responses.
 #[tokio::test]
 async fn not_found_responses_are_identical() {
     let mut instances = HashMap::new();
@@ -663,7 +663,7 @@ async fn forwarded_from(remote: SocketAddr, headers: &[(&str, &str)]) -> http::H
 
 /// The TLS terminator on this machine reaches the proxy from loopback. Its
 /// report of the client reaches the guest, so an app that requires HTTPS
-/// sees HTTPS and the client address (SPEC 11.1, 11.2).
+/// sees HTTPS and the client address.
 #[tokio::test]
 async fn the_terminator_reports_the_client_scheme_and_address() {
     for peer in ["127.0.0.1:40000", "[::1]:40000", "[::ffff:127.0.0.1]:40000"] {
@@ -966,7 +966,7 @@ impl LastSeenRecorder for FakeLastSeen {
 }
 
 /// A forwarded request touches last_seen_at; a 503 that never reaches the
-/// instance does not (SPEC 16.1).
+/// instance does not.
 #[tokio::test]
 async fn last_seen_is_touched_only_on_forward() {
     let running = running_instance("box", Visibility::Public);
@@ -1086,7 +1086,7 @@ fn builder_validation_and_normalization() {
 }
 
 #[test]
-fn ports_cover_the_spec_range() {
+fn ports_cover_the_whole_range() {
     let proxy = builder(FakeSource::empty()).build().unwrap();
     let ports = proxy.ports();
     assert_eq!(ports.len(), 7001);
@@ -1352,8 +1352,7 @@ fn instance_at(upstream: SocketAddr, visibility: Visibility) -> Instance {
 }
 
 /// The upgrade request is authorized once, so the tunnel must be checked
-/// again: an owner who turns visibility off cuts the open connection
-/// (SPEC 11.4).
+/// again: an owner who turns visibility off cuts the open connection.
 #[tokio::test]
 async fn tunnel_ends_when_visibility_turns_off() {
     let upstream = echo_upstream().await;
@@ -1376,7 +1375,7 @@ async fn tunnel_ends_when_visibility_turns_off() {
     assert_tunnel_closes(&mut client).await;
 }
 
-/// A revoked session or a removed share cuts a private tunnel (SPEC 13).
+/// A revoked session or a removed share cuts a private tunnel.
 #[tokio::test]
 async fn tunnel_ends_when_access_is_revoked() {
     let upstream = echo_upstream().await;

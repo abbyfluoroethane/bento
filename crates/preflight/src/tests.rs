@@ -20,7 +20,7 @@ name = "debian-13"
 arch = "x86_64"
 url = "https://cloud.example.org/debian-13-genericcloud-amd64.qcow2"
 
-# Private, behind the TLS terminator (SPEC 11.1). The port stays 443 so the
+# Private, behind the TLS terminator. The port stays 443 so the
 # privileged-port checks still apply.
 [listen]
 https = "127.0.0.1:443"
@@ -265,7 +265,7 @@ fn hypervisor_failures_keep_their_severity_and_get_a_fix() {
     );
     assert_eq!(
         ksm.detail,
-        "/sys/kernel/mm/ksm/run is 0. KSM does not share memory between guests, so the host holds fewer guests (SPEC 6.5)."
+        "/sys/kernel/mm/ksm/run is 0. KSM does not share memory between guests, so the host holds fewer guests."
     );
     assert!(report.ok());
 
@@ -764,7 +764,7 @@ fn plain_http_on_a_public_address_warns() {
     );
 }
 
-/// Keys from the Bento that terminated TLS still load (SPEC 11.1), and the
+/// Keys from the Bento that terminated TLS still load, and the
 /// check asks for their removal without stopping startup.
 #[test]
 fn retired_tls_keys_warn() {
@@ -1209,7 +1209,7 @@ fn a_run_without_binds_skips_every_port_bind() {
 }
 
 #[test]
-fn startup_requirements_are_the_spec_4_2_list_and_refuse_on_a_fatal_failure() {
+fn startup_checks_only_its_own_list_and_refuses_on_a_fatal_failure() {
     let config = config("");
     let startup = |probe: &FakeProbe| host_requirements(&config, true, Privilege::Actual, probe);
 

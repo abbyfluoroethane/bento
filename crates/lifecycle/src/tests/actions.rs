@@ -3,7 +3,7 @@ use super::*;
 #[tokio::test]
 async fn an_action_goes_to_the_machine_that_runs_the_instance() {
     // Starting, stopping, rebooting, and removing all act on the domain,
-    // and the domain is on one machine (SPEC 15.6). The local
+    // and the domain is on one machine. The local
     // connection is used only for an instance that is local.
     let f = fixture(false, false);
     let instance = setup(&f).await;
@@ -28,7 +28,7 @@ async fn an_action_goes_to_the_machine_that_runs_the_instance() {
 #[tokio::test]
 async fn a_connection_starts_an_instance_on_the_machine_that_runs_it() {
     // The controller's own libvirt has no domain for an instance that runs
-    // on a runner (SPEC 15.6).
+    // on a runner.
     let f = fixture(false, false);
     let instance = setup(&f).await;
     f.manager.stop(instance.uuid).await.unwrap();
@@ -43,7 +43,7 @@ async fn a_connection_starts_an_instance_on_the_machine_that_runs_it() {
 
 #[tokio::test]
 async fn a_connection_start_keeps_the_desired_state() {
-    // SPEC 12 step 7 and 11.2: a connection starts the domain and does
+    // A connection starts the domain and does
     // not record that the user asked for it.
     let f = fixture(false, false);
     let instance = setup(&f).await;
@@ -201,6 +201,7 @@ async fn remove_is_only_user_driven() {
 async fn resize_disk_growth() {
     let f = fixture(false, false);
     let instance = setup(&f).await;
+    f.manager.stop(instance.uuid).await.unwrap();
     let result = f
         .manager
         .resize(ResizeRequest {
@@ -209,13 +210,14 @@ async fn resize_disk_growth() {
             memory_mib: 2048,
             disk_gib: 30,
             nested: false,
+            apply: Apply::AtRestart,
         })
         .await
         .unwrap();
     assert_eq!(
         result,
         ResizeResult {
-            restart_required: false,
+            hardware: HardwareState::Current,
             disk_grown: true
         }
     );
@@ -234,6 +236,7 @@ async fn resize_shrink_rejected() {
             memory_mib: 2048,
             disk_gib: 10,
             nested: false,
+            apply: Apply::AtRestart,
         })
         .await
         .unwrap_err();
@@ -253,10 +256,11 @@ async fn resize_memory_edits_xml_and_requires_restart() {
             memory_mib: 4096,
             disk_gib: 20,
             nested: false,
+            apply: Apply::AtRestart,
         })
         .await
         .unwrap();
-    assert!(result.restart_required);
+    assert_eq!(result.hardware, HardwareState::RestartPending);
     let xml = f.definer.xml.lock().unwrap()[0].clone();
     assert!(xml.contains(">4096<"));
     assert!(xml.contains(">4<"));
@@ -273,7 +277,8 @@ async fn resize_nested_rejected_when_host_off() {
                 vcpu: 2,
                 memory_mib: 2048,
                 disk_gib: 20,
-                nested: true
+                nested: true,
+                apply: Apply::AtRestart,
             })
             .await,
         Err(Error::NestedUnavailable(_))
@@ -292,7 +297,8 @@ async fn resize_capacity_failure_changes_nothing() {
                 vcpu: 8,
                 memory_mib: 8192,
                 disk_gib: 40,
-                nested: false
+                nested: false,
+                apply: Apply::AtRestart,
             })
             .await
             .is_err()
@@ -302,9 +308,10 @@ async fn resize_capacity_failure_changes_nothing() {
 
 #[tokio::test]
 async fn resize_on_another_machine_grows_the_disk_there() {
-    // The controller never runs `qemu-img` for a disk on a runner (SPEC 15.6).
+    // The controller never runs `qemu-img` for a disk on a runner.
     let f = fixture(false, false);
     let instance = setup(&f).await;
+    f.manager.stop(instance.uuid).await.unwrap();
     move_to_runner(&f);
 
     f.manager.resize(grow_to_30(instance.uuid)).await.unwrap();
@@ -324,6 +331,7 @@ async fn resize_on_another_machine_grows_the_disk_there() {
 async fn a_failed_disk_resize_leaves_the_row_size() {
     let f = fixture(false, false);
     let instance = setup(&f).await;
+    f.manager.stop(instance.uuid).await.unwrap();
     move_to_runner(&f);
     *f.images.disk_error.lock().unwrap() = Some("runner unreachable".into());
 
@@ -336,6 +344,7 @@ async fn a_failed_disk_resize_leaves_the_row_size() {
 async fn a_failed_local_disk_resize_leaves_the_row_size() {
     let f = fixture(false, false);
     let instance = setup(&f).await;
+    f.manager.stop(instance.uuid).await.unwrap();
     *f.resizer.error.lock().unwrap() = Some("qemu-img failed".into());
 
     assert!(f.manager.resize(grow_to_30(instance.uuid)).await.is_err());
@@ -346,7 +355,7 @@ async fn a_failed_local_disk_resize_leaves_the_row_size() {
 #[tokio::test]
 async fn redefine_on_another_machine_goes_to_that_machine() {
     // A resize that needs a restart redefines the domain. The local
-    // definer would put the domain on the controller (SPEC 15.6).
+    // definer would put the domain on the controller.
     let f = fixture(true, false);
     let mut instance = setup(&f).await;
     move_to_runner(&f);
@@ -363,7 +372,7 @@ async fn redefine_on_another_machine_goes_to_that_machine() {
 #[tokio::test]
 async fn remove_waits_for_create() {
     // A remove waits for a create of the same instance, so no domain is
-    // left without a row (SPEC 14.3).
+    // left without a row.
     let f = fixture(false, false);
     let owner = f.store.add_user(UserId(1), "amber", "10.77.0.0/24");
     f.store.add_image(Some(0xaa));
@@ -393,9 +402,10 @@ async fn remove_waits_for_create() {
 #[tokio::test]
 async fn resize_redefine_failure_reverts_the_row() {
     // A failed redefine must not leave the new figures in the row, or a
-    // retry sees nothing to change and skips the redefine (SPEC 14.3).
+    // retry sees nothing to change and skips the redefine.
     let f = fixture(true, false);
     let instance = setup(&f).await;
+    f.manager.stop(instance.uuid).await.unwrap();
     *f.definer.fail.lock().unwrap() = true;
     let request = ResizeRequest {
         uuid: instance.uuid,
@@ -403,6 +413,7 @@ async fn resize_redefine_failure_reverts_the_row() {
         memory_mib: 4096,
         disk_gib: 30,
         nested: false,
+        apply: Apply::AtRestart,
     };
 
     f.manager.resize(request.clone()).await.unwrap_err();
@@ -414,14 +425,13 @@ async fn resize_redefine_failure_reverts_the_row() {
 
     *f.definer.fail.lock().unwrap() = false;
     let retry = f.manager.resize(request).await.unwrap();
-    assert!(retry.restart_required);
+    assert_eq!(retry.hardware, HardwareState::Current);
 }
 
 #[tokio::test]
 async fn two_connections_start_a_stopped_instance_without_an_error() {
     // Libvirt refuses to start a domain that already runs. The second
-    // session sees a stale `stopped` row, and must not fail (SPEC 12
-    // step 7).
+    // session sees a stale `stopped` row, and must not fail.
     let f = fixture(false, false);
     let instance = setup(&f).await;
     f.fake.stop("web").await.unwrap();
@@ -500,6 +510,7 @@ async fn a_resize_above_the_vcpu_limit_changes_nothing() {
             memory_mib: 2048,
             disk_gib: 30,
             nested: false,
+            apply: Apply::AtRestart,
         })
         .await
         .unwrap_err();
@@ -528,6 +539,7 @@ async fn an_instance_above_the_vcpu_limit_may_keep_or_lower_its_count() {
             memory_mib: 4096,
             disk_gib: 20,
             nested: false,
+            apply: Apply::AtRestart,
         })
         .await
         .unwrap();
@@ -539,6 +551,7 @@ async fn an_instance_above_the_vcpu_limit_may_keep_or_lower_its_count() {
             memory_mib: 4096,
             disk_gib: 20,
             nested: false,
+            apply: Apply::AtRestart,
         })
         .await
         .unwrap();
@@ -552,6 +565,7 @@ async fn an_instance_above_the_vcpu_limit_may_keep_or_lower_its_count() {
                 memory_mib: 4096,
                 disk_gib: 20,
                 nested: false,
+                apply: Apply::AtRestart,
             })
             .await,
         Err(Error::TooManyVcpu {
@@ -573,6 +587,7 @@ async fn the_vcpu_limit_is_configurable() {
                 memory_mib: 2048,
                 disk_gib: 20,
                 nested: false,
+                apply: Apply::AtRestart,
             })
             .await,
         Err(Error::TooManyVcpu {
@@ -580,4 +595,171 @@ async fn the_vcpu_limit_is_configurable() {
             limit: 2
         })
     ));
+}
+
+fn double_memory(uuid: InstanceId, apply: Apply) -> ResizeRequest {
+    ResizeRequest {
+        uuid,
+        vcpu: 2,
+        memory_mib: 4096,
+        disk_gib: 20,
+        nested: false,
+        apply,
+    }
+}
+
+/// The power calls libvirt got since `from`.
+fn power_calls(f: &Fixture, from: usize) -> Vec<String> {
+    f.fake.calls()[from..]
+        .iter()
+        .filter(|call| {
+            ["start ", "stop ", "reboot "]
+                .iter()
+                .any(|op| call.starts_with(op))
+        })
+        .cloned()
+        .collect()
+}
+
+#[tokio::test]
+async fn a_restart_after_a_resize_starts_the_domain_from_off() {
+    // A reboot keeps the QEMU process, and with it the old size.
+    let f = fixture(true, false);
+    let instance = setup(&f).await;
+    let uuid = instance.uuid;
+    f.manager
+        .resize(double_memory(uuid, Apply::AtRestart))
+        .await
+        .unwrap();
+    let row = f.store.instance(uuid).await.unwrap();
+    assert_eq!(row.hardware, HardwareState::RestartPending);
+
+    let from = f.fake.calls().len();
+    f.manager.restart(uuid).await.unwrap();
+    assert_eq!(power_calls(&f, from), ["stop web", "start web"]);
+    let row = f.store.instance(uuid).await.unwrap();
+    assert_eq!(
+        (row.hardware, row.state, row.desired_state),
+        (
+            HardwareState::Current,
+            State::Running,
+            DesiredState::Running
+        )
+    );
+
+    // Nothing waits now, so the next restart is a plain reboot.
+    let from = f.fake.calls().len();
+    f.manager.restart(uuid).await.unwrap();
+    assert_eq!(power_calls(&f, from), ["reboot web"]);
+}
+
+#[tokio::test]
+async fn a_pending_size_is_current_however_the_domain_goes_off_and_on() {
+    let f = fixture(true, false);
+    let instance = setup(&f).await;
+    let uuid = instance.uuid;
+    let resize = || f.manager.resize(double_memory(uuid, Apply::AtRestart));
+    let shrink_back = async || {
+        f.manager
+            .resize(ResizeRequest {
+                memory_mib: 2048,
+                ..double_memory(uuid, Apply::AtRestart)
+            })
+            .await
+            .unwrap();
+    };
+    let hardware = async || f.store.instance(uuid).await.unwrap().hardware;
+
+    // The guest shuts itself down and the poll sees it.
+    resize().await.unwrap();
+    f.manager.poll_once().await.unwrap();
+    assert_eq!(hardware().await, HardwareState::RestartPending, "still on");
+    f.fake.stop("web").await.unwrap();
+    f.manager.poll_once().await.unwrap();
+    assert_eq!(hardware().await, HardwareState::Current);
+
+    // The guest shuts itself down and a connection starts it before a poll.
+    f.manager.start(uuid).await.unwrap();
+    shrink_back().await;
+    assert_eq!(hardware().await, HardwareState::RestartPending);
+    f.fake.stop("web").await.unwrap();
+    f.manager.start_for_connection(uuid).await.unwrap();
+    assert_eq!(hardware().await, HardwareState::Current);
+}
+
+#[tokio::test]
+async fn a_resize_of_a_stopped_instance_leaves_nothing_pending() {
+    let f = fixture(true, false);
+    let instance = setup(&f).await;
+    f.manager.stop(instance.uuid).await.unwrap();
+    let from = f.fake.calls().len();
+    let result = f
+        .manager
+        .resize(double_memory(instance.uuid, Apply::Now))
+        .await
+        .unwrap();
+    assert_eq!(result.hardware, HardwareState::Current);
+    assert!(power_calls(&f, from).is_empty(), "it was off and stays off");
+}
+
+#[tokio::test]
+async fn a_resize_can_restart_the_instance_itself() {
+    let f = fixture(true, false);
+    let instance = setup(&f).await;
+    let from = f.fake.calls().len();
+    let result = f
+        .manager
+        .resize(ResizeRequest {
+            disk_gib: 30,
+            ..double_memory(instance.uuid, Apply::Now)
+        })
+        .await
+        .unwrap();
+    assert_eq!(result.hardware, HardwareState::Current);
+    assert!(result.disk_grown);
+    assert_eq!(power_calls(&f, from), ["stop web", "start web"]);
+    let row = f.store.instance(instance.uuid).await.unwrap();
+    assert_eq!((row.memory_mib, row.disk_gib), (4096, 30));
+    assert_eq!(row.state, State::Running);
+}
+
+#[tokio::test]
+async fn a_refused_resize_does_not_leave_the_instance_off() {
+    // Refused by a check: nothing stops.
+    let f = fixture(true, false);
+    let instance = setup(&f).await;
+    let from = f.fake.calls().len();
+    f.store.data().resize_error = Some("the host has no room".into());
+    f.manager
+        .resize(double_memory(instance.uuid, Apply::Now))
+        .await
+        .unwrap_err();
+    assert!(power_calls(&f, from).is_empty());
+
+    // Failed on the way: it starts again with its old size.
+    f.store.data().resize_error = None;
+    *f.definer.fail.lock().unwrap() = true;
+    f.manager
+        .resize(double_memory(instance.uuid, Apply::Now))
+        .await
+        .unwrap_err();
+    assert_eq!(power_calls(&f, from), ["stop web", "start web"]);
+    let row = f.store.instance(instance.uuid).await.unwrap();
+    assert_eq!((row.state, row.memory_mib), (State::Running, 2048));
+}
+
+#[tokio::test]
+async fn a_disk_does_not_grow_under_a_running_domain() {
+    // QEMU holds the write lock of the image, so qemu-img would fail with
+    // a message about locks.
+    let f = fixture(true, false);
+    let instance = setup(&f).await;
+    let error = f
+        .manager
+        .resize(grow_to_30(instance.uuid))
+        .await
+        .unwrap_err();
+    assert!(matches!(error, Error::DiskInUse(_)), "{error:?}");
+    assert!(f.resizer.calls.lock().unwrap().is_empty());
+    assert_eq!(f.store.instance(instance.uuid).await.unwrap().disk_gib, 20);
 }

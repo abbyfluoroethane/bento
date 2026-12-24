@@ -11,7 +11,11 @@
 	import { Badge } from '#lib/components/ui/badge/index.js';
 	import { Skeleton } from '#lib/components/ui/skeleton/index.js';
 	import StateBadge from '#lib/components/state-badge.svelte';
+	import * as Alert from '#lib/components/ui/alert/index.js';
+	import WarningIcon from 'phosphor-svelte/lib/Warning';
 	import ErrorAlert from '#lib/components/error-alert.svelte';
+	import { power } from '#lib/actions.js';
+	import { powerNote } from '#lib/power-note.js';
 	import { VmPage, provideVm } from '#lib/vm.svelte.js';
 	import { setCrumbs } from '#lib/crumbs.svelte.js';
 
@@ -23,11 +27,12 @@
 	$effect(vmPage.start);
 
 	const vm = $derived(vmPage.vm);
+	const note = $derived(vm && powerNote(vm));
 	const base = $derived(`/vm/${uuid}`);
 	const tab = $derived(page.url.pathname.slice(base.length).replace(/^\//, '') || 'overview');
 
 	const tabs = [
-		// `needs` is what the viewer must hold to see the tab (SPEC 13.6):
+		// `needs` is what the viewer must hold to see the tab:
 		// anyone who can see the VM, a manager, or the owner alone.
 		{ id: 'overview', label: 'Overview', needs: 'connect' },
 		{ id: 'terminal', label: 'Terminal', needs: 'connect' },
@@ -93,6 +98,19 @@
 		</div>
 		{#if vmPage.error}
 			<ErrorAlert title="Failed to load this VM" message={vmPage.error} retry={() => vmPage.refresh()} />
+		{/if}
+		{#if vm && note}
+			<Alert.Root class="items-center">
+				<WarningIcon />
+				<Alert.Description class="flex flex-wrap items-center justify-between gap-3">
+					{note.text}
+					{#if vmPage.manage}
+						<Button size="sm" variant="outline" class="capitalize" onclick={() => power(vm, note.action)}>
+							{note.action}
+						</Button>
+					{/if}
+				</Alert.Description>
+			</Alert.Root>
 		{/if}
 		<div class="flex flex-col divide-y">
 			{#if vm}

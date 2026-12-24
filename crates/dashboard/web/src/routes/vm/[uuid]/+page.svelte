@@ -24,10 +24,6 @@
 	let windowSeconds = $state(3600);
 	const metrics = new Poll(() => api.metrics(vmPage.uuid, windowSeconds));
 	$effect(metrics.start);
-	$effect(() => {
-		void windowSeconds;
-		void metrics.refresh();
-	});
 
 	// A VM that is not running has no reading now, whatever the chart still
 	// holds from before.

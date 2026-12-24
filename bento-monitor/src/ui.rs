@@ -85,7 +85,7 @@ fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
             "s start  t stop  r restart  e enable  d disable  l logs  f follow  D daemon-reload"
         }
         // A runner has no fleet to act on: the controller holds the
-        // lease and the slot table (SPEC 15.4).
+        // lease and the slot table.
         Tab::Fleet if app.role == Role::Runner => "F5 refresh now",
         Tab::Fleet => "s slots  p slot plan for the selected machine  c reconcile",
         Tab::Install => "enter open step  a open every missing step",
@@ -180,7 +180,7 @@ fn draw_services(frame: &mut Frame, app: &App, area: Rect) {
     );
 }
 
-/// Every machine of the deployment (SPEC 19.4).
+/// Every machine of the deployment.
 ///
 /// A machine that does not answer keeps its row. It shows the size it
 /// last reported and what is provisioned on it, because a runner that
@@ -276,7 +276,7 @@ fn deployment_widget(fleet: &Fleet) -> Paragraph<'static> {
     let lease = match &fleet.lease {
         Some(lease) => {
             // An expiry in the past is a control plane that stopped
-            // dispatching (SPEC 15.4).
+            // dispatching.
             let (word, color) = if lease.expires_at > now {
                 ("holds", GOOD)
             } else {
@@ -331,7 +331,7 @@ fn deployment_widget(fleet: &Fleet) -> Paragraph<'static> {
 fn runner_lines(runner: &fleet::Runner, fleet: &Fleet) -> Vec<Line<'static>> {
     let now = time::OffsetDateTime::now_utc();
     let mut lines = vec![
-        // The controller logs the row id as `runner_id` (SPEC 17.7).
+        // The controller logs the row id as `runner_id`.
         field(
             "machine",
             if runner.is_local {
@@ -378,7 +378,7 @@ fn runner_lines(runner: &fleet::Runner, fleet: &Fleet) -> Vec<Line<'static>> {
     });
 
     // A runner behind the lease epoch has not been reached since the
-    // controller last restarted (SPEC 15.4).
+    // controller last restarted.
     let epoch = match &fleet.lease {
         Some(lease) if runner.accepted_epoch < lease.epoch => tinted_field(
             "epoch",
@@ -409,7 +409,7 @@ fn runner_lines(runner: &fleet::Runner, fleet: &Fleet) -> Vec<Line<'static>> {
         "instances",
         format!("{} rows, {} running", runner.instances, runner.running),
     ));
-    // No deployment total: memory cannot be added across machines (SPEC 19.4).
+    // No deployment total: memory cannot be added across machines.
     lines.push(field(
         "provisioned",
         format!(
@@ -823,7 +823,7 @@ fn census_widget(app: &App, room: usize) -> Paragraph<'static> {
 fn checks_widget(app: &App) -> Paragraph<'static> {
     if app.checks.is_empty() {
         return Paragraph::new(tinted(" no configuration, so nothing to check", MUTED))
-            .block(Block::bordered().title(" Requirements (SPEC 4.2) "));
+            .block(Block::bordered().title(" Requirements "));
     }
     let lines = app
         .checks
@@ -844,7 +844,7 @@ fn checks_widget(app: &App) -> Paragraph<'static> {
         })
         .collect::<Vec<_>>();
     Paragraph::new(lines)
-        .block(Block::bordered().title(" Requirements (SPEC 4.2) "))
+        .block(Block::bordered().title(" Requirements "))
         .wrap(Wrap { trim: false })
 }
 
@@ -1000,7 +1000,7 @@ fn help_text() -> String {
         "",
         "The header names this machine's role. A controller runs serve, the",
         "proxy, the SSH frontend, and its own runner; a runner runs the runner",
-        "service alone (SPEC 3.4). Each screen counts only the units the",
+        "service alone. Each screen counts only the units the",
         "role calls for.",
         "",
         "  tab / shift-tab / 1-5   move between screens",
@@ -1147,8 +1147,7 @@ fn unit_state(unit: &UnitStatus) -> String {
     }
     if !unit.wanted {
         // Installed where the role does not call for it. Worth seeing:
-        // two control planes on one deployment fence each other out
-        // (SPEC 15.4).
+        // two control planes on one deployment fence each other out.
         return format!("{} (not for this machine)", unit.active_state);
     }
     match &unit.sub_state {
@@ -1181,7 +1180,7 @@ mod tests {
 
     #[test]
     fn a_unit_the_role_does_not_run_reads_as_that_and_not_as_missing() {
-        // A runner is not a half-installed controller (SPEC 3.4).
+        // A runner is not a half-installed controller.
         let mut unit = UnitStatus {
             name: SERVE.to_string(),
             wanted: false,

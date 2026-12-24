@@ -1,4 +1,4 @@
-//! The SSH key-linking page (SPEC 13).
+//! The SSH key-linking page.
 //!
 //! An unknown key creates a short-lived pairing; this module turns the link
 //! the SSH frontend printed into a page: sign in, compare the fingerprint,
@@ -20,7 +20,7 @@ use crate::{BackendError, Service, html_response, redirect_response, text_respon
 pub const LINK_PATH_PREFIX: &str = "/link/";
 
 /// Returns a fresh link token and its hash: the token goes in the URL, the
-/// store keeps only the hash (SPEC 13).
+/// store keeps only the hash.
 pub fn new_link_token() -> (String, String) {
     let plaintext = crate::random_token();
     let hash = hash_token(&plaintext);
@@ -53,7 +53,7 @@ pub enum LinkOutcome {
     Linked,
     /// The pairing was claimed or expired first.
     Gone,
-    /// The fingerprint is registered already, by any account (SPEC 13).
+    /// The fingerprint is registered already, by any account.
     KeyTaken,
 }
 
@@ -108,7 +108,7 @@ impl Service {
     ) -> crate::HttpResponse {
         if self.session_from_headers(headers).await.is_none() {
             // Nothing about the token shows before sign-in; the login round
-            // trip also creates a first-time user's account (SPEC 13).
+            // trip also creates a first-time user's account.
             return redirect_response(&format!(
                 "{}?next={LINK_PATH_PREFIX}{}",
                 self.login_path,
@@ -155,7 +155,7 @@ impl Service {
                 StatusCode::GONE,
                 dead_page("This link was already used, or it ran out of time."),
             ),
-            // A fingerprint is unique across accounts (SPEC 13).
+            // A fingerprint is unique across accounts.
             Ok(LinkOutcome::KeyTaken) => html_response(
                 StatusCode::CONFLICT,
                 dead_page("This key is already linked to an account."),

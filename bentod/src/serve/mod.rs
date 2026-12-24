@@ -1,7 +1,7 @@
-//! The control plane (SPEC 3): the holder of the controller lease, the policy
+//! The control plane: the holder of the controller lease, the policy
 //! layer, and the dashboard.
 //!
-//! Startup order (SPEC 4.2, 14.5): lease, host checks, libvirt, runners, user
+//! Startup order: lease, host checks, libvirt, runners, user
 //! networks, firewall, HTTP listener, then the background tasks and the reboot
 //! restore. Shutdown reverses it: stop accepting, cancel the tasks, release
 //! the lease.
@@ -36,13 +36,13 @@ use crate::setup::{App, host_checks, shutdown_signal};
 
 /// How long open connections may delay a shutdown. A web terminal WebSocket
 /// does not end by itself, so an unbounded drain would keep the process from
-/// the lease release (SPEC 15.4).
+/// the lease release.
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(10);
 
 /// How often expired dashboard sessions leave memory.
 const SESSION_SWEEP: Duration = Duration::from_secs(300);
 
-/// How often user networks and the firewall are re-applied (SPEC 9.8).
+/// How often user networks and the firewall are re-applied.
 const CONVERGE_EVERY: Duration = Duration::from_secs(30);
 
 /// Runs `step` once per `period` until `shutdown` fires or `step` breaks. The
@@ -69,7 +69,7 @@ where
 }
 
 /// Removes expired sessions every [`SESSION_SWEEP`]; lookup alone would leave
-/// a session whose cookie never comes back (SPEC 13.3).
+/// a session whose cookie never comes back.
 async fn sweep_sessions(
     sessions: Arc<bento_auth::MemorySessionStore>,
     now: impl Fn() -> OffsetDateTime,
@@ -161,24 +161,24 @@ struct ControlPlane {
     listener: tokio::net::TcpListener,
 }
 
-/// The startup sequence (SPEC 4.2).
+/// The startup sequence.
 async fn start(app: &App, lease: watch::Receiver<Lease>) -> Result<ControlPlane> {
     host_checks(app).await?;
     let hypervisor = app.connect_libvirt().await?;
-    // The machine ID is the key; the hostname is a label (SPEC 16.1).
+    // The machine ID is the key; the hostname is a label.
     let host = app.local_host().await?;
     app.register_runners().await?;
 
     // The frontend public key rides in every seed so the frontend can reach
-    // guests (SPEC 12). serve creates it, so serve and sshd agree.
+    // guests. serve creates it, so serve and sshd agree.
     let frontend_key = ensure_key(&key_path(app, FRONTEND_KEY_FILE), "bento-frontend")?;
     // Only the process that holds the controller lease may send a change to
-    // another machine (SPEC 15.4).
+    // another machine.
     let instances = InstanceSync::new(app.store.clone(), lease);
     let manager = app.manager_with_runners(hypervisor.clone(), host.id, Some(instances.clone()))?;
     sync_image_allowlist(app).await?;
 
-    // Per-user networks, then one whole-table nftables reload (SPEC 9.2, 9.7).
+    // Per-user networks, then one whole-table nftables reload.
     let firewall = Arc::new(Firewall::for_config(
         app.store.clone(),
         app.plan,
@@ -247,7 +247,7 @@ fn spawn_tasks(
             storage_dir: app.cfg.storage_dir.clone(),
             local_host_id: plane.host.id,
             // A guest on another machine is not in this machine's libvirt;
-            // ask its runner (SPEC 17.7).
+            // ask its runner.
             remote: Some(Arc::new(RunnerSampler::new(plane.instances.clone()))),
         };
         let cancellation = cancellation.clone();
@@ -346,7 +346,7 @@ async fn serve(
     Ok(served?)
 }
 
-/// Defines and starts every registered user's libvirt network (SPEC 9.2).
+/// Defines and starts every registered user's libvirt network.
 pub(crate) async fn ensure_user_networks(app: &App, networks: &dyn NetworkEnsurer) -> Result<()> {
     for user in app.store.users().await? {
         let network = match user_network(app.plan, user.subnet) {
@@ -365,7 +365,7 @@ pub(crate) async fn ensure_user_networks(app: &App, networks: &dyn NetworkEnsure
 }
 
 /// Re-applies every user network and the firewall, so a registration or a
-/// lost rule heals without a restart (SPEC 9.8).
+/// lost rule heals without a restart.
 async fn converge(
     store: bento_store::Store,
     plan: bento_network::Plan,

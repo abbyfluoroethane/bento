@@ -20,11 +20,11 @@ pub(crate) enum ParseError {
     DiskSize(String),
     #[error("invalid disk unit in {0:?} (use GiB)")]
     DiskUnit(String),
-    #[error("invalid value {value:?} for flag -{flag}")]
+    #[error("invalid value {value:?} for --{flag}")]
     FlagValue { flag: String, value: String },
-    #[error("flag needs an argument: -{0}")]
+    #[error("--{0} needs a value")]
     FlagNeedsArgument(String),
-    #[error("flag provided but not defined: -{0}")]
+    #[error("unknown flag --{0}")]
     UnknownFlag(String),
 }
 
@@ -109,6 +109,8 @@ pub(crate) struct Flags {
     pub(crate) booleans: HashMap<String, bool>,
 }
 
+/// Splits a command's arguments into flags and the rest. Flags may stand
+/// before, between, or after the other arguments; `--` ends them.
 pub(crate) fn parse_flags(
     args: &[String],
     value_flags: &[&str],
@@ -123,8 +125,9 @@ pub(crate) fn parse_flags(
             break;
         }
         if !argument.starts_with('-') || argument == "-" {
-            parsed.positionals.extend_from_slice(&args[index..]);
-            break;
+            parsed.positionals.push(argument.clone());
+            index += 1;
+            continue;
         }
         let raw = argument.trim_start_matches('-');
         let (name, inline) = raw
@@ -166,6 +169,35 @@ mod tests {
 
     fn test_time() -> OffsetDateTime {
         OffsetDateTime::from_unix_timestamp(1_754_827_200).unwrap()
+    }
+
+    #[test]
+    fn flags_may_stand_anywhere_until_a_double_dash() {
+        let parse = |line: &str| {
+            let args: Vec<String> = line.split(' ').map(str::to_owned).collect();
+            parse_flags(&args, &["cpu"], &["force"])
+        };
+        for line in [
+            "web --cpu 4 --force",
+            "--cpu=4 web --force",
+            "--force --cpu 4 web",
+        ] {
+            let flags = parse(line).unwrap();
+            assert_eq!(flags.positionals, ["web"], "{line}");
+            assert_eq!(flags.values["cpu"], "4", "{line}");
+            assert!(flags.booleans["force"], "{line}");
+        }
+        assert_eq!(
+            parse("web -- --force -").unwrap().positionals,
+            ["web", "--force", "-"]
+        );
+        for (line, message) in [
+            ("web --color", "unknown flag --color"),
+            ("web --cpu", "--cpu needs a value"),
+            ("web --force=maybe", "invalid value \"maybe\" for --force"),
+        ] {
+            assert_eq!(parse(line).err().unwrap().to_string(), message);
+        }
     }
 
     #[test]
@@ -213,7 +245,7 @@ mod tests {
             assert!(validate_name(name, &reserved).is_err(), "{name}");
         }
         // A reserved name has a valid shape, so it is refused for the other
-        // reason and the message says so (SPEC 10.4).
+        // reason and the message says so.
         for name in ["bento", "www"] {
             assert!(bento_types::valid_name(name), "{name} has a valid shape");
             let error = validate_name(name, &reserved).unwrap_err().to_string();

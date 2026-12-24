@@ -2,7 +2,7 @@
 	export interface Fact {
 		label: string;
 		value: string;
-		/** A value to type, copy, or compare, in the mono face (SPEC 17.3). */
+		/** A value to type, copy, or compare, in the mono face. */
 		mono?: boolean;
 		/** Offers a copy button. */
 		copy?: boolean;

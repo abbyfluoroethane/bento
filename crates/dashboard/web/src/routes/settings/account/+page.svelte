@@ -1,6 +1,5 @@
 <script lang="ts">
-	// The account tab: who you are, your SSH keys (SPEC 18.1 `ssh-key`,
-	// `whoami`), how the dashboard looks, and sign-out.
+	// The account tab: who you are, your SSH keys, how the dashboard looks, and sign-out.
 	import KeyRoundIcon from 'phosphor-svelte/lib/Key';
 	import LogOutIcon from 'phosphor-svelte/lib/SignOut';
 	import { toast } from 'svelte-sonner';
@@ -74,7 +73,7 @@
 
 <Page>
 	<Section title="Account" side>
-	{#snippet actions()}<Badge variant="secondary">operator</Badge>{/snippet}
+	{#snippet actions()}{#if session.me?.operator}<Badge variant="secondary">operator</Badge>{/if}{/snippet}
 <div class="flex max-w-2xl flex-col gap-4">
 {#if session.me}
 				{@const me = session.me}

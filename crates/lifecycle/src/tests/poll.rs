@@ -82,7 +82,7 @@ async fn poll_once_finishes_first_boot() {
     let instance = setup(&f).await;
     assert!(f.manager.seed_iso_path(instance.uuid).exists());
     // Four polls over 90 s are not enough. The fifth, 120 s after the
-    // first, finishes the cleanup (SPEC 14.7).
+    // first, finishes the cleanup.
     for _ in 0..4 {
         f.manager.poll_once().await.unwrap();
         assert!(seed_present(&f, &instance));
@@ -98,7 +98,7 @@ async fn running_for_less_than_two_minutes_keeps_the_seed() {
     let f = fixture(true, false);
     let instance = setup(&f).await;
     f.manager.poll_once().await.unwrap();
-    tokio::time::advance(FIRST_BOOT_SETTLE - Duration::from_secs(1)).await;
+    tokio::time::advance(SETTLE - Duration::from_secs(1)).await;
     f.manager.poll_once().await.unwrap();
     assert!(seed_present(&f, &instance));
     assert!(f.definer.xml.lock().unwrap().is_empty());
@@ -154,14 +154,14 @@ async fn a_finished_cleanup_drops_the_first_boot_entry() {
     let instance = setup(&f).await;
     f.manager.poll_once().await.unwrap();
     assert!(matches!(
-        lock(&f.manager.settle).get(instance.uuid),
-        crate::state::SeedSettle::Waiting { .. }
+        lock(&f.manager.settle).state(instance.uuid),
+        FirstBoot::Waiting { .. }
     ));
-    tokio::time::advance(FIRST_BOOT_SETTLE).await;
+    tokio::time::advance(SETTLE).await;
     f.manager.poll_once().await.unwrap();
     assert_eq!(
-        lock(&f.manager.settle).get(instance.uuid),
-        crate::state::SeedSettle::Untracked
+        lock(&f.manager.settle).state(instance.uuid),
+        FirstBoot::Untracked
     );
 }
 
@@ -172,8 +172,8 @@ async fn a_remove_drops_the_first_boot_entry() {
     f.manager.poll_once().await.unwrap();
     f.manager.remove(instance.uuid).await.unwrap();
     assert_eq!(
-        lock(&f.manager.settle).get(instance.uuid),
-        crate::state::SeedSettle::Untracked
+        lock(&f.manager.settle).state(instance.uuid),
+        FirstBoot::Untracked
     );
 }
 
@@ -213,7 +213,7 @@ async fn run_poller_polls_on_interval() {
 #[tokio::test(start_paused = true)]
 async fn first_boot_cleanup_uses_the_current_row() {
     // The poller holds a row from before a resize. Building the XML from
-    // it put the old size back (SPEC 14.7, 11.1).
+    // it put the old size back.
     let f = fixture(true, false);
     let stale = setup(&f).await;
     f.manager
@@ -223,12 +223,13 @@ async fn first_boot_cleanup_uses_the_current_row() {
             memory_mib: 4096,
             disk_gib: 20,
             nested: false,
+            apply: Apply::AtRestart,
         })
         .await
         .unwrap();
 
     f.manager.poll_once().await.unwrap();
-    tokio::time::advance(FIRST_BOOT_SETTLE).await;
+    tokio::time::advance(SETTLE).await;
     f.manager.poll_once().await.unwrap();
 
     let xml = f.definer.xml.lock().unwrap().last().unwrap().clone();
@@ -237,7 +238,7 @@ async fn first_boot_cleanup_uses_the_current_row() {
 
 #[tokio::test]
 async fn poll_once_marks_a_row_without_a_domain_stopped() {
-    // Libvirt is authoritative (SPEC 14.6). A row whose domain is gone must
+    // Libvirt is authoritative. A row whose domain is gone must
     // not stay running.
     let f = fixture(false, false);
     let instance = setup(&f).await;
@@ -253,8 +254,7 @@ async fn poll_once_marks_a_row_without_a_domain_stopped() {
 
 #[tokio::test]
 async fn poll_does_not_downgrade_starting() {
-    // While restore starts instances, the user sees `starting` (SPEC
-    // 11.2). A poll that finds the domain still shut off must not undo it.
+    // While restore starts instances, the user sees `starting`. A poll that finds the domain still shut off must not undo it.
     let f = fixture(false, false);
     let instance = setup(&f).await;
     f.fake.stop("web").await.unwrap();
@@ -306,7 +306,7 @@ async fn poll_leaves_a_provisioning_row_alone() {
 
     // The domain exists and runs: no state write, no first-boot timer.
     f.manager.poll_once().await.unwrap();
-    tokio::time::advance(FIRST_BOOT_SETTLE).await;
+    tokio::time::advance(SETTLE).await;
     f.manager.poll_once().await.unwrap();
     assert_eq!(
         f.store.instance(instance.uuid).await.unwrap().state,
@@ -314,8 +314,8 @@ async fn poll_leaves_a_provisioning_row_alone() {
     );
     assert!(seed_present(&f, &instance));
     assert_eq!(
-        lock(&f.manager.settle).get(instance.uuid),
-        crate::state::SeedSettle::Untracked
+        lock(&f.manager.settle).state(instance.uuid),
+        FirstBoot::Untracked
     );
 
     // No domain: the row is not "stopped" either.

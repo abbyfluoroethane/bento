@@ -10,11 +10,11 @@ use bento_network::{AddressStore, Ipv4Prefix, Plan, Slots, UserNetwork};
 use bento_types::{HostId, Instance, InstanceId, SlotNumber, User};
 use tokio::sync::OwnedMutexGuard;
 
+use crate::first_boot::SeedTracker;
 use crate::seams::{HostNested, IsoBuilder, NestedProbe, OverlayResizer};
-use crate::state::SettleTable;
 use crate::{Error, Fleet, QemuImgResizer, Result, Store};
 
-/// How often the manager checks the hypervisor for drift (SPEC 14.6).
+/// How often the manager checks the hypervisor for drift.
 const DEFAULT_POLL_INTERVAL: Duration = Duration::from_secs(30);
 /// How often a restore start waits and looks again.
 const DEFAULT_START_POLL_INTERVAL: Duration = Duration::from_millis(500);
@@ -23,7 +23,7 @@ const DEFAULT_START_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 
 /// Wires a [`Manager`]. [`Config::new`] takes the parts that have no
 /// default; the rest start at the documented values, so override them with
-/// struct update syntax. A zero `name_cooldown` is no cooldown (SPEC 10.2).
+/// struct update syntax. A zero `name_cooldown` is no cooldown.
 /// A zero batch size, interval, or timeout, and an empty resolver list, are
 /// refused.
 pub struct Config {
@@ -34,9 +34,9 @@ pub struct Config {
     pub autostart_clearer: Option<Arc<dyn AutostartClearer>>,
     pub store: Arc<dyn Store>,
     /// The machine this manager runs on. It selects rows for host-local
-    /// work (SPEC 8.3).
+    /// work.
     pub host_id: HostId,
-    /// The machines an instance can live on (SPEC 15.6).
+    /// The machines an instance can live on.
     pub fleet: Arc<dyn Fleet>,
     pub iso: Arc<dyn IsoBuilder>,
     pub resizer: Arc<dyn OverlayResizer>,
@@ -44,7 +44,7 @@ pub struct Config {
     pub plan: Plan,
     pub storage_dir: PathBuf,
     pub name_cooldown: Duration,
-    /// The most vCPUs one instance may have (SPEC 8.1).
+    /// The most vCPUs one instance may have.
     pub max_vcpu: u32,
     pub batch_size: usize,
     pub dns: Vec<IpAddr>,
@@ -107,16 +107,14 @@ pub struct Manager {
     pub(crate) start_wait: Duration,
     /// One lock per instance UUID. An action that checks a fact and then
     /// acts on it holds the lock across both, so actions on one instance
-    /// never interleave (SPEC 14.3).
+    /// never interleave.
     locks: Mutex<HashMap<InstanceId, Arc<tokio::sync::Mutex<()>>>>,
     /// Machines with a restore running now, with the number of calls. The
     /// poll and a runner's observer read it through
-    /// [`Manager::is_restoring`] and leave a `starting` row alone
-    /// (SPEC 14.5).
+    /// [`Manager::is_restoring`] and leave a `starting` row alone.
     pub(crate) restoring: Mutex<HashMap<HostId, usize>>,
-    /// The first-boot seed cleanup state of this machine's instances
-    /// (SPEC 14.7).
-    pub(crate) settle: Mutex<SettleTable>,
+    /// The first-boot seed cleanup state of this machine's instances.
+    pub(crate) settle: Mutex<SeedTracker>,
 }
 
 /// Locks a mutex whose guarded data stays valid when a holder panics.
@@ -169,7 +167,7 @@ impl Manager {
         })
     }
 
-    /// Refuses a vCPU count above the configured limit (SPEC 8.1).
+    /// Refuses a vCPU count above the configured limit.
     pub(crate) fn check_vcpu(&self, vcpu: u32) -> Result<()> {
         if vcpu > self.max_vcpu {
             return Err(Error::TooManyVcpu {
@@ -201,7 +199,7 @@ impl Manager {
     /// gone. A holder keeps its own handle, so this is safe under the guard.
     pub(crate) fn forget(&self, uuid: InstanceId) {
         lock(&self.locks).remove(&uuid);
-        lock(&self.settle).set(uuid, crate::state::SeedSettle::Untracked);
+        lock(&self.settle).forget(uuid);
     }
 
     /// Takes the action lock, then reads the row, so that no check works on
@@ -216,7 +214,7 @@ impl Manager {
     }
 
     /// The hypervisor of one machine: the local one, or the one a runner
-    /// reaches (SPEC 15.6).
+    /// reaches.
     pub(crate) async fn hyp_of_host(&self, host_id: HostId) -> Result<Arc<dyn Hypervisor>> {
         if host_id == self.host_id {
             return Ok(Arc::clone(&self.hyp));
@@ -238,7 +236,7 @@ impl Manager {
         self.storage_dir.join(format!("{uuid}.qcow2"))
     }
 
-    /// Seed path, present only until the first successful boot (SPEC 6.3).
+    /// Seed path, present only until the first successful boot.
     pub fn seed_iso_path(&self, uuid: InstanceId) -> PathBuf {
         self.storage_dir.join(format!("{uuid}-seed.iso"))
     }
@@ -259,7 +257,7 @@ impl Manager {
     }
 
     /// The libvirt network of an owner, by the deterministic name every
-    /// machine derives from the subnet index (SPEC 9.1).
+    /// machine derives from the subnet index.
     pub(crate) fn user_network_name(&self, owner: &User) -> Result<String> {
         let index = self.plan.index(owner.subnet)?;
         Ok(UserNetwork::new(self.plan, index)?.name)
@@ -324,7 +322,7 @@ impl AddressStore for AddressView {
 /// Picks the address and slot for a new instance on one machine.
 ///
 /// Slot ownership is deployment-wide, so the address alone says which
-/// machine runs the instance (SPEC 9.1). A machine may own several slots;
+/// machine runs the instance. A machine may own several slots;
 /// the lowest-numbered one with a free address wins, so addresses pack
 /// densely. A machine with no active slot has no range to allocate from
 /// ([`Error::NoSlotForHost`]).

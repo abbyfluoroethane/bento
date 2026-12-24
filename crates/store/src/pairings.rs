@@ -5,7 +5,7 @@ use time::OffsetDateTime;
 use crate::{Error, Result, Store, format_time, parse_time};
 
 impl Store {
-    /// Records a pending SSH key link and returns the row (SPEC 13.2). Only
+    /// Records a pending SSH key link and returns the row. Only
     /// the hash of the link token arrives here; the store never sees the
     /// token itself, which exists once in the URL handed to the user.
     ///

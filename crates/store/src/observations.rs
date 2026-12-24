@@ -1,5 +1,5 @@
 //! What the controller last saw of each runner, and the health that
-//! follows from it (SPEC 15.7).
+//! follows from it.
 
 use bento_types::{Arch, HostHealth, HostId};
 use rusqlite::{OptionalExtension, params};
@@ -7,11 +7,11 @@ use time::OffsetDateTime;
 
 use crate::{Result, Store, format_time, get_opt_u64, parse_time, to_sql_int};
 
-/// What one call to a runner produced. A failed call carries `error` and
-/// leaves the rest empty.
+/// What a runner that answered said. A runner that did not answer goes to
+/// [`Store::observe_failure`].
 #[derive(Debug, Clone, Default)]
 pub struct HostSeen {
-    pub machine_id: Option<String>,
+    pub machine_id: String,
     pub accepted_epoch: i64,
     pub arch: Option<Arch>,
     pub cpu_count: Option<u64>,
@@ -19,7 +19,6 @@ pub struct HostSeen {
     pub storage_total_gib: Option<u64>,
     pub storage_available_gib: Option<u64>,
     pub hypervisor_version: Option<String>,
-    pub error: Option<String>,
 }
 
 /// The outcome of the last network apply to a host. `error` is `None`
@@ -44,17 +43,17 @@ pub struct Observation {
     pub last_error: Option<String>,
 }
 
-/// What a runner's answer says about which machine answered (SPEC 15.7).
+/// What a runner's answer says about which machine answered.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Verdict {
-    /// No machine id came back: the call failed.
+    /// The call failed.
     Unreachable,
     /// First contact: the row had no machine id, so the answer supplies it.
     Learn(String),
     /// First contact, and the machine is the controller's own row, which
     /// has no endpoint. The entry only says how to reach that machine, so
     /// the controller's row takes its endpoint and underlay and the empty
-    /// entry row goes (SPEC 3.4).
+    /// entry row goes.
     Adopt(String),
     /// The answer matches the machine the row records.
     Confirmed,
@@ -118,8 +117,7 @@ fn holds_nothing(tx: &rusqlite::Transaction<'_>, host_id: HostId) -> Result<bool
 }
 
 impl Store {
-    /// Records what a runner said, and learns its machine on first contact
-    /// (SPEC 15.1, 15.7).
+    /// Records what a runner said, and learns its machine on first contact.
     ///
     /// A runner named in the configuration has a name and an endpoint but
     /// no machine id; the first answer supplies it. Once learned it never
@@ -127,6 +125,24 @@ impl Store {
     /// `mismatched`, because that is an operator mistake and not a
     /// migration.
     pub async fn observe_host(&self, host_id: HostId, seen: HostSeen) -> Result<HostHealth> {
+        self.observe(host_id, Ok(seen)).await
+    }
+
+    /// Records that a runner did not answer, and why. What it last reported
+    /// stays: the operator reads it to see how long the runner has been gone.
+    pub async fn observe_failure(
+        &self,
+        host_id: HostId,
+        error: impl Into<String>,
+    ) -> Result<HostHealth> {
+        self.observe(host_id, Err(error.into())).await
+    }
+
+    async fn observe(
+        &self,
+        host_id: HostId,
+        answer: std::result::Result<HostSeen, String>,
+    ) -> Result<HostHealth> {
         let clock = self.clock.clone();
         self.with_tx(move |tx| {
             let known: Option<String> = tx.query_row(
@@ -137,7 +153,8 @@ impl Store {
             // The unique index on `machine_id` would fail the UPDATE and
             // roll the whole observation back, so look for the other row
             // first.
-            let claimed_by: Option<Claim> = match (&known, &seen.machine_id) {
+            let reported = answer.as_ref().ok().map(|seen| seen.machine_id.as_str());
+            let claimed_by: Option<Claim> = match (&known, reported) {
                 (None, Some(reported)) => tx
                     .query_row(
                         "SELECT id, name, endpoint IS NOT NULL FROM hosts \
@@ -163,11 +180,7 @@ impl Store {
                     })
                 })
                 .transpose()?;
-            let verdict = Verdict::judge(
-                known.as_deref(),
-                seen.machine_id.as_deref(),
-                claimed_by.as_ref(),
-            );
+            let verdict = Verdict::judge(known.as_deref(), reported, claimed_by.as_ref());
             let mut host_id = host_id;
             match (&verdict, &claimed_by) {
                 (Verdict::Learn(machine_id), _) => {
@@ -199,21 +212,11 @@ impl Store {
 
             // Figures from a machine that is not the recorded one describe
             // the wrong hardware, and the epoch belongs to the machine
-            // that gave it, so only a good answer writes them (SPEC 8.2).
-            let conflict = match verdict {
-                Verdict::Mismatch(reason) => reason,
-                _ => None,
-            };
-            let seen = HostSeen {
-                arch: seen.arch.filter(|_| ok),
-                cpu_count: seen.cpu_count.filter(|_| ok),
-                memory_total_mib: seen.memory_total_mib.filter(|_| ok),
-                storage_total_gib: seen.storage_total_gib.filter(|_| ok),
-                storage_available_gib: seen.storage_available_gib.filter(|_| ok),
-                hypervisor_version: seen.hypervisor_version.filter(|_| ok),
-                accepted_epoch: if ok { seen.accepted_epoch } else { 0 },
-                error: conflict.or(seen.error),
-                ..seen
+            // that gave it, so only a good answer writes them.
+            let (seen, error) = match (verdict, answer) {
+                (_, Err(error)) => (HostSeen::default(), Some(error)),
+                (Verdict::Mismatch(reason), Ok(_)) => (HostSeen::default(), reason),
+                (_, Ok(seen)) => (seen, None),
             };
             // A figure the call did not report keeps its last value. A
             // failed call also keeps the last epoch and contact time:
@@ -250,7 +253,7 @@ impl Store {
                     seen.storage_total_gib.map(to_sql_int).transpose()?,
                     seen.storage_available_gib.map(to_sql_int).transpose()?,
                     seen.hypervisor_version,
-                    seen.error,
+                    error,
                 ],
             )?;
             Ok(health)
@@ -258,8 +261,7 @@ impl Store {
         .await
     }
 
-    /// Records whether the last network apply to a host worked (SPEC 9.8,
-    /// 15.7). `Some(text)` makes placement refuse the host until a later
+    /// Records whether the last network apply to a host worked. `Some(text)` makes placement refuse the host until a later
     /// call records `None`. `observe_host` never changes it, so a poll that
     /// finds the runner reachable does not hide a failed apply.
     pub async fn record_network_result(
@@ -436,7 +438,7 @@ mod tests {
 
     fn seen(machine_id: &str) -> HostSeen {
         HostSeen {
-            machine_id: Some(machine_id.to_string()),
+            machine_id: machine_id.to_string(),
             accepted_epoch: 3,
             arch: Some(Arch::Aarch64),
             cpu_count: Some(8),
@@ -444,14 +446,13 @@ mod tests {
             storage_total_gib: Some(164),
             storage_available_gib: Some(153),
             hypervisor_version: Some("libvirt local RPC".into()),
-            error: None,
         }
     }
 
     #[tokio::test]
     async fn the_first_answer_from_an_endpoint_supplies_the_machine() {
         // The operator writes a name and an endpoint. Only the machine
-        // itself can say which machine it is (SPEC 15.1).
+        // itself can say which machine it is.
         let store = new_test_store().await;
         let runner = store
             .register_runner("bravo", "http://192.0.2.97:10443", "192.0.2.97")
@@ -477,7 +478,7 @@ mod tests {
     async fn an_endpoint_that_answers_as_another_machine_is_not_placeable() {
         // The endpoint was repointed, or two rows share one address. The
         // row keeps the machine it knew, so nothing lands on the wrong
-        // machine (SPEC 15.7).
+        // machine.
         let store = new_test_store().await;
         let runner = store
             .register_runner("bravo", "http://192.0.2.97:10443", "192.0.2.97")
@@ -508,13 +509,7 @@ mod tests {
         let well = store.host_observation(runner.id).await.unwrap().unwrap();
 
         let health = store
-            .observe_host(
-                runner.id,
-                HostSeen {
-                    error: Some("connection refused".into()),
-                    ..HostSeen::default()
-                },
-            )
+            .observe_failure(runner.id, "connection refused")
             .await
             .unwrap();
         assert_eq!(health, HostHealth::Unreachable);

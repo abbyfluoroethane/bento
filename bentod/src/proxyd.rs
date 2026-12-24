@@ -1,4 +1,4 @@
-//! The HTTP proxy (SPEC 3, 11.2): plain HTTP behind a TLS terminator, routing
+//! The HTTP proxy: plain HTTP behind a TLS terminator, routing
 //! by hostname to instances and the base domain to the control plane. It reads
 //! the database and asks the control plane to authorize sessions.
 
@@ -24,11 +24,11 @@ pub(crate) async fn run_proxy(config: &Path, _args: &[OsString]) -> Result<()> {
 }
 
 async fn proxy_inner(app: &App) -> Result<()> {
-    // Plain HTTP; the TLS terminator owns the certificate (SPEC 11.1).
+    // Plain HTTP; the TLS terminator owns the certificate.
     if serves_publicly(&app.cfg.listen.https) {
         tracing::warn!(
             listen = %app.cfg.listen.https,
-            "the proxy serves plain HTTP on an address that is not loopback; bind listen.https privately behind the TLS terminator (SPEC 11.1)"
+            "the proxy serves plain HTTP on an address that is not loopback; bind listen.https privately behind the TLS terminator"
         );
     }
     let control = control_url(&app.cfg.listen.http)?;
@@ -70,8 +70,7 @@ async fn proxy_inner(app: &App) -> Result<()> {
     }
 }
 
-/// Whether a plain-HTTP listener on `listen` is reachable from other machines
-/// (SPEC 11.1).
+/// Whether a plain-HTTP listener on `listen` is reachable from other machines.
 fn serves_publicly(listen: &str) -> bool {
     bento_config::resolve_listen_addr(listen).is_ok_and(|address| !address.ip().is_loopback())
 }
@@ -85,7 +84,7 @@ fn control_proxy(base: &str) -> Result<Arc<dyn bento_proxy::ControlPlane>> {
     let scheme = base.scheme().cloned().unwrap_or(http::uri::Scheme::HTTP);
     // The upgrade-aware send: the web terminal is a WebSocket on the base
     // domain, and a bare request would return the 101 without joining the
-    // connections (SPEC 17.6).
+    // connections.
     Ok(Arc::new(ControlRelay {
         transport: bento_proxy::http_transport(),
         authority,
@@ -185,7 +184,7 @@ mod tests {
     }
 
     /// The control proxy must join the two upgraded connections of the web
-    /// terminal (SPEC 17.6), not only pass the 101 back. An `echo` upgrade
+    /// terminal, not only pass the 101 back. An `echo` upgrade
     /// stands in for the WebSocket.
     #[tokio::test]
     async fn control_proxy_joins_an_upgraded_connection() {

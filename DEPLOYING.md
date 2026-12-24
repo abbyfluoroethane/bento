@@ -4,14 +4,14 @@ A runbook for bringing Bento up, on one machine first and then on more,
 written from a real first deployment: Fedora 44 on aarch64 (Asahi), behind a Caddy that
 already owned port 443 for other domains.
 
-[README.md](README.md) is the short version and [SPEC.md](SPEC.md) is
-authoritative. This file is the order to do things in, and the traps
-that cost time the first time through.
+This file is the order to do things in, and the traps that cost time the
+first time through. [TESTING.md](TESTING.md) and
+[KNOWN-ISSUES.md](KNOWN-ISSUES.md) are beside it.
 
 ## 1. Host requirements
 
 `bentod serve` and `bentod runner` refuse to start when one of these is
-missing (SPEC 4.2):
+missing:
 
 - `/dev/kvm`
 - `libvirtd` answering on a local socket
@@ -36,10 +36,12 @@ sudo bentod check --online       # also resolves the DNS names and the OIDC issu
 
 On Fedora, `libvirt-daemon-kvm`, `qemu-img`, `xorriso`, and `nftables`
 cover it. KSM is a warning, not a requirement; enable it or run
-`ksmtuned` if you want the SPEC 6.5 memory sharing.
+`ksmtuned` to share memory between guests that boot from the same image.
+It has known side channels between guests, so weigh it when your users do
+not trust each other.
 
 A name in `operators` can download the database, which holds emails, OIDC
-subjects, and token hashes (SPEC 19.6). It does not give root on any machine.
+subjects, and token hashes. It does not give root on any machine.
 
 ### Root access
 
@@ -49,7 +51,7 @@ port 22. Membership of the libvirt group is not enough. `nft` needs
 `CAP_NET_BIND_SERVICE`.
 
 Bento does not terminate TLS. A TLS terminator such as Caddy goes in
-front of the proxy (section 5, SPEC 11.1).
+front of the proxy (section 5).
 
 ### Modular libvirt daemons
 
@@ -99,8 +101,8 @@ holds a current version of the image. `bentod images` shows, for each image and
 architecture, which machines hold which version. `new --arch aarch64` asks for
 one architecture. Without it, placement chooses. The domain XML adapts itself:
 machine `virt`, GICv3, `host-passthrough`, and the seed CD-ROM on virtio-scsi on
-aarch64 (SPEC 6.2). A `host-passthrough` guest needs a CPU of the same model if
-it ever runs on another machine, and Bento does not check CPUs (SPEC 6.7).
+aarch64. A `host-passthrough` guest needs a CPU of the same model if
+it ever runs on another machine, and Bento does not check CPUs.
 
 Pin the checksum of a source when a change of bytes is not acceptable. An
 unpinned source is trusted on first use, and a later build is stored beside the
@@ -135,7 +137,7 @@ under `[[images.sources]]`.
 Rust stable, from `rust-toolchain.toml`. The channel is pinned to the
 release that Fedora ships (the `rust` package), so a `dnf` build and a
 `rustup` build use the same compiler. `rustup` picks it up on its own.
-You also need Node 22 or later with npm to build the dashboard app.
+You also need Node 24 or later with npm to build the dashboard app.
 `make build` builds the app, then produces `target/release/bentod` with
 it embedded, so the deployed artifact is one file and needs no Node
 runtime. The same build produces
@@ -156,7 +158,7 @@ Bento binds these:
 |------|---------|-------|
 | control plane | `127.0.0.1:10080` | must be **outside** the proxy range |
 | proxy, main port | `127.0.0.1:10443` | plain HTTP; carries the base domain and instances' default HTTP port. The TLS terminator forwards here (section 5) |
-| proxy, high ports | `3000-9999` | on the address of the main port; SPEC 11.3; port N goes to port N on the guest |
+| proxy, high ports | `3000-9999` | on the address of the main port; port N goes to port N on the guest |
 | SSH frontend | `:22` | |
 | runner, on each machine that runs one | `127.0.0.1:10443` | the same port as the proxy default. Set `[runner] listen` to the underlay address |
 
@@ -184,7 +186,7 @@ A deployment that runs guests on more than one machine adds a runner port
 on each of them. **Bento trusts the network that port sits on.** It runs
 no certificate authority and authenticates nothing between the controller
 and its runners, because a protected LAN or a routed VPN has already
-decided who can reach the port (SPEC 15.1).
+decided who can reach the port.
 
 That makes two rules absolute:
 
@@ -250,7 +252,7 @@ bridge, which drops that bridge out of the zone until the next reload.
 This does not widen what a guest may reach. Bento's own table still
 carries the whole policy: it permits traffic only between two addresses
 of the same user, and it permits a frontend on another machine only to an
-instance's published ports (SPEC 9.4). The firewalld change stops
+instance's published ports. The firewalld change stops
 the host firewall from pre-empting that decision; Bento still makes it.
 
 On a machine whose network is already protected, turning the host
@@ -279,7 +281,7 @@ firewalld, including one that is configured correctly.
 
 ## 3. DNS
 
-Two records pointing at the host (SPEC 10.1):
+Two records pointing at the host:
 
 ```
 bento.example.org      A   <host address>
@@ -315,7 +317,7 @@ image directories exist and are writable but does not create them, so a
 plain `mkdir /var/lib/bento` leaves `serve` refusing to start:
 
 ```
-bentod serve: host requirements not met (SPEC 4.2):
+bentod serve: host requirements not met:
   storage directory: No such file or directory (os error 2)
 ```
 
@@ -330,12 +332,15 @@ allowlist entry and how many instances still run an older one.
 
 ### Upgrading a database that had container images
 
-SPEC 19.5 describes what to remove from the configuration and what migration 12
-does to such images.
+Bento no longer builds container images. Before the upgrade, remove every `oci`
+image entry from the configuration, because an `oci` entry stops startup. A
+`[bootc]` table still loads, with a warning, and has no effect. Migration 12
+deletes such images that no instance uses. One that an instance still uses stays
+as a retired image: the instance runs on, but no new instance can use it.
 
 ## 5. The TLS terminator
 
-Bento does not terminate TLS (SPEC 11.1). Its proxy speaks plain HTTP, and
+Bento does not terminate TLS. Its proxy speaks plain HTTP, and
 a TLS terminator in front of it owns port 443 and the one certificate.
 The one deployment so far runs Caddy for this, next to other domains on
 the same port. Set:
@@ -348,8 +353,7 @@ https = "127.0.0.1:10443"   # private: these listeners have no TLS
 The proxy routes on the `Host` header, which is what a forwarded request
 carries. From a loopback peer it keeps the terminator's
 `X-Forwarded-Proto` and adds to its `X-Forwarded-For`, so a guest sees
-`https` and the client address. From any other peer it replaces both
-(SPEC 11.2). A terminator on another machine therefore cannot report the
+`https` and the client address. From any other peer it replaces both. A terminator on another machine therefore cannot report the
 client, and guests see `http`. The proxy logs a warning at startup when `listen.https` is not
 a loopback address, because the internet must not reach plain HTTP
 listeners directly.
@@ -394,7 +398,7 @@ block per port. Narrow the range first.
 
 The front proxy must pass the `Origin` header with no change, and users
 must open the dashboard at `https://<base_domain>`. Bento compares the
-`Origin` of each request that changes state with that value (SPEC 13.5),
+`Origin` of each request that changes state with that value,
 so a second domain for the dashboard cannot send such a request.
 
 ### Reaching instances under a second domain
@@ -455,7 +459,7 @@ ever reaches the instance lookup.
 
 That 404 is the trap worth knowing about. It is the same 404 that a
 missing name, a released name, and an instance with visibility off all
-return, byte for byte and by design (SPEC 11.4) — so a missing `Host`
+return, byte for byte and by design — so a missing `Host`
 rewrite reads as "the instance does not exist" rather than as a routing
 mistake. `curl -sI --resolve <alias>:443:<host address> https://<alias>/`
 against both the alias and the `base_domain` name is the quick tell: the
@@ -470,7 +474,7 @@ this — the guest's own configuration has to name the alias.
 
 ## 6. Running it
 
-Four units, one per process (SPEC 3.1). `bentod-serve` owns the database;
+Four units, one per process. `bentod-serve` owns the database;
 start it first. The fourth, `bentod-runner`, is only needed once a
 deployment runs guests on more than one machine; see below.
 
@@ -520,13 +524,13 @@ systemctl enable --now bentod-serve bentod-proxy bentod-sshd
 ### bentod-runner, on a machine that holds guests
 
 `bentod-runner` is the service the controller calls to act on one
-machine's libvirt (SPEC 15). A deployment with one machine does not need it,
+machine's libvirt. A deployment with one machine does not need it,
 and nothing breaks if it never runs.
 
 **Which units go where.** A machine that only holds guests runs
 `bentod-runner` **alone**. The controller machine runs `serve`, `proxy`, and
 `sshd`. Once the deployment has a second machine, it also runs
-`bentod-runner` and has its own `[[runners]]` entry (SPEC 3.4):
+`bentod-runner` and has its own `[[runners]]` entry:
 
 * Placement weighs only machines that the poll has observed, and the poll calls
   only a machine with an `endpoint`. An unlisted controller machine never
@@ -544,7 +548,7 @@ and nothing breaks if it never runs.
   (KNOWN-ISSUES 13).
 
 `serve` converges the routes and proxy ARP flags of its own machine itself, so
-a single-machine deployment runs no `ip` command (SPEC 3.4). The entry
+a single-machine deployment runs no `ip` command. The entry
 itself is manual (KNOWN-ISSUES 12). Do not enable `bentod-serve`, `bentod-proxy`,
 or `bentod-sshd` on any other machine: one deployment has
 one control plane, and a second `serve` against a second database would
@@ -633,10 +637,10 @@ endpoint = "http://10.0.0.97:10443"
 
 Restart `bentod-serve`. It creates the host row, calls the endpoint, and
 learns the machine ID from the first answer. Nothing needs an enrollment
-secret: the network is the trust boundary (SPEC 15.1).
+secret: the network is the trust boundary.
 
 **Give it a slot.** A machine with no slot owns no addresses and takes no
-instances (SPEC 9.1). Slot ownership is deployment-wide: the runner
+instances. Slot ownership is deployment-wide: the runner
 that owns slot 1 owns slot 1 of every user's `/24`.
 
 ```
@@ -648,9 +652,9 @@ bentod slots plan runner-a        # what it will be told, before it is told
 
 Subdivision moves nothing. Each old slot splits into children that stay
 with their old owner, and every guest keeps its address and its `/24`
-configuration (SPEC 9.1). A guest treats the whole user network as
+configuration. A guest treats the whole user network as
 on-link and asks for a remote address by ARP; the machine it is on
-answers and routes the packet (SPEC 9.3). Nothing inside a guest
+answers and routes the packet. Nothing inside a guest
 changes, and nothing needs restarting.
 
 `bentod slots plan` prints the routes, the proxy ARP settings, and the
@@ -674,13 +678,13 @@ debian-13`. This clears by itself. A large image on a slow link takes a while.
 
 > **A machine keeps every version its own guests need.** An image
 > version is the qcow2 backing file of every overlay built from it, so
-> Bento never replaces one; a newer build lands beside it (SPEC 7.4).
+> Bento never replaces one; a newer build lands beside it.
 > Pulling a new version with `bentod sync-images` is safe with guests
-> running, and it runs beside `bentod-serve` (SPEC 15.4).
+> running, and it runs beside `bentod-serve`.
 
 > **The SSH frontend creates nothing.** An unknown key connecting to
 > `bentod sshd` gets a three-minute link to sign in with and nothing
-> else — no user row, no /24, no libvirt network (SPEC 13.2). It is
+> else — no user row, no /24, no libvirt network. It is
 > designed to answer the public internet.
 >
 > Who gets an account is decided by your OIDC provider, because a
@@ -726,8 +730,7 @@ migration. The install compares it with the build it replaces:
 * A new schema means `serve` migrates the database at its next start.
   The printed rollback then includes the `restore-db` step.
 * A new protocol version means the machines cannot talk across the
-  change. Install every machine, then restart them all together
-  (SPEC 15.9).
+  change. Install every machine, then restart them all together.
 
 **`make install-runners` builds on every other runner.** It reads the
 `[[runners]]` of `/etc/bento/bento.toml`, skips the entry at this
@@ -810,13 +813,13 @@ done, missing, or waiting on an earlier one, and runs the ones that are
 missing; **Config** shows what `/etc/bento/bento.toml` parses to, with
 the OIDC secret reported as set or missing but never printed,
 and runs `fetch-images`, `images`, and `reconcile`; **Host** shows the
-startup checks of SPEC 4.2, processor, memory, swap, free space on the
+startup checks of section 1, processor, memory, swap, free space on the
 image and storage directories, and the libvirt domains.
 
 **The screen knows what the machine is.** A controller runs `serve`, the
 proxy, the SSH frontend, and a runner (needed once there is a second machine).
 A machine that holds only
-guests runs the runner service alone (SPEC 3.4). The header names
+guests runs the runner service alone. The header names
 the role, and the Services and Install screens count only the units that
 role calls for, so a healthy runner does not read as a controller three
 units short. The role is read from the machine, not configured: a
@@ -837,7 +840,7 @@ of one release carries the same version.
 
 ### The Fleet screen
 
-**Fleet** is the whole deployment, not this machine (SPEC 17.7). On a
+**Fleet** is the whole deployment, not this machine. On a
 controller it lists every machine with its slots, health, and instance
 count, and the selected one in full: machine ID, endpoint, guest route,
 last contact, whether it takes new instances and why not, the controller
@@ -854,7 +857,7 @@ and `c` runs `reconcile`.
 **The monitor never calls a runner.** A runner refuses any request that
 does not carry the controller epoch and an unexpired lease, and taking a
 lease raises the epoch, which would fence the running control plane out
-of its own deployment (SPEC 15.4). So the Fleet screen reads what
+of its own deployment. So the Fleet screen reads what
 the controller already recorded: the controller polls each runner every
 thirty seconds and writes what it saw. The database is opened read-only,
 and never migrated — a migration is yours to run, after a copy.
@@ -887,8 +890,7 @@ it prints, and confirm the fingerprint. The same flow adds a second key
 later — a laptop, a phone — from an already signed-in browser.
 
 **There is no per-user quota, and nothing to grant.** An account can use
-whatever its machine still has. The only ceiling is the machine itself
-(SPEC 8.1). Bento refuses a create or a resize in two cases. The first
+whatever its machine still has. The only ceiling is the machine itself. Bento refuses a create or a resize in two cases. The first
 is when the memory of every instance on that machine together would pass its
 memory times `overcommit_ratio`. The second is when the virtual disk of every
 instance on it together would pass the size of its storage volume. Bento sets
@@ -898,7 +900,7 @@ no ceiling on vCPU.
 them. A runner's figures are the ones it last reported:
 
 ```
-host capacity: the ceiling on create and resize (SPEC 8.1)
+host capacity: the ceiling on create and resize
   memory_mib=65536 disk_gib=900 overcommit_ratio=1
 ```
 
@@ -907,14 +909,16 @@ Two consequences are easy to miss:
 - The sums cover **every** instance on the machine, so the instances of one
   user take room from another user. A refusal names the resource, the
   ceiling, and what the machine already holds. Each machine has its own
-  ceiling (SPEC 8.1).
+  ceiling.
 - The disk figure is the whole filesystem that holds `storage_dir`. If
   that directory sits on the root filesystem, the ceiling is the root
   filesystem, not a share of it. Give storage its own volume when that
   matters.
 
-Raise `overcommit_ratio` to fit more memory than the host has, after
-reading the two conditions in SPEC 6.4.
+Raise `overcommit_ratio` to fit more memory than the host has. First give
+the machine swap or `zram`, or the out-of-memory killer ends a QEMU process
+and a user loses a machine with no warning. Then watch the resident memory
+of the QEMU processes, and alert on their total.
 
 ### The dashboard charts
 
@@ -987,7 +991,7 @@ controls: the database download, the users page, and the configuration page.
 
 `bentod dump-db` writes a consistent copy through the SQLite backup API.
 **Never copy the database file directly** — WAL makes that unsafe. Back
-it up together with the image and storage directories (SPEC 16.3).
+it up together with the image and storage directories.
 
 `bentod restore-db <copy>` puts one back. Stop the three units first: a
 restore replaces the whole database and does not coordinate with a
@@ -1016,7 +1020,7 @@ or a user namespace, `nft` cannot change the firewall of the host, because the
 namespace does not own the host network namespace, and `nft -c` fails with
 `Operation not permitted` even for root. The libvirt host must also see the
 image and storage directories at the same paths that Bento uses, because a
-qcow2 overlay records the absolute path of its backing file (SPEC 7.2).
+qcow2 overlay records the absolute path of its backing file.
 `bentod check` reports both (`container` and `nftables changes permitted`).
 
 ## Known operator gaps

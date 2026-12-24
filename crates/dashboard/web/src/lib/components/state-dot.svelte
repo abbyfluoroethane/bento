@@ -1,6 +1,6 @@
 <script lang="ts">
 	// A small marker for a VM's observed state. It is never the only sign of
-	// the state: a label always goes with it (SPEC 17.2).
+	// the state: a label always goes with it.
 	import type { State } from '#lib/api.js';
 	import { cn } from '#lib/utils.js';
 

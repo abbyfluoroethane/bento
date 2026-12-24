@@ -1,5 +1,5 @@
 <script lang="ts">
-	// One measured series over time (SPEC 17.7): a 2px line over a light
+	// One measured series over time: a 2px line over a light
 	// wash, hairline grid, round tick values, and a crosshair tooltip. One
 	// hue for every chart, since each plots a single series.
 	import { scaleUtc } from 'd3-scale';

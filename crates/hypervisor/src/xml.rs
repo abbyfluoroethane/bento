@@ -3,7 +3,7 @@ use bento_types::{Arch, InstanceId, MacAddr};
 use crate::{Error, XmlError};
 
 /// Every per-instance value interpolated into the one fixed domain XML
-/// template (SPEC 5 and 6.1).
+/// template.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DomainSpec {
     pub name: String,
@@ -12,18 +12,18 @@ pub struct DomainSpec {
     pub memory_mib: u64,
     /// Absolute path of the qcow2 overlay used as the virtio-blk root.
     pub disk_path: String,
-    /// Optional cloud-init NoCloud ISO (SPEC 6.3).
+    /// Optional cloud-init NoCloud ISO.
     pub iso_path: Option<String>,
-    /// The owner's libvirt network name (SPEC 9.1).
+    /// The owner's libvirt network name.
     pub network: String,
-    /// Bento assigns the MAC; libvirt never generates it (SPEC 6.1).
+    /// Bento assigns the MAC; libvirt never generates it.
     pub mac: MacAddr,
-    /// Selects host-passthrough for nested virtualization (SPEC 6.6).
+    /// Selects host-passthrough for nested virtualization.
     pub nested: bool,
-    /// False emits `<nosharepages/>` (SPEC 6.5).
+    /// False emits `<nosharepages/>`.
     pub ksm: bool,
     /// Guest architecture. KVM runs only the host's own, so callers pass
-    /// `Arch::host()` (SPEC 6.2).
+    /// `Arch::host()`.
     pub arch: Arch,
 }
 
@@ -64,7 +64,7 @@ impl DomainSpec {
     }
 }
 
-// Every string reaching the XML is hostile (SPEC 4.2). Escaping covers
+// Every string reaching the XML is hostile. Escaping covers
 // both element text and single-quoted attributes and preserves whitespace
 // exactly when an XML parser reads the value back.
 fn escape_xml(value: &str) -> String {
@@ -321,7 +321,7 @@ fn decode_entities(text: &str) -> Result<String, XmlError> {
     Ok(decoded)
 }
 
-/// Renders one instance with the fixed device set in SPEC 6.1.
+/// Renders one instance with a fixed device set.
 /// The format literal is the sole domain template; every string argument
 /// is XML-escaped before interpolation.
 pub fn domain_xml(spec: &DomainSpec) -> Result<String, Error> {
@@ -347,7 +347,7 @@ pub fn domain_xml(spec: &DomainSpec) -> Result<String, Error> {
     let iso = if let Some(iso_path) = &spec.iso_path {
         let bus = if arm64 { "scsi" } else { "sata" };
         let controller = if arm64 {
-            "    <!-- The aarch64 virt machine has no SATA controller, so the seed\n         CD-ROM of SPEC 6.3 hangs off virtio-scsi instead. -->\n    <controller type='scsi' index='0' model='virtio-scsi'/>\n"
+            "    <!-- The aarch64 virt machine has no SATA controller, so the seed\n         CD-ROM hangs off virtio-scsi instead. -->\n    <controller type='scsi' index='0' model='virtio-scsi'/>\n"
         } else {
             ""
         };

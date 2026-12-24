@@ -10,7 +10,7 @@ use crate::{Error, Manager, Result};
 
 impl Manager {
     /// Restores each instance of this machine to its last desired state
-    /// after a reboot (SPEC 14.5). Starts run in batches, and every batch
+    /// after a reboot. Starts run in batches, and every batch
     /// reaches `running` or times out before the next, which avoids a
     /// memory and disk spike.
     pub async fn restore(&self) -> Result<()> {
@@ -39,7 +39,7 @@ impl Manager {
         let known: HashSet<InstanceId> = states.keys().copied().collect();
         // This also clears a `starting` that an interrupted restore left on a
         // row whose domain is shut off. The store leaves `provisioning` rows
-        // alone (SPEC 14.1).
+        // alone.
         self.store
             .update_observed_states(states)
             .await
@@ -49,7 +49,7 @@ impl Manager {
 
     /// Restores the instances of one machine with the rules of
     /// [`Manager::restore`], through that machine's hypervisor. The runner
-    /// agent triggers it after the machine restarts (SPEC 14.5).
+    /// agent triggers it after the machine restarts.
     ///
     /// Two calls for one machine start a VM once: each start holds the
     /// instance lock and reads the row again first. A runner's observer
@@ -69,20 +69,19 @@ impl Manager {
     }
 
     /// True while a restore of that machine runs. Its observer must then
-    /// leave a `starting` row alone, as the local poll does (SPEC 14.5).
+    /// leave a `starting` row alone, as the local poll does.
     pub fn is_restoring(&self, host_id: HostId) -> bool {
         lock(&self.restoring).contains_key(&host_id)
     }
 
     /// Handles the rows of one machine that are still `provisioning` when a
-    /// restore starts (SPEC 14.4). Each is a create that a crash cut short,
+    /// restore starts. Each is a create that a crash cut short,
     /// unless that create runs in this process: its action lock is then held
     /// and the row is left alone.
     ///
     /// A row whose domain exists takes the state libvirt shows. A row with
     /// no domain becomes a stopped instance with desired state stopped, so
-    /// nothing starts it. The user removes it or creates it again
-    /// (SPEC 2.3).
+    /// nothing starts it. The user removes it or creates it again.
     async fn settle_provisioning(
         &self,
         host_id: HostId,
@@ -136,7 +135,7 @@ impl Manager {
     }
 
     /// Starts the desired-running, observed-stopped instances of one machine
-    /// in batches (SPEC 14.5).
+    /// in batches.
     async fn start_queued(
         &self,
         host_id: HostId,
@@ -180,7 +179,7 @@ impl Manager {
     ) -> Option<Instance> {
         // A row with no domain cannot start, and `starting` would be a
         // state no start can fix. The operator sees the difference with
-        // `bentod reconcile` (SPEC 8.3).
+        // `bentod reconcile`.
         if !known.contains(&queued.uuid) {
             tracing::warn!(
                 instance = %queued.name,
@@ -191,7 +190,7 @@ impl Manager {
         // The action lock and a fresh row: a `stop` or an `rm` can land
         // while an earlier batch runs, and it wins over the list read above.
         // A second restore of the same machine sees `starting` here and
-        // skips the row (SPEC 14.5).
+        // skips the row.
         let _guard = self.lock_instance(queued.uuid).await;
         let Ok(mut instance) = self.store.instance(queued.uuid).await else {
             tracing::info!(instance = %queued.name, "gone; skipped");
@@ -273,7 +272,7 @@ impl Manager {
 }
 
 /// A queued row is still worth starting: the user wants it running and it
-/// is stopped (SPEC 14.5).
+/// is stopped.
 fn is_restorable(instance: &Instance) -> bool {
     instance.desired_state == bento_types::DesiredState::Running && instance.state == State::Stopped
 }

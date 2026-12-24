@@ -1,4 +1,4 @@
-//! Ordered schema migrations (SPEC 16.2).
+//! Ordered schema migrations.
 //!
 //! `schema.sql` is the baseline: idempotent, it creates a new database and
 //! leaves an old one alone. Every later change is one numbered migration,
@@ -117,6 +117,12 @@ const MIGRATIONS: &[Migration] = &[
         run: share_levels,
         foreign_keys_off: false,
     },
+    Migration {
+        version: 15,
+        name: "instance_hardware_state",
+        run: instance_hardware_state,
+        foreign_keys_off: false,
+    },
 ];
 
 /// Records which migrations a database has. Created before any of them
@@ -208,7 +214,7 @@ fn apply_one(conn: &mut Connection, migration: &Migration, clock: &crate::Clock)
 }
 
 /// Refuses a database that a later build has migrated. An older binary
-/// would run its old code against a schema it does not know (SPEC 16.2).
+/// would run its old code against a schema it does not know.
 fn refuse_newer(recorded: i64, list: &[Migration]) -> Result<()> {
     let known = list.last().map_or(0, |m| m.version);
     if recorded > known {
@@ -280,7 +286,7 @@ fn image_source_columns(tx: &Transaction<'_>) -> rusqlite::Result<()> {
     Ok(())
 }
 
-/// Ends bootc support (SPEC 19.5). OCI images no instance uses are deleted
+/// Ends bootc support. OCI images no instance uses are deleted
 /// with their versions. An OCI image an instance still uses stays as a
 /// retired image, with its versions, so the overlay's backing file stays
 /// valid; the store reports it as `retired`. The `kind` columns stay in
@@ -315,7 +321,7 @@ fn retire_oci_images(tx: &Transaction<'_>) -> rusqlite::Result<()> {
     Ok(())
 }
 
-/// Keys a host row on the machine it names (SPEC 16.1).
+/// Keys a host row on the machine it names.
 ///
 /// Older builds read the transient kernel hostname and keyed the row on that
 /// string, so each rename minted a row and the instances of one machine
@@ -347,7 +353,7 @@ fn host_machine_id(tx: &Transaction<'_>) -> rusqlite::Result<()> {
     Ok(())
 }
 
-/// Adds the runner and slot model (SPEC 9.1, 16.1).
+/// Adds the runner and slot model.
 ///
 /// A single-host deployment ran one host and gave each user a whole `/24`.
 /// That is exactly one slot, numbered 0, owned by that host, so the
@@ -355,7 +361,7 @@ fn host_machine_id(tx: &Transaction<'_>) -> rusqlite::Result<()> {
 /// stay valid, because a `/24` slot has the same bounds the `/24` had.
 fn runners_and_slots(tx: &Transaction<'_>) -> rusqlite::Result<()> {
     // What the controller needs to reach a runner and to decide whether
-    // it may place there (SPEC 16.1). A single-host row has no
+    // it may place there. A single-host row has no
     // endpoint: the controller talks to its own libvirt socket.
     if !has_column(tx, "hosts", "endpoint")? {
         tx.execute_batch("ALTER TABLE hosts ADD COLUMN endpoint TEXT;")?;
@@ -370,7 +376,7 @@ fn runners_and_slots(tx: &Transaction<'_>) -> rusqlite::Result<()> {
         )?;
     }
 
-    // The slot that supplied the address of an instance (SPEC 9.1).
+    // The slot that supplied the address of an instance.
     if !has_column(tx, "instances", "slot")? {
         tx.execute_batch(
             "ALTER TABLE instances ADD COLUMN slot INTEGER REFERENCES runner_slots(slot);",
@@ -388,8 +394,7 @@ fn runners_and_slots(tx: &Transaction<'_>) -> rusqlite::Result<()> {
         tx.execute("UPDATE instances SET slot = 0 WHERE slot IS NULL", [])?;
     }
 
-    // An instance may only hold an address from a slot its own host owns
-    // (SPEC 9.1). The controller checks this in the transaction that
+    // An instance may only hold an address from a slot its own host owns. The controller checks this in the transaction that
     // claims the address; the triggers are what make the rule true of the
     // table itself, whatever writes to it.
     for (name, event) in [
@@ -411,7 +416,7 @@ fn runners_and_slots(tx: &Transaction<'_>) -> rusqlite::Result<()> {
     Ok(())
 }
 
-/// Gives each share a level and adds the share with everyone (SPEC 13.6).
+/// Gives each share a level and adds the share with everyone.
 ///
 /// A share made before levels existed let its user open the website and a
 /// shell, and change nothing. That is `connect`, so the column defaults to
@@ -433,7 +438,7 @@ fn share_levels(tx: &Transaction<'_>) -> rusqlite::Result<()> {
     )
 }
 
-/// Adds the table that records what a runner last said (SPEC 15.7).
+/// Adds the table that records what a runner last said.
 ///
 /// `schema.sql` creates it for a new database. This migration exists so
 /// an upgraded database gets it too, and so the version is recorded.
@@ -456,8 +461,7 @@ fn host_observations(tx: &Transaction<'_>) -> rusqlite::Result<()> {
     )
 }
 
-/// Adds the table that records which image versions each machine holds
-/// (SPEC 7.4).
+/// Adds the table that records which image versions each machine holds.
 fn host_images(tx: &Transaction<'_>) -> rusqlite::Result<()> {
     tx.execute_batch(
         "CREATE TABLE IF NOT EXISTS host_images (
@@ -470,8 +474,7 @@ fn host_images(tx: &Transaction<'_>) -> rusqlite::Result<()> {
     )
 }
 
-/// Adds the next hop other machines use to reach a machine's guest slots
-/// (SPEC 9.5).
+/// Adds the next hop other machines use to reach a machine's guest slots.
 ///
 /// It is separate from `endpoint` because management traffic and guest
 /// data need not share a path: a deployment can keep management on the
@@ -485,8 +488,7 @@ fn host_underlay(tx: &Transaction<'_>) -> rusqlite::Result<()> {
     Ok(())
 }
 
-/// Adds the per-object generation the controller dispatches at
-/// (SPEC 15.5).
+/// Adds the per-object generation the controller dispatches at.
 ///
 /// A runner refuses two orders that claim one generation but want
 /// different things, because it cannot tell which is right. The
@@ -506,7 +508,7 @@ fn dispatch_generations(tx: &Transaction<'_>) -> rusqlite::Result<()> {
     )
 }
 
-/// Makes an SSH key fingerprint unique (SPEC 13.2, 16.1).
+/// Makes an SSH key fingerprint unique.
 ///
 /// Until now nothing stopped two rows sharing a fingerprint, and the SSH
 /// lookup took the oldest. A user could register another person's public
@@ -520,7 +522,7 @@ fn dispatch_generations(tx: &Transaction<'_>) -> rusqlite::Result<()> {
 ///   all of them. The oldest row is what logins already used, but it may
 ///   be the squatter, and no data in the database says which user holds
 ///   the private key. Keeping either would hand a login to a guess. The
-///   real owner links the key again over SSH (SPEC 13.2), which proves
+///   real owner links the key again over SSH, which proves
 ///   possession. The cost is one re-link for a user who did nothing
 ///   wrong; the alternative is a login to the wrong account.
 ///
@@ -571,7 +573,7 @@ fn unique_ssh_key_fingerprints(tx: &Transaction<'_>) -> rusqlite::Result<()> {
 }
 
 /// Lets `tokens.expires_at` be NULL, and stores NULL for a token that never
-/// expires (SPEC 13.4). Earlier versions wrote the Unix epoch for such a
+/// expires. Earlier versions wrote the Unix epoch for such a
 /// token, because the column was NOT NULL. SQLite cannot drop NOT NULL in
 /// place, so the table is rebuilt. A database whose column is already
 /// nullable skips the rebuild; the epoch rows are still converted, which
@@ -612,7 +614,7 @@ fn nullable_token_expiry(tx: &Transaction<'_>) -> rusqlite::Result<()> {
 }
 
 /// Lets `instances.state` hold `provisioning`: a row that `create` or
-/// `copy` inserted before its domain exists (SPEC 14.4).
+/// `copy` inserted before its domain exists.
 ///
 /// SQLite cannot change a CHECK in place, so the table is rebuilt. The
 /// new table is the old table's own SQL with the CHECK widened, so every
@@ -698,8 +700,7 @@ fn broken_references(tx: &Transaction<'_>) -> rusqlite::Result<i64> {
     )
 }
 
-/// Adds the outcome of the last network apply to a host's observation
-/// (SPEC 9.8, 15.7).
+/// Adds the outcome of the last network apply to a host's observation.
 ///
 /// This is not a value of `health`: `observe_host` rewrites `health` on
 /// every poll and would erase it. These columns are written only by
@@ -716,7 +717,7 @@ fn host_network_result(tx: &Transaction<'_>) -> rusqlite::Result<()> {
 }
 
 /// Gives every image one source per architecture and every version, current
-/// pointer, and instance an architecture (SPEC 7.2, 8.2).
+/// pointer, and instance an architecture.
 ///
 /// Older databases fetched every version for the controller's architecture,
 /// and every machine held the same checksum. A version therefore takes the
@@ -892,6 +893,18 @@ fn broken_image_references(tx: &Transaction<'_>) -> rusqlite::Result<i64> {
     Ok(total)
 }
 
+/// Says whether a running guest has the size its row names. An older
+/// database never recorded it, so every row starts as current.
+fn instance_hardware_state(tx: &Transaction<'_>) -> rusqlite::Result<()> {
+    if !has_column(tx, "instances", "hardware")? {
+        tx.execute_batch(
+            "ALTER TABLE instances ADD COLUMN hardware TEXT NOT NULL DEFAULT 'current' \
+             CHECK (hardware IN ('current', 'restart-pending'));",
+        )?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1004,7 +1017,7 @@ mod tests {
         assert_eq!(stranded, 0);
 
         // A single-host deployment is one host holding a whole /24, which
-        // is slot 0 (SPEC 9.1). Every instance moves onto it.
+        // is slot 0. Every instance moves onto it.
         let (slot, owner): (i64, i64) = conn
             .query_row("SELECT slot, owner_host_id FROM runner_slots", [], |r| {
                 Ok((r.get(0)?, r.get(1)?))
@@ -1029,8 +1042,7 @@ mod tests {
     #[test]
     fn an_instance_cannot_hold_an_address_from_a_slot_its_host_does_not_own() {
         // The controller checks this in the transaction that claims the
-        // address. The trigger is what makes it true of the table
-        // (SPEC 9.1).
+        // address. The trigger is what makes it true of the table.
         let mut conn = baseline();
         apply(&mut conn, &clock()).unwrap();
         conn.execute_batch(
@@ -1378,6 +1390,7 @@ mod tests {
         };
         let mut expected = columns_before;
         expected.push("arch".to_owned());
+        expected.push("hardware".to_owned());
         assert_eq!(columns_after, expected, "migration 13 adds the arch column");
         // The cascade did not run: the share survived the drop.
         let shares: i64 = conn
@@ -1411,7 +1424,7 @@ mod tests {
         let mut conn = at_version_9();
         apply(&mut conn, &clock()).unwrap();
 
-        // Slot-owner triggers (SPEC 9.1): host 1 does not own slot 1.
+        // Slot-owner triggers: host 1 does not own slot 1.
         let error = conn
             .execute("UPDATE instances SET slot = 1 WHERE uuid = 'web'", [])
             .unwrap_err();

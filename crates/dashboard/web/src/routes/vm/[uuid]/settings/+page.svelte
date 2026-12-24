@@ -1,6 +1,6 @@
 <script lang="ts">
 	// Everything an owner can change about a VM: name, size, website, port,
-	// and a copy (SPEC 18.1 `rename`, `resize`, `visibility`, `port`, `cp`).
+	// and a copy.
 	import { goto } from '$app/navigation';
 	import { toast } from 'svelte-sonner';
 	import Section from '#lib/components/section.svelte';
@@ -62,8 +62,7 @@
 	const up = $derived(vm.state !== 'stopped');
 	const renaming = $derived(newName !== vm.name && !!newName);
 
-	// A rename and a new size need the VM down: a reboot keeps the running
-	// definition (SPEC 14.2). So stop, change, and start again. The start
+	// A rename needs the VM down. So stop, change, and start again. The start
 	// runs even when the change fails, so a refused change leaves the VM up.
 	async function whileStopped(change: () => Promise<Instance>) {
 		const wasUp = up;
@@ -95,8 +94,16 @@
 	async function applyResources() {
 		busy = 'resize';
 		try {
-			await whileStopped(() =>
-				api.resize(vm.uuid, { vcpu, memory_mib: Math.round(memoryGib * 1024), disk_gib: diskGib, nested })
+			// The server restarts a running VM around the change, so it comes
+			// back even when this page is closed meanwhile.
+			vmPage.set(
+				await api.resize(vm.uuid, {
+					vcpu,
+					memory_mib: Math.round(memoryGib * 1024),
+					disk_gib: diskGib,
+					nested,
+					restart: true
+				})
 			);
 			toast.success('Changes applied');
 		} catch (error) {
@@ -111,8 +118,7 @@
 	);
 	const copyError = $derived(copyName && !NAME_PATTERN.test(copyName) ? 'Names can only contain lowercase letters, numbers, and hyphens.' : null);
 
-	// A clone reads the disk, so the source must be down while it runs
-	// (SPEC 14.2). A running source is stopped, cloned, and started again.
+	// A clone reads the disk, so the source must be down while it runs. A running source is stopped, cloned, and started again.
 	async function clone() {
 		busy = 'copy';
 		const wasUp = up;
@@ -124,7 +130,7 @@
 			} finally {
 				if (wasUp) await api.action(vm.uuid, 'start');
 			}
-			session.put(copy);
+			session.changed(copy);
 			toast.success(`Created ${copy.name} from ${vm.name}`);
 			await goto(`/vm/${copy.uuid}`);
 		} catch (error) {

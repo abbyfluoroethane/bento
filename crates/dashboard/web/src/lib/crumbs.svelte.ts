@@ -3,7 +3,7 @@
 export interface Crumb {
 	label: string;
 	href?: string;
-	/** A name a user types or copies, shown in the mono face (SPEC 17.3). */
+	/** A name a user types or copies, shown in the mono face. */
 	mono?: boolean;
 }
 

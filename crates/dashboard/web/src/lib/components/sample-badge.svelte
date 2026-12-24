@@ -1,5 +1,5 @@
 <script lang="ts">
-	// Figures that are generated rather than measured must say so (SPEC 17.7).
+	// Figures that are generated rather than measured must say so.
 	import FlaskIcon from 'phosphor-svelte/lib/Flask';
 	import { Badge } from '#lib/components/ui/badge/index.js';
 	import * as Tooltip from '#lib/components/ui/tooltip/index.js';

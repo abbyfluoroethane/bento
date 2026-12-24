@@ -1,4 +1,4 @@
-//! The controller side of the runner transport (SPEC 15.2).
+//! The controller side of the runner transport.
 
 use crate::{Envelope, Refusal, Reply};
 

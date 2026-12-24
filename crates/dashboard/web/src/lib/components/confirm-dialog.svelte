@@ -1,5 +1,5 @@
 <script lang="ts">
-	// A destructive action asks first and names the VM (SPEC 17.4). With
+	// A destructive action asks first and names the VM. With
 	// `typeToConfirm`, the action stays off until the user types the name.
 	import * as AlertDialog from '#lib/components/ui/alert-dialog/index.js';
 	import { Input } from '#lib/components/ui/input/index.js';

@@ -5,7 +5,7 @@ use bento_images::{DB, DynError as ImagesError};
 use bento_store::Store;
 use bento_types::{Checksum, HostId, Image, ImageVersion};
 
-/// The image database of one machine (host row `host_id`) (SPEC 7.4).
+/// The image database of one machine (host row `host_id`).
 pub(crate) struct ImageDb {
     pub(crate) store: Store,
     pub(crate) host_id: HostId,

@@ -1,4 +1,4 @@
-//! The command line served over the SSH frontend (SPEC 18.1).
+//! The command line served over the SSH frontend.
 //!
 //! The form is `ssh bento.example.org <command> [arguments]`. Every
 //! command receives an already-authenticated user and explicit I/O handles;
@@ -28,9 +28,9 @@ pub struct Options {
     /// appears in help text, rename confirmations, and SSH hints.
     pub domain: Option<String>,
     /// The domain an instance publishes under, for example `foid.space`.
-    /// Instance URLs in command output use this (SPEC 10.1).
+    /// Instance URLs in command output use this.
     pub instance_domain: String,
-    /// Names an instance may not take (SPEC 10.4).
+    /// Names an instance may not take.
     pub reserved_names: Vec<String>,
     /// The image `new` uses when `--image` is absent. `None` makes the flag
     /// mandatory.
@@ -41,10 +41,9 @@ pub struct Options {
     pub default_memory_mib: u64,
     /// Default disk size for `new` when its flag is absent.
     pub default_disk_gib: u64,
-    /// The operator cooldown setting (SPEC 10.2), used in messages only; the
+    /// The operator cooldown setting, used in messages only; the
     /// store enforces it. Zero means no cooldown.
     pub name_cooldown: Duration,
-    /// Time source for last-use formatting.
     /// Time source for last-use rendering; tests fix it.
     pub clock: Arc<dyn Clock>,
 }
@@ -65,7 +64,7 @@ impl Default for Options {
     }
 }
 
-/// Every command of SPEC 18.1.
+/// Every command.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Command {
     Ls,
@@ -147,7 +146,7 @@ impl Command {
             Self::Rename => ("rename <old> <new>", "rename an instance"),
             Self::Cp => ("cp <source> <target>", "copy a stopped instance"),
             Self::Resize => (
-                "resize <name> [--memory --cpu --disk --nested|--no-nested]",
+                "resize <name> [--memory --cpu --disk --nested|--no-nested] [--restart]",
                 "change instance resources",
             ),
             Self::Console => ("console <name>", "attach to the serial console"),
@@ -282,7 +281,7 @@ impl Cli {
     }
 
     /// Resolves an instance the user may change: the owner, or a user with
-    /// a `manage` share (SPEC 13.6). A user who can only connect is told
+    /// a `manage` share. A user who can only connect is told
     /// what is missing.
     async fn resolve_managed(&self, env: &mut Env<'_>, name: &str) -> Option<Instance> {
         let instance = self.resolve(env, name).await?;
@@ -306,7 +305,7 @@ impl Cli {
     }
 
     /// Resolves an instance for what only its owner may do: delete it and
-    /// change its shares (SPEC 13.6).
+    /// change its shares.
     async fn resolve_owned(&self, env: &mut Env<'_>, name: &str) -> Option<Instance> {
         let instance = self.resolve(env, name).await?;
         if instance.owner_id != env.user.id {
@@ -324,7 +323,7 @@ impl Cli {
     }
 
     /// The published URL of an instance. This follows the instance domain,
-    /// not the control plane's own domain (SPEC 10.1): `ssh_host` is the one
+    /// not the control plane's own domain: `ssh_host` is the one
     /// that stays on `base_domain`.
     fn instance_url(&self, name: &str) -> String {
         format!("https://{name}.{}/", self.options.instance_domain)

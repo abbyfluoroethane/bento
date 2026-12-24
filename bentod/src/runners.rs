@@ -1,7 +1,7 @@
 //! The controller's view of the runners: health polls, image sync, network
-//! sync, restore, and first-boot cleanup (SPEC 15, 17.7).
+//! sync, restore, and first-boot cleanup.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
@@ -23,7 +23,7 @@ mod phases;
 
 use phases::{HostNet, RestoreState};
 
-/// How often the controller checks each configured runner (SPEC 15.7).
+/// How often the controller checks each configured runner.
 pub(crate) const INTERVAL: Duration = Duration::from_secs(30);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 pub(crate) const IMAGE_TIMEOUT: Duration = Duration::from_secs(30 * 60);
@@ -93,7 +93,7 @@ impl Client for HttpClient {
     }
 }
 
-/// Where a process gets the lease it speaks under (SPEC 15.4). Only the
+/// Where a process gets the lease it speaks under. Only the
 /// controller holds it. Another process of the deployment, such as the SSH
 /// frontend or `bentod sync-images` beside a running `serve`, names the
 /// lease the controller holds rather than taking a second one; the runner
@@ -169,7 +169,7 @@ impl ImageSync {
 
     /// Makes one runner fetch or keep an image and records its answer. The
     /// source is the one for the runner's own architecture; an image with
-    /// none is skipped and answers `None` (SPEC 7.3).
+    /// none is skipped and answers `None`.
     pub(crate) async fn ensure(
         &self,
         host: &Host,
@@ -252,7 +252,7 @@ impl ImageSync {
     }
 
     /// Asks the runner to delete each version that is not current there and
-    /// is no instance's base, then forgets it (SPEC 7.5). The runner holds
+    /// is no instance's base, then forgets it. The runner holds
     /// its store lock while it deletes.
     async fn collect(&self, host: &Host) -> Result<()> {
         for version in self.store.unused_image_versions(host.id).await? {
@@ -339,14 +339,14 @@ pub(crate) enum Applied {
     Unchanged,
 }
 
-/// Restores the instances of one runner after a restart (SPEC 14.5).
+/// Restores the instances of one runner after a restart.
 /// Tests use a recording fake.
 #[async_trait]
 pub(crate) trait HostRestore: Send + Sync {
     async fn restore_host(&self, host_id: HostId) -> Result<()>;
 }
 
-/// Sends each machine the network it should have (SPEC 9.8). The state is a
+/// Sends each machine the network it should have. The state is a
 /// full description and applying it twice changes nothing, so a machine
 /// converges by being told the whole answer again.
 #[derive(Clone)]
@@ -357,12 +357,12 @@ pub(crate) struct NetworkSync {
     plan: bento_network::Plan,
     high_ports: bento_network::PortRange,
     /// The machine running the frontends and `serve`. Every other machine
-    /// permits it to reach a guest's published ports (SPEC 9.7, rule R7).
+    /// permits it to reach a guest's published ports (rule R7).
     controller_host_id: HostId,
     /// What each machine last acknowledged. Saves a call when nothing
     /// changed; correctness does not depend on it.
     hosts: Arc<Mutex<HashMap<HostId, HostNet>>>,
-    /// Routes and proxy ARP of the controller's own machine (SPEC 3.4).
+    /// Routes and proxy ARP of the controller's own machine.
     routes: Arc<dyn bento_network::RouteApplier>,
     local_routed: Arc<std::sync::atomic::AtomicBool>,
     request_timeout: Duration,
@@ -404,7 +404,7 @@ impl NetworkSync {
 
     /// Notes the boot ID a machine reported. Returns true when it changed:
     /// the machine rebooted, so its network is resent and the caller
-    /// restores its instances (SPEC 9.8, 14.5).
+    /// restores its instances.
     pub(crate) async fn note_boot(&self, host_id: HostId, boot_id: Option<&str>) -> bool {
         let changed = self
             .hosts
@@ -423,7 +423,7 @@ impl NetworkSync {
     }
 
     /// Brings one machine's network to what the database says and records
-    /// whether that worked (SPEC 15.7). Returns true when converged: the
+    /// whether that worked. Returns true when converged: the
     /// apply worked, or was skipped because the same state was acknowledged
     /// recently. A skip writes nothing, so it never clears an error.
     pub(crate) async fn converge(&self, host: &Host) -> bool {
@@ -470,7 +470,7 @@ impl NetworkSync {
         )
         .await?;
         // Refused here, so a plan that would black-hole traffic never
-        // leaves the controller (SPEC 9.4).
+        // leaves the controller.
         network.check()?;
 
         let digest = digest_of(&serde_json::to_string(&network)?);
@@ -549,13 +549,13 @@ fn digest_of(body: &str) -> String {
 
 /// Sends instance work to the machine that runs it. Every change names its
 /// object and generation, so a request that arrives late cannot build an
-/// instance the controller has since given up on (SPEC 15.5).
+/// instance the controller has since given up on.
 #[derive(Clone)]
 pub(crate) struct InstanceSync {
     client: Arc<dyn Client>,
     lease: LeaseSource,
     /// The generation comes from the database, not a counter in this
-    /// process, because more than one process dispatches (SPEC 15.5).
+    /// process, because more than one process dispatches.
     store: Store,
     request_timeout: Duration,
 }
@@ -639,7 +639,7 @@ impl InstanceSync {
     }
 
     /// Detaches and deletes the seed of an instance that finished first
-    /// boot (SPEC 14.7).
+    /// boot.
     pub(crate) async fn remove_seed(
         &self,
         host: &Host,
@@ -698,7 +698,7 @@ impl InstanceSync {
         };
         let current = self.lease.lease().await?;
         let digest = digest_of(&serde_json::to_string(&op)?);
-        // The UUID is the object; the name is a label (SPEC 10.2).
+        // The UUID is the object; the name is a label.
         let generation = self
             .store
             .next_dispatch_generation(uuid.to_string(), current.epoch)
@@ -725,8 +725,7 @@ impl InstanceSync {
     }
 }
 
-/// Reads what another machine and its guests use, for the dashboard charts
-/// (SPEC 17.7). A read: no generation, nothing recorded on the runner.
+/// Reads what another machine and its guests use, for the dashboard charts. A read: no generation, nothing recorded on the runner.
 pub(crate) struct RunnerSampler {
     sync: InstanceSync,
 }
@@ -748,7 +747,7 @@ impl crate::metrics::RemoteSampler for RunnerSampler {
 }
 
 /// One machine's hypervisor, reached through its runner. The lifecycle code
-/// above it does not branch on where an instance lives (SPEC 15.6).
+/// above it does not branch on where an instance lives.
 pub(crate) struct RunnerHypervisor {
     sync: InstanceSync,
     host: Host,
@@ -766,7 +765,7 @@ impl RunnerHypervisor {
         removing: bool,
     ) -> std::result::Result<bento_types::State, bento_hypervisor::Error> {
         // A missing domain is `DomainNotFound`, as from a local libvirt; the
-        // lifecycle removes a row whose domain is gone on that (SPEC 14.2).
+        // lifecycle removes a row whose domain is gone on that.
         let listed = bento_hypervisor::Hypervisor::list(self)
             .await?
             .into_iter()
@@ -824,8 +823,7 @@ impl bento_hypervisor::Hypervisor for RunnerHypervisor {
         &self,
         name: &str,
     ) -> std::result::Result<bento_hypervisor::StopResult, bento_hypervisor::Error> {
-        // The machine reports the observed state, not how the stop went
-        // (SPEC 14.1).
+        // The machine reports the observed state, not how the stop went.
         self.act(|instance| Operation::StopInstance { instance }, name, false)
             .await
             .map(|_| bento_hypervisor::StopResult::Graceful)
@@ -900,13 +898,13 @@ pub(crate) struct PollTask {
     /// This machine. The lifecycle poller observes its instances against
     /// local libvirt, so the runner poll leaves them alone.
     local_host_id: Option<HostId>,
-    /// Starts the instances of a runner that restarted (SPEC 14.5).
+    /// Starts the instances of a runner that restarted.
     restore: Option<Arc<dyn HostRestore>>,
     /// Shared with the poll tasks, which keep a `starting` row while a
     /// restore runs for its machine.
     restores: Arc<std::sync::Mutex<RestoreState>>,
     /// The first-boot settle state of the instances of each machine.
-    seeds: Arc<std::sync::Mutex<HashMap<HostId, bento_runner::seed::SeedTracker>>>,
+    seeds: Arc<std::sync::Mutex<HashMap<HostId, bento_lifecycle::first_boot::SeedTracker>>>,
     instances: InstanceSync,
 }
 
@@ -914,9 +912,8 @@ pub(crate) struct PollTask {
 #[derive(Default)]
 struct Sweep {
     image_tasks: JoinSet<(HostId, Result<()>)>,
-    syncing: HashSet<HostId>,
-    /// Which host each image task works for, so a task that panics still
-    /// frees its host.
+    /// Which host each image task works for. A host here is not synced
+    /// again, and a task that panics still frees it.
     running: HashMap<tokio::task::Id, HostId>,
     restore_tasks: JoinSet<(HostId, Result<()>)>,
     restore_running: HashMap<tokio::task::Id, HostId>,
@@ -969,7 +966,7 @@ impl PollTask {
             Arc::clone(&self.client),
         );
         let mut sweep = Sweep::default();
-        // A late sweep must not burst calls at every runner (SPEC 15.7).
+        // A late sweep must not burst calls at every runner.
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tokio::select! {
@@ -980,7 +977,7 @@ impl PollTask {
                     return;
                 },
                 Some(result) = sweep.image_tasks.join_next_with_id(), if !sweep.image_tasks.is_empty() => {
-                    finish_image_task(result, &mut sweep.running, &mut sweep.syncing);
+                    finish_image_task(result, &mut sweep.running);
                 }
                 Some(result) = sweep.restore_tasks.join_next_with_id(), if !sweep.restore_tasks.is_empty() => {
                     self.finish_restore(result, &mut sweep);
@@ -1024,7 +1021,7 @@ impl PollTask {
                 }
                 converged = network.converge(&host).await;
             }
-            // Healthy and converged: instances may start (SPEC 14.5).
+            // Healthy and converged: instances may start.
             if let Some(restore) = &self.restore
                 && self.restores().try_start(host.id, converged)
             {
@@ -1035,7 +1032,7 @@ impl PollTask {
                     .spawn(async move { (host_id, restore.restore_host(host_id).await) });
                 sweep.restore_running.insert(task.id(), host_id);
             }
-            if sweep.syncing.insert(host.id) {
+            if !sweep.running.values().any(|busy| *busy == host.id) {
                 let sync = image_sync.clone();
                 let host_id = host.id;
                 let task = sweep
@@ -1106,17 +1103,20 @@ impl PollTask {
             .await?
             .map_or(HostHealth::Unknown, |seen| seen.health);
         let PolledHost { seen, boot_id } = self.poll_health(&host).await;
-        let healthy = seen.error.is_none();
-        let after = self.store.observe_host(host.id, seen).await?;
+        let healthy = seen.is_ok();
+        let after = match seen {
+            Ok(seen) => self.store.observe_host(host.id, seen).await?,
+            Err(error) => self.store.observe_failure(host.id, error).await?,
+        };
         // First contact can fold this entry's row into the controller's own
-        // row (SPEC 3.4); the next poll finds that row.
+        // row; the next poll finds that row.
         match self.store.host(host.id).await {
             Ok(_) => {}
             Err(bento_store::Error::NotFound) => return Ok(None),
             Err(error) => return Err(error),
         }
         if before != after {
-            // A stable poll stays quiet (SPEC 15.7).
+            // A stable poll stays quiet.
             tracing::info!(
                 runner_id = host.id.0,
                 runner = %host.name,
@@ -1129,7 +1129,7 @@ impl PollTask {
             return Ok(None);
         }
         // A guest on another machine is not in this machine's libvirt, so
-        // only this poll can keep its row true (SPEC 14.6).
+        // only this poll can keep its row true.
         if self.local_host_id != Some(host.id) {
             match self.observe_instances(&host).await {
                 Ok(0) => {}
@@ -1174,8 +1174,8 @@ impl PollTask {
             Err(error) => return PolledHost::failed(error),
         };
         PolledHost {
-            seen: HostSeen {
-                machine_id: Some(health.machine_id),
+            seen: Ok(HostSeen {
+                machine_id: health.machine_id,
                 accepted_epoch: health.accepted_epoch,
                 arch: Some(capabilities.arch),
                 cpu_count: Some(capabilities.cpu_count),
@@ -1183,15 +1183,14 @@ impl PollTask {
                 storage_total_gib: Some(capabilities.storage_total_gib),
                 storage_available_gib: Some(capabilities.storage_available_gib),
                 hypervisor_version: Some(capabilities.hypervisor_version),
-                error: None,
-            },
+            }),
             boot_id: health.boot_id,
         }
     }
 
     /// Records the observed state of the instances one machine runs, and
     /// finishes their first boot. It touches only the rows that machine
-    /// holds. A machine that holds none is not asked (SPEC 14.6).
+    /// holds. A machine that holds none is not asked.
     async fn observe_instances(&self, host: &Host) -> Result<usize> {
         let rows = self.store.instances_on_host(host.id).await?;
         if rows.is_empty() {
@@ -1202,7 +1201,7 @@ impl PollTask {
             Ok(Reply::Inventory(inventory)) => inventory,
             Ok(other) => return Err(wrong_reply("inventory", other).into()),
             Err(error) => {
-                // The settle clock restarts after a failed poll (SPEC 14.7).
+                // The settle clock restarts after a failed poll.
                 self.seeds
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
@@ -1217,33 +1216,23 @@ impl PollTask {
             .collect();
         let restoring = self.restores().is_running(host.id);
 
-        // A row with no domain has stopped or was never built; saying so
-        // shows the dashboard the truth.
-        let mut states = HashMap::new();
-        for instance in &rows {
-            let observed = seen.get(&instance.uuid).map(|(state, _)| *state);
-            let state = observed.unwrap_or(bento_types::State::Stopped);
-            // `restore_host` writes `starting` before each start, and a
-            // shut-off domain is the state before it. The row keeps
-            // `starting` while a restore runs, as the local poll does.
-            if restoring
-                && instance.state == bento_types::State::Starting
-                && observed == Some(bento_types::State::Stopped)
-            {
-                continue;
-            }
-            if state != instance.state {
-                states.insert(instance.uuid, state);
-            }
-        }
+        // The same decision as the poll of this machine makes, so a row moves
+        // by the same rules wherever its domain is.
+        let states: HashMap<_, _> = rows
+            .iter()
+            .filter_map(|row| {
+                let domain = seen.get(&row.uuid).map(|(state, _)| *state);
+                let next = bento_lifecycle::poll_observation(row.state, domain, restoring)?;
+                (next != row.state).then_some((row.uuid, next))
+            })
+            .collect();
         let changed = states.len();
         self.store.update_observed_states(states).await?;
         self.finish_first_boots(host, &rows, &seen).await;
         Ok(changed)
     }
 
-    /// Removes the seed of each instance that has run for the settle time
-    /// (SPEC 14.7). A failure is retried on the next poll.
+    /// Removes the seed of each instance that has run for the settle time. A failure is retried on the next poll.
     async fn finish_first_boots(
         &self,
         host: &Host,
@@ -1266,7 +1255,7 @@ impl PollTask {
             .unwrap_or_else(|e| e.into_inner())
             .entry(host.id)
             .or_default()
-            .observe(polled, std::time::Instant::now());
+            .observe(polled, Instant::now());
         for uuid in due {
             if let Err(error) = self.remove_seed(host, uuid).await {
                 tracing::warn!(runner = %host.name, instance = %uuid, error = %format!("{error:#}"), "first boot cleanup failed; retry next poll");
@@ -1306,20 +1295,16 @@ impl PollTask {
 
 /// What one health and capability poll of a machine found.
 struct PolledHost {
-    seen: HostSeen,
+    /// What it said, or why it said nothing.
+    seen: std::result::Result<HostSeen, String>,
     /// `None` when the runner did not answer or reports none.
     boot_id: Option<String>,
 }
 
 impl PolledHost {
-    /// Empty figures keep the last good report in the store; the error
-    /// changes only reachability (SPEC 15.7).
     fn failed(error: impl std::fmt::Display) -> Self {
         Self {
-            seen: HostSeen {
-                error: Some(error.to_string()),
-                ..HostSeen::default()
-            },
+            seen: Err(error.to_string()),
             boot_id: None,
         }
     }
@@ -1352,24 +1337,20 @@ async fn send(
 }
 
 /// Frees the host of a finished image task, also when the task panicked or
-/// was cancelled. A host left in `syncing` would never sync again.
+/// was cancelled. A host left in `running` would never sync again.
 fn finish_image_task(
     result: std::result::Result<(tokio::task::Id, (HostId, Result<()>)), tokio::task::JoinError>,
     running: &mut HashMap<tokio::task::Id, HostId>,
-    syncing: &mut HashSet<HostId>,
 ) {
     match result {
         Ok((id, (host_id, outcome))) => {
             running.remove(&id);
-            syncing.remove(&host_id);
             if let Err(error) = outcome {
                 tracing::warn!(runner_id = host_id.0, error = %format!("{error:#}"), "runner image sync stopped");
             }
         }
         Err(error) => {
-            if let Some(host_id) = running.remove(&error.id()) {
-                syncing.remove(&host_id);
-            }
+            running.remove(&error.id());
             tracing::warn!(%error, "runner image sync task failed");
         }
     }
@@ -1466,7 +1447,7 @@ mod tests {
     async fn an_action_on_a_missing_remote_domain_is_domain_not_found() {
         // `rm` of a row whose domain is already gone must succeed on a
         // runner as it does locally. It failed with a plain operation
-        // error, so such a row could not be removed (SPEC 14.2).
+        // error, so such a row could not be removed.
         let (_directory, store) = store().await;
         let host = store
             .register_runner("runner-a.example.org", ENDPOINT, UNDERLAY)
@@ -1531,6 +1512,7 @@ mod tests {
                     arch: crate::test_fixtures::host_arch(),
                     state: State::Stopped,
                     desired_state: DesiredState::Stopped,
+                    hardware: bento_types::HardwareState::Current,
                     address: "10.100.0.2".parse().unwrap(),
                     mac: "52:54:00:00:00:01".parse().unwrap(),
                     vcpu: 2,
@@ -1555,7 +1537,7 @@ mod tests {
     async fn a_remove_with_no_domain_still_reaches_the_runner_to_delete_files() {
         // An earlier remove may have undefined the domain and stopped
         // before the unlink. The row is still there, so the retry must
-        // reach the runner (SPEC 14.2).
+        // reach the runner.
         let (_directory, store) = store().await;
         let host = store
             .register_runner("runner-a.example.org", ENDPOINT, UNDERLAY)
@@ -1635,7 +1617,7 @@ mod tests {
     #[tokio::test]
     async fn a_restore_keeps_starting_for_a_shut_off_domain() {
         // `restore_host` writes `starting` before each start. The poll
-        // must not turn it back into `stopped` (SPEC 14.5).
+        // must not turn it back into `stopped`.
         let state = observe_with_domain(true, vec![web_domain(bento_types::State::Stopped)]).await;
         assert_eq!(state, bento_types::State::Starting);
     }
@@ -1718,6 +1700,7 @@ mod tests {
                 arch: crate::test_fixtures::host_arch(),
                 state: bento_types::State::Stopped,
                 desired_state: bento_types::DesiredState::Running,
+                hardware: bento_types::HardwareState::Current,
                 address: "10.100.0.129".parse().unwrap(),
                 mac: "52:54:00:00:00:01".parse().unwrap(),
                 vcpu: 2,
@@ -1748,8 +1731,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_provision_carries_facts_and_never_a_path() {
-        // The machine renders its own paths from its own configuration
-        // (SPEC 15.2). What travels is the identity, the image
+        // The machine renders its own paths from its own configuration. What travels is the identity, the image
         // version, the size, the network, and the seed.
         let (_directory, store) = store().await;
         let host = store
@@ -1760,7 +1742,7 @@ mod tests {
             .observe_host(
                 host.id,
                 HostSeen {
-                    machine_id: Some("167eeb6836c44115aa084e7780e4328c".into()),
+                    machine_id: "167eeb6836c44115aa084e7780e4328c".into(),
                     ..HostSeen::default()
                 },
             )
@@ -1821,7 +1803,7 @@ mod tests {
         // `serve` and the SSH frontend both change instances, under the
         // one lease the controller holds. A runner refuses two orders
         // that claim one generation but want different things, because it
-        // cannot tell which is right (SPEC 15.5). Counting in
+        // cannot tell which is right. Counting in
         // memory would make both processes start at one and collide on
         // their first order for the same instance.
         let (_directory, store) = store().await;
@@ -1833,7 +1815,7 @@ mod tests {
             .observe_host(
                 host.id,
                 HostSeen {
-                    machine_id: Some("167eeb6836c44115aa084e7780e4328c".into()),
+                    machine_id: "167eeb6836c44115aa084e7780e4328c".into(),
                     ..HostSeen::default()
                 },
             )
@@ -1913,7 +1895,7 @@ mod tests {
     #[tokio::test]
     async fn a_provision_to_a_machine_that_has_not_reported_its_identity_is_refused() {
         // Addressing a change to a machine the controller cannot name
-        // would let it act on the wrong one (SPEC 15.2).
+        // would let it act on the wrong one.
         let (_directory, store) = store().await;
         let host = store
             .register_runner("runner-a.example.org", ENDPOINT, UNDERLAY)
@@ -2001,7 +1983,7 @@ mod tests {
             .observe_host(
                 pending.id,
                 HostSeen {
-                    machine_id: Some(MACHINE_ID.into()),
+                    machine_id: MACHINE_ID.into(),
                     arch: Some(arch),
                     ..HostSeen::default()
                 },
@@ -2109,22 +2091,19 @@ mod tests {
     async fn a_panicked_image_task_frees_its_host() {
         let mut tasks: JoinSet<(HostId, Result<()>)> = JoinSet::new();
         let mut running = HashMap::new();
-        let mut syncing = HashSet::new();
-        syncing.insert(HostId(7));
         let task = tasks.spawn(async { panic!("image sync broke") });
         running.insert(task.id(), HostId(7));
 
         let result = tasks.join_next_with_id().await.unwrap();
         assert!(result.is_err());
-        finish_image_task(result, &mut running, &mut syncing);
+        finish_image_task(result, &mut running);
 
-        assert!(syncing.is_empty(), "the host must be free again");
-        assert!(running.is_empty());
+        assert!(running.is_empty(), "the host must be free again");
     }
 
     #[tokio::test]
     async fn a_settled_first_boot_sends_remove_seed_and_a_fresh_one_does_not() {
-        use bento_runner::seed::{FirstBoot, SETTLE};
+        use bento_lifecycle::first_boot::{FirstBoot, SETTLE};
         let (_directory, store) = store().await;
         let host = store
             .register_runner("runner-a.example.org", ENDPOINT, UNDERLAY)
@@ -2165,7 +2144,7 @@ mod tests {
             },
             host.id,
         ));
-        let settled = std::time::Instant::now().checked_sub(SETTLE).unwrap();
+        let settled = Instant::now().checked_sub(SETTLE).unwrap();
         task.seeds
             .lock()
             .unwrap()

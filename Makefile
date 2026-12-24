@@ -3,9 +3,9 @@ CARGO ?= cargo
 # The binaries a release build produces (DEPLOYING.md section 6).
 BINARIES = bentod bento-monitor
 
-.PHONY: build binaries install install-runners monitor test unit script-test e2e clippy fmt fmt-check check clean dashboard dashboard-check dashboard-dev
+.PHONY: build binaries install install-runners monitor test unit script-test e2e clippy fmt fmt-check check clean dashboard dashboard-check dashboard-test dashboard-dev
 
-# The dashboard app (SPEC 17.1). Node and npm build it into
+# The dashboard app. Node and npm build it into
 # crates/dashboard/web/build, which bentod embeds. Every target that
 # compiles bentod builds it first; the deployed binary needs no Node.
 WEB = crates/dashboard/web
@@ -20,6 +20,10 @@ dashboard: $(WEB)/node_modules/.package-lock.json
 dashboard-check: $(WEB)/node_modules/.package-lock.json
 	cd $(WEB) && npm run check
 
+# The dashboard's state machines, in Node. No browser and no build.
+dashboard-test: $(WEB)/node_modules/.package-lock.json
+	cd $(WEB) && npm test
+
 # The app with hot reload on http://localhost:5173, against the dev server
 # over the test fakes (TESTING.md). Start that first:
 #   BENTO_DEV_PORT=18080 cargo test -p bento-api dev_server -- --nocapture
@@ -31,7 +35,7 @@ build: dashboard
 
 # The Rust half of `build`, over a dashboard that is already built.
 # install-runners builds the app here and sends it, and each runner runs
-# only this, so a runner needs Rust but not Node (SPEC 6.2, 17.1).
+# only this, so a runner needs Rust but not Node.
 binaries:
 	$(CARGO) build --release
 	@echo
@@ -84,7 +88,7 @@ fmt:
 fmt-check:
 	$(CARGO) fmt --all --check
 
-check: fmt-check dashboard-check clippy test script-test
+check: fmt-check dashboard-check dashboard-test clippy test script-test
 
 clean:
 	$(CARGO) clean

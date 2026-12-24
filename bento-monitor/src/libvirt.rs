@@ -1,5 +1,4 @@
-//! What libvirt holds, read with the client the control plane uses
-//! (SPEC 5), so a connection that fails here fails for `bentod` too.
+//! What libvirt holds, read with the client the control plane uses, so a connection that fails here fails for `bentod` too.
 
 use std::path::Path;
 use std::time::Duration;

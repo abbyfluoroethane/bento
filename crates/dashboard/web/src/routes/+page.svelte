@@ -17,10 +17,6 @@
 	let windowSeconds = $state(3600);
 	const machines = new Poll(() => api.machines(windowSeconds));
 	$effect(machines.start);
-	$effect(() => {
-		void windowSeconds;
-		void machines.refresh();
-	});
 
 	const running = $derived(session.owned.filter((vm) => vm.state === 'running').length);
 </script>

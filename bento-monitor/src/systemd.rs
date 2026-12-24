@@ -12,7 +12,7 @@ pub const SSHD: &str = "bentod-sshd.service";
 pub const RUNNER: &str = "bentod-runner.service";
 
 /// One unit of the deployment. The binary holds every process as a
-/// subcommand (SPEC 3.1), so the units differ only in that subcommand, in
+/// subcommand, so the units differ only in that subcommand, in
 /// what they wait for, and in the descriptor limit the proxy needs.
 #[derive(Debug, Clone, Copy)]
 pub struct Unit {
@@ -59,7 +59,7 @@ pub const UNITS: [Unit; 4] = [
         description: "Bento runner service",
         // It waits for nothing else Bento runs. A machine that only holds
         // guests runs this unit alone: the control plane, the proxy, and
-        // the SSH frontend live on the controller (SPEC 3.4).
+        // the SSH frontend live on the controller.
         after: &[],
         service_lines: &[],
     },
@@ -123,7 +123,7 @@ pub struct UnitStatus {
     pub result: Option<String>,
     /// Microseconds since boot at which the unit went active.
     pub active_since_monotonic: Option<u64>,
-    /// Whether this machine's role runs this unit (SPEC 3.4). A
+    /// Whether this machine's role runs this unit. A
     /// unit that is not wanted here is still shown, because one left
     /// running on a machine that should not have it is worth seeing.
     pub wanted: bool,

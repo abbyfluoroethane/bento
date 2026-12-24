@@ -1,5 +1,5 @@
 //! The controller lease: acquire at startup, renew while serving, stop the
-//! process the moment it cannot be proven held (SPEC 15.4).
+//! process the moment it cannot be proven held.
 
 use std::ops::ControlFlow;
 use std::time::Duration;

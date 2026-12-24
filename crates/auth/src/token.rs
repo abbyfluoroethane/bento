@@ -18,8 +18,7 @@ pub enum TokenLookup {
     NotFound,
 }
 
-/// Returns the hex SHA-256 of a plaintext token. Only this hash is stored
-/// (SPEC 13).
+/// Returns the hex SHA-256 of a plaintext token. Only this hash is stored.
 pub fn hash_token(plaintext: &str) -> String {
     hex::encode(Sha256::digest(plaintext.as_bytes()))
 }

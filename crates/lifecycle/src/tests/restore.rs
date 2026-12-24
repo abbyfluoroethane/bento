@@ -119,7 +119,7 @@ async fn restore_nothing_to_do() {
 #[tokio::test]
 async fn restore_skips_a_row_without_a_domain() {
     // Writing `starting` for a row with no domain leaves a row that no
-    // start can fix (SPEC 14.5, 12).
+    // start can fix.
     let f = fixture(false, false);
     let (log, _guard) = capture_logs();
     let instances = seed_restore(&f, 1).await;
@@ -144,7 +144,7 @@ async fn restore_skips_a_row_without_a_domain() {
 #[tokio::test]
 async fn restore_skips_an_instance_that_changed_while_queued() {
     // A `stop` or `rm` that lands during an earlier start must win over
-    // the list that restore read at its start (SPEC 14.3, 11.2).
+    // the list that restore read at its start.
     let mut f = fixture(false, false);
     f.manager.batch_size = 1;
     let instances = seed_restore(&f, 3).await;
@@ -225,7 +225,7 @@ async fn restore_stops_a_provisioning_row_that_has_no_domain_and_warns() {
         (row.state, row.desired_state),
         (State::Stopped, DesiredState::Stopped)
     );
-    // SPEC 14.4: Bento does not delete on its own.
+    // Bento does not delete on its own.
     assert_eq!(f.store.data().instances.len(), 1);
     assert!(!f.fake.calls().iter().any(|call| call.starts_with("start ")));
     let text = log.text();
@@ -247,7 +247,7 @@ async fn restore_leaves_a_provisioning_row_whose_create_runs_in_this_process() {
     );
 }
 
-// ---- restore for one machine (SPEC 14.5) ----
+// ---- restore for one machine ----
 
 #[tokio::test]
 async fn restore_host_starts_a_stopped_row_on_that_machine() {

@@ -1,4 +1,4 @@
-//! The runner's one HTTP endpoint (SPEC 15.2).
+//! The runner's one HTTP endpoint.
 
 use std::sync::Arc;
 
@@ -37,7 +37,7 @@ async fn rpc(
 
     // Its own task: the controller drops a request on a timeout, and a
     // change cut off between the host act and its record would leak files
-    // or run again on the retry (SPEC 15.5).
+    // or run again on the retry.
     let task =
         tokio::spawn(async move { serve_one(&state.fence, state.host.as_ref(), envelope).await });
     let served = match task.await {
@@ -317,7 +317,7 @@ mod tests {
     #[tokio::test]
     async fn a_change_finishes_and_is_recorded_when_the_controller_goes_away() {
         // The controller drops a request on a timeout. The host act and
-        // its record must not stop half-way (SPEC 15.5).
+        // its record must not stop half-way.
         let at = OffsetDateTime::UNIX_EPOCH + Duration::from_secs(1_000);
         let fence = Arc::new(Fence::new(
             MACHINE,

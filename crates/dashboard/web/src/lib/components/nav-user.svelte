@@ -17,7 +17,7 @@
 	const initials = $derived(me.user.name.slice(0, 2).toUpperCase());
 
 	// The settings pages live in this menu. Users and Configuration are the
-	// operator pages (SPEC 19.6).
+	// operator pages.
 	const pages = $derived([
 		{ title: 'Account', url: '/settings/account', icon: UserIcon },
 		...(me.operator

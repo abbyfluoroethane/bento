@@ -1,5 +1,5 @@
 //! The host checks: a read-only list of what a host needs before Bento can
-//! run on it (SPEC 4.2, DEPLOYING.md sections 1, 2, and 6).
+//! run on it (DEPLOYING.md sections 1, 2, and 6).
 //!
 //! One implementation serves three callers. `serve` and `runner` call
 //! [`host_requirements`] at startup and refuse to start on an unmet fatal
@@ -138,7 +138,7 @@ impl Report {
     }
 }
 
-/// The part this machine plays (SPEC 3.4).
+/// The part this machine plays.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Role {
     Controller,
@@ -182,7 +182,7 @@ pub struct Input<'a> {
     pub role: Role,
     /// Permits network probes: OIDC discovery and DNS.
     pub online: bool,
-    /// An instance requests nested virtualization (SPEC 4.2).
+    /// An instance requests nested virtualization.
     pub nested_wanted: bool,
     pub privilege: Privilege,
     /// Permits the port binds. `false` leaves every port requirement
@@ -195,7 +195,7 @@ pub struct Input<'a> {
 /// The unit that only a controller has.
 pub const SERVE_UNIT: &str = "bentod-serve.service";
 
-/// The role of a machine (SPEC 3.4). The order of the tests is the
+/// The role of a machine. The order of the tests is the
 /// definition:
 ///
 /// 1. A configuration that lists runners is the controller's.
@@ -259,7 +259,7 @@ pub fn run(input: &Input, probe: &dyn Probe) -> Report {
     run.finish()
 }
 
-/// The requirements that SPEC 4.2 makes a condition of startup: KVM,
+/// The requirements that are a condition of startup: KVM,
 /// libvirtd, `qemu-img`, `xorriso`, and the writable directories are fatal;
 /// KSM and nested virtualization warn. `serve` and `runner` stop on
 /// [`Report::ok`] being false, and the monitor shows the list.
@@ -317,7 +317,7 @@ impl<'a> Run<'a> {
     }
 
     /// KVM, KSM, nested virtualization, `qemu-img`, `xorriso`, the libvirt
-    /// socket, and the two directories (SPEC 4.2).
+    /// socket, and the two directories.
     fn spec_requirements(&mut self, config: &Config) {
         self.base_requirements();
         self.push(libvirt_socket(config, self.probe));
@@ -391,7 +391,7 @@ impl<'a> Run<'a> {
     }
 
     /// The image and storage directories exist and the units can write
-    /// to them (SPEC 4.1).
+    /// to them.
     fn directories(&mut self, config: &Config) {
         for (id, title, directory) in [
             ("image-dir", "Image directory", &config.image_dir),
@@ -448,7 +448,7 @@ impl<'a> Run<'a> {
         self.holders.get_or_insert_with(|| probe.port_holders())
     }
 
-    /// Binds one listen address (SPEC 3.3).
+    /// Binds one listen address.
     fn bind_check(&mut self, id: &str, title: &str, listen: &str, field: &str) -> Requirement {
         let requirement = Requirement::new(id, Group::Ports, title, true);
         if !self.input.binds {
@@ -539,8 +539,7 @@ impl<'a> Run<'a> {
     }
 
     /// Binds each port of the proxy range on the HTTPS address. The proxy
-    /// fails when one port of the range is busy (SPEC 11.3, DEPLOYING.md
-    /// section 2).
+    /// fails when one port of the range is busy (DEPLOYING.md section 2).
     fn proxy_high_ports(&mut self, config: &Config) -> Requirement {
         let requirement =
             Requirement::new("proxy-high-ports", Group::Ports, "Proxy high ports", true);
@@ -750,12 +749,12 @@ fn install(package: &str, fedora: bool) -> Fix {
     }
 }
 
-/// ksmtuned turns KSM on when memory gets low (SPEC 6.5). Fedora has it as
+/// ksmtuned turns KSM on when memory gets low. Fedora has it as
 /// a package. Elsewhere the name of the package can be different.
 fn ksm_fix(fedora: bool) -> Fix {
     if fedora {
         root_fix(
-            "Install and start ksmtuned to get the memory sharing of SPEC 6.5.",
+            "Install and start ksmtuned to share memory between guests.",
             &[
                 &["dnf", "install", "-y", "ksmtuned"],
                 &["systemctl", "enable", "--now", "ksmtuned"],
@@ -763,7 +762,7 @@ fn ksm_fix(fedora: bool) -> Fix {
         )
     } else {
         manual(
-            "Install the ksmtuned package with the package manager of this distribution. Then start the ksmtuned service (SPEC 6.5).",
+            "Install the ksmtuned package with the package manager of this distribution. Then start the ksmtuned service.",
         )
     }
 }
@@ -788,7 +787,7 @@ pub fn fedora_like(os_release: &str) -> bool {
 }
 
 /// The Unix socket of a libvirt URI: an explicit `?socket=` overrides the
-/// default socket (SPEC 5).
+/// default socket.
 pub fn libvirt_socket_path(uri: &str) -> PathBuf {
     url::Url::parse(uri)
         .ok()
@@ -825,7 +824,7 @@ fn kvm_device(probe: &dyn Probe) -> Requirement {
     }
 }
 
-/// KSM only saves memory, so a host without it still starts (SPEC 6.5).
+/// KSM only saves memory, so a host without it still starts.
 fn ksm(fedora: bool, probe: &dyn Probe) -> Requirement {
     let requirement = Requirement::new("ksm", Group::Host, "KSM", false);
     match probe.read_file(Path::new(KSM_RUN)) {
@@ -835,20 +834,20 @@ fn ksm(fedora: bool, probe: &dyn Probe) -> Requirement {
         )),
         Ok(_) => requirement.fail(
             &format!(
-                "{KSM_RUN} is 0. KSM does not share memory between guests, so the host holds fewer guests (SPEC 6.5)."
+                "{KSM_RUN} is 0. KSM does not share memory between guests, so the host holds fewer guests."
             ),
             Some(ksm_fix(fedora)),
         ),
         Err(error) => requirement.fail(
             &format!(
-                "Cannot read {KSM_RUN}: {error}. This kernel possibly does not have KSM (SPEC 6.5)."
+                "Cannot read {KSM_RUN}: {error}. This kernel possibly does not have KSM."
             ),
             Some(ksm_fix(fedora)),
         ),
     }
 }
 
-/// Checked only when an instance asks for nested virtualization (SPEC 4.2).
+/// Checked only when an instance asks for nested virtualization.
 fn nested_virtualization(probe: &dyn Probe) -> Requirement {
     use bento_hypervisor::NestedState;
     let requirement = Requirement::new(
@@ -1241,7 +1240,7 @@ fn ip_forward(probe: &dyn Probe) -> Requirement {
 }
 
 /// The proxy binds every port of its range, so a control plane inside it
-/// takes a port from the proxy (SPEC 11.3).
+/// takes a port from the proxy.
 fn control_plane_outside_range(config: &Config) -> Requirement {
     let requirement = Requirement::new(
         "control-plane-outside-range",
@@ -1313,7 +1312,7 @@ fn base_domain(config: &Config) -> Requirement {
         return requirement.fail(
             "base_domain is empty.",
             Some(manual(
-                "Set base_domain to the domain of the control plane (SPEC 1).",
+                "Set base_domain to the domain of the control plane.",
             )),
         );
     }
@@ -1329,7 +1328,7 @@ fn base_domain(config: &Config) -> Requirement {
 }
 
 /// The proxy serves plain HTTP; a TLS terminator in front of Bento owns
-/// the certificate (SPEC 11.1). A public bind and keys left from the time the
+/// the certificate. A public bind and keys left from the time the
 /// proxy terminated TLS only warn: the proxy starts with either.
 fn front_proxy(config: &Config) -> Requirement {
     let mut requirement = Requirement::new(
@@ -1356,12 +1355,12 @@ fn front_proxy(config: &Config) -> Requirement {
     }
     if !config.retired_keys.is_empty() {
         let keys = config.retired_keys.join(" and ");
-        problems.push(format!("{keys} no longer have an effect (SPEC 11.1)."));
+        problems.push(format!("{keys} no longer have an effect."));
         fixes.push(format!("Remove {keys} from the configuration."));
     }
     if problems.is_empty() {
         return requirement.met(&format!(
-            "Plain HTTP on {}. The TLS terminator owns the certificate (SPEC 11.1).",
+            "Plain HTTP on {}. The TLS terminator owns the certificate.",
             config.listen.https
         ));
     }
@@ -1393,7 +1392,7 @@ fn oidc_settings(config: &Config) -> Requirement {
     }
     requirement.fail(
         &format!(
-            "{} is empty. Bento starts, but nobody can sign in to the dashboard (SPEC 13.1).",
+            "{} is empty. Bento starts, but nobody can sign in to the dashboard.",
             missing.join(", ")
         ),
         Some(manual(&format!(
@@ -1485,7 +1484,7 @@ fn image_allowlist(config: &Config) -> Requirement {
     let requirement = Requirement::new("image-allowlist", Group::Images, "Image allowlist", false);
     if config.images.is_empty() {
         return requirement.fail(
-            "The configuration has no [[images]] entry. Bento starts, but nobody can make an instance (SPEC 7.1).",
+            "The configuration has no [[images]] entry. Bento starts, but nobody can make an instance.",
             Some(manual("Add an [[images]] entry (DEPLOYING.md section 4).")),
         );
     }
@@ -1506,7 +1505,7 @@ fn foreign_arch_words(arch: Arch) -> &'static [&'static str] {
 }
 
 /// Each source's URL must not name the other architecture, and some image
-/// must have a source for this machine's architecture (SPEC 7.4). Both
+/// must have a source for this machine's architecture. Both
 /// problems go in one requirement, so the id stays unique.
 fn image_arch(config: &Config, machine: Option<Arch>) -> Requirement {
     let requirement = Requirement::new("image-arch", Group::Images, "Image architecture", false);
@@ -1560,7 +1559,7 @@ fn offers(config: &Config, arch: Arch) -> bool {
 }
 
 /// Only a file count. A machine fetches only sources of its own
-/// architecture, so each file here is a version for it (SPEC 7.4). The
+/// architecture, so each file here is a version for it. The
 /// versions that each entry needs are rows of the database, which this
 /// check does not open; the monitor reads them read-only.
 fn machine_offers(config: &Config, probe: &dyn Probe) -> bool {
@@ -1602,7 +1601,7 @@ fn images_fetched(config: &Config, config_path: Option<&Path>, probe: &dyn Probe
             config.image_dir
         ),
         Some(Fix {
-            summary: "Download the allowlisted images (SPEC 7.1).".to_string(),
+            summary: "Download the allowlisted images.".to_string(),
             commands: vec![argv],
             root: true,
         }),

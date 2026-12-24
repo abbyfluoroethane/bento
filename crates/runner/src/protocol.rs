@@ -1,4 +1,4 @@
-//! What the controller and a runner say to each other (SPEC 15.2, 15.3).
+//! What the controller and a runner say to each other.
 //!
 //! One endpoint takes one [`Envelope`] and answers one [`Reply`]. An
 //! operation is an enum variant, so the compiler finds every place that
@@ -8,24 +8,22 @@
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 
-/// The protocol this build speaks. A runner accepts only this version
-/// (SPEC 15.9).
+/// The protocol this build speaks. A runner accepts only this version.
 pub const PROTOCOL_VERSION: u32 = 3;
 
 /// One request from the controller to one runner. Every field outside `op`
 /// answers one question: may this request act at all? The fence checks
-/// them in a fixed order (SPEC 15.3).
+/// them in a fixed order.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Envelope {
     pub protocol_version: u32,
-    /// The `/etc/machine-id` the controller believes it talks to (SPEC
-    /// 16.1). A request for another machine is refused, so a wrong
+    /// The `/etc/machine-id` the controller believes it talks to. A request for another machine is refused, so a wrong
     /// endpoint fails loudly. `None` means "whoever answers": the
     /// controller learns the ID that way, so a runner accepts it for a
-    /// read and never for a change (SPEC 15.2).
+    /// read and never for a change.
     pub target_machine_id: Option<String>,
     /// The controller epoch. A runner refuses one lower than the highest
-    /// it accepted (SPEC 15.4).
+    /// it accepted.
     pub epoch: i64,
     /// Which controller process holds the lease.
     pub holder_id: String,
@@ -33,24 +31,24 @@ pub struct Envelope {
     #[serde(with = "time::serde::rfc3339")]
     pub lease_expires_at: OffsetDateTime,
     /// The controller's clock when it sent this request. The runner
-    /// judges the lease on its own clock, so it needs the skew (SPEC 15.4).
+    /// judges the lease on its own clock, so it needs the skew.
     #[serde(with = "time::serde::rfc3339")]
     pub sent_at: OffsetDateTime,
     /// Unique for each attempt. A retried mutation repeats this value, and
     /// the runner answers with the outcome it already recorded.
     pub request_id: String,
-    /// The object a change touches and its generation (SPEC 15.5).
+    /// The object a change touches and its generation.
     /// Required for a change; absent for a read.
     pub object: Option<ObjectFence>,
     pub op: Operation,
 }
 
-/// One object's place in the controller's history (SPEC 15.5).
+/// One object's place in the controller's history.
 /// `request_id` catches a message that arrives twice; this catches one
 /// that arrives late with an older idea of the object.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ObjectFence {
-    /// For an instance, its UUID. The name is a label (SPEC 10.2).
+    /// For an instance, its UUID. The name is a label.
     pub object_id: String,
     /// Grows each time the controller changes what it wants. A runner
     /// refuses a lower one.
@@ -60,7 +58,7 @@ pub struct ObjectFence {
     pub digest: String,
 }
 
-/// The typed operations (SPEC 15.6). A read records nothing. A change
+/// The typed operations. A read records nothing. A change
 /// names its object, and the runner records its outcome.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
@@ -71,24 +69,23 @@ pub enum Operation {
     Capabilities,
     /// The domains libvirt knows about on this machine.
     Inventory,
-    /// What this machine and its running domains use now (SPEC 17.7).
+    /// What this machine and its running domains use now.
     Sample,
-    /// Make one image version present, fetching it if needed (SPEC 7.3).
+    /// Make one image version present, fetching it if needed.
     EnsureImage {
         image: ImageRequest,
     },
-    /// Delete one image version file that the controller found unused
-    /// (SPEC 7.5). Idempotent: a file that is gone is already released.
+    /// Delete one image version file that the controller found unused. Idempotent: a file that is gone is already released.
     ReleaseImage {
         checksum: bento_types::Checksum,
     },
     /// Bring this machine's whole network to the described state. The
     /// request is facts, not commands, and applying it twice changes
-    /// nothing (SPEC 9.8).
+    /// nothing.
     ApplyNetwork {
         network: bento_network::MachineNetwork,
     },
-    /// Build an instance and define its domain (SPEC 15.6). Facts only,
+    /// Build an instance and define its domain. Facts only,
     /// never paths: the runner knows where its storage is.
     ProvisionInstance {
         provision: Box<ProvisionRequest>,
@@ -116,11 +113,11 @@ pub enum Operation {
         redefine: Box<RedefineRequest>,
     },
     /// Redefine the domain without the seed CD-ROM and delete the seed
-    /// file, after the first boot settled (SPEC 14.7). Idempotent.
+    /// file, after the first boot settled. Idempotent.
     RemoveSeed {
         redefine: Box<RedefineRequest>,
     },
-    /// Grow the overlay to `disk_gib` (SPEC 14.2). Only the machine that
+    /// Grow the overlay to `disk_gib`. Only the machine that
     /// holds the file can.
     ResizeDisk {
         instance: InstanceRef,
@@ -129,15 +126,14 @@ pub enum Operation {
 }
 
 /// The facts a machine needs to define an existing instance again. It
-/// attaches the seed image only while that file is on the machine
-/// (SPEC 6.3).
+/// attaches the seed image only while that file is on the machine.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RedefineRequest {
     /// The instance with the name it is to have.
     pub instance: InstanceRef,
     /// The domain name libvirt has now, for a rename. The machine
     /// undefines it first and keeps the files. A running domain is
-    /// refused (SPEC 10.3).
+    /// refused.
     pub previous_name: Option<String>,
     pub vcpu: u32,
     pub memory_mib: u64,
@@ -146,19 +142,17 @@ pub struct RedefineRequest {
     /// The libvirt network of the owner, for example `bento-user-1`.
     pub network: String,
     pub mac: bento_types::MacAddr,
-    /// The recorded architecture. A machine of another one refuses
-    /// (SPEC 6.2).
+    /// The recorded architecture. A machine of another one refuses.
     pub arch: bento_types::Arch,
 }
 
 /// Everything a machine needs to build one instance. The controller
-/// allocates the identity, address, and MAC and picks the image version
-/// (SPEC 9.2, 8.2); the machine builds the overlay, seed, and domain.
+/// allocates the identity, address, and MAC and picks the image version; the machine builds the overlay, seed, and domain.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProvisionRequest {
     pub instance: InstanceRef,
     /// The image version to back the overlay, chosen from what this
-    /// machine reported holding (SPEC 7.4).
+    /// machine reported holding.
     pub base_checksum: bento_types::Checksum,
     /// The guest architecture; a machine of another architecture refuses.
     pub arch: bento_types::Arch,
@@ -170,14 +164,14 @@ pub struct ProvisionRequest {
     /// The libvirt network to attach to, for example `bento-user-1`.
     pub network: String,
     pub mac: bento_types::MacAddr,
-    /// What cloud-init writes on first boot (SPEC 6.3).
+    /// What cloud-init writes on first boot.
     pub seed: bento_cloudinit::Seed,
     /// Whether to start the domain once it is defined.
     pub start: bool,
 }
 
 /// An image the controller wants a runner to have. A runner fetches what
-/// the URL serves now and reports the checksum it got (SPEC 7.3).
+/// the URL serves now and reports the checksum it got.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ImageRequest {
     /// The allowlist entry this belongs to.
@@ -194,7 +188,7 @@ pub struct ImageRequest {
 }
 
 /// Which instance an operation acts on. The UUID is the key and the name
-/// is the libvirt domain label (SPEC 10.2); both travel, so a rename in
+/// is the libvirt domain label; both travel, so a rename in
 /// flight cannot misdirect the action.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InstanceRef {
@@ -204,7 +198,7 @@ pub struct InstanceRef {
 
 impl Operation {
     /// Whether the operation changes runner state. A read never records
-    /// an epoch (SPEC 15.3).
+    /// an epoch.
     pub fn mutates(&self) -> bool {
         match self {
             Operation::Health
@@ -271,14 +265,14 @@ pub enum Reply {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Health {
     pub protocol_version: u32,
-    /// The durable identity of the machine (SPEC 16.1).
+    /// The durable identity of the machine.
     pub machine_id: String,
     pub hostname: String,
     /// The highest controller epoch this runner has accepted.
     pub accepted_epoch: i64,
     /// The kernel boot ID, which changes on every reboot. A reboot erases
     /// the routes, proxy ARP, and firewall, so the controller resends the
-    /// network when it changes (SPEC 9.8). `None` when unreadable.
+    /// network when it changes. `None` when unreadable.
     pub boot_id: Option<String>,
 }
 
@@ -303,11 +297,11 @@ pub struct Domain {
     pub name: String,
     pub state: bento_types::State,
     /// Whether the seed ISO of this instance is still on the machine, which
-    /// is what starts the settle timer of SPEC 14.7.
+    /// is what starts the settle timer.
     pub seed_present: bool,
 }
 
-/// One reading of a machine and everything running on it (SPEC 17.7).
+/// One reading of a machine and everything running on it.
 /// It carries counters and byte counts; the controller turns them into
 /// rates, the same way for every machine.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -339,7 +333,7 @@ pub struct HostSample {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DomainUsage {
-    /// The key; the name may have changed (SPEC 10.2).
+    /// The key; the name may have changed.
     pub uuid: bento_types::InstanceId,
     /// Cumulative processor time since the domain started, in nanoseconds.
     pub cpu_time_ns: u64,

@@ -1,6 +1,6 @@
-//! SQLite persistence for the control plane (SPEC 16).
+//! SQLite persistence for the control plane.
 //!
-//! The control plane is the only writer (SPEC 3.1). One shared connection
+//! The control plane is the only writer. One shared connection
 //! serializes every operation in this process, so a check and its insert
 //! cannot interleave.
 
@@ -32,7 +32,7 @@ pub use observations::{HostSeen, NetworkResult, Observation};
 pub use placement::Placement;
 pub use users::Usage;
 
-/// The full database schema from SPEC 16.1.
+/// The baseline schema. Later changes are migrations.
 pub const SCHEMA_SQL: &str = include_str!("schema.sql");
 
 /// Any failure from the Bento data layer.
@@ -41,16 +41,14 @@ pub enum Error {
     /// A lookup or scoped delete matched no row.
     #[error("not found")]
     NotFound,
-    /// A live instance already holds the requested deployment-wide name
-    /// (SPEC 10.2).
+    /// A live instance already holds the requested deployment-wide name.
     #[error("name is taken by an existing instance")]
     NameTaken,
-    /// Another row already holds this public key (SPEC 13.2). The message
+    /// Another row already holds this public key. The message
     /// does not say whose key it is.
     #[error("that SSH key is already registered")]
     SshKeyTaken,
-    /// A create or resize would provision more than the host holds
-    /// (SPEC 8.1). `resource` is `memory` or `disk`, and the three
+    /// A create or resize would provision more than the host holds. `resource` is `memory` or `disk`, and the three
     /// numbers share that resource's unit.
     #[error(
         "the host has no room: the {resource} limit is {limit}, {used} provisioned, {requested} requested"
@@ -61,22 +59,22 @@ pub enum Error {
         requested: u64,
         limit: u64,
     },
-    /// A released name is still reserved for its previous owner (SPEC 10.2).
-    /// `remaining` feeds the error message shown by the CLI (SPEC 18.1).
+    /// A released name is still reserved for its previous owner.
+    /// `remaining` feeds the error message shown by the CLI.
     #[error(
         "name {name:?} was released by another user and is in cooldown for another {remaining:?}"
     )]
     NameCooldown { name: String, remaining: Duration },
-    /// Every `/24` in the configured private range is allocated (SPEC 9.1).
+    /// Every `/24` in the configured private range is allocated.
     #[error("no free /24 left in the private range")]
     SubnetsExhausted,
     /// The supplied private range cannot be divided into IPv4 `/24`s.
     #[error("private range {0}")]
     InvalidPrivateRange(String),
-    /// A database dump never replaces an existing file (SPEC 16.3).
+    /// A database dump never replaces an existing file.
     #[error("dump destination {path} already exists")]
     DumpDestinationExists { path: String },
-    /// Another controller process holds the lease (SPEC 15.4).
+    /// Another controller process holds the lease.
     #[error("the controller lease is held by {holder} until {expires_at}")]
     LeaseHeld {
         holder: String,
@@ -86,22 +84,22 @@ pub enum Error {
     /// stop dispatching: a later controller has raised the epoch.
     #[error("the controller lease was lost")]
     LeaseLost,
-    /// The runner prefix must be 24, 25, 26, or 27 (SPEC 9.1).
+    /// The runner prefix must be 24, 25, 26, or 27.
     #[error("runner prefix {0} is not 24, 25, 26, or 27")]
     RunnerPrefix(u8),
     /// A smaller prefix would leave an owned slot with no number.
     #[error("prefix {prefix} has no room for slot {slot}, which is owned")]
     RunnerPrefixStrandsSlot { prefix: u8, slot: SlotNumber },
-    /// A merge would give one prefix two owners (SPEC 9.1).
+    /// A merge would give one prefix two owners.
     #[error("prefix {prefix} would merge slots with different owners into slot {slot}")]
     RunnerPrefixSplitsOwners { prefix: u8, slot: SlotNumber },
     /// The slot number is outside what the runner prefix divides into.
     #[error("slot {slot} does not exist: the deployment has {count}")]
     NoSuchSlot { slot: SlotNumber, count: u32 },
-    /// Instances still hold addresses the slot supplied (SPEC 9.1).
+    /// Instances still hold addresses the slot supplied.
     #[error("slot {slot} still holds {occupied} instances of another host")]
     SlotInUse { slot: SlotNumber, occupied: usize },
-    /// No runner can take a new instance (SPEC 8.2). `reasons` names each
+    /// No runner can take a new instance. `reasons` names each
     /// runner and why it was refused.
     #[error("no runner can take this instance: {reasons}")]
     NoPlacement { reasons: String },
@@ -113,7 +111,7 @@ pub enum Error {
         source: std::io::Error,
     },
     /// A restore failed while it prepared the copy. The live database is
-    /// unchanged (SPEC 16.4).
+    /// unchanged.
     #[error("restore failed before the swap, the live database is unchanged")]
     RestoreNotApplied(#[source] Box<Error>),
     /// The prepared copy failed a check. Only seen inside
@@ -128,7 +126,7 @@ pub enum Error {
         source: std::io::Error,
     },
     /// A later build wrote a migration this build lacks. Older code must
-    /// not run on that schema (SPEC 16.2).
+    /// not run on that schema.
     #[error(
         "the database is at schema version {recorded} but this build knows up to {known}: run a newer bentod"
     )]
@@ -189,7 +187,7 @@ pub struct Store {
 
 impl Store {
     /// Opens or creates the database, applies the connection pragmas before
-    /// the schema, and leaves the connection ready for use (SPEC 16.1).
+    /// the schema, and leaves the connection ready for use.
     pub async fn open(path: impl AsRef<Path>) -> Result<Self> {
         Self::open_with_clock(path, Clock::System).await
     }
@@ -208,7 +206,7 @@ impl Store {
 
     /// Opens an existing database for reading and nothing else.
     ///
-    /// The control plane is the only writer (SPEC 3.1), so a reader must
+    /// The control plane is the only writer, so a reader must
     /// neither create the file nor migrate it: `bento-monitor` reads the
     /// fleet through this while `bentod serve` runs. The connection is
     /// read-write held to `query_only`, because a `READONLY` connection
@@ -302,8 +300,7 @@ fn open_connection(path: &Path, clock: &Clock) -> Result<Connection> {
 }
 
 /// Brings a database to the current schema: the baseline creates a new one
-/// and leaves an old one alone, then the migrations carry it forward
-/// (SPEC 16.2). Open and restore both run it (SPEC 16.4).
+/// and leaves an old one alone, then the migrations carry it forward. Open and restore both run it.
 pub(crate) fn prepare_schema(conn: &mut Connection, clock: &Clock) -> Result<()> {
     conn.execute_batch(SCHEMA_SQL)?;
     migrate::apply(conn, clock)

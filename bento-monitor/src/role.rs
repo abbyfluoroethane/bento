@@ -1,4 +1,4 @@
-//! What part this machine plays in the deployment (SPEC 3.4).
+//! What part this machine plays in the deployment.
 //!
 //! A controller runs four units. A runner machine runs the runner unit
 //! alone, so a screen that expected all four everywhere would report a
@@ -36,7 +36,7 @@ impl RoleExt for Role {
     fn not_here(self, unit: &str) -> String {
         format!(
             "{unit} does not run on a {self} machine. The control plane, the proxy,\n\
-             and the SSH frontend run on the controller (SPEC 3.4).",
+             and the SSH frontend run on the controller.",
             self = self.as_str()
         )
     }

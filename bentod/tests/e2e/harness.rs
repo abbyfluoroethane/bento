@@ -50,11 +50,10 @@ pub struct Bento {
     /// `bento-user-0`.
     pub user_network: String,
     pub libvirtd: Libvirtd,
-    /// The second machine of a mixed deployment (SPEC 15).
+    /// The second machine of a mixed deployment.
     pub runner: Option<Machine>,
     /// The `bentod runner` of the controller's own machine, which a mixed
-    /// deployment lists in `[[runners]]` so the controller polls itself
-    /// (SPEC 3.4).
+    /// deployment lists in `[[runners]]` so the controller polls itself.
     controller_runner: Option<std::process::Child>,
     images: ImageServer,
 }
@@ -200,7 +199,7 @@ impl Bento {
     /// Brings up a controller of this machine's architecture and a runner
     /// of the other one, each with its own fake libvirtd. The image has a
     /// different source (and so different bytes) for each architecture.
-    /// The runner owns one slot, so it can take instances (SPEC 9.1).
+    /// The runner owns one slot, so it can take instances.
     ///
     /// Not covered: routes between the two machines. A stub `ip` accepts
     /// every route, so the runner never carries a packet.
@@ -316,7 +315,7 @@ impl Bento {
         // The controller. Its own machine is listed under a name that is not
         // its hostname, with a runner of its own, because placement reads
         // each machine's health from a poll. The first poll adopts the entry
-        // into the controller's row (SPEC 3.4, 8.2).
+        // into the controller's row.
         let port = free_port();
         let base_url = format!("http://127.0.0.1:{port}");
         let config = path.join("bento.toml");
@@ -406,7 +405,7 @@ impl Bento {
     }
 
     /// The first slot goes to the runner: halve each user /24, then give it
-    /// the second half (SPEC 9.1).
+    /// the second half.
     pub fn give_runner_a_slot(&self) {
         let name = &self.runner.as_ref().expect("a mixed deployment").name;
         self.run_subcommand(&["slots", "set-prefix", "25"]);
@@ -530,29 +529,29 @@ impl Bento {
     // ------------------------------------------------------- Assertions
 
     /// Every nftables ruleset `bentod` has applied, concatenated. The
-    /// control plane reloads the whole table on each change (SPEC 9.7).
+    /// control plane reloads the whole table on each change.
     pub fn nft_rulesets(&self) -> String {
         std::fs::read_to_string(self.dir.path().join("nft.log")).unwrap_or_default()
     }
 
-    /// Where image versions land, one file per checksum (SPEC 7.2).
+    /// Where image versions land, one file per checksum.
     pub fn image_dir(&self) -> PathBuf {
         self.dir.path().join("images")
     }
 
     /// Where the version of this checksum belongs. The store is content
-    /// addressed, so the name follows the checksum (SPEC 7.2).
+    /// addressed, so the name follows the checksum.
     pub fn image_path(&self, checksum: &str) -> PathBuf {
         self.image_dir().join(format!("{checksum}.qcow2"))
     }
 
-    /// Where overlay disks and seed ISOs land (SPEC 6.3).
+    /// Where overlay disks and seed ISOs land.
     pub fn storage_dir(&self) -> PathBuf {
         self.dir.path().join("storage")
     }
 
     /// The files under the storage directory, sorted. Overlay disks and
-    /// seed ISOs land here (SPEC 6.3).
+    /// seed ISOs land here.
     pub fn storage_files(&self) -> Vec<String> {
         let mut names: Vec<String> = std::fs::read_dir(self.dir.path().join("storage"))
             .expect("read storage directory")
@@ -563,7 +562,7 @@ impl Bento {
     }
 
     /// Stops the daemon with SIGTERM and asserts it shut down cleanly.
-    /// An orderly stop releases the controller lease (SPEC 15.4), so the test
+    /// An orderly stop releases the controller lease, so the test
     /// checks it rather than killing the process.
     pub fn shutdown(&mut self) {
         let Some(mut child) = self.serve.take() else {
@@ -662,7 +661,7 @@ url = "{image_url}"
 checksum = "sha256-{checksum}"
 
 # A source for the other architecture is never fetched here: this machine
-# is not that architecture (SPEC 7.3).
+# is not that architecture.
 [[images.sources]]
 arch = "{other_arch}"
 url = "http://127.0.0.1:1/other-arch.qcow2"
@@ -709,7 +708,7 @@ memory_mib = 512
 disk_gib = 1
 
 # An empty issuer leaves dashboard login off. The API tests authenticate
-# with bearer tokens, which need no provider (SPEC 13).
+# with bearer tokens, which need no provider.
 [oidc]
 issuer = ""
 client_id = ""
@@ -725,7 +724,7 @@ allow_signup = false
 /// Creates the account and an API token, then closes the database so
 /// `bentod` owns it alone. Returns the token plaintext and the subnet
 /// the store allocated. There is no quota to seed: the only ceiling is
-/// the host itself (SPEC 8.1).
+/// the host itself.
 async fn seed_account(db_path: &Path) -> (String, String) {
     let store = bento_store::Store::open(db_path)
         .await
@@ -738,7 +737,7 @@ async fn seed_account(db_path: &Path) -> (String, String) {
         .await
         .expect("register user");
     // The store keeps only the hash, so the plaintext exists here and
-    // nowhere else (SPEC 13).
+    // nowhere else.
     let plaintext = format!("{}e2e-{}", bento_auth::TOKEN_PREFIX, std::process::id());
     store
         .create_token(user.id, bento_auth::hash_token(&plaintext), None)
