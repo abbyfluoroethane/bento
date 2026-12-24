@@ -6,11 +6,16 @@
 //! the `Origin` header tells the two apart.
 //! [`guard_origin`] wraps a finished router, so a route added later is
 //! covered without any work in its handler.
+//!
+//! The check does not stop a click. A guest page can show the dashboard in a
+//! frame, with the person's own session, and lay its own page over it: the
+//! click then comes from the dashboard's origin. [`refuse_framing`] tells the
+//! browser to show no page of the control plane in a frame.
 
 use axum::Router;
 use axum::body::Body;
 use axum::extract::State;
-use axum::http::{HeaderMap, Method, Request, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, Method, Request, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::Response;
 
@@ -65,6 +70,21 @@ pub fn guard_origin(router: Router, base_domain: &str) -> Router {
     router.layer(middleware::from_fn_with_state(
         base_domain.to_owned(),
         check,
+    ))
+}
+
+/// Forbids every browser to show a page of this router in a frame. Apply it
+/// to the final router. An answer that already has a content policy keeps it.
+pub fn refuse_framing(router: Router) -> Router {
+    router.layer(middleware::map_response(
+        async |mut response: Response| -> Response {
+            let headers = response.headers_mut();
+            headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+            headers
+                .entry(header::CONTENT_SECURITY_POLICY)
+                .or_insert(HeaderValue::from_static("frame-ancestors 'none'"));
+            response
+        },
     ))
 }
 
@@ -131,6 +151,33 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::FORBIDDEN);
         assert!(fx.lifecycle.calls.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn no_page_may_be_framed_and_a_page_keeps_its_own_policy() {
+        let policy = "default-src 'none'; frame-ancestors 'none'";
+        let app = refuse_framing(Router::new().route("/plain", get(async || "page")).route(
+            "/strict",
+            get(async move || ([(header::CONTENT_SECURITY_POLICY, policy)], "page")),
+        ));
+        for (path, expected) in [
+            ("/plain", "frame-ancestors 'none'"),
+            ("/strict", policy),
+            ("/missing", "frame-ancestors 'none'"),
+        ] {
+            let request = Request::get(path).body(Body::empty()).unwrap();
+            let response = app.clone().oneshot(request).await.unwrap();
+            assert_eq!(
+                response.headers()[header::X_FRAME_OPTIONS],
+                "DENY",
+                "{path}"
+            );
+            assert_eq!(
+                response.headers()[header::CONTENT_SECURITY_POLICY],
+                expected,
+                "{path}"
+            );
+        }
     }
 
     #[tokio::test]

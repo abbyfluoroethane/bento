@@ -19,7 +19,7 @@ pub(crate) use fleet::*;
 pub(crate) use instances::*;
 pub use interfaces::*;
 pub(crate) use misc::*;
-pub use origin::guard_origin;
+pub use origin::{guard_origin, refuse_framing};
 pub use placeholder::PlaceholderMetrics;
 
 #[cfg(test)]

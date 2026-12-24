@@ -102,10 +102,8 @@ pub(super) async fn build(
         .merge(auth_routes().with_state(auth))
         .merge(dashboard);
     // One guard over every route, so a route added later is covered.
-    Ok((
-        bento_api::guard_origin(router, &app.cfg.base_domain),
-        sessions,
-    ))
+    let router = bento_api::guard_origin(router, &app.cfg.base_domain);
+    Ok((bento_api::refuse_framing(router), sessions))
 }
 
 fn build_auth(
