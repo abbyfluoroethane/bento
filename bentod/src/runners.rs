@@ -906,7 +906,7 @@ pub(crate) struct PollTask {
     /// restore runs for its machine.
     restores: Arc<std::sync::Mutex<RestoreState>>,
     /// The first-boot settle state of the instances of each machine.
-    seeds: Arc<std::sync::Mutex<HashMap<HostId, bento_runner::seed::SeedTracker>>>,
+    seeds: Arc<std::sync::Mutex<HashMap<HostId, bento_lifecycle::first_boot::SeedTracker>>>,
     instances: InstanceSync,
 }
 
@@ -1217,25 +1217,16 @@ impl PollTask {
             .collect();
         let restoring = self.restores().is_running(host.id);
 
-        // A row with no domain has stopped or was never built; saying so
-        // shows the dashboard the truth.
-        let mut states = HashMap::new();
-        for instance in &rows {
-            let observed = seen.get(&instance.uuid).map(|(state, _)| *state);
-            let state = observed.unwrap_or(bento_types::State::Stopped);
-            // `restore_host` writes `starting` before each start, and a
-            // shut-off domain is the state before it. The row keeps
-            // `starting` while a restore runs, as the local poll does.
-            if restoring
-                && instance.state == bento_types::State::Starting
-                && observed == Some(bento_types::State::Stopped)
-            {
-                continue;
-            }
-            if state != instance.state {
-                states.insert(instance.uuid, state);
-            }
-        }
+        // The same decision as the poll of this machine makes, so a row moves
+        // by the same rules wherever its domain is.
+        let states: HashMap<_, _> = rows
+            .iter()
+            .filter_map(|row| {
+                let domain = seen.get(&row.uuid).map(|(state, _)| *state);
+                let next = bento_lifecycle::poll_observation(row.state, domain, restoring)?;
+                (next != row.state).then_some((row.uuid, next))
+            })
+            .collect();
         let changed = states.len();
         self.store.update_observed_states(states).await?;
         self.finish_first_boots(host, &rows, &seen).await;
@@ -1266,7 +1257,7 @@ impl PollTask {
             .unwrap_or_else(|e| e.into_inner())
             .entry(host.id)
             .or_default()
-            .observe(polled, std::time::Instant::now());
+            .observe(polled, Instant::now());
         for uuid in due {
             if let Err(error) = self.remove_seed(host, uuid).await {
                 tracing::warn!(runner = %host.name, instance = %uuid, error = %format!("{error:#}"), "first boot cleanup failed; retry next poll");
@@ -2126,7 +2117,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_settled_first_boot_sends_remove_seed_and_a_fresh_one_does_not() {
-        use bento_runner::seed::{FirstBoot, SETTLE};
+        use bento_lifecycle::first_boot::{FirstBoot, SETTLE};
         let (_directory, store) = store().await;
         let host = store
             .register_runner("runner-a.example.org", ENDPOINT, UNDERLAY)
@@ -2167,7 +2158,7 @@ mod tests {
             },
             host.id,
         ));
-        let settled = std::time::Instant::now().checked_sub(SETTLE).unwrap();
+        let settled = Instant::now().checked_sub(SETTLE).unwrap();
         task.seeds
             .lock()
             .unwrap()

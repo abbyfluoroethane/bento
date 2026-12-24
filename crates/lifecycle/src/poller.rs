@@ -5,7 +5,7 @@ use bento_types::{Instance, InstanceId, State, error_chain};
 use tokio::time::Instant;
 
 use crate::manager::lock;
-use crate::state::{SeedSettle, poll_observation};
+use crate::state::poll_observation;
 use crate::{Error, Manager, Result};
 
 impl Manager {
@@ -17,7 +17,7 @@ impl Manager {
             Ok(domains) => domains,
             Err(source) => {
                 // No answer is no proof of an unbroken run (SPEC 14.7).
-                lock(&self.settle).clear();
+                lock(&self.settle).forget_all();
                 return Err(Error::HypervisorHost {
                     action: "list domains",
                     source,
@@ -84,23 +84,20 @@ impl Manager {
         instances: &[Instance],
         listed: &HashMap<InstanceId, State>,
     ) {
-        let now = Instant::now();
-        let mut due = Vec::new();
-        {
-            let mut table = lock(&self.settle);
-            table.retain_rows(&instances.iter().map(|row| row.uuid).collect::<HashSet<_>>());
-            for row in instances {
-                let running = row.state != State::Provisioning
-                    && listed.get(&row.uuid) == Some(&State::Running);
-                let seed_present = self.seed_iso_path(row.uuid).exists();
-                if table.observe(row.uuid, seed_present, running, now) == SeedSettle::Settled {
-                    due.push(row);
-                }
-            }
-        }
-        for instance in due {
+        let polled = instances
+            .iter()
+            .filter(|row| row.state != State::Provisioning)
+            .map(|row| {
+                let running = listed.get(&row.uuid) == Some(&State::Running);
+                (row.uuid, running, self.seed_iso_path(row.uuid).exists())
+            });
+        let due: HashSet<InstanceId> = lock(&self.settle)
+            .observe(polled, Instant::now())
+            .into_iter()
+            .collect();
+        for instance in instances.iter().filter(|row| due.contains(&row.uuid)) {
             match self.finish_first_boot(instance).await {
-                Ok(true) => lock(&self.settle).set(instance.uuid, SeedSettle::Untracked),
+                Ok(true) => lock(&self.settle).forget(instance.uuid),
                 Ok(false) => {}
                 Err(error) => tracing::warn!(
                     instance = %instance.name,

@@ -10,8 +10,8 @@ use bento_network::{AddressStore, Ipv4Prefix, Plan, Slots, UserNetwork};
 use bento_types::{HostId, Instance, InstanceId, SlotNumber, User};
 use tokio::sync::OwnedMutexGuard;
 
+use crate::first_boot::SeedTracker;
 use crate::seams::{HostNested, IsoBuilder, NestedProbe, OverlayResizer};
-use crate::state::SettleTable;
 use crate::{Error, Fleet, QemuImgResizer, Result, Store};
 
 /// How often the manager checks the hypervisor for drift (SPEC 14.6).
@@ -116,7 +116,7 @@ pub struct Manager {
     pub(crate) restoring: Mutex<HashMap<HostId, usize>>,
     /// The first-boot seed cleanup state of this machine's instances
     /// (SPEC 14.7).
-    pub(crate) settle: Mutex<SettleTable>,
+    pub(crate) settle: Mutex<SeedTracker>,
 }
 
 /// Locks a mutex whose guarded data stays valid when a holder panics.
@@ -201,7 +201,7 @@ impl Manager {
     /// gone. A holder keeps its own handle, so this is safe under the guard.
     pub(crate) fn forget(&self, uuid: InstanceId) {
         lock(&self.locks).remove(&uuid);
-        lock(&self.settle).set(uuid, crate::state::SeedSettle::Untracked);
+        lock(&self.settle).forget(uuid);
     }
 
     /// Takes the action lock, then reads the row, so that no check works on

@@ -8,6 +8,7 @@
 mod actions;
 mod copy;
 mod error;
+pub mod first_boot;
 mod fs;
 mod manager;
 mod new;
@@ -29,7 +30,7 @@ pub use seams::{
     FixedNested, Fleet, HostNested, IsoBuilder, NestedProbe, OverlayResizer, Placed, ProvisionSpec,
     RedefineSpec, Store,
 };
-pub use state::TransitionRefused;
+pub use state::{TransitionRefused, poll_observation};
 
 #[cfg(test)]
 mod tests;

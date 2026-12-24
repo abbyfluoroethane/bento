@@ -7,12 +7,8 @@
 //! and `StopEnded`; restore writes the settle and `Restore*` causes; the
 //! poll writes `Poll` and `PollNoDomain`.
 
-use std::collections::HashMap;
-use std::time::Duration;
-
-use bento_types::{DesiredState, HardwareState, InstanceId, State};
+use bento_types::{DesiredState, HardwareState, State};
 use thiserror::Error as ThisError;
-use tokio::time::Instant;
 
 /// Why the desired state changes. Bento is authoritative for it (SPEC 14.1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -139,98 +135,13 @@ impl HardwareCause {
 /// state libvirt lists; `restoring` is true while a restore of this machine
 /// runs, and the poll then leaves `starting` alone so the user sees it
 /// (SPEC 14.5).
-pub(crate) fn poll_observation(
-    row: State,
-    domain: Option<State>,
-    restoring: bool,
-) -> Option<State> {
+pub fn poll_observation(row: State, domain: Option<State>, restoring: bool) -> Option<State> {
     let cause = match domain {
         Some(State::Stopped) if restoring && row == State::Starting => return None,
         Some(state) => ObservedCause::Poll(state),
         None => ObservedCause::PollNoDomain,
     };
     cause.next(Some(row)).ok()
-}
-
-/// How long an instance with a seed ISO must run without a break before the
-/// seed is detached and deleted. A guest that stops before cloud-init reads
-/// the seed would boot again with no keys (SPEC 14.7).
-pub(crate) const FIRST_BOOT_SETTLE: Duration = Duration::from_secs(2 * 60);
-
-/// Where one instance stands in the first-boot seed cleanup (SPEC 14.7). It
-/// lives in memory: a restart of bentod starts the clock again, which only
-/// delays the cleanup. A cleaned or untracked instance has no entry.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum SeedSettle {
-    Untracked,
-    /// The poll saw `running` on every poll since `since`.
-    Waiting {
-        since: Instant,
-    },
-    /// Two minutes of continuous `running`; the cleanup is due.
-    Settled,
-}
-
-impl SeedSettle {
-    /// The state after one poll. `running` is true when this poll lists the
-    /// domain as running and the row is not `provisioning`.
-    pub(crate) fn observe(self, seed_present: bool, running: bool, now: Instant) -> Self {
-        if !(seed_present && running) {
-            return Self::Untracked;
-        }
-        match self {
-            Self::Untracked => Self::Waiting { since: now },
-            Self::Waiting { since } if now.duration_since(since) >= FIRST_BOOT_SETTLE => {
-                Self::Settled
-            }
-            other => other,
-        }
-    }
-}
-
-/// The settle state of every instance on this machine.
-#[derive(Debug, Default)]
-pub(crate) struct SettleTable(HashMap<InstanceId, SeedSettle>);
-
-impl SettleTable {
-    pub(crate) fn observe(
-        &mut self,
-        uuid: InstanceId,
-        seed_present: bool,
-        running: bool,
-        now: Instant,
-    ) -> SeedSettle {
-        let next = self
-            .0
-            .get(&uuid)
-            .copied()
-            .unwrap_or(SeedSettle::Untracked)
-            .observe(seed_present, running, now);
-        self.set(uuid, next);
-        next
-    }
-
-    pub(crate) fn set(&mut self, uuid: InstanceId, state: SeedSettle) {
-        if state == SeedSettle::Untracked {
-            self.0.remove(&uuid);
-        } else {
-            self.0.insert(uuid, state);
-        }
-    }
-
-    pub(crate) fn clear(&mut self) {
-        self.0.clear();
-    }
-
-    /// Drops the entries of instances that are not in `rows`.
-    pub(crate) fn retain_rows(&mut self, rows: &std::collections::HashSet<InstanceId>) {
-        self.0.retain(|uuid, _| rows.contains(uuid));
-    }
-
-    #[cfg(test)]
-    pub(crate) fn get(&self, uuid: InstanceId) -> SeedSettle {
-        self.0.get(&uuid).copied().unwrap_or(SeedSettle::Untracked)
-    }
 }
 
 #[cfg(test)]
@@ -340,42 +251,6 @@ mod tests {
                 poll_observation(row, domain, restoring),
                 expected,
                 "{row:?} {domain:?} restoring={restoring}"
-            );
-        }
-    }
-
-    #[test]
-    fn the_seed_settle_follows_the_spec_table() {
-        let start = Instant::now();
-        let later = start + FIRST_BOOT_SETTLE;
-        let waiting = SeedSettle::Waiting { since: start };
-        let cases = [
-            (SeedSettle::Untracked, true, true, start, waiting),
-            (
-                SeedSettle::Untracked,
-                false,
-                true,
-                start,
-                SeedSettle::Untracked,
-            ),
-            (waiting, true, true, later - Duration::from_secs(1), waiting),
-            (waiting, true, true, later, SeedSettle::Settled),
-            (waiting, true, false, start, SeedSettle::Untracked),
-            (waiting, false, true, start, SeedSettle::Untracked),
-            (SeedSettle::Settled, true, true, later, SeedSettle::Settled),
-            (
-                SeedSettle::Settled,
-                true,
-                false,
-                later,
-                SeedSettle::Untracked,
-            ),
-        ];
-        for (from, seed, running, now, to) in cases {
-            assert_eq!(
-                from.observe(seed, running, now),
-                to,
-                "{from:?} seed={seed} running={running}"
             );
         }
     }

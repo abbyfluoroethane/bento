@@ -98,7 +98,7 @@ async fn running_for_less_than_two_minutes_keeps_the_seed() {
     let f = fixture(true, false);
     let instance = setup(&f).await;
     f.manager.poll_once().await.unwrap();
-    tokio::time::advance(FIRST_BOOT_SETTLE - Duration::from_secs(1)).await;
+    tokio::time::advance(SETTLE - Duration::from_secs(1)).await;
     f.manager.poll_once().await.unwrap();
     assert!(seed_present(&f, &instance));
     assert!(f.definer.xml.lock().unwrap().is_empty());
@@ -154,14 +154,14 @@ async fn a_finished_cleanup_drops_the_first_boot_entry() {
     let instance = setup(&f).await;
     f.manager.poll_once().await.unwrap();
     assert!(matches!(
-        lock(&f.manager.settle).get(instance.uuid),
-        crate::state::SeedSettle::Waiting { .. }
+        lock(&f.manager.settle).state(instance.uuid),
+        FirstBoot::Waiting { .. }
     ));
-    tokio::time::advance(FIRST_BOOT_SETTLE).await;
+    tokio::time::advance(SETTLE).await;
     f.manager.poll_once().await.unwrap();
     assert_eq!(
-        lock(&f.manager.settle).get(instance.uuid),
-        crate::state::SeedSettle::Untracked
+        lock(&f.manager.settle).state(instance.uuid),
+        FirstBoot::Untracked
     );
 }
 
@@ -172,8 +172,8 @@ async fn a_remove_drops_the_first_boot_entry() {
     f.manager.poll_once().await.unwrap();
     f.manager.remove(instance.uuid).await.unwrap();
     assert_eq!(
-        lock(&f.manager.settle).get(instance.uuid),
-        crate::state::SeedSettle::Untracked
+        lock(&f.manager.settle).state(instance.uuid),
+        FirstBoot::Untracked
     );
 }
 
@@ -229,7 +229,7 @@ async fn first_boot_cleanup_uses_the_current_row() {
         .unwrap();
 
     f.manager.poll_once().await.unwrap();
-    tokio::time::advance(FIRST_BOOT_SETTLE).await;
+    tokio::time::advance(SETTLE).await;
     f.manager.poll_once().await.unwrap();
 
     let xml = f.definer.xml.lock().unwrap().last().unwrap().clone();
@@ -307,7 +307,7 @@ async fn poll_leaves_a_provisioning_row_alone() {
 
     // The domain exists and runs: no state write, no first-boot timer.
     f.manager.poll_once().await.unwrap();
-    tokio::time::advance(FIRST_BOOT_SETTLE).await;
+    tokio::time::advance(SETTLE).await;
     f.manager.poll_once().await.unwrap();
     assert_eq!(
         f.store.instance(instance.uuid).await.unwrap().state,
@@ -315,8 +315,8 @@ async fn poll_leaves_a_provisioning_row_alone() {
     );
     assert!(seed_present(&f, &instance));
     assert_eq!(
-        lock(&f.manager.settle).get(instance.uuid),
-        crate::state::SeedSettle::Untracked
+        lock(&f.manager.settle).state(instance.uuid),
+        FirstBoot::Untracked
     );
 
     // No domain: the row is not "stopped" either.

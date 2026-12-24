@@ -1,13 +1,18 @@
 //! The first-boot seed settle rule as a state machine (SPEC 14.7).
 //!
 //! The seed ISO holds the owner's public keys, so it is detached and deleted
-//! once the guest has run without a break for [`SETTLE`]. The controller
-//! tracks this for the instances of other machines, from their inventories.
+//! once the guest has run without a break for [`SETTLE`]: a guest that stops
+//! before cloud-init reads the seed would boot again with no keys. Both polls
+//! use this, the one of this machine and the one of the runners.
+//!
+//! It lives in memory. A restart of bentod starts every clock again, which
+//! only delays the cleanup.
 
 use std::collections::HashMap;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use bento_types::InstanceId;
+use tokio::time::Instant;
 
 /// How long a domain must stay `running` before its seed goes.
 pub const SETTLE: Duration = Duration::from_secs(2 * 60);
@@ -74,6 +79,11 @@ impl SeedTracker {
     /// Forgets everything, after a failed poll: the clock starts again.
     pub fn forget_all(&mut self) {
         self.states.clear();
+    }
+
+    /// Forgets one instance: it was removed, or its cleanup is done.
+    pub fn forget(&mut self, uuid: InstanceId) {
+        self.states.remove(&uuid);
     }
 
     /// Sets one state directly. For tests that need an elapsed clock.

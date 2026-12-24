@@ -8,7 +8,6 @@
 pub mod client;
 pub mod fence;
 pub mod protocol;
-pub mod seed;
 pub mod server;
 pub mod store;
 

@@ -20,8 +20,8 @@ use bento_types::{
 use tempfile::TempDir;
 use time::macros::datetime;
 
+use crate::first_boot::{FirstBoot, SETTLE};
 use crate::manager::lock;
-use crate::state::FIRST_BOOT_SETTLE;
 use crate::*;
 
 mod actions;
