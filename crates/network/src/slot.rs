@@ -1,9 +1,9 @@
-//! How a user `/24` divides into runner slots (SPEC 9.1).
+//! How a user `/24` divides into runner slots.
 //!
 //! Slot ownership is deployment-wide: the runner owning slot 1 owns slot 1
-//! of every user, so address-to-runner is arithmetic (SPEC 9.1).
+//! of every user, so address-to-runner is arithmetic.
 //! Guests never learn about slots; they keep the `/24` and `.1` gateway
-//! and the owning runner answers ARP for remote addresses (SPEC 9.4).
+//! and the owning runner answers ARP for remote addresses.
 
 use std::net::Ipv4Addr;
 use std::ops::RangeInclusive;
@@ -13,7 +13,7 @@ use bento_types::SlotNumber;
 
 use crate::{Error, Ipv4Prefix, Result};
 
-/// The narrowest and widest slot prefix supported (SPEC 9.1).
+/// The narrowest and widest slot prefix supported.
 pub const MIN_SLOT_BITS: u8 = 24;
 pub const MAX_SLOT_BITS: u8 = 27;
 
@@ -63,7 +63,7 @@ impl Slots {
     }
 
     /// The slot whose prefix holds an address. An address allocated before
-    /// subdivision keeps its value and joins this slot (SPEC 9.1).
+    /// subdivision keeps its value and joins this slot.
     pub fn slot_of(self, subnet: Ipv4Prefix, address: Ipv4Addr) -> Result<SlotNumber> {
         require_slash_24(subnet)?;
         if !subnet.contains(address) {
@@ -75,7 +75,7 @@ impl Slots {
     /// The host octets a new allocation may use in a slot.
     ///
     /// Excluded: the `/24` network, the `.1` gateway, the `/24` broadcast,
-    /// and the first and last address of every subprefix (SPEC 9.1).
+    /// and the first and last address of every subprefix.
     /// Existing addresses are grandfathered; this bounds new ones only.
     pub fn assignable(self, slot: SlotNumber) -> Result<RangeInclusive<u8>> {
         self.check(slot)?;
@@ -131,7 +131,7 @@ mod tests {
     }
 
     #[test]
-    fn prefixes_match_the_spec_table() {
+    fn prefixes_match_the_table() {
         let slots = Slots::new(26).unwrap();
         let subnet = prefix("10.100.7.0/24");
         let want = [
@@ -167,7 +167,7 @@ mod tests {
     }
 
     #[test]
-    fn capacities_meet_the_spec_minimums() {
+    fn capacities_meet_the_minimums() {
         for (bits, minimum) in [(24u8, 253u32), (25, 125), (26, 61), (27, 29)] {
             let slots = Slots::new(bits).unwrap();
             for slot in (0..slots.count()).map(SlotNumber) {
@@ -209,7 +209,7 @@ mod tests {
 
     #[test]
     fn slot_of_grandfathers_a_boundary_address() {
-        // SPEC 9.1: .63, .64, .127, .128 keep their value and join
+        // .63, .64, .127, .128 keep their value and join
         // one slot, though a new allocation would never pick them.
         let subnet = prefix("10.100.1.0/24");
         let slots = Slots::new(26).unwrap();

@@ -1,5 +1,5 @@
 // Loads a value now and again on an interval while the page is visible.
-// The charts poll at the sampler's pace (SPEC 17.7).
+// The charts poll at the sampler's pace.
 
 import { message } from './api.js';
 import { Latest } from './latest.js';

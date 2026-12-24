@@ -1,5 +1,5 @@
 //! What the host has: identity, processor time, memory, and filesystem space.
-//! Used for the capacity ceiling (SPEC 8.1), the metrics sampler (SPEC 17.7),
+//! Used for the capacity ceiling, the metrics sampler,
 //! and `bento-monitor`. Parsers take text so tests can supply any host; only
 //! the `read_*` functions and [`disk_usage`] touch the real one.
 
@@ -14,7 +14,7 @@ const MACHINE_ID_FILE: &str = "/etc/machine-id";
 const DBUS_MACHINE_ID_FILE: &str = "/var/lib/dbus/machine-id";
 
 /// The durable identity of this machine: 32 lowercase hexadecimal digits. The
-/// `hosts` row is keyed on it (SPEC 16.1).
+/// `hosts` row is keyed on it.
 ///
 /// `BENTO_MACHINE_ID_FILE` names a file to read instead. Only the end-to-end
 /// suite sets it, so two `bentod` processes on one host can be two machines.
@@ -64,7 +64,7 @@ pub fn read_hostname() -> String {
 }
 
 /// The kernel boot ID. A new value means the machine restarted and lost its
-/// kernel network state (SPEC 9.8).
+/// kernel network state.
 pub fn read_boot_id() -> Option<String> {
     std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
         .ok()
@@ -113,8 +113,7 @@ pub fn read_cpu() -> io::Result<Option<CpuTimes>> {
     Ok(parse_cpu(&std::fs::read_to_string("/proc/stat")?))
 }
 
-/// Logical processors, the number provisioned vCPUs are shown against
-/// (SPEC 8.1). Zero when the platform does not say.
+/// Logical processors, the number provisioned vCPUs are shown against. Zero when the platform does not say.
 pub fn cpu_count() -> usize {
     std::thread::available_parallelism().map_or(0, |count| count.get())
 }

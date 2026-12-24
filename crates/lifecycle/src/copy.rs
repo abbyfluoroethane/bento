@@ -8,7 +8,7 @@ use crate::new::{Backing, seed};
 use crate::{Error, Manager, NewRequest, Result};
 
 impl Manager {
-    /// Clones a stopped instance (SPEC 14.2). The clone keeps the exact
+    /// Clones a stopped instance. The clone keeps the exact
     /// backing image version and the machine, and gets its own UUID, name,
     /// network identity, and seed. Its disk may grow but never shrink.
     pub async fn copy(&self, source_uuid: InstanceId, request: NewRequest) -> Result<Instance> {
@@ -34,8 +34,7 @@ impl Manager {
         // Copying an overlay is a file copy on the machine that holds it,
         // and the runner has no operation for it. A source on a runner is
         // refused, and so is a placement elsewhere. This check comes first,
-        // because every later step asks this machine's libvirt and disk
-        // (SPEC 14.2).
+        // because every later step asks this machine's libvirt and disk.
         if source.host_id != self.host_id || request.host_id != source.host_id {
             return Err(Error::CopyAcrossMachines {
                 name: source.name,

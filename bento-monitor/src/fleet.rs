@@ -1,11 +1,9 @@
-//! Every machine of the deployment, not only the one the screen runs on
-//! (SPEC 19.4).
+//! Every machine of the deployment, not only the one the screen runs on.
 //!
 //! A runner refuses any request without the controller epoch and an
-//! unexpired lease (SPEC 15.3, 15.4), and taking a lease would fence the
+//! unexpired lease, and taking a lease would fence the
 //! running control plane out. So the monitor never calls a runner. It reads
-//! what the controller recorded in `host_observations` on its poll tick
-//! (SPEC 17.7).
+//! what the controller recorded in `host_observations` on its poll tick.
 //!
 //! A machine with no control plane has no such database. It reads its own
 //! fence instead: the accepted epoch says which controller it follows.
@@ -60,7 +58,7 @@ pub struct Fleet {
     pub runners: Vec<Runner>,
     /// Instances across every machine. This is a count of rows, not a
     /// capacity: memory added across machines that cannot share it
-    /// describes a machine that does not exist (SPEC 19.4).
+    /// describes a machine that does not exist.
     pub instances: usize,
     /// Instances whose `host_id` matches no host row.
     pub orphans: usize,
@@ -118,7 +116,7 @@ async fn collect(store: &Store, machine_id: Option<&str>) -> Result<Fleet, ReadE
         let mut ready = 0;
         let mut wanted = 0;
         // A machine runs only its own architecture, so an image counts for
-        // it only when the image has a source for that one (SPEC 7.4).
+        // it only when the image has a source for that one.
         if let Some(arch) = arch {
             for image in images
                 .iter()
@@ -159,7 +157,7 @@ async fn collect(store: &Store, machine_id: Option<&str>) -> Result<Fleet, ReadE
     })
 }
 
-/// One machine, as the controller last saw it (SPEC 19.4).
+/// One machine, as the controller last saw it.
 #[derive(Debug, Clone)]
 pub struct Runner {
     pub id: HostId,
@@ -183,7 +181,7 @@ pub struct Runner {
     pub slots: Vec<(SlotNumber, SlotState)>,
     pub instances: usize,
     pub running: usize,
-    /// What the instance rows on this machine reserve (SPEC 8.1).
+    /// What the instance rows on this machine reserve.
     pub vcpu: u64,
     pub memory_mib: u64,
     pub disk_gib: u64,
@@ -260,7 +258,7 @@ impl Runner {
     }
 
     /// Whether the controller may place a new instance here, and why not
-    /// when it may not (SPEC 8.2).
+    /// when it may not.
     pub fn refusal(&self) -> Option<&'static str> {
         if !self.enabled {
             return Some("disabled");
@@ -286,8 +284,7 @@ impl Runner {
     }
 }
 
-/// What a runner machine knows without a controller database
-/// (SPEC 15.4).
+/// What a runner machine knows without a controller database.
 #[derive(Debug, Clone, Default)]
 pub struct Fence {
     pub machine_id: Option<String>,
@@ -357,7 +354,7 @@ impl Fence {
     }
 }
 
-/// The machine this screen runs on (SPEC 16.1). The hostname is a
+/// The machine this screen runs on. The hostname is a
 /// label and drifts; `/etc/machine-id` is the key. It is read the way
 /// `bentod` reads it, with the D-Bus fallback and the refusal of an empty
 /// or uninitialized file, so that both name one machine the same way.

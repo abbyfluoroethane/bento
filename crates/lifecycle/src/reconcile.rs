@@ -5,7 +5,7 @@ use bento_types::Instance;
 
 use crate::{Error, Manager, Result};
 
-/// The disagreement between libvirt and the database (SPEC 8.3). Operators
+/// The disagreement between libvirt and the database. Operators
 /// inspect and correct it by hand.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ReconcileReport {
@@ -20,7 +20,7 @@ impl ReconcileReport {
 }
 
 impl Manager {
-    /// Compares this machine's domains and rows by UUID (SPEC 8.3). Other
+    /// Compares this machine's domains and rows by UUID. Other
     /// machines' domains are not visible in local libvirt. It never writes
     /// or deletes: a reconciliation bug that deleted a domain would be worse
     /// than a wrong row.

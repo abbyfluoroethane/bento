@@ -1,6 +1,6 @@
 <script lang="ts">
 	// Everything an owner can change about a VM: name, size, website, port,
-	// and a copy (SPEC 18.1 `rename`, `resize`, `visibility`, `port`, `cp`).
+	// and a copy.
 	import { goto } from '$app/navigation';
 	import { toast } from 'svelte-sonner';
 	import Section from '#lib/components/section.svelte';
@@ -118,8 +118,7 @@
 	);
 	const copyError = $derived(copyName && !NAME_PATTERN.test(copyName) ? 'Names can only contain lowercase letters, numbers, and hyphens.' : null);
 
-	// A clone reads the disk, so the source must be down while it runs
-	// (SPEC 14.2). A running source is stopped, cloned, and started again.
+	// A clone reads the disk, so the source must be down while it runs. A running source is stopped, cloned, and started again.
 	async function clone() {
 		busy = 'copy';
 		const wasUp = up;

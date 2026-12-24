@@ -32,7 +32,7 @@
 	const tab = $derived(page.url.pathname.slice(base.length).replace(/^\//, '') || 'overview');
 
 	const tabs = [
-		// `needs` is what the viewer must hold to see the tab (SPEC 13.6):
+		// `needs` is what the viewer must hold to see the tab:
 		// anyone who can see the VM, a manager, or the owner alone.
 		{ id: 'overview', label: 'Overview', needs: 'connect' },
 		{ id: 'terminal', label: 'Terminal', needs: 'connect' },

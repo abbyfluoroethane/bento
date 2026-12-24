@@ -149,7 +149,7 @@ pub(crate) trait SessionExit: Send + Sync {
 
     /// Ends a session the frontend could not join; the message is already on
     /// stderr. SSH exits 1; the web terminal reports the message so the page
-    /// can tell a failure from a guest exit status (SPEC 17.6).
+    /// can tell a failure from a guest exit status.
     async fn fail(&self, message: &str) {
         let _ = message;
         self.exit(1).await;
@@ -183,11 +183,11 @@ pub(crate) struct SessionParts {
     pub(crate) command: Vec<String>,
     pub(crate) pty: Option<PtyRequest>,
     /// The latest window size. A sender never waits, so a session that does
-    /// not read sizes (CLI, link offer) cannot stall the forwarder (SPEC 12).
+    /// not read sizes (CLI, link offer) cannot stall the forwarder.
     pub(crate) windows: watch::Receiver<Option<Window>>,
     /// Fires on Close or connection end, not on EOF: `ssh host cmd < file`
     /// sends EOF and still wants the output. `None` for the web terminal,
-    /// which drops the whole session instead (SPEC 17.6).
+    /// which drops the whole session instead.
     pub(crate) client_gone: Option<oneshot::Receiver<()>>,
     pub(crate) stdin: SessionInput,
     pub(crate) stdout: SessionOutput,
@@ -375,7 +375,7 @@ pub(crate) async fn process_channel(
 /// Routes one session. An accessible instance name is forwarded; any other
 /// known-user session runs the CLI, which tolerates a stock client's local
 /// login name and reveals no instance names. An unknown key is always
-/// offered a link (SPEC 13).
+/// offered a link.
 async fn dispatch(server: &Server, authenticated: Authenticated, session: Box<dyn TermSession>) {
     let parts = session.into_parts();
     match authenticated {
@@ -412,7 +412,7 @@ async fn dispatch(server: &Server, authenticated: Authenticated, session: Box<dy
     }
 }
 
-/// Implements SPEC 12 steps 4-6: the SSH user name is the instance name,
+/// Finds the instance a session names: the SSH user name is its name,
 /// resolved to a UUID, and the connecting user must own it or hold a share on
 /// that UUID.
 async fn resolve_instance(server: &Server, name: &str, user_id: UserId) -> Option<Instance> {
@@ -426,11 +426,10 @@ async fn resolve_instance(server: &Server, name: &str, user_id: UserId) -> Optio
     }
 }
 
-/// Implements SPEC 12 steps 7-10 for one resolved connection.
+/// Starts the instance if it is off, waits for its sshd, and joins the two.
 ///
 /// `user_id` is rechecked after the sshd wait, which can last minutes while
-/// the instance is removed, unshared, or its address reused (SPEC 12 steps
-/// 5-6). The web terminal passes `None`: its caller checked access, so only
+/// the instance is removed, unshared, or its address reused. The web terminal passes `None`: its caller checked access, so only
 /// the identity is compared.
 pub(crate) async fn proxy(
     server: &Server,
@@ -489,7 +488,7 @@ pub(crate) async fn proxy(
 
     // Re-read the instance: same UUID, address, and access, or a reused
     // address could join this user to another instance. One message for
-    // every cause (SPEC 12 steps 5-6).
+    // every cause.
     if !still_the_same(server, &instance, user_id).await {
         session
             .refuse(format!("bento: {} was not found", instance.name))
@@ -497,10 +496,9 @@ pub(crate) async fn proxy(
         return;
     }
 
-    // SPEC 16.1: last_seen_at records the last SSH connection.
+    // Last_seen_at records the last SSH connection.
     let _ = server.instances.touch_last_seen(instance.uuid).await;
 
-    // Steps 9 and 10 open the guest session and join both directions.
     join(server, &instance, connection, session).await;
 }
 
@@ -642,7 +640,7 @@ async fn wait_ssh(
     }
 }
 
-/// The step of joining a guest that failed (SPEC 12 steps 9-10).
+/// The step of joining a guest that failed.
 #[derive(Clone, Copy, Debug)]
 enum JoinStep {
     Connect,
@@ -879,7 +877,7 @@ async fn wait_request_reply(channel: &mut Channel<russh::client::Msg>) -> Result
 /// How often the waiting session asks whether the link has been used.
 const LINK_POLL_INTERVAL: Duration = Duration::from_secs(2);
 
-/// Runs the SPEC 13 flow for an unknown key: mint a link, print it, and wait
+/// Offers an unknown key a link: mint a link, print it, and wait
 /// for a browser to confirm the fingerprint. Nothing is created for the key
 /// before then; the session waits so the user sees whether the click worked.
 async fn offer_link(server: &Server, request: PairingRequest, mut session: SessionParts) {
@@ -2092,7 +2090,7 @@ mod tests {
         }
     }
 
-    /// SPEC 12 steps 5-6: the access check and the address both belong to
+    /// The access check and the address both belong to
     /// the instance the user named, so a change during the wait ends the
     /// session before any dial result is used.
     #[tokio::test]

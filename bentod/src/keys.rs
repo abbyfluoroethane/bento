@@ -1,4 +1,4 @@
-//! SSH key material for the frontend (SPEC 12): one host key every connection
+//! SSH key material for the frontend: one host key every connection
 //! sees, and one keypair the frontend uses toward guests. Both are ed25519,
 //! generated on first use under `key_dir`.
 

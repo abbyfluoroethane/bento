@@ -1,8 +1,8 @@
-//! The complete desired network state of one machine (SPEC 9).
+//! The complete desired network state of one machine.
 //!
 //! The controller applies its own copy and sends each runner that
 //! machine's copy; both render bridges, routes, proxy ARP, and firewall
-//! from it (SPEC 15.2). Applying is a full re-render, so applying
+//! from it. Applying is a full re-render, so applying
 //! the same state twice changes nothing and a machine recovers by
 //! re-applying rather than by replaying history.
 
@@ -24,22 +24,21 @@ use crate::{
 pub struct MachineNetwork {
     /// The whole private range. Egress leaving it is masqueraded; traffic
     /// inside it is routed between machines with the guest source address
-    /// kept (SPEC 9.4).
+    /// kept.
     pub private_range: Ipv4Prefix,
-    /// How each user `/24` divides into runner slots (SPEC 9.1).
+    /// How each user `/24` divides into runner slots.
     pub runner_prefix: u8,
     /// Every user network. A machine carries a bridge for every user, so
-    /// the `.1` gateway exists wherever a guest is placed later
-    /// (SPEC 9.1).
+    /// the `.1` gateway exists wherever a guest is placed later.
     pub users: Vec<MachineUser>,
     /// Every slot this machine does not own. Routes are the product of
-    /// this and [`Self::users`] (SPEC 9.4).
+    /// this and [`Self::users`].
     pub remote_slots: Vec<RemoteSlot>,
     /// Frontend addresses on other machines that may reach an instance
     /// here; empty on the machine running the frontend.
     pub frontends: Vec<Ipv4Addr>,
     /// Addresses a guest must never reach: every machine's endpoint and
-    /// underlay address (SPEC 15.1). Absent in older descriptions.
+    /// underlay address. Absent in older descriptions.
     #[serde(default)]
     pub management: Vec<Ipv4Addr>,
 }
@@ -60,7 +59,7 @@ pub struct MachineUser {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RemoteSlot {
     pub slot: SlotNumber,
-    /// Where to send that slot's traffic (SPEC 9.5).
+    /// Where to send that slot's traffic.
     pub next_hop: Ipv4Addr,
 }
 
@@ -76,13 +75,12 @@ impl MachineNetwork {
     /// Bridges that need proxy ARP: the user bridges and nothing else.
     /// A guest ARPs for an address it thinks is on-link, and the kernel
     /// answers only because a more specific route sends it through the
-    /// underlay. Host-wide proxy ARP would answer for unrouted addresses
-    /// (SPEC 9.4).
+    /// underlay. Host-wide proxy ARP would answer for unrouted addresses.
     pub fn proxy_arp_bridges(&self) -> Vec<String> {
         self.networks().into_iter().map(|net| net.bridge).collect()
     }
 
-    /// One route per user `/24` and remote slot (SPEC 9.4).
+    /// One route per user `/24` and remote slot.
     ///
     /// None for a slot this machine owns: the bridge's connected route
     /// already covers it. At `/24` there is one slot and a slot route would
@@ -106,7 +104,7 @@ impl MachineNetwork {
         Ok(routes)
     }
 
-    /// The firewall policy for this machine (SPEC 9.7).
+    /// The firewall policy for this machine.
     pub fn ruleset(&self) -> Ruleset {
         let users = self
             .networks()
@@ -128,7 +126,7 @@ impl MachineNetwork {
     }
 
     /// Refuses a plan that would black-hole traffic while the machine
-    /// looks healthy (SPEC 9.4). Runs before anything is applied.
+    /// looks healthy. Runs before anything is applied.
     pub fn check(&self) -> Result<()> {
         let slots = Slots::new(self.runner_prefix)?;
         if self.private_range.bits > 24 {
@@ -155,7 +153,7 @@ impl MachineNetwork {
                 return Err(Error::DuplicateSlot(remote.slot));
             }
             // A next hop inside the range would be reached through the
-            // routes being installed (SPEC 9.5).
+            // routes being installed.
             self.refuse_inside_range("next hop", remote.next_hop)?;
         }
         for frontend in &self.frontends {

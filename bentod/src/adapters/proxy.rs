@@ -31,8 +31,7 @@ impl bento_proxy::LastSeenRecorder for ProxySource {
     }
 }
 
-/// Asks the control plane whether a request may reach an instance
-/// (SPEC 11.4).
+/// Asks the control plane whether a request may reach an instance.
 pub(crate) struct RemoteSession {
     pub(crate) base: String,
     pub(crate) client: reqwest::Client,

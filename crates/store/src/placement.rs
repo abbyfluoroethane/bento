@@ -1,4 +1,4 @@
-//! Choosing the runner for a new instance (SPEC 8.2).
+//! Choosing the runner for a new instance.
 
 use std::fmt;
 
@@ -89,7 +89,7 @@ struct Observed {
 }
 
 impl Store {
-    /// Chooses the runner a new instance should go on (SPEC 8.2).
+    /// Chooses the runner a new instance should go on.
     ///
     /// A runner is eligible when it is enabled, its placement is active, the
     /// controller last saw it answer as itself, it owns an active slot, it
@@ -165,7 +165,7 @@ fn weigh_host(
         return Ok(Err(Refusal::NotWell(observed.health)));
     }
     // A runner that answers but has no working network black-holes the new
-    // instance (SPEC 9.8). The controller's own host has no endpoint and
+    // instance. The controller's own host has no endpoint and
     // applies its network locally, so it is never refused for this.
     if host.endpoint.is_some()
         && let Some(error) = observed.network_error
@@ -182,7 +182,7 @@ fn weigh_host(
         return Ok(Err(Refusal::NoActiveSlot));
     }
 
-    // The machine's own current version carries its architecture (SPEC 7.4).
+    // The machine's own current version carries its architecture.
     let no_version = || Refusal::NoVersion {
         image_name: want.image_name.clone(),
         arch: want.arch,
@@ -674,7 +674,7 @@ mod tests {
     #[tokio::test]
     async fn the_first_machine_takes_slot_zero_by_itself() {
         // A deployment with no slot holds every address in slot 0, which
-        // the one machine running them owns (SPEC 9.1). Without it a new
+        // the one machine running them owns. Without it a new
         // deployment could place nothing.
         let store = new_test_store().await;
         let alpha = store

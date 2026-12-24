@@ -1,8 +1,8 @@
 //! What the host has left: processor load, memory, swap, and free space
-//! on the two directories an instance grows into (SPEC 8.1).
+//! on the two directories an instance grows into.
 //!
 //! Processor, memory, and filesystem readings come from `bento-hostinfo`,
-//! shared with `bentod` (SPEC 8.1, 17.7). Load, uptime, and formatting stay
+//! shared with `bentod`. Load, uptime, and formatting stay
 //! here. The parsers take text so tests need no host.
 
 use std::path::Path;

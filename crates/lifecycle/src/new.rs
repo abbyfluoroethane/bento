@@ -10,7 +10,7 @@ use crate::state::{DesiredCause, ObservedCause};
 use crate::{Error, Manager, Placed, ProvisionSpec, Result};
 
 /// The one account cloud-init creates in every instance. A fixed name lets
-/// the SSH frontend authenticate to every guest (SPEC 6.3, 12).
+/// the SSH frontend authenticate to every guest.
 pub const GUEST_USER: &str = "bento";
 
 const GIB: u64 = 1 << 30;
@@ -21,20 +21,19 @@ pub struct NewRequest {
     pub name: String,
     pub owner: User,
     /// The machine that received the request. Used only when exactly one
-    /// machine can take an instance; otherwise placement chooses
-    /// (SPEC 8.2).
+    /// machine can take an instance; otherwise placement chooses.
     pub host_id: HostId,
-    /// Owner public keys installed by cloud-init (SPEC 6.3).
+    /// Owner public keys installed by cloud-init.
     pub ssh_keys: Vec<String>,
     pub image_name: String,
     /// The architecture the user asked for. `None` takes whatever the
-    /// chosen machine runs (SPEC 8.2).
+    /// chosen machine runs.
     pub arch: Option<Arch>,
     pub vcpu: u32,
     pub memory_mib: u64,
     pub disk_gib: u64,
     pub nested: bool,
-    /// Same-page merging is on unless this is set (SPEC 6.5).
+    /// Same-page merging is on unless this is set.
     pub disable_ksm: bool,
     pub http_port: u16,
 }
@@ -55,9 +54,8 @@ impl NewRequest {
     }
 
     /// The row of a new instance, `provisioning` until its create ends. The
-    /// poll and restore leave it alone (SPEC 14.4). The address came from a
-    /// slot this machine owns, so it alone says where the instance runs
-    /// (SPEC 9.1).
+    /// poll and restore leave it alone. The address came from a
+    /// slot this machine owns, so it alone says where the instance runs.
     pub(crate) fn provisioning_row(
         &self,
         uuid: InstanceId,
@@ -99,7 +97,7 @@ impl NewRequest {
 
 impl Manager {
     /// Creates a capacity-checked row, assigns network identity, creates the
-    /// overlay and seed, then defines and starts the domain (SPEC 14.4).
+    /// overlay and seed, then defines and starts the domain.
     /// A failure after the insert unwinds the partial work.
     pub async fn create(&self, request: NewRequest) -> Result<Instance> {
         if request.name.is_empty() {
@@ -124,7 +122,7 @@ impl Manager {
         let subnet = request.owner.subnet;
         let placed = self.place(&request).await?;
         let host_id = placed.host_id;
-        // The overlay cannot be smaller than the image behind it (SPEC 7.6).
+        // The overlay cannot be smaller than the image behind it.
         if let Some(virtual_size) = placed.version.virtual_size
             && request.disk_gib.saturating_mul(GIB) < virtual_size
         {
@@ -146,14 +144,14 @@ impl Manager {
             address,
             slot,
         );
-        // The ceiling of the machine that will run the instance (SPEC 8.1).
+        // The ceiling of the machine that will run the instance.
         let capacity = self
             .store
             .host_capacity(host_id)
             .await
             .map_err(Error::Store)?;
         // Held until the create ends, so a remove, a start, or the first-boot
-        // cleanup cannot act on a half-built instance (SPEC 14.3).
+        // cleanup cannot act on a half-built instance.
         let _guard = self.lock_instance(uuid).await;
         self.store
             .create_instance(instance.clone(), self.cooldown, capacity)
@@ -175,7 +173,7 @@ impl Manager {
             start: true,
         };
         // The machine that runs the instance builds it and removes its own
-        // partial work; only the row is left for this side (SPEC 15.6).
+        // partial work; only the row is left for this side.
         let observed = match self.fleet.provision(&spec).await {
             Ok(state) => state,
             Err(error) => return Err(self.unwind_new(&instance, Error::Fleet(error), true).await),
@@ -186,7 +184,7 @@ impl Manager {
     }
 
     /// Chooses the machine for a new instance and the version of the image
-    /// it backs the instance with (SPEC 8.2). A deployment with one machine
+    /// it backs the instance with. A deployment with one machine
     /// that can take an instance keeps using it, so it needs no health poll.
     async fn place(&self, request: &NewRequest) -> Result<Placed> {
         let placeable = self.store.placeable_hosts().await.map_err(Error::Store)?;
@@ -221,7 +219,7 @@ impl Manager {
     /// Ends `provisioning` with the state the machine reported and returns
     /// the state the row now has. When the write fails the row stays
     /// `provisioning`: the poll leaves it, the next start of bentod settles
-    /// it from libvirt, and a remove always works (SPEC 14.4).
+    /// it from libvirt, and a remove always works.
     pub(crate) async fn end_provisioning(&self, instance: &Instance, reported: State) -> State {
         let observed = ObservedCause::CreateEnded(reported)
             .next(Some(instance.state))
@@ -246,7 +244,7 @@ impl Manager {
     }
 
     /// Turns a kept `provisioning` row into a stopped instance whose desired
-    /// state is stopped (SPEC 14.4).
+    /// state is stopped.
     async fn keep_row_stopped(&self, instance: &Instance) {
         let observed = ObservedCause::KeepFailedCreate
             .next(Some(instance.state))
@@ -310,7 +308,7 @@ impl Manager {
         // An error from another machine does not prove that it did nothing:
         // a timeout or a lost reply can follow a finished create. The row
         // is the only record of that domain and its address, so it goes only
-        // after the machine confirms the domain is gone (SPEC 14.4).
+        // after the machine confirms the domain is gone.
         if sent
             && instance.host_id != self.host_id
             && let Err(unconfirmed) = self.remove_remote_domain(instance).await
@@ -321,7 +319,7 @@ impl Manager {
                 "create failed, row kept"
             );
             // Desired stopped keeps restore from starting a domain that may
-            // be half built (SPEC 14.5).
+            // be half built.
             self.keep_row_stopped(instance).await;
             return Error::RowKept {
                 name: instance.name.clone(),

@@ -64,8 +64,7 @@ impl Listener for TcpListenerAdapter {
 
 impl Proxy {
     /// Binds every proxy port on `bind_host` (`None`: every interface) and serves plain HTTP on all
-    /// of them. A TLS terminator in front of Bento owns the certificate
-    /// (SPEC 11.1). Binding is all-or-nothing. The method returns after `shutdown`
+    /// of them. A TLS terminator in front of Bento owns the certificate. Binding is all-or-nothing. The method returns after `shutdown`
     /// resolves or a listener fails, allowing active connections up to five
     /// seconds to finish gracefully. An intentional shutdown returns
     /// [`Error::Shutdown`].
@@ -185,11 +184,11 @@ async fn serve_connection(proxy: Arc<Proxy>, accepted: Accepted, cancel: Cancell
                 body.map_err(|error| -> BoxError { Box::new(error) })
                     .boxed()
             });
-            // Upgraded tunnels end with the listener (SPEC 11.2).
+            // Upgraded tunnels end with the listener.
             request.extensions_mut().insert(crate::Shutdown(tunnels));
             Ok::<_, std::convert::Infallible>(
                 // The listener is plain HTTP, so the hop from the front
-                // proxy is never TLS (SPEC 11.1).
+                // proxy is never TLS.
                 proxy.handle_connection(request, port, peer, false).await,
             )
         }

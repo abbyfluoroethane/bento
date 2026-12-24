@@ -15,7 +15,7 @@ use super::api_store::{api_store_error, backend_error};
 use crate::firewall::Firewall;
 
 /// What the command line and the HTTP API share: the lifecycle manager and
-/// the firewall that follows each change (SPEC 9.8).
+/// the firewall that follows each change.
 pub(crate) struct Backend {
     pub(crate) manager: Arc<Manager>,
     pub(crate) store: Store,
@@ -60,7 +60,7 @@ impl Backend {
         detached(async move { manager.resize(request).await }).await
     }
 
-    /// Reloads the firewall after `change` was committed (SPEC 9.8).
+    /// Reloads the firewall after `change` was committed.
     async fn reload_firewall_after(
         &self,
         change: &'static str,
@@ -241,7 +241,7 @@ impl bento_cli::Lifecycle for CliBackend {
     }
 
     async fn console(&self, _instance: Instance, _rw: &mut dyn ReadWrite) -> Result<(), CliError> {
-        // The serial console is future work (SPEC 21.9).
+        // The serial console is future work.
         Err(CliError::other(io::Error::other(
             "the serial console is not available; connect with ssh instead",
         )))
@@ -273,12 +273,11 @@ pub(crate) struct ApiBackend(pub(crate) Backend);
 /// Translates a lifecycle failure into the API's vocabulary. The lifecycle
 /// seam boxes the store's and the machine adapters' errors, so this walks the
 /// source chain for them: without it a capacity refusal, a taken name, or a
-/// missing row would reach the client as 500 instead of 409 or 404
-/// (SPEC 8.1, 10.2, 14.2).
+/// missing row would reach the client as 500 instead of 409 or 404.
 pub(crate) fn api_lifecycle_error(error: bento_lifecycle::Error) -> ApiError {
     use bento_lifecycle::Error as E;
     // A request that conflicts with the instance or the host is 409; a disk
-    // shrink is a bad value (SPEC 14.2, 10.3, 7.3, 6.6).
+    // shrink is a bad value.
     let status = match &error {
         E::RenameNeedsStop { .. }
         | E::CopySourceRunning { .. }

@@ -18,7 +18,7 @@ pub struct HeldVersion {
 }
 
 impl Store {
-    /// Makes the stored allowlist equal the configured one (SPEC 7.1).
+    /// Makes the stored allowlist equal the configured one.
     /// Sources are replaced; an image no longer configured keeps its row
     /// with no sources, so its versions and instances stay valid.
     pub async fn sync_allowlist(&self, images: Vec<Image>) -> Result<()> {
@@ -66,7 +66,7 @@ impl Store {
         .await
     }
 
-    /// The allowlist for the `images` command (SPEC 7.7), by name.
+    /// The allowlist for the `images` command, by name.
     pub async fn images(&self) -> Result<Vec<Image>> {
         self.with_conn(|conn| {
             let mut statement = conn.prepare("SELECT name FROM images ORDER BY name")?;
@@ -89,7 +89,7 @@ impl Store {
     /// Records that one machine holds a version, and with `current` makes
     /// it that machine's current version of the image, in one
     /// transaction. The version row is added when new; its architecture
-    /// is the reporting machine's (SPEC 7.4). A machine keeps every
+    /// is the reporting machine's. A machine keeps every
     /// version an overlay of its own is backed by, so this never removes
     /// another version.
     pub async fn record_host_image(
@@ -188,7 +188,7 @@ impl Store {
     }
 
     /// Versions a machine holds that it may delete: not current there and
-    /// not the base of an instance on it (SPEC 7.5).
+    /// not the base of an instance on it.
     pub async fn unused_image_versions(&self, host_id: HostId) -> Result<Vec<ImageVersion>> {
         self.with_conn(move |conn| {
             let mut statement = conn.prepare(&format!(
@@ -243,7 +243,7 @@ impl Store {
         .await
     }
 
-    /// The `images` view: every allowlist entry by architecture (SPEC 7.7).
+    /// The `images` view: every allowlist entry by architecture.
     pub async fn image_status(&self) -> Result<Vec<ImageStatus>> {
         self.with_conn(|conn| {
             let mut statement = conn.prepare("SELECT name FROM images ORDER BY name")?;

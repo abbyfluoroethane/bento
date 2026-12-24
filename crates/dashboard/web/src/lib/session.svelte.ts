@@ -1,6 +1,5 @@
 // What every page needs: who is signed in and the VMs they can see. The
-// sidebar and the home page read the same list, polled every 10 s
-// (SPEC 17.4).
+// sidebar and the home page read the same list, polled every 10 s.
 
 import { api, message, type Instance, type Usage, type Whoami } from './api.js';
 import { Latest } from './latest.js';
@@ -77,12 +76,12 @@ class Session {
 		return this.instances.filter((row) => row.shared_with_me);
 	}
 
-	/** The `ssh` target for a VM: the VM name is the SSH user (SPEC 12). */
+	/** The `ssh` target for a VM: the VM name is the SSH user. */
 	ssh(name: string) {
 		return `ssh ${name}@${this.me?.base_domain ?? location.hostname}`;
 	}
 
-	/** The published URL of a VM (SPEC 10.1). */
+	/** The published URL of a VM. */
 	url(name: string) {
 		return `https://${name}.${this.me?.instance_domain ?? location.hostname}`;
 	}

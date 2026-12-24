@@ -245,7 +245,7 @@ mod tests {
             assert!(validate_name(name, &reserved).is_err(), "{name}");
         }
         // A reserved name has a valid shape, so it is refused for the other
-        // reason and the message says so (SPEC 10.4).
+        // reason and the message says so.
         for name in ["bento", "www"] {
             assert!(bento_types::valid_name(name), "{name} has a valid shape");
             let error = validate_name(name, &reserved).unwrap_err().to_string();

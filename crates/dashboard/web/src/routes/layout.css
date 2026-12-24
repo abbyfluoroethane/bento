@@ -4,7 +4,7 @@
 
 @custom-variant dark (&:is(.dark *));
 
-/* IBM Plex, self-hosted and subset to Latin (SPEC 17.3). The same files
+/* IBM Plex, self-hosted and subset to Latin. The same files
    serve the sign-in page, so they keep their /assets/fonts paths. */
 @font-face {
 	font-family: 'IBM Plex Sans';
@@ -256,7 +256,7 @@
 	}
 	/* All text is IBM Plex Sans, headings included. IBM Plex Mono is for
 	   data: a value a user types, copies, or compares, where a transposed
-	   character must show (SPEC 17.3). Mark it with `font-mono`.
+	   character must show. Mark it with `font-mono`.
 
 	   The type scale, largest first. Each level is one step from the next,
 	   so a heading never looks like the label under it:

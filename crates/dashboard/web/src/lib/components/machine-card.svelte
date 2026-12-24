@@ -1,5 +1,5 @@
 <script lang="ts">
-	// One machine (SPEC 17.4): what it uses now, and what its VMs have been
+	// One machine: what it uses now, and what its VMs have been
 	// promised of it. It counts only the instances it holds.
 	import * as Card from '#lib/components/ui/card/index.js';
 	import Metric from './metric.svelte';

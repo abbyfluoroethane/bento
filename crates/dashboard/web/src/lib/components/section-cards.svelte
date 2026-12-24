@@ -1,8 +1,7 @@
 <script lang="ts">
 	// What the viewer has provisioned, one figure to a card. With one
 	// machine each figure stands against that machine; with more, a total
-	// would name a machine that does not exist, so the figure stands alone
-	// (SPEC 8.1, 17.4).
+	// would name a machine that does not exist, so the figure stands alone.
 	import * as Card from '#lib/components/ui/card/index.js';
 	import { Skeleton } from '#lib/components/ui/skeleton/index.js';
 	import type { Machine, Usage } from '#lib/api.js';

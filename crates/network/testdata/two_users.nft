@@ -1,4 +1,4 @@
-# Bento nftables table. Bento owns every rule here; do not edit by hand (SPEC 9.7).
+# Bento nftables table. Bento owns every rule here; do not edit by hand.
 # The whole table is deleted and redefined in one transaction on every change.
 add table inet bento
 delete table inet bento

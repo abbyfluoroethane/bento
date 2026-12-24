@@ -62,7 +62,7 @@ Real, in every test:
   goes to its holder, and that a request for an architecture nobody holds is
   refused with the placement reason.
 
-The metrics sampler (SPEC 17.7) needs no host, so it has no end-to-end test. The deltas, the ring
+The metrics sampler needs no host, so it has no end-to-end test. The deltas, the ring
 buffers, and the per-account totals all take readings as arguments, so
 the tests supply them.
 
@@ -99,7 +99,7 @@ from another, that routes and proxy ARP converge on two real machines, that a
 host firewall lets forwarded traffic through, or that an aarch64 guest boots. Those need real hardware virtualization and real network
 namespaces.
 
-SPEC 20 lists the live acceptance items. Multi-machine support does not
+Multi-machine support does not
 ship on fakes alone. This tier is not that. It is the layer below: everything up to the hypervisor and the
 kernel, on any machine, in under a second.
 
@@ -135,7 +135,7 @@ other.
 One thing about the arm64 runner is worth knowing. GitHub's hosted arm64
 runners have no nested virtualization and therefore no `/dev/kvm`, while
 the x86_64 ones do. `bentod serve` treats a missing `/dev/kvm` as a fatal
-host requirement (SPEC 4.2), so the workflow creates a stub device
+host requirement, so the workflow creates a stub device
 node when the real one is absent. Nothing in this tier opens the device —
 the fake libvirtd stands in for everything behind it — so the stub only
 satisfies the check that the host claims a KVM device.
@@ -163,5 +163,5 @@ make dashboard-dev                                                     # optiona
 
 The data is in memory and the charts are generated, so they show the "Sample
 data" badge. The terminal refuses the dev server, because its origin is not the
-base domain (SPEC 17.6); the socket has its own tests in
+base domain; the socket has its own tests in
 `crates/api/src/terminal.rs`.

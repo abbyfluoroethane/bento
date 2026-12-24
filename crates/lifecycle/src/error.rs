@@ -8,7 +8,7 @@ use crate::state::TransitionRefused;
 /// An error a seam trait ([`crate::Store`], [`crate::Fleet`], and the
 /// builders) hands back. Their concrete types live in crates that lifecycle
 /// does not depend on. The boxed error stays in the source chain, so the
-/// HTTP layer can still downcast to the store's error type (SPEC 8.1, 10.2).
+/// HTTP layer can still downcast to the store's error type.
 pub type SeamError = Box<dyn std::error::Error + Send + Sync + 'static>;
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -19,11 +19,10 @@ pub enum Error {
     /// A required manager setting is empty or zero.
     #[error("manager config needs {0}")]
     Config(&'static str),
-    /// Nested virtualization was requested while the KVM module has it off
-    /// (SPEC 6.6).
+    /// Nested virtualization was requested while the KVM module has it off.
     #[error("nested virtualization is off on this host: {0}")]
     NestedUnavailable(String),
-    /// Only growth is supported (SPEC 14.2).
+    /// Only growth is supported.
     #[error("disk cannot shrink: {name} has {current_gib} GiB, requested {requested_gib} GiB")]
     DiskShrink {
         name: String,
@@ -35,11 +34,11 @@ pub enum Error {
         "the disk of {0} can only grow while it is off; stop it first, or resize with a restart"
     )]
     DiskInUse(String),
-    /// A retired image cannot back a new instance (SPEC 7.1).
+    /// A retired image cannot back a new instance.
     #[error("image {0} is retired and cannot back a new instance")]
     ImageRetired(String),
     /// The only machine that can take the instance holds no usable version
-    /// of the image (SPEC 7.4, 8.2).
+    /// of the image.
     #[error(
         "this machine holds no {}version of {image_name}; run fetch-images",
         arch.map(|arch| format!("{arch} ")).unwrap_or_default()
@@ -48,23 +47,23 @@ pub enum Error {
         image_name: String,
         arch: Option<Arch>,
     },
-    /// More vCPUs than one instance may have (SPEC 8.1).
+    /// More vCPUs than one instance may have.
     #[error("an instance may have at most {limit} vCPU, requested {requested}")]
     TooManyVcpu { requested: u32, limit: u32 },
-    /// The disk cannot hold the image (SPEC 7.6).
+    /// The disk cannot hold the image.
     #[error("disk must be at least {min_gib} GiB for {image_name}")]
     DiskTooSmall { image_name: String, min_gib: u64 },
     /// A request that lacks a required value.
     #[error("{0}")]
     Invalid(&'static str),
     /// A machine without an active runner slot has no address range to
-    /// allocate from (SPEC 9.1).
+    /// allocate from.
     #[error("host {host_id} owns no active runner slot; give it one before placing an instance")]
     NoSlotForHost { host_id: HostId },
-    /// Copying a live overlay could tear the disk image (SPEC 14.2).
+    /// Copying a live overlay could tear the disk image.
     #[error("the copy source must be stopped: {name} is {state}")]
     CopySourceRunning { name: String, state: State },
-    /// A copy stays on the machine of its source (SPEC 14.2).
+    /// A copy stays on the machine of its source.
     #[error(
         "a copy cannot move between machines: {name} runs on machine {source_host}, \
          and the copy is for machine {target_host}"
@@ -74,20 +73,19 @@ pub enum Error {
         source_host: HostId,
         target_host: HostId,
     },
-    /// A domain name changes only while the domain is stopped (SPEC 10.3).
+    /// A domain name changes only while the domain is stopped.
     #[error("stop the instance before renaming it: {name} is {state}")]
     RenameNeedsStop { name: String, state: State },
     /// The row is still `provisioning`: a create or copy that a crash cut
     /// short, or one that failed and kept its row. Only a removal can act
-    /// on it (SPEC 14.4).
+    /// on it.
     #[error("{0} did not finish provisioning; remove it, or create it again")]
     StillProvisioning(String),
-    /// The machine that runs the instance cannot be reached (SPEC 15.6).
+    /// The machine that runs the instance cannot be reached.
     #[error("machine {host_id} cannot be reached")]
     HostUnreachable { host_id: HostId },
     /// A create failed on another machine and that machine did not confirm
-    /// the domain gone. The row stays, stopped, for the user to remove
-    /// (SPEC 14.4).
+    /// the domain gone. The row stays, stopped, for the user to remove.
     #[error(
         "{name} failed to build and its row is kept: the machine did not confirm the domain gone ({unconfirmed})"
     )]

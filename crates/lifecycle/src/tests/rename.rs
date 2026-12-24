@@ -85,7 +85,7 @@ async fn rename_store_failure_leaves_domain() {
 #[tokio::test]
 async fn rename_on_another_machine_keeps_the_disk() {
     // Undefining through `Hypervisor::remove` on a runner deletes the disk,
-    // so a rename must redefine on that machine instead (SPEC 15.6).
+    // so a rename must redefine on that machine instead.
     let f = fixture(true, false);
     let instance = setup(&f).await;
     f.manager.stop(instance.uuid).await.unwrap();
@@ -124,7 +124,7 @@ async fn rename_on_another_machine_reverts_the_row_when_redefine_fails() {
 #[tokio::test]
 async fn rename_waits_for_a_concurrent_start() {
     // A start between the stopped check and the undefine of a rename
-    // would power off a running guest (SPEC 10.3).
+    // would power off a running guest.
     let mut f = fixture(true, false);
     let instance = setup(&f).await;
     f.manager.stop(instance.uuid).await.unwrap();

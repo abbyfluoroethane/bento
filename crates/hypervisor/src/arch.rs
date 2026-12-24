@@ -9,7 +9,7 @@ pub struct UnsupportedHostArch {
 
 /// The architecture in `<capabilities><host><cpu><arch>`. `Ok(None)` when
 /// the document has no such element, so the caller can fall back to the
-/// binary's own architecture (SPEC 6.2).
+/// binary's own architecture.
 pub fn host_arch(capabilities: &str) -> Result<Option<Arch>, UnsupportedHostArch> {
     // Guest sections spell `<arch name='...'>`, so the bare tag is the host's.
     let Some(host) = capabilities.find("<host>") else {

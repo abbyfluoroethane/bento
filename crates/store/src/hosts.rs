@@ -9,11 +9,11 @@ pub(crate) const HOST_COLUMNS: &str = "id, machine_id, name, libvirt_uri, endpoi
 
 impl Store {
     /// Inserts the controller machine's own host row if absent and returns
-    /// it (SPEC 16.1).
+    /// it.
     ///
     /// The machine id is the key and the name a label, so a renamed machine
     /// keeps its row and instances. A deployment with no slot yet gives this
-    /// machine slot 0 (SPEC 9.1).
+    /// machine slot 0.
     pub async fn ensure_host(
         &self,
         machine_id: impl Into<String>,
@@ -33,7 +33,7 @@ impl Store {
                 // A database from before machine ids carries one host row
                 // that no machine has claimed. That row is this machine, and
                 // claiming it keeps its instances. A configured runner also
-                // has no machine id until it reports one (SPEC 15.7), so
+                // has no machine id until it reports one, so
                 // only the one row with no endpoint qualifies.
                 let unclaimed: Option<i64> = tx
                     .query_row(
@@ -78,15 +78,14 @@ impl Store {
         .await
     }
 
-    /// Records a runner named in the configuration (SPEC 4.3).
+    /// Records a runner named in the configuration.
     ///
     /// The row exists before the machine is reachable, so it has no machine
     /// id yet. The runner reports one, and from then on the machine id is
-    /// the identity and this name is a label (SPEC 15.7).
+    /// the identity and this name is a label.
     ///
     /// An entry for the controller's own machine under a name other than its
-    /// hostname is adopted into the controller's row on first contact
-    /// (SPEC 3.4). That row then holds the endpoint and keeps its own name,
+    /// hostname is adopted into the controller's row on first contact. That row then holds the endpoint and keeps its own name,
     /// so a row found by endpoint is the entry's row and only its underlay
     /// refreshes. This keeps a restart from recreating the empty entry.
     pub async fn register_runner(
@@ -271,7 +270,7 @@ mod tests {
     #[tokio::test]
     async fn a_machine_never_claims_the_row_of_another_machine() {
         // A configured runner has a row and no machine id until it reports
-        // one (SPEC 15.7). The controller makes its own row and does not
+        // one. The controller makes its own row and does not
         // take the runner's.
         let store = new_test_store().await;
         store

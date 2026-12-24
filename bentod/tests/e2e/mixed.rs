@@ -1,4 +1,4 @@
-//! A controller and a runner of different architectures (SPEC 6.2, 7, 8.2).
+//! A controller and a runner of different architectures.
 //!
 //! The controller runs on this machine's architecture, the runner reports
 //! the other one through its fake libvirtd. Both are real `bentod`
@@ -62,7 +62,7 @@ fn create(name: &str, image: &str, arch: Option<&str>) -> Value {
 
 /// Waits until both machines pass every placement check but room, by asking
 /// for more memory than any machine has; the refusal names each machine's
-/// reason (SPEC 8.2).
+/// reason.
 async fn wait_until_both_can_take_instances(bento: &Bento) {
     let deadline = Instant::now() + TIMEOUT;
     loop {
@@ -164,7 +164,7 @@ async fn each_machine_fetches_its_own_architecture_and_hosts_its_own_instances()
     bento.give_runner_a_slot();
 
     // No architecture asked: both machines could take it, and a tie goes to
-    // the lowest machine, the controller (SPEC 8.2).
+    // the lowest machine, the controller.
     wait_until_both_can_take_instances(&bento).await;
     bento
         .post("/api/instances", create("plain", IMAGE_NAME, None))

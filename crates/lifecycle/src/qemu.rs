@@ -89,7 +89,7 @@ impl CommandRunner for ExecRunner {
     }
 }
 
-/// Grows qcow2 overlays with `qemu-img resize` (SPEC 14.2).
+/// Grows qcow2 overlays with `qemu-img resize`.
 pub struct QemuImgResizer {
     pub runner: Arc<dyn CommandRunner>,
     pub qemu_img: PathBuf,

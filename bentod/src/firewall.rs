@@ -1,6 +1,6 @@
-//! The one Bento nftables table (SPEC 9.7), built from database state and
+//! The one Bento nftables table, built from database state and
 //! applied atomically at startup, after each change, and on every convergence
-//! tick (SPEC 9.8). An apply is never skipped: two processes write the one
+//! tick. An apply is never skipped: two processes write the one
 //! kernel table, so a remembered text does not say what the kernel holds.
 
 use std::sync::Arc;
@@ -20,7 +20,7 @@ pub(crate) struct Firewall {
     applier: Arc<dyn Applier>,
     high_ports: PortRange,
     /// This machine: the policy describes its guests and admits the ones
-    /// that reach it over the underlay (SPEC 9.4).
+    /// that reach it over the underlay.
     host_id: HostId,
     /// The last applied text; only picks the log level. Its lock also keeps
     /// applies one at a time.
@@ -47,7 +47,7 @@ impl Firewall {
 
     /// The constructor for the processes that write the table (`serve` and
     /// `sshd`); differing port ranges would make each overwrite the other's
-    /// table with the wrong text (SPEC 9.7).
+    /// table with the wrong text.
     pub(crate) fn for_config(
         store: Store,
         plan: Plan,
@@ -81,8 +81,8 @@ impl Firewall {
     }
 }
 
-/// Derives this machine's policy (SPEC 9.7) from its desired network state.
-/// Policy and routes come from one description (SPEC 9.4), so the
+/// Derives this machine's policy from its desired network state.
+/// Policy and routes come from one description, so the
 /// controller's firewall and the one it sends a runner cannot disagree.
 pub(crate) async fn build_ruleset(
     store: &Store,

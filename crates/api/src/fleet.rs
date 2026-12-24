@@ -1,6 +1,6 @@
 //! JSON routes for what the dashboard shows beyond instance rows: the
 //! machine cards and their charts, an instance's charts, the create form's
-//! choices, and the operator pages (SPEC 17.4, 17.7, 18.3, 19.6). Each one
+//! choices, and the operator pages. Each one
 //! returns the figures the server-rendered pages compute, so a client needs
 //! no other source.
 
@@ -34,7 +34,7 @@ fn series(points: &[Point]) -> SeriesJson {
 }
 
 /// The chart window from `?window=` in seconds: one hour by default, one
-/// minute to one day, the span the sampler holds (SPEC 17.7).
+/// minute to one day, the span the sampler holds.
 fn window(params: &HashMap<String, String>) -> Duration {
     let seconds = params
         .get("window")
@@ -45,7 +45,7 @@ fn window(params: &HashMap<String, String>) -> Duration {
 }
 
 /// What the instances on one machine have provisioned. Only the instances
-/// that machine holds count against it (SPEC 8.1).
+/// that machine holds count against it.
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub(crate) struct ProvisionedJson {
     pub(crate) instances: u64,
@@ -54,7 +54,7 @@ pub(crate) struct ProvisionedJson {
     pub(crate) disk_gib: u64,
 }
 
-/// One machine card (SPEC 17.4). Sizes and usage come from [`crate::Metrics`],
+/// One machine card. Sizes and usage come from [`crate::Metrics`],
 /// which may be the placeholder; `provisioned` is summed from instance rows.
 #[derive(Debug, Serialize, Deserialize)]
 pub(crate) struct MachineJson {
@@ -68,7 +68,7 @@ pub(crate) struct MachineJson {
     pub(crate) provisioned: ProvisionedJson,
     pub(crate) cpu_pct: SeriesJson,
     pub(crate) memory_used_mib: SeriesJson,
-    /// `true` while the figures are generated rather than measured (SPEC 17.7).
+    /// `true` while the figures are generated rather than measured.
     pub(crate) placeholder: bool,
 }
 
@@ -94,8 +94,7 @@ fn machine_json(host: HostMetrics, all: &[bento_types::Instance]) -> MachineJson
     }
 }
 
-/// Every machine, one entry each in host order, never a deployment total
-/// (SPEC 8.1, 17.4). Empty before the first reading.
+/// Every machine, one entry each in host order, never a deployment total. Empty before the first reading.
 pub(crate) async fn list_machines(
     State(state): State<AppState>,
     Extension(_user): Extension<User>,
@@ -116,7 +115,7 @@ pub(crate) struct InstanceMetricsJson {
     pub(crate) memory_used_mib: SeriesJson,
     /// The instance's provisioned memory, the ceiling of its memory chart.
     pub(crate) memory_total_mib: u64,
-    /// Real size of the overlay, not its virtual size (SPEC 17.7).
+    /// Real size of the overlay, not its virtual size.
     pub(crate) storage_used_gib: f64,
     pub(crate) placeholder: bool,
 }
@@ -169,14 +168,13 @@ impl From<crate::CreateDefaults> for DefaultsJson {
 
 #[derive(Debug, Serialize, Deserialize)]
 pub(crate) struct CreateOptionsJson {
-    /// Images that can back a new instance. A retired image cannot
-    /// (SPEC 7.1).
+    /// Images that can back a new instance. A retired image cannot.
     pub(crate) images: Vec<String>,
     /// Every architecture of the machines that take new instances. The form
-    /// shows a select only when there is more than one (SPEC 17.4).
+    /// shows a select only when there is more than one.
     pub(crate) arches: Vec<bento_types::Arch>,
     pub(crate) defaults: DefaultsJson,
-    /// Names an instance may not take (SPEC 10.4), so the form can refuse
+    /// Names an instance may not take, so the form can refuse
     /// one before the request.
     pub(crate) reserved_names: Vec<String>,
 }
@@ -215,7 +213,7 @@ fn operator_only(state: &AppState, user: &User) -> Result<(), HandlerError> {
     }
 }
 
-/// One account and what it holds, for the operator's users page (SPEC 19.6).
+/// One account and what it holds, for the operator's users page.
 #[derive(Debug, Serialize, Deserialize)]
 pub(crate) struct UserRowJson {
     pub(crate) name: String,
@@ -228,7 +226,7 @@ pub(crate) struct UserRowJson {
     pub(crate) placeholder: bool,
 }
 
-/// Every account, sorted by name. Operators only (SPEC 19.6).
+/// Every account, sorted by name. Operators only.
 pub(crate) async fn list_users(
     State(state): State<AppState>,
     Extension(user): Extension<User>,
@@ -264,7 +262,7 @@ pub(crate) async fn list_users(
 pub(crate) struct ConfigJson {
     pub(crate) base_domain: String,
     pub(crate) instance_domain: String,
-    /// The documented database path (SPEC 16.3).
+    /// The documented database path.
     pub(crate) db_path: String,
     pub(crate) defaults: DefaultsJson,
     pub(crate) reserved_names: Vec<String>,
@@ -274,8 +272,7 @@ pub(crate) struct ConfigJson {
     pub(crate) settings: Vec<crate::Setting>,
 }
 
-/// The deployment's settings as `serve` read them. Operators only
-/// (SPEC 19.6). It holds no secret: the configuration file's keys and
+/// The deployment's settings as `serve` read them. Operators only. It holds no secret: the configuration file's keys and
 /// client secrets never reach the API.
 pub(crate) async fn show_config(
     State(state): State<AppState>,

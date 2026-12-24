@@ -1,4 +1,4 @@
-//! The first-boot seed settle rule as a state machine (SPEC 14.7).
+//! The first-boot seed settle rule as a state machine.
 //!
 //! The seed ISO holds the owner's public keys, so it is detached and deleted
 //! once the guest has run without a break for [`SETTLE`]: a guest that stops

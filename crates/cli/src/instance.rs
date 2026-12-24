@@ -1,4 +1,4 @@
-//! Lifecycle commands from SPEC 18.1: `new`, `rm`, `start`, `stop`, `restart`,
+//! Lifecycle commands: `new`, `rm`, `start`, `stop`, `restart`,
 //! `rename`, `cp`, `resize`, and `console`.
 
 use std::io::{Read, Write};
@@ -109,8 +109,8 @@ impl Cli {
         let Some(instance) = self.resolve_owned(env, &name).await else {
             return 1;
         };
-        // SPEC 14.2: rm asks for confirmation; --force is for scripts. The
-        // prompt names the instance (SPEC 17.4).
+        // Rm asks for confirmation; --force is for scripts. The
+        // prompt names the instance.
         if !flags.booleans.get("force").copied().unwrap_or(false)
             && !confirm(
                 env.input,
@@ -165,7 +165,7 @@ impl Cli {
             Ok(result) => result,
             Err(error) => return env.fail(error),
         };
-        // SPEC 14.2: report which path the stop took.
+        // Report which path the stop took.
         match result {
             StopResult::Graceful => {
                 let _ = writeln!(env.out, "stop: {name} shut down after the ACPI request");
@@ -211,7 +211,7 @@ impl Cli {
         if let Err(error) = validate_name(&new_name, &self.options.reserved_names) {
             return env.fail_message(error);
         }
-        // SPEC 10.3: confirm when visibility is public, stating two facts: the
+        // Confirm when visibility is public, stating two facts: the
         // old URL stops working (no redirect), and the SSH user name changes.
         if instance.visibility == bento_types::Visibility::Public {
             let prompt = format!(
@@ -245,7 +245,7 @@ impl Cli {
         let Some(source) = self.resolve_managed(env, &source_name).await else {
             return 1;
         };
-        // SPEC 14.2: cp copies a stopped instance.
+        // Cp copies a stopped instance.
         if source.state != State::Stopped {
             return env.fail_message(format!(
                 "cp: the source {:?} must be stopped, its state is {}",
@@ -259,7 +259,7 @@ impl Cli {
             owner_id: env.user.id,
             name: target,
             image: source.image_name.clone(),
-            // The copy stays on the source's architecture (SPEC 6.2).
+            // The copy stays on the source's architecture.
             arch: Some(source.arch),
             vcpu: source.vcpu,
             memory_mib: source.memory_mib,

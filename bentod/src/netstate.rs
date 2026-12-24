@@ -1,4 +1,4 @@
-//! The desired network state of each machine (SPEC 9).
+//! The desired network state of each machine.
 //!
 //! One function answers for every machine, this one included: the
 //! controller applies its own answer and sends each runner its own, so both
@@ -16,13 +16,13 @@ use bento_types::{Handover, SlotNumber, SlotState};
 use bento_types::{Host, HostId, UserId, Visibility};
 
 /// Why a slot gets no route on a machine. A guessed route black-holes the
-/// traffic while the machine looks healthy (SPEC 9.4), so each case
+/// traffic while the machine looks healthy, so each case
 /// is left unrouted and logged.
 #[derive(Debug, thiserror::Error)]
 enum Unrouted {
     #[error("its machine has no underlay address")]
     NoUnderlay,
-    #[error("slot is moving and has no single owner (SPEC 9.1)")]
+    #[error("slot is moving and has no single owner")]
     Moving,
 }
 
@@ -45,7 +45,7 @@ fn route_to(
 
 /// Builds the desired network state of `host_id`. `controller_host_id` runs
 /// the frontends, which may reach a guest's published ports from off-machine
-/// (SPEC 9.7, rule R7).
+/// (rule R7).
 pub(crate) async fn machine_network(
     store: &Store,
     plan: Plan,
@@ -57,7 +57,7 @@ pub(crate) async fn machine_network(
     let hosts = store.hosts().await?;
     let by_id: HashMap<HostId, &Host> = hosts.iter().map(|host| (host.id, host)).collect();
 
-    // A route for every slot another machine owns (SPEC 9.4).
+    // A route for every slot another machine owns.
     let mut remote_slots = Vec::new();
     for slot in store.slots().await? {
         if slot.owner_host_id == host_id {
@@ -104,7 +104,7 @@ pub(crate) async fn machine_network(
     }
 
     // Every user gets a bridge on every machine, not only users with an
-    // instance here (SPEC 9.4).
+    // instance here.
     let mut users = Vec::new();
     for user in store.users().await? {
         let subnet = user.subnet;
@@ -131,10 +131,9 @@ pub(crate) async fn machine_network(
             .collect()
     };
 
-    // A guest may reach no machine's endpoint or underlay address
-    // (SPEC 15.1); the controller address is among them. Names that
+    // A guest may reach no machine's endpoint or underlay address; the controller address is among them. Names that
     // are not IPv4 are skipped: config validation refuses them before a host
-    // goes active (SPEC 4.3).
+    // goes active.
     let mut management: Vec<Ipv4Addr> = hosts
         .iter()
         .flat_map(|host| {
@@ -192,7 +191,7 @@ mod tests {
         let store = Store::open(directory.path().join("bento.db"))
             .await
             .unwrap();
-        // The first machine takes slot 0 by itself (SPEC 9.1).
+        // The first machine takes slot 0 by itself.
         let konata = store
             .ensure_host(KONATA, "konata", "qemu:///system")
             .await
@@ -293,7 +292,7 @@ mod tests {
         assert!(here.frontends.is_empty());
 
         // tsukasa's guests are reached over the underlay, so it permits
-        // konata's address (SPEC 9.7, rule R7).
+        // konata's address (rule R7).
         let there = machine_network(&store, plan(), HIGH_PORTS, tsukasa, konata)
             .await
             .unwrap();
@@ -310,8 +309,7 @@ mod tests {
     #[tokio::test]
     async fn every_user_gets_a_bridge_on_every_machine() {
         // A machine carries a bridge for a user it runs nothing for, so
-        // the gateway exists before an instance is placed there
-        // (SPEC 9.4).
+        // the gateway exists before an instance is placed there.
         let (_dir, store, _konata, tsukasa) = fleet().await;
         let there = machine_network(&store, plan(), HIGH_PORTS, tsukasa, tsukasa)
             .await
@@ -328,7 +326,7 @@ mod tests {
     #[tokio::test]
     async fn a_machine_with_no_underlay_gets_no_route_rather_than_a_guess() {
         // An invented next hop black-holes the traffic and still looks
-        // like a healthy machine (SPEC 9.4), so a slot whose owner
+        // like a healthy machine, so a slot whose owner
         // has no address is left unrouted and logged.
         let (_dir, store, konata, tsukasa) = fleet().await;
         store

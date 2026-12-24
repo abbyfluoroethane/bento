@@ -21,7 +21,7 @@ const PUBLIC_KEY: &str =
 async fn an_instance_runs_through_its_whole_lifecycle() {
     let mut bento = Bento::start().await;
 
-    // The token identifies the seeded account (SPEC 13).
+    // The token identifies the seeded account.
     let whoami = bento.get("/api/whoami").await.expect_status(200);
     assert_eq!(whoami.json()["user"]["name"], USER_NAME);
     assert_eq!(
@@ -31,7 +31,7 @@ async fn an_instance_runs_through_its_whole_lifecycle() {
     );
 
     // `fetch-images` ran during setup, so the allowlisted image has a
-    // current checksum (SPEC 7.1).
+    // current checksum.
     let images = bento.get("/api/images").await.expect_status(200);
     let image = images
         .json()
@@ -63,7 +63,7 @@ async fn an_instance_runs_through_its_whole_lifecycle() {
         "image has no stored version: {image}"
     );
 
-    // The owner's key rides into the guest through the seed ISO (SPEC 6.3).
+    // The owner's key rides into the guest through the seed ISO.
     bento
         .post("/api/ssh-keys", json!({ "public_key": PUBLIC_KEY }))
         .await
@@ -98,7 +98,7 @@ async fn an_instance_runs_through_its_whole_lifecycle() {
     );
 
     // libvirt holds a domain that Bento defined, started, and left with
-    // autostart off, because Bento restores state itself (SPEC 14.5).
+    // autostart off, because Bento restores state itself.
     let domain = bento
         .libvirtd
         .domain("web")
@@ -112,7 +112,7 @@ async fn an_instance_runs_through_its_whole_lifecycle() {
         domain.xml
     );
 
-    // The overlay disk and the seed ISO both landed (SPEC 6.3).
+    // The overlay disk and the seed ISO both landed.
     let files = bento.storage_files();
     assert!(
         files.iter().any(|name| name.ends_with(".qcow2")),
@@ -141,7 +141,7 @@ async fn an_instance_runs_through_its_whole_lifecycle() {
     );
 
     // --- rename ---------------------------------------------------------
-    // Renaming needs the instance stopped (SPEC 10.3), which is why it
+    // Renaming needs the instance stopped, which is why it
     // comes between the stop and the start.
     let renamed = bento
         .post(
@@ -150,11 +150,7 @@ async fn an_instance_runs_through_its_whole_lifecycle() {
         )
         .await
         .expect_status(200);
-    assert_eq!(
-        renamed.json()["uuid"],
-        uuid,
-        "rename must keep the UUID (SPEC 10.3)"
-    );
+    assert_eq!(renamed.json()["uuid"], uuid, "rename must keep the UUID");
     assert_eq!(renamed.json()["name"], "api");
 
     // --- start again ----------------------------------------------------
@@ -190,7 +186,7 @@ async fn an_instance_runs_through_its_whole_lifecycle() {
         bento.storage_files()
     );
 
-    // An orderly stop releases the controller lease (SPEC 15.4).
+    // An orderly stop releases the controller lease.
     bento.shutdown();
 }
 
@@ -199,7 +195,7 @@ async fn the_host_gets_a_network_and_a_firewall_for_every_user() {
     let bento = Bento::start().await;
     let subnet = bento.user_subnet.clone();
 
-    // Startup defines and starts the user's libvirt network (SPEC 9.2).
+    // Startup defines and starts the user's libvirt network.
     let network = bento
         .libvirtd
         .network(&bento.user_network)
@@ -219,7 +215,7 @@ async fn the_host_gets_a_network_and_a_firewall_for_every_user() {
         "the user network is not set to autostart"
     );
 
-    // And loads one whole-table nftables ruleset (SPEC 9.7).
+    // And loads one whole-table nftables ruleset.
     let ruleset = bento.nft_rulesets();
     assert!(
         ruleset.contains("table inet bento"),
@@ -244,7 +240,7 @@ async fn a_request_larger_than_the_host_is_refused() {
 
     // The ceiling is the host this suite runs on, so the request has to
     // be absurd rather than merely large for the assertion to hold on
-    // every machine (SPEC 8.1). A petabyte of RAM is safely absurd.
+    // every machine. A petabyte of RAM is safely absurd.
     let response = bento
         .post(
             "/api/instances",
@@ -336,7 +332,7 @@ async fn an_overlay_is_backed_by_the_fetched_image() {
         backing.display()
     );
 
-    // An orderly SIGTERM stop releases the controller lease (SPEC 15.4).
+    // An orderly SIGTERM stop releases the controller lease.
     bento.shutdown();
 }
 
@@ -359,7 +355,7 @@ async fn reconcile_finds_nothing_to_report() {
     bento.wait_for_state("web", "running").await;
 
     // The database and libvirt agree, so the operator command reports no
-    // disagreement (SPEC 18.1). It runs after shutdown so that it, not the
+    // disagreement. It runs after shutdown so that it, not the
     // control plane, holds the database.
     bento.shutdown();
     let report = bento.run_subcommand(&["reconcile"]);

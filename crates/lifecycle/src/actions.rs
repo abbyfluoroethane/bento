@@ -64,7 +64,7 @@ impl Manager {
 
     /// An action that finds the row `provisioning` has met a create that a
     /// crash cut short, or a row that a failed create kept. The domain may
-    /// be missing or half built, so only a remove may act (SPEC 14.4).
+    /// be missing or half built, so only a remove may act.
     pub(crate) fn refuse_provisioning(instance: &Instance) -> Result<()> {
         if instance.state == State::Provisioning {
             return Err(Error::StillProvisioning(instance.name.clone()));
@@ -72,7 +72,7 @@ impl Manager {
         Ok(())
     }
 
-    /// Starts a stopped instance and records desired running (SPEC 14.2).
+    /// Starts a stopped instance and records desired running.
     pub async fn start(&self, uuid: InstanceId) -> Result<()> {
         let (_guard, instance) = self.locked_instance(uuid).await?;
         Self::refuse_provisioning(&instance)?;
@@ -86,14 +86,14 @@ impl Manager {
 
     /// Starts the domain for an SSH or web terminal connection. It leaves
     /// the desired state alone, so a later host reboot returns the instance
-    /// to what the user last asked for (SPEC 12, 14.1).
+    /// to what the user last asked for.
     pub async fn start_for_connection(&self, uuid: InstanceId) -> Result<()> {
         let (_guard, instance) = self.locked_instance(uuid).await?;
         Self::refuse_provisioning(&instance)?;
         let hyp = self.hyp_for(&instance).await?;
         // The row can say `stopped` while a guest reboot or another session
         // already runs the domain, and libvirt refuses to start a running
-        // domain. libvirt is authoritative (SPEC 14.1). Any other answer
+        // domain. libvirt is authoritative. Any other answer
         // falls through to the start, which reports it.
         if matches!(hyp.state(&instance.name).await, Ok(State::Running)) {
             return Ok(());
@@ -167,7 +167,7 @@ impl Manager {
 
     /// Requests ACPI shutdown, waits, and only then destroys. Desired
     /// stopped is persisted before the wait, so a crash cannot restore the
-    /// instance running (SPEC 14.2).
+    /// instance running.
     pub async fn stop(&self, uuid: InstanceId) -> Result<StopResult> {
         let (_guard, instance) = self.locked_instance(uuid).await?;
         Self::refuse_provisioning(&instance)?;
@@ -203,12 +203,12 @@ impl Manager {
         self.record_desired(uuid, DesiredCause::Restart).await
     }
 
-    /// Performs the four ordered steps of `rm` (SPEC 14.2): domain, files,
+    /// Performs the four ordered steps of `rm`: domain, files,
     /// shares, then released name. The store combines the last two in one
-    /// transaction. Nothing calls this on a timer (SPEC 2.3).
+    /// transaction. Nothing calls this on a timer.
     pub async fn remove(&self, uuid: InstanceId) -> Result<()> {
         // A `provisioning` row is allowed here and a missing domain is
-        // tolerated: this is how the user cleans up (SPEC 14.4). The lock
+        // tolerated: this is how the user cleans up. The lock
         // makes a remove wait for a create of the same instance to end.
         let (_guard, instance) = self.locked_instance(uuid).await?;
         match self.hyp_for(&instance).await?.remove(&instance.name).await {
@@ -217,7 +217,7 @@ impl Manager {
         }
         // Only the machine that ran the instance can delete its files. A
         // runner does so when it undefines the domain, so this is a no-op
-        // for an instance that ran elsewhere (SPEC 15.6).
+        // for an instance that ran elsewhere.
         if let Err(error) = self.fleet.deprovision(instance.host_id, &instance).await {
             tracing::warn!(
                 instance = %instance.name,
@@ -368,7 +368,7 @@ impl Manager {
     }
 
     /// Grows the overlay on the machine that holds it: this machine with
-    /// its own resizer, any other through its runner (SPEC 15.6).
+    /// its own resizer, any other through its runner.
     async fn grow_disk(&self, instance: &Instance, disk_gib: u64) -> Result<()> {
         if instance.host_id == self.host_id {
             return self
@@ -405,7 +405,7 @@ impl Manager {
     }
 
     /// Asks the machine that runs `instance` to define it again, with the
-    /// facts that machine renders into its own XML (SPEC 15.6).
+    /// facts that machine renders into its own XML.
     /// `previous_name` is the domain name libvirt has now, for a rename.
     pub(crate) async fn redefine_elsewhere(
         &self,

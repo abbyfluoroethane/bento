@@ -1,6 +1,5 @@
 //! OIDC login for the dashboard, session cookies,
-//! per-request authorization against owner and shares, and API tokens
-//! (SPEC 11.4, 13).
+//! per-request authorization against owner and shares, and API tokens.
 //!
 //! The session cookie identifies the user and nothing else. Authorization
 //! runs per request against owner and shares keyed by instance UUID, so a
@@ -59,8 +58,7 @@ pub enum Error {
     #[error("token expired")]
     TokenExpired,
     /// The OIDC login succeeded but no users row has the presented
-    /// subject and no provisioner is configured, so signups are closed
-    /// (SPEC 13).
+    /// subject and no provisioner is configured, so signups are closed.
     #[error("no account for OIDC subject")]
     NoAccount,
     #[error("storing an API token failed")]
@@ -96,12 +94,12 @@ pub trait UserStore: Send + Sync {
     async fn user_by_id(&self, id: UserId) -> std::result::Result<Option<User>, BackendError>;
 }
 
-/// Answers the per-request authorization question of SPEC 13.
+/// Answers whether one request may reach one instance.
 #[async_trait]
 pub trait AccessStore: Send + Sync {
     /// Reports whether the user owns the instance with the given UUID or
     /// holds a shares row keyed on that UUID. It must key on the UUID,
-    /// never on the name (SPEC 16.1).
+    /// never on the name.
     async fn has_access(
         &self,
         instance_uuid: InstanceId,
@@ -109,7 +107,7 @@ pub trait AccessStore: Send + Sync {
     ) -> std::result::Result<bool, BackendError>;
 }
 
-/// Persists API tokens. Only the hash of a token is stored (SPEC 13).
+/// Persists API tokens. Only the hash of a token is stored.
 #[async_trait]
 pub trait TokenStore: Send + Sync {
     /// Inserts a token row. `None` means the token does not expire.
@@ -130,7 +128,7 @@ pub trait TokenStore: Send + Sync {
 
 /// Whether a name belongs to an instance. The post-login redirect checks
 /// this because the instance domain can hold names that point at another
-/// host (SPEC 13).
+/// host.
 #[async_trait]
 pub trait InstanceNames: Send + Sync {
     /// Whether an instance of this name exists. An error reads as "no".
@@ -140,10 +138,10 @@ pub trait InstanceNames: Send + Sync {
 /// Ties sessions, OIDC login, authorization, and API tokens together.
 pub struct Service {
     base_domain: String,
-    /// The domain instances publish under (SPEC 10.1).
+    /// The domain instances publish under.
     instance_domain: String,
     /// `Domain` of the session cookie: the longest suffix that the base and
-    /// instance domains share (SPEC 13.3).
+    /// instance domains share.
     cookie_domain: String,
     /// Resolves a label to an instance for the redirect check. `None`
     /// refuses every host but the base domain.
@@ -173,19 +171,18 @@ pub(crate) struct Oidc {
 /// Everything a [`Service`] needs.
 pub struct ServiceConfig {
     /// The dashboard host. The session cookie covers it and the instance
-    /// domain (SPEC 13.3).
+    /// domain.
     pub base_domain: String,
-    /// The domain instances publish under (SPEC 10.1); `None` means the base
+    /// The domain instances publish under; `None` means the base
     /// domain.
     pub instance_domain: Option<String>,
     pub users: Arc<dyn UserStore>,
     pub access: Arc<dyn AccessStore>,
     pub tokens: Arc<dyn TokenStore>,
     pub sessions: Arc<dyn SessionStore>,
-    /// Backs the post-login redirect check (SPEC 13).
+    /// Backs the post-login redirect check.
     pub instance_names: Option<Arc<dyn InstanceNames>>,
-    /// With one, a verified login for an unknown subject creates the account
-    /// (SPEC 13); without one that login is refused, which is how an operator
+    /// With one, a verified login for an unknown subject creates the account; without one that login is refused, which is how an operator
     /// closes signups.
     pub provisioner: Option<Arc<dyn Provisioner>>,
     /// Backs the SSH key-linking page.
@@ -212,8 +209,7 @@ fn normalize_domain(domain: &str) -> String {
 
 /// The longest domain that is a suffix of both, by whole labels, with at least
 /// two labels so a cookie never covers a public suffix like `org`. When they
-/// share none, the base domain: a `private` instance then cannot sign in
-/// (SPEC 13.3).
+/// share none, the base domain: a `private` instance then cannot sign in.
 fn shared_domain(base: &str, instance: &str) -> String {
     let mut shared: Vec<&str> = base
         .rsplit('.')

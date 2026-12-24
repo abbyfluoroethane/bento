@@ -193,7 +193,7 @@ impl Store for FakeStore {
         comment: &str,
     ) -> Result<i64, BackendError> {
         let mut data = self.0.lock().unwrap();
-        // Like the store: a fingerprint is registered once (SPEC 13).
+        // Like the store: a fingerprint is registered once.
         if data
             .added_keys
             .iter()
@@ -740,8 +740,7 @@ async fn authorization() {
             vec!["rm", "--force", "theirs"],
             "only the owner",
         ),
-        // Alice can connect to "theirs". Changing it takes manage
-        // (SPEC 13.6); deleting and sharing it take the owner.
+        // Alice can connect to "theirs". Changing it takes manage; deleting and sharing it take the owner.
         (
             user(1, "alice"),
             vec!["rename", "theirs", "mine"],
@@ -1233,7 +1232,7 @@ async fn whoami() {
     for expected in ["alice", "alice@example.com", "10.100.0.0/24"] {
         assert!(output.contains(expected), "{output}");
     }
-    // No per-user limit is reported anywhere (SPEC 8.1).
+    // No per-user limit is reported anywhere.
     assert!(!output.contains("quota"), "{output}");
 }
 
@@ -1304,7 +1303,7 @@ async fn help_lines_up_in_one_column() {
 }
 
 /// The published URL follows the instance domain while the SSH host stays on
-/// the control plane (SPEC 10.1).
+/// the control plane.
 #[tokio::test]
 async fn visibility_message_uses_the_instance_domain() {
     let (_, _, cli) = fixture();

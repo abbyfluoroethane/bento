@@ -10,7 +10,7 @@ use time::OffsetDateTime;
 use tokio::{io::AsyncRead, io::AsyncWrite};
 
 /// Starts through the lifecycle manager, which routes by host, and keeps the
-/// desired state (SPEC 12 step 7, 15.6).
+/// desired state.
 pub(crate) struct Starter(pub(crate) Arc<bento_lifecycle::Manager>);
 
 #[async_trait]
@@ -23,8 +23,7 @@ impl bento_sshfront::Starter for Starter {
     }
 }
 
-/// The web terminal (SPEC 17.6) runs the SSH frontend's own path to the guest
-/// (SPEC 12 steps 7 to 10), so the two cannot drift.
+/// The web terminal runs the SSH frontend's own path to the guest, so the two cannot drift.
 pub(crate) struct Console(pub(crate) bento_sshfront::Server);
 
 #[async_trait]
@@ -71,10 +70,10 @@ impl bento_api::Console for Console {
     }
 }
 
-/// How long a key-linking link stays usable (SPEC 13.2).
+/// How long a key-linking link stays usable.
 const LINK_TTL: Duration = Duration::from_secs(180);
 
-/// Mints the links the SSH frontend hands to unknown keys (SPEC 13.2).
+/// Mints the links the SSH frontend hands to unknown keys.
 pub(crate) struct Linker {
     pub(crate) store: Store,
     pub(crate) base_domain: String,

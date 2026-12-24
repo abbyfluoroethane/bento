@@ -23,7 +23,7 @@ use crate::run::Cmd;
 use crate::systemd::{self, UNITS, UnitAction, UnitStatus};
 use crate::ui;
 
-/// Screens (SPEC 19.4).
+/// Screens.
 pub const TABS: [&str; 5] = ["Services", "Fleet", "Install", "Config", "Host"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -97,8 +97,7 @@ pub enum Outcome {
 pub struct App {
     pub paths: Paths,
     pub euid: u32,
-    /// The key of this machine's host row, not its drifting hostname
-    /// (SPEC 16.1).
+    /// The key of this machine's host row, not its drifting hostname.
     pub machine_id: Option<String>,
     /// Decides the units the Services and Install tabs expect and the
     /// fleet view.
@@ -255,7 +254,7 @@ impl App {
             .min(self.runner_count().saturating_sub(1));
     }
 
-    /// The SPEC 4.2 requirements, the same ones `bentod serve` checks before
+    /// The host requirements, the same ones `bentod serve` checks before
     /// it starts. The monitor is not root, so a failure that only root
     /// would fix shows as skipped.
     fn host_checks(&self) -> Vec<Requirement> {
@@ -422,7 +421,7 @@ impl App {
     /// Why the selected unit cannot take `action`, if it cannot. A
     /// left-over unit file of a unit the role does not run can be stopped,
     /// disabled, and read, but never started: a proxy on a runner is what
-    /// DEPLOYING.md 6 rules out (SPEC 3.4).
+    /// DEPLOYING.md 6 rules out.
     fn refuse_unit_action(&self, action: UnitAction) -> Option<Modal> {
         let unit = self.selected_unit();
         let not_this_role = || {
@@ -455,8 +454,7 @@ impl App {
     }
 
     /// The Fleet tab reads; it does not dispatch. Every change to a
-    /// runner goes through the controller, which holds the lease
-    /// (SPEC 15.4), so what the keys here offer is the operator
+    /// runner goes through the controller, which holds the lease, so what the keys here offer is the operator
     /// command that reports more than one screen can hold.
     fn on_fleet_key(&mut self, key: Key) -> Outcome {
         let Key::Char(c) = key else {
@@ -841,7 +839,7 @@ pub fn units_older_than(
 ///
 /// `role` marks which of them this machine is meant to run. Every unit
 /// keeps its row either way: a controller unit left running on a runner
-/// is exactly what an operator has to see (SPEC 3.4).
+/// is exactly what an operator has to see.
 pub fn merge_units(parsed: &[UnitStatus], role: Role) -> Vec<UnitStatus> {
     UNITS
         .iter()

@@ -1,5 +1,5 @@
 <script lang="ts">
-	// Operator pages (SPEC 19.6). The server refuses others with 403; this
+	// Operator pages. The server refuses others with 403; this
 	// says so before the request.
 	import ShieldIcon from 'phosphor-svelte/lib/Shield';
 	import * as Empty from '#lib/components/ui/empty/index.js';

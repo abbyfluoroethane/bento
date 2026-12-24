@@ -1,4 +1,4 @@
-//! The measurements behind the dashboard charts (SPEC 17.7).
+//! The measurements behind the dashboard charts.
 //!
 //! A task in `serve` reads every machine every 30 seconds into a ring buffer
 //! per series. The buffer holds 24 hours, the widest window the API accepts.
@@ -154,7 +154,7 @@ impl InstanceState {
 /// The series of one machine.
 #[derive(Debug, Default)]
 struct HostState {
-    /// A chart label; the host row id is the key (SPEC 16.1).
+    /// A chart label; the host row id is the key.
     name: String,
     cpu_pct: Series,
     memory_used_mib: Series,
@@ -341,7 +341,7 @@ impl SamplerTask {
                 return;
             }
         };
-        // A retired machine holds no guests and is not charted (SPEC 21.5).
+        // A retired machine holds no guests and is not charted.
         let hosts: Vec<_> = hosts
             .into_iter()
             .filter(|host| host.placement != bento_types::Placement::Removed)
@@ -401,8 +401,7 @@ impl SamplerTask {
     }
 
     /// Asks another machine what it and its guests are using. One that does
-    /// not answer is still listed, with the size it last reported
-    /// (SPEC 17.7).
+    /// not answer is still listed, with the size it last reported.
     async fn read_remote(&self, host: &bento_types::Host, instances: &[Instance], at: i64) {
         let samples = match &self.remote {
             Some(remote) => match remote.sample(host).await {
@@ -992,8 +991,7 @@ mod tests {
     #[test]
     fn an_instance_that_is_no_longer_read_leaves_the_account_total() {
         // A stopped VM, or a VM on a runner that does not answer, sends no
-        // reading. Its last rate and memory must not stay in the total
-        // (SPEC 17.7).
+        // reading. Its last rate and memory must not stay in the total.
         let sampler = sampler();
         sampler.record_host(HOST, HOST_NAME, reading(1000, 850), now());
         let t = now();

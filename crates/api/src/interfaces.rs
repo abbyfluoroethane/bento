@@ -47,14 +47,13 @@ pub enum StoreError {
     NotFound,
     #[error("name is taken by an existing instance")]
     NameTaken,
-    /// The fingerprint is already registered (SPEC 13).
+    /// The fingerprint is already registered.
     #[error("that SSH key is already registered")]
     SshKeyTaken,
-    /// Every runner refused the request (SPEC 8.2).
+    /// Every runner refused the request.
     #[error("no runner can take this instance: {reasons}")]
     NoPlacement { reasons: String },
-    /// A create or resize would provision more than the host holds
-    /// (SPEC 8.1). There is no per-user limit to report.
+    /// A create or resize would provision more than the host holds. There is no per-user limit to report.
     #[error(
         "the host has no room: the {resource} limit is {limit}, {used} provisioned, {requested} requested"
     )]
@@ -136,7 +135,7 @@ pub trait Store: Send + Sync + 'static {
 
     async fn images(&self) -> Result<Vec<bento_types::Image>, BackendError>;
     /// Per image and architecture: sources, holders, and instances on an
-    /// older version (SPEC 7.7).
+    /// older version.
     async fn image_status(&self) -> Result<Vec<bento_types::ImageStatus>, BackendError>;
     /// The architectures of the machines that take new instances.
     async fn fleet_arches(&self) -> Result<Vec<bento_types::Arch>, BackendError>;
@@ -151,7 +150,7 @@ pub trait Store: Send + Sync + 'static {
     async fn ssh_keys_for_user(&self, user_id: UserId) -> Result<Vec<SshKey>, BackendError>;
     async fn delete_ssh_key(&self, user_id: UserId, key_id: i64) -> Result<(), BackendError>;
 
-    /// Writes a consistent snapshot with the SQLite backup API (SPEC 16.3).
+    /// Writes a consistent snapshot with the SQLite backup API.
     /// `destination` must not exist.
     async fn dump_db(&self, destination: &Path) -> Result<(), BackendError>;
 }
@@ -183,7 +182,7 @@ pub struct ResizeSpec {
     pub restart: bool,
 }
 
-/// The consumer-side view of instance lifecycle orchestration (SPEC 14).
+/// The consumer-side view of instance lifecycle orchestration.
 /// Every operation touching libvirt, an overlay, the firewall, or cloud-init
 /// goes through this interface.
 #[async_trait]
@@ -194,8 +193,7 @@ pub trait Lifecycle: Send + Sync + 'static {
     async fn stop(&self, uuid: InstanceId) -> Result<(), BackendError>;
     async fn restart(&self, uuid: InstanceId) -> Result<(), BackendError>;
     async fn rename(&self, uuid: InstanceId, new_name: &str) -> Result<(), BackendError>;
-    /// Clones the stopped instance `source` into a new one owned by `owner`
-    /// (SPEC 14.2 `cp`). The spec keeps the source's image and architecture.
+    /// Clones the stopped instance `source` into a new one owned by `owner`. The spec keeps the source's image and architecture.
     async fn copy(
         &self,
         owner: User,
@@ -205,11 +203,11 @@ pub trait Lifecycle: Send + Sync + 'static {
     async fn resize(&self, uuid: InstanceId, spec: ResizeSpec) -> Result<(), BackendError>;
 
     /// This lives on the lifecycle because a port change must also reload the
-    /// nftables table (SPEC 9.7, rule R1).
+    /// nftables table (rule R1).
     async fn set_http_port(&self, uuid: InstanceId, port: u16) -> Result<(), BackendError>;
 
     /// This lives here for the same reason: published ports follow visibility,
-    /// and SPEC 9.7 reloads the whole table on every change.
+    /// and every change reloads the whole table.
     async fn set_visibility(
         &self,
         uuid: InstanceId,
@@ -218,7 +216,7 @@ pub trait Lifecycle: Send + Sync + 'static {
 }
 
 /// Resolves the user behind a request. An error means the request is
-/// unauthenticated and the API answers HTTP 401 (SPEC 13).
+/// unauthenticated and the API answers HTTP 401.
 #[async_trait]
 pub trait Authenticator: Send + Sync + 'static {
     async fn user_from_headers(&self, headers: &HeaderMap) -> Result<User, BackendError>;
@@ -271,13 +269,13 @@ pub struct UserMetrics {
     pub placeholder: bool,
 }
 
-/// Resource measurements behind the dashboard charts (SPEC 17.7). The
+/// Resource measurements behind the dashboard charts. The
 /// binary wires the sampler that reads the host and libvirt.
 /// [`crate::PlaceholderMetrics`] generates plausible figures instead, for
 /// the tests and the dashboard preview server.
 #[async_trait]
 pub trait Metrics: Send + Sync + 'static {
-    /// Returns one series per runner, sorted by host ID (SPEC 17.7).
+    /// Returns one series per runner, sorted by host ID.
     /// Bento deliberately returns no deployment total. Memory on machines
     /// that cannot share it does not describe a machine that exists.
     async fn hosts(&self, window: std::time::Duration) -> Result<Vec<HostMetrics>, BackendError>;
@@ -304,7 +302,7 @@ pub struct TerminalSize {
     pub rows: u32,
 }
 
-/// The browser side of one web terminal (SPEC 17.6).
+/// The browser side of one web terminal.
 pub struct ConsoleTerminal {
     /// The size of the first PTY.
     pub size: TerminalSize,
@@ -331,7 +329,7 @@ pub enum ConsoleEnd {
 }
 
 /// Joins a web terminal to a shell in an instance, as the SSH frontend
-/// joins an SSH session (SPEC 12, 17.6). The caller has
+/// joins an SSH session. The caller has
 /// checked the access. The binary wires the SSH frontend; tests use a fake.
 #[async_trait]
 pub trait Console: Send + Sync + 'static {

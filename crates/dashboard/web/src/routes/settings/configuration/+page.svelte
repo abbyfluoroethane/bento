@@ -1,6 +1,6 @@
 <script lang="ts">
-	// The deployment as `serve` read it (SPEC 19.6): every configuration key
-	// with secrets hidden, the image status, and the database copy (SPEC 16.3).
+	// The deployment as `serve` read it: every configuration key
+	// with secrets hidden, the image status, and the database copy.
 	// The file is the source of truth; an operator edits it and restarts.
 	import DownloadIcon from 'phosphor-svelte/lib/DownloadSimple';
 	import SearchIcon from 'phosphor-svelte/lib/MagnifyingGlass';

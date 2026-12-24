@@ -49,7 +49,7 @@ const PROC_CONNECT_LIST_ALL_DOMAINS: u32 = 273;
 /// The longest one libvirt exchange, or one handshake, may take. Start and
 /// destroy are the slowest calls and take seconds, so only a hung daemon
 /// reaches this; without it a hung daemon would block every caller on the
-/// shared socket (SPEC 5).
+/// shared socket.
 const CALL_DEADLINE: Duration = Duration::from_secs(120);
 
 const AUTH_NONE: i32 = 0;
@@ -244,7 +244,7 @@ impl Transport {
     }
 }
 
-/// Where a [`RpcApi`] stands with its socket (SPEC 5).
+/// Where a [`RpcApi`] stands with its socket.
 ///
 /// ```text
 /// Disconnected --open--> Connected --call cut short or I/O error--> Poisoned
@@ -301,7 +301,7 @@ impl Link {
 /// One libvirt connection that outlives the daemon behind it. virtqemud
 /// restarts on a package update and an idle daemon can exit, each closing
 /// the socket, so a runner must reconnect instead of failing every call
-/// until it restarts (SPEC 5).
+/// until it restarts.
 #[derive(Debug)]
 pub(crate) struct RpcApi {
     path: PathBuf,

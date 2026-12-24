@@ -1,5 +1,5 @@
 <script lang="ts">
-	// The primary view (SPEC 17.4): one row per VM, sorted by name. Built from
+	// The primary view: one row per VM, sorted by name. Built from
 	// the dashboard block's data table: view tabs with counts, a column
 	// picker, and paging.
 	import ColumnsIcon from 'phosphor-svelte/lib/Columns';

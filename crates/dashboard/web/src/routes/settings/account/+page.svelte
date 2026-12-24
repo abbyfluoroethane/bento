@@ -1,6 +1,5 @@
 <script lang="ts">
-	// The account tab: who you are, your SSH keys (SPEC 18.1 `ssh-key`,
-	// `whoami`), how the dashboard looks, and sign-out.
+	// The account tab: who you are, your SSH keys, how the dashboard looks, and sign-out.
 	import KeyRoundIcon from 'phosphor-svelte/lib/Key';
 	import LogOutIcon from 'phosphor-svelte/lib/SignOut';
 	import { toast } from 'svelte-sonner';

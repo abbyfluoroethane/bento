@@ -6,7 +6,7 @@ use time::OffsetDateTime;
 
 use crate::{Error, Result, Store, format_time, parse_time};
 
-/// What holds a name right now (SPEC 10.2).
+/// What holds a name right now.
 #[derive(Debug, PartialEq, Eq)]
 enum NameState {
     /// A live instance holds it, and nobody can take it.
@@ -73,8 +73,8 @@ impl NameState {
 }
 
 impl Store {
-    /// Checks whether a user may take a name (SPEC 10.2). The error carries
-    /// the remaining cooldown for the CLI message (SPEC 18.1). The check is
+    /// Checks whether a user may take a name. The error carries
+    /// the remaining cooldown for the CLI message. The check is
     /// advisory: create and rename repeat it in their own transactions.
     pub async fn claim_name(
         &self,
@@ -88,8 +88,7 @@ impl Store {
             .await
     }
 
-    /// A name's release record, which stays after the cooldown ends
-    /// (SPEC 16.1).
+    /// A name's release record, which stays after the cooldown ends.
     pub async fn released_name(&self, name: impl Into<String>) -> Result<ReleasedName> {
         let name = name.into();
         self.with_conn(move |conn| {
@@ -116,7 +115,7 @@ pub(crate) fn claim_name_tx(
 }
 
 /// Records a release from delete or rename. A second release of the same
-/// name replaces the row, so the cooldown restarts (SPEC 10.2).
+/// name replaces the row, so the cooldown restarts.
 pub(crate) fn release_name_tx(
     tx: &Transaction<'_>,
     name: &str,

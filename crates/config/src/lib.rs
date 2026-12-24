@@ -1,6 +1,6 @@
 //! The operator configuration for `bentod`, loaded from a TOML file.
 //!
-//! Every operator setting from SPEC 4.3 lives here, with its default.
+//! Every operator setting lives here, with its default.
 
 use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
@@ -14,7 +14,7 @@ mod view;
 pub use duration::{DurationError, HumanDuration, parse_duration};
 pub use view::{Entry, REDACTED};
 
-/// Defaults from SPEC.md.
+/// What each setting is when the file does not name it.
 pub mod defaults {
     use std::time::Duration;
 
@@ -23,26 +23,26 @@ pub mod defaults {
     pub const STORAGE_DIR: &str = "/var/lib/bento/storage";
     pub const DB_PATH: &str = "/var/lib/bento/bento.db";
     /// The runner listens on loopback until the operator sets an underlay
-    /// address (SPEC 15.1).
+    /// address.
     pub const RUNNER_LISTEN: &str = "127.0.0.1:10443";
-    /// Durable runner fencing state (SPEC 15.4).
+    /// Durable runner fencing state.
     pub const RUNNER_FENCE_DB: &str = "/var/lib/bento/runner.db";
     /// The runner fails closed when the clocks differ by more than this
-    /// value (SPEC 15.4).
+    /// value.
     pub const RUNNER_MAX_CLOCK_SKEW: Duration = Duration::from_secs(60);
-    /// SPEC 6.4: no overcommit.
+    /// No overcommit.
     pub const OVERCOMMIT_RATIO: f64 = 1.0;
-    /// The most vCPUs one instance may have (SPEC 8.1).
+    /// The most vCPUs one instance may have.
     pub const MAX_VCPU: u32 = 8;
-    /// SPEC 10.2. An operator may set `0s` for no cooldown; only an omitted
+    /// An operator may set `0s` for no cooldown; only an omitted
     /// key selects this value.
     pub const NAME_COOLDOWN: Duration = Duration::from_secs(24 * 3600);
-    /// Names an instance may not take (SPEC 10.4). `bento` and `www` are the
+    /// Names an instance may not take. `bento` and `www` are the
     /// names a visitor assumes belong to the deployment itself.
     pub const RESERVED_NAMES: [&str; 2] = ["www", "bento"];
-    /// SPEC 14.5.
+    /// How many instances a restore starts at a time.
     pub const RESTORE_BATCH_SIZE: u32 = 4;
-    /// Carved into user `/24`s, SPEC 9.2.
+    /// Carved into user `/24`s.
     pub const PRIVATE_RANGE: super::Ipv4Prefix = super::Ipv4Prefix {
         addr: std::net::Ipv4Addr::new(10, 100, 0, 0),
         bits: 16,
@@ -50,14 +50,13 @@ pub mod defaults {
     /// The control plane. Outside [`PROXY_PORT_MIN`]..[`PROXY_PORT_MAX`]
     /// because the proxy binds every port of that range.
     pub const LISTEN_HTTP: &str = "127.0.0.1:10080";
-    /// HTTP proxy main listener, SPEC 3, 11.1. Loopback, because it speaks
+    /// HTTP proxy main listener. Loopback, because it speaks
     /// plain HTTP and the TLS terminator in front forwards to it.
     pub const LISTEN_HTTPS: &str = "127.0.0.1:10443";
-    /// SSH frontend, SPEC 3.
+    /// SSH frontend.
     pub const LISTEN_SSH: &str = ":22";
-    /// SPEC 11.3.
+    /// The high ports the proxy binds, first and last.
     pub const PROXY_PORT_MIN: u16 = 3000;
-    /// SPEC 11.3.
     pub const PROXY_PORT_MAX: u16 = 9999;
     /// SSH host and frontend keys.
     pub const KEY_DIR: &str = "/var/lib/bento/keys";
@@ -68,7 +67,7 @@ pub mod defaults {
     /// `new` without `--disk`.
     pub const DISK_GIB: u64 = 20;
     /// Written into an instance's network configuration when `dns` is
-    /// unset (SPEC 9.2).
+    /// unset.
     pub const DNS: [std::net::IpAddr; 2] = [
         std::net::IpAddr::V4(std::net::Ipv4Addr::new(1, 1, 1, 1)),
         std::net::IpAddr::V4(std::net::Ipv4Addr::new(9, 9, 9, 9)),
@@ -88,7 +87,7 @@ pub enum Error {
     Toml(#[from] toml::de::Error),
     #[error("{key}: {problem}")]
     Invalid { key: &'static str, problem: String },
-    /// A key a past release read and this one refuses to ignore (SPEC 4.3).
+    /// A key a past release read and this one refuses to ignore.
     #[error("{key} is no longer supported: {advice}")]
     Retired {
         key: &'static str,
@@ -118,10 +117,10 @@ fn invalid(key: &'static str, problem: impl Into<String>) -> Error {
 }
 
 const TLS_ADVICE: &str = "Bento serves plain HTTP behind a TLS terminator such as Caddy \
-    (SPEC 11.1, DEPLOYING.md section 5); put one in front, bind listen.https to a loopback \
+    (DEPLOYING.md section 5); put one in front, bind listen.https to a loopback \
     address, and remove listen.tls and [acme]";
 
-/// A runner entry that names no usable next hop (SPEC 9.5).
+/// A runner entry that names no usable next hop.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum UnderlayError {
     #[error("endpoint {0:?} has no host part")]
@@ -166,42 +165,42 @@ pub enum ImageEntryError {
 #[derive(Debug, Clone)]
 pub struct Config {
     /// The control plane's domain, e.g. `bento.foid.space`. The dashboard,
-    /// the SSH frontend, and the OIDC callback all answer here (SPEC 1).
+    /// the SSH frontend, and the OIDC callback all answer here.
     pub base_domain: String,
     /// The domain an instance publishes under, e.g. `foid.space`. When the
-    /// file omits it, `parse` copies `base_domain` here (SPEC 10.1).
+    /// file omits it, `parse` copies `base_domain` here.
     pub instance_domain: String,
-    /// Names an instance may not take (SPEC 10.4). The computed reservation
+    /// Names an instance may not take. The computed reservation
     /// in `reserved` is applied on top of this list.
     pub reserved_names: Vec<String>,
     /// The libvirt connection URI.
     pub libvirt_uri: String,
-    /// Holds content-addressed image versions (SPEC 7.2).
+    /// Holds content-addressed image versions.
     pub image_dir: String,
     /// Holds instance overlay disks.
     pub storage_dir: String,
-    /// The SQLite database path (SPEC 16.1).
+    /// The SQLite database path.
     pub db_path: String,
-    /// The memory overcommit ratio (SPEC 6.4).
+    /// The memory overcommit ratio.
     pub overcommit_ratio: f64,
     /// The most vCPUs one instance may have, on a create, a copy, or a
-    /// resize (SPEC 8.1).
+    /// resize.
     pub max_vcpu: u32,
-    /// How long a released name is held (SPEC 10.2).
+    /// How long a released name is held.
     pub name_cooldown: HumanDuration,
-    /// The reboot-restore batch size (SPEC 14.5).
+    /// The reboot-restore batch size.
     pub restore_batch_size: u32,
-    /// The private range carved into user `/24`s (SPEC 9.2).
+    /// The private range carved into user `/24`s.
     pub private_range: Ipv4Prefix,
     /// Holds the SSH frontend host key and the key the frontend uses
-    /// toward the guests (SPEC 12). Both are created on first use.
+    /// toward the guests. Both are created on first use.
     pub key_dir: String,
     /// The resolvers written into every instance's cloud-init network
-    /// configuration (SPEC 9.2). Omitting the key selects
+    /// configuration. Omitting the key selects
     /// [`defaults::DNS`]; an explicit empty list is rejected.
     pub dns: Vec<IpAddr>,
     /// The user names allowed to use the operator-only dashboard
-    /// controls, such as the database download (SPEC 19.6).
+    /// controls, such as the database download.
     pub operators: Vec<String>,
 
     pub listen: Listen,
@@ -209,14 +208,14 @@ pub struct Config {
     pub oidc: Oidc,
     pub runner: Runner,
 
-    /// The runner endpoints the controller may call (SPEC 15.2).
+    /// The runner endpoints the controller may call.
     pub runners: Vec<RunnerEntry>,
 
-    /// The operator image allowlist (SPEC 7.1).
+    /// The operator image allowlist.
     pub images: Vec<ImageEntry>,
 
     /// Retired keys that still load: `listen.tls = "off"`, `[acme]` with it,
-    /// and `[bootc]`. Each process warns about them at startup (SPEC 4.3).
+    /// and `[bootc]`. Each process warns about them at startup.
     pub retired_keys: Vec<&'static str>,
 }
 
@@ -237,10 +236,10 @@ pub struct Runner {
 #[serde(deny_unknown_fields, default)]
 pub struct RunnerEntry {
     pub name: String,
-    /// Where the controller sends management requests (SPEC 15.2).
+    /// Where the controller sends management requests.
     pub endpoint: String,
     /// The next hop other machines use to reach this machine's guest
-    /// slots (SPEC 9.5).
+    /// slots.
     ///
     /// When absent it is the host part of `endpoint`. Set it to move guest
     /// traffic onto a tunnel while management traffic stays put.
@@ -250,7 +249,7 @@ pub struct RunnerEntry {
 impl RunnerEntry {
     /// The next hop for this machine's slot routes. An error rather than a
     /// guess: a wrong next hop is a black hole that looks like a healthy
-    /// runner (SPEC 9.4).
+    /// runner.
     pub fn underlay_address(&self) -> Result<std::net::Ipv4Addr, UnderlayError> {
         if let Some(underlay) = self.underlay {
             return Ok(underlay);
@@ -284,16 +283,16 @@ pub struct Listen {
     /// The control plane listen address (dashboard and API).
     pub http: String,
     /// The HTTP proxy's main listen address. The key keeps its old name; the
-    /// listener speaks plain HTTP behind a TLS terminator (SPEC 11.1).
+    /// listener speaks plain HTTP behind a TLS terminator.
     pub https: String,
     /// The SSH frontend listen address.
     pub ssh: String,
-    /// Bounds the extra proxy ports (SPEC 11.3).
+    /// Bounds the extra proxy ports.
     pub proxy_port_min: u16,
     pub proxy_port_max: u16,
 }
 
-/// `[listen]` as written. `tls` is retired (SPEC 11.1); see
+/// `[listen]` as written. `tls` is retired; see
 /// [`Config::retired_keys`].
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -306,7 +305,7 @@ struct RawListen {
     tls: Option<String>,
 }
 
-/// The shape of a `new` without flags (SPEC 18.1). An absent `image`
+/// The shape of a `new` without flags. An absent `image`
 /// selects the first allowlist entry.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields, default)]
@@ -317,7 +316,7 @@ pub struct Defaults {
     pub disk_gib: u64,
 }
 
-/// The dashboard identity settings (SPEC 13).
+/// The dashboard identity settings.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct Oidc {
@@ -326,7 +325,7 @@ pub struct Oidc {
     pub client_id: String,
     pub client_secret: String,
     /// Whether a verified login for an unknown identity creates an account.
-    /// Off freezes the user list; everyone else is refused (SPEC 13.1).
+    /// Off freezes the user list; everyone else is refused.
     pub allow_signup: bool,
 }
 
@@ -337,14 +336,14 @@ impl Default for Oidc {
             client_id: String::new(),
             client_secret: String::new(),
             // The provider is already the gate on who can authenticate, so
-            // deferring to it is the useful default (SPEC 13).
+            // deferring to it is the useful default.
             allow_signup: true,
         }
     }
 }
 
 /// One row of the operator image allowlist: a name and one source for each
-/// architecture it is offered for (SPEC 7.1).
+/// architecture it is offered for.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(try_from = "RawImageEntry")]
 pub struct ImageEntry {
@@ -533,7 +532,7 @@ fn listen_port(addr: &str) -> Option<u16> {
 }
 
 /// The file as written. Every top-level key is optional; `resolve` is the
-/// one place an omitted key becomes its default (SPEC 18.1).
+/// one place an omitted key becomes its default.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawConfig {
@@ -554,7 +553,7 @@ struct RawConfig {
     operators: Option<Vec<String>>,
     listen: Option<RawListen>,
     defaults: Option<Defaults>,
-    /// Retired with TLS termination (SPEC 11.1). Any content loads.
+    /// Retired with TLS termination. Any content loads.
     acme: Option<toml::Table>,
     oidc: Option<Oidc>,
     /// Retired with bootc support. Any content loads, with a warning.
@@ -595,7 +594,7 @@ impl RawConfig {
         );
         // An omitted instance domain means the deployment publishes
         // instances under the control plane's own domain, which is what
-        // every single-domain deployment does (SPEC 10.1).
+        // every single-domain deployment does.
         cfg.instance_domain = self
             .instance_domain
             .unwrap_or_else(|| cfg.base_domain.clone());
@@ -610,10 +609,10 @@ impl RawConfig {
             tls_off = listen.tls.as_deref() == Some("off");
             match listen.tls.as_deref() {
                 None => {}
-                // "off" described what is now the only mode (SPEC 11.1).
+                // "off" described what is now the only mode.
                 Some("off") => cfg.retired_keys.push("listen.tls"),
                 // Serving plain HTTP where the file asks for TLS would expose
-                // the listeners, so this stops startup (SPEC 11.1).
+                // the listeners, so this stops startup.
                 Some(_) => {
                     return Err(Error::Retired {
                         key: "listen.tls",
@@ -627,7 +626,7 @@ impl RawConfig {
         }
         if self.acme.is_some() {
             // `[acme]` without `tls = "off"` expects the proxy to terminate
-            // TLS; loading it would serve plain HTTP instead (SPEC 11.1).
+            // TLS; loading it would serve plain HTTP instead.
             if !tls_off {
                 return Err(Error::Retired {
                     key: "[acme]",
@@ -660,7 +659,7 @@ impl Config {
         Ok(cfg)
     }
 
-    /// The names an instance may not take (SPEC 10.4).
+    /// The names an instance may not take.
     ///
     /// The operator list is taken as given. On top of it, a base domain that
     /// sits one label under the instance domain reserves that label: the
@@ -680,18 +679,18 @@ impl Config {
         names
     }
 
-    /// Whether `name` may use the operator-only controls (SPEC 19.6).
+    /// Whether `name` may use the operator-only controls.
     pub fn is_operator(&self, name: &str) -> bool {
         self.operators.iter().any(|op| op == name)
     }
 
-    /// The name cooldown as a [`std::time::Duration`] (SPEC 10.2).
+    /// The name cooldown as a [`std::time::Duration`].
     pub fn cooldown(&self) -> Duration {
         self.name_cooldown.std()
     }
 
     /// The image an unflagged `new` uses: the configured default, or the
-    /// first allowlist entry (SPEC 18.1).
+    /// first allowlist entry.
     pub fn default_image(&self) -> Option<&str> {
         if let Some(image) = &self.defaults.image {
             return Some(image);
@@ -732,7 +731,7 @@ impl Config {
                 format!("must be at least 1, got {}", self.max_vcpu),
             ));
         }
-        // An unflagged `new` would otherwise always be refused (SPEC 8.1).
+        // An unflagged `new` would otherwise always be refused.
         if self.defaults.vcpu > self.max_vcpu {
             return Err(invalid(
                 "defaults.vcpu",
@@ -763,8 +762,7 @@ impl Config {
             ));
         }
         // Every runner endpoint and every route next hop must sit outside
-        // the whole private range, including /24s no user holds yet
-        // (SPEC 9.5). An underlay address inside the range would
+        // the whole private range, including /24s no user holds yet. An underlay address inside the range would
         // make a slot route recursive: the route to reach the runner
         // would point through the runner.
         for entry in &self.runners {
@@ -800,7 +798,7 @@ impl Config {
         ] {
             let address = resolve_listen_addr(value)
                 .map_err(|source| Error::Listen { key: field, source })?;
-            // Each of the three is its own process (SPEC 3). Two that
+            // Each of the three is its own process. Two that
             // bind one port of one address cannot both start.
             if let Some((other, _)) = bound
                 .iter()
@@ -853,7 +851,7 @@ impl Config {
             }
         }
         // A default that names no allowlist entry fails at the first
-        // `new` without `--image`, long after startup (SPEC 18.1).
+        // `new` without `--image`, long after startup.
         if let Some(name) = &self.defaults.image
             && !self.images.iter().any(|image| image.name == *name)
         {
@@ -866,7 +864,7 @@ impl Config {
     }
 }
 
-const WILDCARD: &str = "must bind one underlay address, not a wildcard; a wildcard exposes the management port on user bridges (SPEC 15.1)";
+const WILDCARD: &str = "must bind one underlay address, not a wildcard; a wildcard exposes the management port on user bridges";
 
 fn validate_runner_listen(listen: &str) -> Result<(), Error> {
     let empty_host = listen.is_empty() || listen.starts_with(':');
@@ -1014,7 +1012,7 @@ url = "https://example.org/fedora-42-arm64.qcow2"
             fedora.sources[0].pinned.as_ref().map(|pin| pin.hex()),
             Some("abababababababababababababababababababababababababababababababab")
         );
-        // Absent means trust on first use (SPEC 7.2).
+        // Absent means trust on first use.
         assert_eq!(fedora.sources[1].pinned, None);
         // The old form is one source for this machine's architecture.
         let debian = &cfg.images[0];
@@ -1209,7 +1207,7 @@ underlay = "100.110.234.123"
 
     #[test]
     fn underlay_inside_the_private_range_is_refused() {
-        // SPEC 9.5: a next hop inside the guest range makes the
+        // A next hop inside the guest range makes the
         // route to reach it point through itself.
         let error = Config::parse(
             r#"
@@ -1327,7 +1325,7 @@ endpoint = "http://10.0.0.97:10443"
     /// Signups follow the identity provider unless the operator says
     /// otherwise, so the flag's absence must not read as `false`.
     /// An unset instance domain follows the base domain, so a single-domain
-    /// deployment is unchanged (SPEC 10.1).
+    /// deployment is unchanged.
     #[test]
     fn instance_domain_defaults_to_the_base_domain() {
         let cfg = Config::parse(r#"base_domain = "bento.example.org""#).unwrap();
@@ -1343,7 +1341,7 @@ endpoint = "http://10.0.0.97:10443"
     }
 
     /// The operator list is taken as given; a base domain one label under the
-    /// instance domain reserves that label too (SPEC 10.4).
+    /// instance domain reserves that label too.
     #[test]
     fn reserved_names_add_the_control_plane_label() {
         let single = Config::parse(r#"base_domain = "bento.example.org""#).unwrap();
@@ -1393,7 +1391,7 @@ endpoint = "http://10.0.0.97:10443"
     }
 
     /// A file written for the Bento that terminated TLS still loads when
-    /// it already put a TLS terminator in front (SPEC 11.1). The retired keys
+    /// it already put a TLS terminator in front. The retired keys
     /// are named so `bentod check` can ask for their removal.
     #[test]
     fn retired_tls_keys_load_and_are_named() {
@@ -1418,7 +1416,7 @@ endpoint = "http://10.0.0.97:10443"
 
     /// The usual ACME file has `[acme]` and no `listen.tls`, because `tls`
     /// defaulted to "acme". It expects TLS from the proxy, so it must not
-    /// load as a plain-HTTP listener on the old public default (SPEC 11.1).
+    /// load as a plain-HTTP listener on the old public default.
     #[test]
     fn acme_without_tls_off_stops_startup() {
         let acme = "[acme]\nemail = \"ops@example.org\"\ncloudflare_token = \"token\"\n";

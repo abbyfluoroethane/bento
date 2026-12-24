@@ -6,8 +6,7 @@
 #
 # protocol and schema let the install compare two builds. A change of
 # PROTOCOL_VERSION means the machines must restart together, and a
-# change of schema means serve migrates the database at its next start
-# (SPEC 16.1).
+# change of schema means serve migrates the database at its next start.
 set -euo pipefail
 
 root=$(cd "$(dirname "$0")/.." && pwd)

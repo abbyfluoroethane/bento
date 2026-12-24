@@ -1,5 +1,5 @@
 // The VM a /vm/{uuid} page shows, shared by its tabs. The state is polled
-// every 10 s like the list (SPEC 17.4).
+// every 10 s like the list.
 
 import { getContext, setContext } from 'svelte';
 import { api, ApiError, message, type Instance } from './api.js';
@@ -21,8 +21,7 @@ export class VmPage {
 		return this.vm?.access === 'owner';
 	}
 
-	/** May change the VM: the owner, or a share at the manage level
-	 *  (SPEC 13.6). Delete and sharing stay with the owner. */
+	/** May change the VM: the owner, or a share at the manage level. Delete and sharing stay with the owner. */
 	get manage() {
 		return this.vm?.access === 'owner' || this.vm?.access === 'manage';
 	}
@@ -37,7 +36,7 @@ export class VmPage {
 			this.error = null;
 		} catch (error) {
 			if (!current()) return;
-			// A stranger gets the same 404 as an unknown UUID (SPEC 17.6).
+			// A stranger gets the same 404 as an unknown UUID.
 			if (error instanceof ApiError && error.status === 404) this.missing = true;
 			else this.error = message(error);
 		}

@@ -1,4 +1,4 @@
-//! The SSH frontend (SPEC 3, 12, 18.1): public-key authentication, instance
+//! The SSH frontend: public-key authentication, instance
 //! forwarding, key linking, and the command-line interface.
 
 use std::ffi::OsString;
@@ -24,14 +24,13 @@ async fn sshd_inner(app: &App) -> Result<()> {
     let hypervisor = app.connect_libvirt().await?;
 
     // One host key for every instance, so a rename or a name reuse gives no
-    // known_hosts warning (SPEC 12).
+    // known_hosts warning.
     let host_key = ensure_key(&key_path(app, HOST_KEY_FILE), "bento-host")?;
     let frontend_key = ensure_key(&key_path(app, FRONTEND_KEY_FILE), "bento-frontend")?;
     let frontend_public = authorized_key_line(frontend_key.public_key(), "bento-frontend")?;
     let host = app.local_host().await?;
     // Placement can put an instance on another machine. This process is not the
-    // controller, so it follows the lease `serve` holds instead of taking one
-    // (SPEC 15.4).
+    // controller, so it follows the lease `serve` holds instead of taking one.
     let manager = app.manager_with_runners(
         hypervisor.clone(),
         host.id,
@@ -39,7 +38,7 @@ async fn sshd_inner(app: &App) -> Result<()> {
     )?;
 
     // CLI changes reload the whole table at once rather than wait for the
-    // convergence tick (SPEC 9.8).
+    // convergence tick.
     let firewall = Arc::new(Firewall::for_config(
         app.store.clone(),
         app.plan,
@@ -48,7 +47,7 @@ async fn sshd_inner(app: &App) -> Result<()> {
         host.id,
     ));
     // The table does not survive a host restart, and a connection can start a
-    // stopped VM (SPEC 12 step 7), so load it before the listener binds.
+    // stopped VM, so load it before the listener binds.
     firewall.reload().await.context("load the nftables table")?;
     let lifecycle = Arc::new(CliBackend(Backend {
         manager: manager.clone(),
@@ -72,7 +71,7 @@ async fn sshd_inner(app: &App) -> Result<()> {
             ..Default::default()
         },
     ));
-    // An unknown key gets a sign-in link, not an account (SPEC 13.2).
+    // An unknown key gets a sign-in link, not an account.
     let server = bento_sshfront::Server::new(bento_sshfront::ServerConfig {
         keys: Arc::new(app.store.clone()),
         instances: Arc::new(app.store.clone()),

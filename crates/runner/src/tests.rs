@@ -183,7 +183,7 @@ fn a_change_must_name_the_object_it_changes() {
 fn a_late_order_from_an_overtaken_controller_is_refused() {
     // `request_id` catches a message that arrives twice. This catches a
     // different thing: a message that arrives late, carrying an older
-    // idea of what the instance should be (SPEC 15.5).
+    // idea of what the instance should be.
     let fence = fence();
     assert!(matches!(
         fence.admit(&change(5, "digest-new", "r-new")).unwrap(),
@@ -207,7 +207,7 @@ fn a_late_order_from_an_overtaken_controller_is_refused() {
 #[test]
 fn two_orders_at_one_generation_that_disagree_are_both_refused() {
     // One of them is wrong and the runner cannot tell which, so it takes
-    // neither (SPEC 15.5).
+    // neither.
     let fence = fence();
     assert!(matches!(
         fence.admit(&change(3, "digest-a", "r-a")).unwrap(),
@@ -232,7 +232,7 @@ fn two_orders_at_one_generation_that_disagree_are_both_refused() {
 #[tokio::test]
 async fn a_change_is_recorded_before_its_answer_leaves() {
     // The controller may never see the reply. Its retry must be answered
-    // from memory, not run a second time (SPEC 15.5).
+    // from memory, not run a second time.
     let fence = fence();
     let request = change(1, "digest-a", "r-once");
 
@@ -291,7 +291,7 @@ fn a_request_addressed_to_another_machine_is_refused() {
 #[test]
 fn an_unaddressed_read_is_answered_and_an_unaddressed_change_is_not() {
     // First contact: an operator wrote an endpoint, and only the machine
-    // can say which machine it is (SPEC 15.2). A read answers. A
+    // can say which machine it is. A read answers. A
     // change must never act on a machine nobody could name.
     let fence = fence();
     let mut request = envelope(Operation::Health);
@@ -327,7 +327,7 @@ fn a_clock_that_disagrees_in_either_direction_fails_closed() {
     // that cannot have its lease judged, so the runner refuses rather
     // than guesses. Both directions must be caught: a runner running
     // fast would otherwise read every live lease as expired and report
-    // the wrong reason (SPEC 15.4).
+    // the wrong reason.
     let fence = fence();
 
     // The controller is far behind this runner.
@@ -419,7 +419,7 @@ fn a_retried_mutation_answers_from_memory_instead_of_running_twice() {
 
 #[test]
 fn a_runner_cannot_be_talked_backwards() {
-    // SPEC 15.8: a controller with a restored, older database must
+    // A controller with a restored, older database must
     // not be able to lower what a runner has accepted.
     let store = SqliteFence::in_memory().unwrap();
     store.accept_epoch(9).unwrap();
@@ -430,7 +430,7 @@ fn a_runner_cannot_be_talked_backwards() {
 #[test]
 fn a_read_only_operation_never_moves_the_epoch() {
     // This is what lets a recovering controller read fencing state before
-    // it is allowed to change anything (SPEC 15.8).
+    // it is allowed to change anything.
     let fence = fence();
     let mut envelope = envelope(Operation::Health);
     envelope.epoch = 42;
@@ -460,8 +460,7 @@ async fn a_permitted_request_reaches_the_host() {
 }
 
 /// A sample is a read: the controller sends one to every machine every
-/// 30 seconds, and it must not record a generation or take a fence slot
-/// (SPEC 17.7, 15.6).
+/// 30 seconds, and it must not record a generation or take a fence slot.
 #[tokio::test]
 async fn a_sample_is_a_read_and_carries_counters_rather_than_rates() {
     let fence = fence();
@@ -475,7 +474,7 @@ async fn a_sample_is_a_read_and_carries_counters_rather_than_rates() {
     assert_eq!(samples.domains.len(), 1);
     let domain = &samples.domains[0];
     // The UUID identifies the guest, not the name, so a rename in flight
-    // cannot move a reading onto another guest (SPEC 10.2).
+    // cannot move a reading onto another guest.
     assert_eq!(domain.uuid, instance().uuid);
     assert_eq!(domain.cpu_time_ns, 30_000_000_000);
     assert_eq!(
@@ -671,8 +670,7 @@ impl Host for Recording {
 async fn two_changes_to_one_object_run_one_after_the_other() {
     // Admission records the generation before the host acts. Without a
     // lock for the object, a stop at generation 5 and a start at 6 would
-    // run together and the last state would depend on timing
-    // (SPEC 15.5).
+    // run together and the last state would depend on timing.
     let fence = fence();
     let host = Recording::new();
     let mut stop = change(5, "digest-stop", "r-stop");

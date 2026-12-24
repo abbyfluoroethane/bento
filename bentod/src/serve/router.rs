@@ -1,5 +1,5 @@
 //! The control plane's HTTP router: the JSON API, the dashboard, and the
-//! login, link, and access endpoints (SPEC 13, 17).
+//! login, link, and access endpoints.
 
 use std::sync::Arc;
 
@@ -32,7 +32,7 @@ pub(super) struct Deps {
 }
 
 /// The router, and the session store the caller must sweep: lookup removes
-/// an expired session only when its cookie comes back (SPEC 13.3).
+/// an expired session only when its cookie comes back.
 pub(super) async fn build(
     app: &App,
     deps: Deps,
@@ -48,8 +48,7 @@ pub(super) async fn build(
         ..
     } = deps;
 
-    // The web terminal reuses the frontend key this process already holds
-    // (SPEC 17.6).
+    // The web terminal reuses the frontend key this process already holds.
     let frontend_public = authorized_key_line(frontend_key.public_key(), "bento-frontend")?;
     let guests = bento_sshfront::Server::for_guests(
         Arc::new(app.store.clone()),
@@ -95,15 +94,14 @@ pub(super) async fn build(
     });
 
     // The dashboard app assumes a session, so a signed-out visitor is
-    // answered by the gate instead (SPEC 13.3, 17).
+    // answered by the gate instead.
     let dashboard =
         bento_dashboard::router().layer(axum::middleware::from_fn_with_state(auth.clone(), gate));
     let router = Router::new()
         .merge(bento_api::router(http))
         .merge(auth_routes().with_state(auth))
         .merge(dashboard);
-    // One guard over every route, so a route added later is covered
-    // (SPEC 13.5).
+    // One guard over every route, so a route added later is covered.
     Ok((
         bento_api::guard_origin(router, &app.cfg.base_domain),
         sessions,
@@ -116,7 +114,7 @@ fn build_auth(
     sessions: Arc<bento_auth::MemorySessionStore>,
 ) -> Arc<bento_auth::Service> {
     // The provisioner is what opens signups: without it a login for an
-    // unknown identity is refused (SPEC 13.1).
+    // unknown identity is refused.
     let provisioner: Option<Arc<dyn bento_auth::Provisioner>> = if app.cfg.oidc.allow_signup {
         Some(Arc::new(AccountProvisioner {
             store: app.store.clone(),
@@ -182,7 +180,7 @@ fn auth_routes() -> Router<Arc<bento_auth::Service>> {
             }),
         )
         // GET renders the fingerprint and a form; only the POST attaches the
-        // key, so nothing that merely follows a link can link one (SPEC 13.2).
+        // key, so nothing that merely follows a link can link one.
         .route(
             "/link/{token}",
             get(

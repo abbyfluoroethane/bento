@@ -186,8 +186,7 @@ pub struct CreateRequest {
     pub ksm: bool,
 }
 
-/// Carries the changed values of a `resize`; `None` means unchanged (SPEC
-/// 14.2).
+/// Carries the changed values of a `resize`; `None` means unchanged.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ResizeRequest {
     pub vcpu: Option<u32>,
@@ -198,7 +197,7 @@ pub struct ResizeRequest {
     pub restart: bool,
 }
 
-/// The consumer-side view of the instance lifecycle actions (SPEC 14).
+/// The consumer-side view of the instance lifecycle actions.
 /// Implementations own the capacity check, the name cooldown, desired-state
 /// bookkeeping, and hypervisor calls.
 #[async_trait]
@@ -212,9 +211,9 @@ pub trait Lifecycle: Send + Sync {
     async fn stop(&self, instance: Instance) -> Result<StopResult, BackendError>;
     /// Reboots the instance.
     async fn restart(&self, instance: Instance) -> Result<(), BackendError>;
-    /// Runs the four `rm` steps of SPEC 14.2 in order.
+    /// Deletes the domain, its files, and its shares, then releases the name.
     async fn remove(&self, instance: Instance) -> Result<(), BackendError>;
-    /// Renames the instance; the old name enters cooldown (SPEC 10.2). No
+    /// Renames the instance; the old name enters cooldown. No
     /// alias or redirect is created.
     async fn rename(&self, instance: Instance, new_name: &str) -> Result<(), BackendError>;
     /// Clones a stopped source into a new instance (`cp`).
@@ -234,10 +233,10 @@ pub trait Lifecycle: Send + Sync {
     async fn console(&self, instance: Instance, rw: &mut dyn ReadWrite)
     -> Result<(), BackendError>;
     /// Sets the default HTTP port. Published ports feed the nftables table,
-    /// and SPEC 9.7 reloads the whole table on every change.
+    /// and every change reloads the whole table.
     async fn set_http_port(&self, instance: Instance, port: u16) -> Result<(), BackendError>;
     /// Sets visibility, which also changes the published ports; the same
-    /// SPEC 9.7 reload applies.
+    /// reload applies.
     async fn set_visibility(
         &self,
         instance: Instance,

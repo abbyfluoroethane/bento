@@ -1,8 +1,7 @@
-//! What a runner remembers so that an old controller cannot drive it
-//! (SPEC 15.3 to 15.5).
+//! What a runner remembers so that an old controller cannot drive it.
 //!
 //! The fence defends against crashes, restarts, and bugs, not against an
-//! attacker (SPEC 15.1). The network decides who may connect; the fence
+//! attacker. The network decides who may connect; the fence
 //! decides which controller process is the current one.
 //!
 //! Admission is a pure function, [`decide`], over the request and a
@@ -18,7 +17,7 @@ use time::OffsetDateTime;
 use crate::protocol::{Envelope, PROTOCOL_VERSION, Refusal};
 
 /// How far apart the two clocks may be before a runner stops judging
-/// lease expiry. Beyond this it fails closed (SPEC 15.4).
+/// lease expiry. Beyond this it fails closed.
 pub const DEFAULT_MAX_SKEW: Duration = Duration::from_secs(60);
 
 /// The durable half of the fence. SQLite survives a reboot; a fake is
@@ -26,7 +25,7 @@ pub const DEFAULT_MAX_SKEW: Duration = Duration::from_secs(60);
 pub trait FenceStore: Send + Sync {
     /// The highest controller epoch this runner has accepted, or 0.
     fn accepted_epoch(&self) -> Result<i64, Error>;
-    /// Records an accepted epoch. Never lowers the stored value (SPEC 15.8).
+    /// Records an accepted epoch. Never lowers the stored value.
     fn accept_epoch(&self, epoch: i64) -> Result<(), Error>;
     /// The recorded outcome of a request, if it already finished.
     fn outcome(&self, request_id: &str) -> Result<Option<String>, Error>;
@@ -109,7 +108,7 @@ pub(crate) enum Decision {
 }
 
 /// Decides whether `envelope` may act. The order of the checks is the
-/// design; each answers a question the next one depends on (SPEC 15.3):
+/// design; each answers a question the next one depends on:
 ///
 /// 1. Can this runner read the request at all?
 /// 2. Is it addressed to this machine?
@@ -141,7 +140,7 @@ pub(crate) fn decide(
             }));
         }
         // A read may be unaddressed: that is how the controller learns
-        // which machine answers. A change may not (SPEC 15.2).
+        // which machine answers. A change may not.
         None if mutates => return Ok(Refuse(Refusal::UnaddressedChange)),
         _ => {}
     }
@@ -244,7 +243,7 @@ impl Fence {
     /// Waits for every earlier change to one object to finish. Admission
     /// records the generation before the host acts, so without this a
     /// start and a stop of one instance could overlap, and one request id
-    /// delivered twice could run twice (SPEC 15.5).
+    /// delivered twice could run twice.
     pub async fn lock_object(&self, object_id: &str) -> ObjectGuard {
         let lock = {
             let mut locks = self.locks.lock().unwrap_or_else(|e| e.into_inner());
@@ -265,7 +264,7 @@ impl Fence {
 
     /// Decides whether `envelope` may act. A read never records the epoch,
     /// so a controller with a restored database can read fencing state
-    /// before it may change anything (SPEC 15.8).
+    /// before it may change anything.
     pub fn admit(&self, envelope: &Envelope) -> Result<Admission, Error> {
         let mutates = envelope.op.mutates();
         let ledger = Ledger {

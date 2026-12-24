@@ -1,5 +1,5 @@
 //! The configuration as a flat list of keys and values, for the operator's
-//! configuration page (SPEC 19.6). A secret never leaves this module: its
+//! configuration page. A secret never leaves this module: its
 //! value is replaced before the list is built.
 
 use crate::Config;

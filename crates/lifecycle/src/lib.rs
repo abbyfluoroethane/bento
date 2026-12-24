@@ -1,5 +1,5 @@
 //! Instance lifecycle: the actions, the state machine, the first-boot seed
-//! cleanup, and the restore after a host reboot (SPEC 14).
+//! cleanup, and the restore after a host reboot.
 //!
 //! The control-plane ordering layer. It drives the data layer, the image and
 //! cloud-init builders, and the hypervisors through the traits in [`seams`],

@@ -1,6 +1,6 @@
-//! The dashboard (SPEC 17): a Svelte single-page app, built from `web/` into
+//! The dashboard: a Svelte single-page app, built from `web/` into
 //! `web/build` by `make dashboard` and embedded here at compile time. The
-//! deployed artifact stays one binary with no Node runtime (SPEC 17.1).
+//! deployed artifact stays one binary with no Node runtime.
 //!
 //! The router answers every path the API does not. A file in the build is
 //! served as itself; any other path whose last segment has no dot is a

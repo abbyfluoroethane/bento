@@ -82,7 +82,7 @@ async fn poll_once_finishes_first_boot() {
     let instance = setup(&f).await;
     assert!(f.manager.seed_iso_path(instance.uuid).exists());
     // Four polls over 90 s are not enough. The fifth, 120 s after the
-    // first, finishes the cleanup (SPEC 14.7).
+    // first, finishes the cleanup.
     for _ in 0..4 {
         f.manager.poll_once().await.unwrap();
         assert!(seed_present(&f, &instance));
@@ -213,7 +213,7 @@ async fn run_poller_polls_on_interval() {
 #[tokio::test(start_paused = true)]
 async fn first_boot_cleanup_uses_the_current_row() {
     // The poller holds a row from before a resize. Building the XML from
-    // it put the old size back (SPEC 14.7, 11.1).
+    // it put the old size back.
     let f = fixture(true, false);
     let stale = setup(&f).await;
     f.manager
@@ -238,7 +238,7 @@ async fn first_boot_cleanup_uses_the_current_row() {
 
 #[tokio::test]
 async fn poll_once_marks_a_row_without_a_domain_stopped() {
-    // Libvirt is authoritative (SPEC 14.6). A row whose domain is gone must
+    // Libvirt is authoritative. A row whose domain is gone must
     // not stay running.
     let f = fixture(false, false);
     let instance = setup(&f).await;
@@ -254,8 +254,7 @@ async fn poll_once_marks_a_row_without_a_domain_stopped() {
 
 #[tokio::test]
 async fn poll_does_not_downgrade_starting() {
-    // While restore starts instances, the user sees `starting` (SPEC
-    // 11.2). A poll that finds the domain still shut off must not undo it.
+    // While restore starts instances, the user sees `starting`. A poll that finds the domain still shut off must not undo it.
     let f = fixture(false, false);
     let instance = setup(&f).await;
     f.fake.stop("web").await.unwrap();

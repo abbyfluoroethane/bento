@@ -1,5 +1,5 @@
 //! What the controller last saw of each runner, and the health that
-//! follows from it (SPEC 15.7).
+//! follows from it.
 
 use bento_types::{Arch, HostHealth, HostId};
 use rusqlite::{OptionalExtension, params};
@@ -43,7 +43,7 @@ pub struct Observation {
     pub last_error: Option<String>,
 }
 
-/// What a runner's answer says about which machine answered (SPEC 15.7).
+/// What a runner's answer says about which machine answered.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Verdict {
     /// The call failed.
@@ -53,7 +53,7 @@ enum Verdict {
     /// First contact, and the machine is the controller's own row, which
     /// has no endpoint. The entry only says how to reach that machine, so
     /// the controller's row takes its endpoint and underlay and the empty
-    /// entry row goes (SPEC 3.4).
+    /// entry row goes.
     Adopt(String),
     /// The answer matches the machine the row records.
     Confirmed,
@@ -117,8 +117,7 @@ fn holds_nothing(tx: &rusqlite::Transaction<'_>, host_id: HostId) -> Result<bool
 }
 
 impl Store {
-    /// Records what a runner said, and learns its machine on first contact
-    /// (SPEC 15.1, 15.7).
+    /// Records what a runner said, and learns its machine on first contact.
     ///
     /// A runner named in the configuration has a name and an endpoint but
     /// no machine id; the first answer supplies it. Once learned it never
@@ -213,7 +212,7 @@ impl Store {
 
             // Figures from a machine that is not the recorded one describe
             // the wrong hardware, and the epoch belongs to the machine
-            // that gave it, so only a good answer writes them (SPEC 8.2).
+            // that gave it, so only a good answer writes them.
             let (seen, error) = match (verdict, answer) {
                 (_, Err(error)) => (HostSeen::default(), Some(error)),
                 (Verdict::Mismatch(reason), Ok(_)) => (HostSeen::default(), reason),
@@ -262,8 +261,7 @@ impl Store {
         .await
     }
 
-    /// Records whether the last network apply to a host worked (SPEC 9.8,
-    /// 15.7). `Some(text)` makes placement refuse the host until a later
+    /// Records whether the last network apply to a host worked. `Some(text)` makes placement refuse the host until a later
     /// call records `None`. `observe_host` never changes it, so a poll that
     /// finds the runner reachable does not hide a failed apply.
     pub async fn record_network_result(
@@ -454,7 +452,7 @@ mod tests {
     #[tokio::test]
     async fn the_first_answer_from_an_endpoint_supplies_the_machine() {
         // The operator writes a name and an endpoint. Only the machine
-        // itself can say which machine it is (SPEC 15.1).
+        // itself can say which machine it is.
         let store = new_test_store().await;
         let runner = store
             .register_runner("bravo", "http://192.0.2.97:10443", "192.0.2.97")
@@ -480,7 +478,7 @@ mod tests {
     async fn an_endpoint_that_answers_as_another_machine_is_not_placeable() {
         // The endpoint was repointed, or two rows share one address. The
         // row keeps the machine it knew, so nothing lands on the wrong
-        // machine (SPEC 15.7).
+        // machine.
         let store = new_test_store().await;
         let runner = store
             .register_runner("bravo", "http://192.0.2.97:10443", "192.0.2.97")

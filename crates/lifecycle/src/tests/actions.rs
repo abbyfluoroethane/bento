@@ -3,7 +3,7 @@ use super::*;
 #[tokio::test]
 async fn an_action_goes_to_the_machine_that_runs_the_instance() {
     // Starting, stopping, rebooting, and removing all act on the domain,
-    // and the domain is on one machine (SPEC 15.6). The local
+    // and the domain is on one machine. The local
     // connection is used only for an instance that is local.
     let f = fixture(false, false);
     let instance = setup(&f).await;
@@ -28,7 +28,7 @@ async fn an_action_goes_to_the_machine_that_runs_the_instance() {
 #[tokio::test]
 async fn a_connection_starts_an_instance_on_the_machine_that_runs_it() {
     // The controller's own libvirt has no domain for an instance that runs
-    // on a runner (SPEC 15.6).
+    // on a runner.
     let f = fixture(false, false);
     let instance = setup(&f).await;
     f.manager.stop(instance.uuid).await.unwrap();
@@ -43,7 +43,7 @@ async fn a_connection_starts_an_instance_on_the_machine_that_runs_it() {
 
 #[tokio::test]
 async fn a_connection_start_keeps_the_desired_state() {
-    // SPEC 12 step 7 and 11.2: a connection starts the domain and does
+    // A connection starts the domain and does
     // not record that the user asked for it.
     let f = fixture(false, false);
     let instance = setup(&f).await;
@@ -308,7 +308,7 @@ async fn resize_capacity_failure_changes_nothing() {
 
 #[tokio::test]
 async fn resize_on_another_machine_grows_the_disk_there() {
-    // The controller never runs `qemu-img` for a disk on a runner (SPEC 15.6).
+    // The controller never runs `qemu-img` for a disk on a runner.
     let f = fixture(false, false);
     let instance = setup(&f).await;
     f.manager.stop(instance.uuid).await.unwrap();
@@ -355,7 +355,7 @@ async fn a_failed_local_disk_resize_leaves_the_row_size() {
 #[tokio::test]
 async fn redefine_on_another_machine_goes_to_that_machine() {
     // A resize that needs a restart redefines the domain. The local
-    // definer would put the domain on the controller (SPEC 15.6).
+    // definer would put the domain on the controller.
     let f = fixture(true, false);
     let mut instance = setup(&f).await;
     move_to_runner(&f);
@@ -372,7 +372,7 @@ async fn redefine_on_another_machine_goes_to_that_machine() {
 #[tokio::test]
 async fn remove_waits_for_create() {
     // A remove waits for a create of the same instance, so no domain is
-    // left without a row (SPEC 14.3).
+    // left without a row.
     let f = fixture(false, false);
     let owner = f.store.add_user(UserId(1), "amber", "10.77.0.0/24");
     f.store.add_image(Some(0xaa));
@@ -402,7 +402,7 @@ async fn remove_waits_for_create() {
 #[tokio::test]
 async fn resize_redefine_failure_reverts_the_row() {
     // A failed redefine must not leave the new figures in the row, or a
-    // retry sees nothing to change and skips the redefine (SPEC 14.3).
+    // retry sees nothing to change and skips the redefine.
     let f = fixture(true, false);
     let instance = setup(&f).await;
     f.manager.stop(instance.uuid).await.unwrap();
@@ -431,8 +431,7 @@ async fn resize_redefine_failure_reverts_the_row() {
 #[tokio::test]
 async fn two_connections_start_a_stopped_instance_without_an_error() {
     // Libvirt refuses to start a domain that already runs. The second
-    // session sees a stale `stopped` row, and must not fail (SPEC 12
-    // step 7).
+    // session sees a stale `stopped` row, and must not fail.
     let f = fixture(false, false);
     let instance = setup(&f).await;
     f.fake.stop("web").await.unwrap();

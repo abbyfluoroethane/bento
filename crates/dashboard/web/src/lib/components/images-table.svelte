@@ -1,5 +1,5 @@
 <script lang="ts">
-	// The images a VM can start from (SPEC 7.7). One block per image: whether
+	// The images a VM can start from. One block per image: whether
 	// each architecture is ready and on which machines, the version, and the
 	// viewer's VMs built on it, marked when a newer version exists.
 	import DiscIcon from 'phosphor-svelte/lib/Disc';

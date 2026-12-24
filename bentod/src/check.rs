@@ -1,5 +1,4 @@
-//! `bentod check`: the deployment preflight (SPEC 4.2, DEPLOYING.md sections
-//! 1, 2, and 6). It prints every requirement with its fix and changes no host
+//! `bentod check`: the deployment preflight (DEPLOYING.md sections 1, 2, and 6). It prints every requirement with its fix and changes no host
 //! setting; the directory probe makes and deletes one file per directory.
 //!
 //! The result is the truth for this process. The units run as root, so run it

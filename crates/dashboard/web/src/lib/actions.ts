@@ -37,7 +37,7 @@ async function runPower(vm: Instance, action: 'start' | 'stop' | 'restart') {
 	}
 }
 
-/** Deletes a VM. The dialog that asks first is the caller's (SPEC 17.4). */
+/** Deletes a VM. The dialog that asks first is the caller's. */
 export async function remove(vm: Instance) {
 	try {
 		await api.remove(vm.uuid);

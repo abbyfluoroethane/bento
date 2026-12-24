@@ -1,4 +1,4 @@
-//! The runner prefix and the slot table (SPEC 9.1, 19.3).
+//! The runner prefix and the slot table.
 
 use bento_types::{Deployment, Handover, HostId, Slot, SlotNumber, SlotState};
 use rusqlite::{OptionalExtension, Row, Transaction, params};
@@ -14,8 +14,7 @@ impl Store {
         self.with_conn(deployment_of).await
     }
 
-    /// Persists the runner prefix and renumbers the slots to match
-    /// (SPEC 9.1, 19.3).
+    /// Persists the runner prefix and renumbers the slots to match.
     ///
     /// Subdividing splits each slot into children that keep its owner, and
     /// each instance moves to the child that holds its address. A merge is
@@ -61,7 +60,7 @@ impl Store {
     /// Setup and an operator adding a runner to an empty slot use this.
     /// Taking a slot from a host whose instances still hold addresses in
     /// it is refused: the address decides, not the stored slot number, so
-    /// a stale number cannot hide a live guest (SPEC 19.3).
+    /// a stale number cannot hide a live guest.
     pub async fn claim_slot(&self, number: SlotNumber, host_id: HostId) -> Result<Slot> {
         self.with_tx(move |tx| {
             let deployment = deployment_of(tx)?;
@@ -160,7 +159,7 @@ fn write_slot(tx: &Transaction<'_>, slot: &Slot) -> Result<()> {
 }
 
 /// Gives the controller's own host slot 0 in a deployment with no slot,
-/// which is a new one (SPEC 9.1). Any slot row stops it, so a second
+/// which is a new one. Any slot row stops it, so a second
 /// machine never claims a slot this way.
 pub(crate) fn seed_first_slot(tx: &Transaction<'_>, host_id: HostId) -> Result<()> {
     let any: Option<i64> = tx
@@ -173,7 +172,7 @@ pub(crate) fn seed_first_slot(tx: &Transaction<'_>, host_id: HostId) -> Result<(
 }
 
 /// Rewrites slot rows and instance slot numbers from one prefix to
-/// another inside the caller's transaction (SPEC 9.1).
+/// another inside the caller's transaction.
 fn renumber(
     tx: &Transaction<'_>,
     slots: Vec<Slot>,
@@ -358,7 +357,7 @@ mod tests {
         assert_eq!(slots[1].owner_host_id, bravo.id);
 
         // Handing a slot on raises its ownership epoch. Slot 1 began as
-        // a child of alpha's old slot 0 (SPEC 9.1), so bravo
+        // a child of alpha's old slot 0, so bravo
         // took it at epoch 1 and alpha takes it back at epoch 2.
         let moved = store.claim_slot(SlotNumber(1), alpha.id).await.unwrap();
         assert_eq!(moved.owner_host_id, alpha.id);
@@ -386,8 +385,7 @@ mod tests {
             .await
             .unwrap();
 
-        // Moving a slot that is in use is the evacuation workflow
-        // (SPEC 21.4), not a plain reassignment.
+        // Moving a slot that is in use is the evacuation workflow, not a plain reassignment.
         let error = store.claim_slot(SlotNumber(0), bravo.id).await.unwrap_err();
         assert!(
             matches!(
@@ -408,7 +406,7 @@ mod tests {
 
     #[tokio::test]
     async fn subdividing_splits_each_slot_and_renumbers_its_instances() {
-        // SPEC 9.1: each old slot splits into children that stay
+        // Each old slot splits into children that stay
         // with the old owner, and an instance moves to the child whose
         // prefix holds its address.
         let store = new_test_store().await;
@@ -457,7 +455,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_merge_of_slots_with_different_owners_is_refused() {
-        // SPEC 9.1: one prefix never has two owners.
+        // One prefix never has two owners.
         let store = new_test_store().await;
         let alpha = store
             .register_runner("alpha", "https://192.0.2.96:10443", "192.0.2.96")
@@ -490,7 +488,7 @@ mod tests {
     #[tokio::test]
     async fn a_slot_claim_checks_the_address_not_the_stored_slot_number() {
         // A database written before the split fix holds a stale slot
-        // number. The address is the truth (SPEC 9.1).
+        // number. The address is the truth.
         let store = new_test_store().await;
         let (owner, alpha) = crate::tests::seed_store(&store).await;
         let bravo = store

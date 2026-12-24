@@ -12,7 +12,7 @@ use bento_types::{
 use http::StatusCode;
 
 /// This machine's own ceiling, known at startup without asking it to report
-/// one (SPEC 8.1).
+/// one.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct LocalCapacity {
     pub(crate) host_id: HostId,
@@ -77,7 +77,7 @@ impl bento_lifecycle::Store for LifecycleStore {
             return Ok(self.1.capacity);
         }
         let seen = self.0.host_observation(host_id).await?;
-        // 503 tells the client to retry once the runner reports (SPEC 8.1).
+        // 503 tells the client to retry once the runner reports.
         remote_capacity(host_id, seen.as_ref(), self.1.overcommit_ratio).map_err(|error| {
             Box::new(bento_api::StatusError::new(
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -99,7 +99,7 @@ impl bento_lifecycle::Store for LifecycleStore {
 
     async fn placeable_hosts(&self) -> Result<usize, LifecycleError> {
         // The cheap test only; `choose_host` weighs health, slots, image and
-        // room, and says why it rejected each machine (SPEC 8.2).
+        // room, and says why it rejected each machine.
         Ok(self
             .0
             .hosts()
@@ -184,7 +184,7 @@ impl bento_lifecycle::Store for LifecycleStore {
 }
 
 /// Another machine's ceiling is what it last reported, with the deployment's
-/// overcommit ratio. A missing figure never reads as unlimited (SPEC 8.1, 8.2).
+/// overcommit ratio. A missing figure never reads as unlimited.
 fn remote_capacity(
     host_id: HostId,
     seen: Option<&bento_store::Observation>,

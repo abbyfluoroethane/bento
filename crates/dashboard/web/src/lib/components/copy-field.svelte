@@ -1,6 +1,5 @@
 <script lang="ts">
-	// A value to copy, such as an ssh command or an address, in the mono face
-	// (SPEC 17.3), with a copy button.
+	// A value to copy, such as an ssh command or an address, in the mono face, with a copy button.
 	import CopyIcon from 'phosphor-svelte/lib/Copy';
 	import CheckIcon from 'phosphor-svelte/lib/Check';
 	import * as InputGroup from '#lib/components/ui/input-group/index.js';

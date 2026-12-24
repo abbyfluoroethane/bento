@@ -31,8 +31,7 @@ impl Store {
     }
 
     /// Hot-path lookup run by the SSH frontend on every connection;
-    /// `idx_ssh_keys_fingerprint` backs it (SPEC 16.1). The index is unique
-    /// (SPEC 13.2), so at most one row, and one user, matches. The lookup
+    /// `idx_ssh_keys_fingerprint` backs it. The index is unique, so at most one row, and one user, matches. The lookup
     /// never chooses between users.
     pub async fn ssh_key_by_fingerprint(&self, fingerprint: impl Into<String>) -> Result<SshKey> {
         let fingerprint = fingerprint.into();
@@ -81,7 +80,7 @@ impl Store {
 
 /// The one insert for `ssh_keys`, shared with `link_pairing`. The unique
 /// index on `fingerprint` is the check, so two racing requests cannot
-/// both pass it (SPEC 13.2).
+/// both pass it.
 pub(crate) fn insert_ssh_key(
     conn: &rusqlite::Connection,
     user_id: UserId,
@@ -191,7 +190,7 @@ mod tests {
         assert_eq!(key.user_id, alice.id);
     }
 
-    /// SPEC 13.2: a repeat registration by the same user is refused, not
+    /// A repeat registration by the same user is refused, not
     /// ignored, so the caller learns the key is already there.
     #[tokio::test]
     async fn the_same_user_cannot_register_a_key_twice() {

@@ -7,8 +7,8 @@
 //! is and runs in this terminal, so `sudo` can ask for a password and the
 //! operator can read the result. It keeps no state of its own.
 //!
-//! It also reads the fleet (SPEC 19.4). It never dispatches to a runner:
-//! taking the lease would fence the running control plane out (SPEC 15.4).
+//! It also reads the fleet. It never dispatches to a runner:
+//! taking the lease would fence the running control plane out.
 
 mod app;
 mod error;

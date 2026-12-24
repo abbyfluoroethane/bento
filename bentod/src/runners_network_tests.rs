@@ -1,4 +1,4 @@
-//! `NetworkSync`, runner reboots, and the routes of the controller machine (SPEC 9.4, 9.8).
+//! `NetworkSync`, runner reboots, and the routes of the controller machine.
 
 use std::collections::VecDeque;
 use std::sync::Mutex as StdMutex;
@@ -117,7 +117,7 @@ async fn unchanged_state_and_an_unchanged_boot_are_not_resent() {
 #[tokio::test]
 async fn a_rebooted_runner_gets_its_network_again() {
     // A reboot erases routes, proxy ARP, and masquerade while the
-    // database stays the same (SPEC 9.8).
+    // database stays the same.
     let (_directory, sync, client, runner) = setup().await;
     sync.note_boot(runner.id, Some("boot-1")).await;
     sync.sync_host(&runner).await.unwrap();
@@ -167,7 +167,7 @@ async fn note_boot_says_whether_the_boot_id_changed() {
     );
 }
 
-// ---- recording the result of an apply (SPEC 15.7) ----
+// ---- recording the result of an apply ----
 
 async fn network_error(store: &Store, host_id: HostId) -> Option<Option<String>> {
     store
@@ -231,7 +231,7 @@ async fn a_failed_send_does_not_leave_the_old_digest_trusted() {
     assert_eq!(network_error(&store, runner.id).await, Some(None));
 }
 
-// ---- restore after a runner restart (SPEC 14.5) ----
+// ---- restore after a runner restart ----
 
 use bento_runner::{Capabilities, Health};
 use tokio::sync::Notify;
@@ -459,7 +459,7 @@ async fn a_panicking_restore_frees_the_host() {
     assert_eq!(poll.restores(), 1);
 }
 
-// ---- the controller machine (SPEC 3.4) ----
+// ---- the controller machine ----
 
 mod local_routes {
     use bento_network::{InterfaceFlag, Route, RouteApplier};

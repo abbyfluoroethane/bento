@@ -5,13 +5,13 @@
 # each runner, and runs install.sh there under the runner's own sudo.
 #
 # Each runner builds for itself, because a deployment can mix x86_64 and
-# aarch64 machines (SPEC 6.2) and one binary cannot run on both. The
+# aarch64 machines and one binary cannot run on both. The
 # runner already has an SSH login and a sudo for the install, so a
 # compiler there is the smaller addition than a cross toolchain here.
 #
 # Two builds of one tree for two architectures cannot share a checksum.
 # What the machines must agree on is the BUILD file: the commit, the
-# runner protocol (SPEC 15.9), and the schema. The script writes the
+# runner protocol, and the schema. The script writes the
 # BUILD of the tree it sends before it sends it, and refuses a runner
 # whose build reports anything else. It also refuses a runner whose
 # compiler is not the release that rust-toolchain.toml pins.
@@ -96,7 +96,7 @@ git -C "$root" ls-files -z --cached --others --exclude-standard |
     done > "$work/files"
 # The built dashboard goes too. It is the same bytes on every
 # architecture, and git ignores it, so without it a runner would need
-# Node and npm to build the app again (SPEC 17.1).
+# Node and npm to build the app again.
 dashboard=crates/dashboard/web/build
 [ -f "$root/$dashboard/index.html" ] ||
     die "$dashboard is missing; run make build first"

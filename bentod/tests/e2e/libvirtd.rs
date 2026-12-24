@@ -1,7 +1,7 @@
 //! A fake libvirtd.
 //!
 //! It speaks the slice of the libvirt RPC protocol that `bento-hypervisor`
-//! calls (SPEC 5) over a Unix socket, so the real `bentod` binary
+//! calls over a Unix socket, so the real `bentod` binary
 //! connects to it and cannot tell the difference. Domains and networks
 //! live in memory. Every procedure it answers is recorded, and the
 //! recording is what the end-to-end assertions read.
@@ -58,8 +58,7 @@ const DOMAIN_SHUTOFF: i32 = 5;
 const ERR_NO_DOMAIN: i32 = 42;
 const ERR_NO_NETWORK: i32 = 43;
 
-/// The host capabilities XML. A runner reads the architecture from it
-/// (SPEC 6.2).
+/// The host capabilities XML. A runner reads the architecture from it.
 fn capabilities(arch: bento_types::Arch) -> String {
     format!("<capabilities><host><cpu><arch>{arch}</arch></cpu></host></capabilities>")
 }

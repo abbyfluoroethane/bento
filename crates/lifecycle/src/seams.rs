@@ -22,7 +22,7 @@ type SeamResult<T> = std::result::Result<T, SeamError>;
 #[async_trait]
 pub trait Store: Send + Sync {
     /// Runs the name cooldown, the host capacity check, and the insert in
-    /// one transaction (SPEC 8.1, 10.2).
+    /// one transaction.
     async fn create_instance(
         &self,
         instance: Instance,
@@ -30,44 +30,44 @@ pub trait Store: Send + Sync {
         capacity: Capacity,
     ) -> SeamResult<()>;
     /// Deletes the row, cascades shares, and releases the name in one
-    /// transaction (SPEC 14.2, `rm` steps 3 and 4).
+    /// transaction.
     async fn delete_instance(&self, uuid: InstanceId) -> SeamResult<Instance>;
     async fn instance(&self, uuid: InstanceId) -> SeamResult<Instance>;
     async fn instances(&self) -> SeamResult<Vec<Instance>>;
     async fn instances_on_host(&self, host_id: HostId) -> SeamResult<Vec<Instance>>;
-    /// One host's desired-running, observed-stopped instances (SPEC 14.5).
+    /// One host's desired-running, observed-stopped instances.
     async fn instances_to_restore(&self, host_id: HostId) -> SeamResult<Vec<Instance>>;
     /// Ends `provisioning` for a row that a create or a copy built. It
     /// changes a row only while it is `provisioning`, and says whether it
-    /// did (SPEC 14.4).
+    /// did.
     async fn finish_provisioning(&self, uuid: InstanceId, observed: State) -> SeamResult<bool>;
     /// One host's rows that are still `provisioning`: a create that runs
-    /// now, or one that a crash cut short (SPEC 14.5).
+    /// now, or one that a crash cut short.
     async fn provisioning_instances(&self, host_id: HostId) -> SeamResult<Vec<Instance>>;
     async fn image(&self, name: &str) -> SeamResult<Image>;
     /// The version one machine backs new instances of an image with, if it
-    /// holds one (SPEC 7.4).
+    /// holds one.
     async fn host_current_version(
         &self,
         host_id: HostId,
         image_name: &str,
     ) -> SeamResult<Option<ImageVersion>>;
     /// The ceiling of one machine. An instance is weighed against the
-    /// machine it runs on, never against the controller's (SPEC 8.1).
+    /// machine it runs on, never against the controller's.
     async fn host_capacity(&self, host_id: HostId) -> SeamResult<Capacity>;
     /// Chooses the machine for a new instance and the version of the image
     /// it holds. Refuses when no machine can take the instance, naming each
-    /// machine it rejected (SPEC 8.2).
+    /// machine it rejected.
     async fn choose_host(&self, want: Placing) -> SeamResult<Placed>;
     /// How many machines could take an instance at all. A deployment with
-    /// one skips placement, so a create needs no health poll (SPEC 8.2).
+    /// one skips placement, so a create needs no health poll.
     async fn placeable_hosts(&self) -> SeamResult<usize>;
-    /// The slot division of the deployment (SPEC 9.1).
+    /// The slot division of the deployment.
     async fn deployment(&self) -> SeamResult<Deployment>;
-    /// Every runner slot and who owns it (SPEC 9.1).
+    /// Every runner slot and who owns it.
     async fn slots(&self) -> SeamResult<Vec<Slot>>;
     async fn user_by_id(&self, id: UserId) -> SeamResult<User>;
-    /// Changes the row name and releases the old one atomically (SPEC 10.2).
+    /// Changes the row name and releases the old one atomically.
     async fn rename_instance(
         &self,
         uuid: InstanceId,
@@ -75,7 +75,7 @@ pub trait Store: Send + Sync {
         cooldown: Duration,
     ) -> SeamResult<()>;
     /// Runs the capacity check of [`Store::resize`] and writes nothing. A
-    /// grown disk cannot shrink again, so the check comes first (SPEC 14.2).
+    /// grown disk cannot shrink again, so the check comes first.
     async fn check_resize(
         &self,
         uuid: InstanceId,
@@ -110,10 +110,10 @@ pub struct Placed {
     pub version: ImageVersion,
 }
 
-/// The machines an instance can live on (SPEC 15.6).
+/// The machines an instance can live on.
 ///
 /// The identity, the address, the MAC, and the image version are
-/// deployment-wide and the controller decides them (SPEC 9.2). Only the
+/// deployment-wide and the controller decides them. Only the
 /// disk, the seed image, and the domain belong to one machine, and this
 /// trait reaches them.
 #[async_trait]
@@ -131,7 +131,7 @@ pub trait Fleet: Send + Sync {
     /// Defines an existing instance again on the machine that runs it and
     /// keeps its overlay and seed image. A rename or a resize on another
     /// machine goes here, never through [`Fleet::hypervisor`] `remove`,
-    /// which also deletes the disk there (SPEC 14.2). Returns the state the
+    /// which also deletes the disk there. Returns the state the
     /// machine observed afterwards.
     async fn redefine(&self, spec: &RedefineSpec) -> SeamResult<State>;
     /// Grows the overlay of an instance on the machine that holds it. The
@@ -150,7 +150,7 @@ pub struct RedefineSpec {
     pub host_id: HostId,
     /// The instance with the name and size it is to have.
     pub instance: Instance,
-    /// The libvirt network of the owner (SPEC 9.1).
+    /// The libvirt network of the owner.
     pub network: String,
     /// The domain name libvirt has now, when a rename changes it.
     pub previous_name: Option<String>,
@@ -161,7 +161,7 @@ pub struct RedefineSpec {
 pub struct ProvisionSpec {
     pub host_id: HostId,
     pub instance: Instance,
-    /// The libvirt network of the owner (SPEC 9.1).
+    /// The libvirt network of the owner.
     pub network: String,
     /// What cloud-init writes into the guest on first boot.
     pub seed: Seed,
@@ -169,7 +169,7 @@ pub struct ProvisionSpec {
     pub start: bool,
 }
 
-/// Builds the NoCloud seed ISO (SPEC 6.3).
+/// Builds the NoCloud seed ISO.
 #[async_trait]
 pub trait IsoBuilder: Send + Sync {
     async fn build(&self, seed: &Seed, iso_path: &Path) -> SeamResult<()>;

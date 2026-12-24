@@ -5,7 +5,7 @@ use crate::{Error, Result, SESSION_COOKIE_NAME, Service, cookie_value};
 
 impl Service {
     /// Resolves a session ID and checks access to one instance by UUID, the
-    /// proxy's per-request check for a private instance (SPEC 11.4, 13).
+    /// proxy's per-request check for a private instance.
     /// Returns the user ID, [`Error::Unauthenticated`] for a missing or
     /// expired session, or [`Error::Forbidden`] when the user neither owns
     /// nor shares the instance.
@@ -68,7 +68,7 @@ mod tests {
     async fn stale_session_after_name_changes_hands() {
         // Authorization keys on the instance UUID, so a session held from
         // before a name changed hands grants nothing on the new instance
-        // with that name (SPEC 13).
+        // with that name.
         let clock = FakeClock::new(TEST_EPOCH);
         let (service, _, access, _) = new_test_service(&clock);
         const ALICE: UserId = UserId(1);
@@ -87,7 +87,7 @@ mod tests {
 
         // Alice deletes "web". The name cools down and Carol creates a
         // new instance with the same name but a new UUID. Shares key on
-        // the UUID and die with the old instance (SPEC 16.1).
+        // the UUID and die with the old instance.
         access.revoke(OLD_UUID, ALICE);
         access.revoke(OLD_UUID, BOB);
         access.grant(NEW_UUID, CAROL);

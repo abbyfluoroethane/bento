@@ -25,7 +25,7 @@ impl NetworkEnsurer for bento_hypervisor::Client {
     }
 }
 
-/// Creates the account behind a verified OIDC identity (SPEC 13.1): the users
+/// Creates the account behind a verified OIDC identity: the users
 /// row, its `/24`, and its libvirt network. The only thing that creates a
 /// user; it never creates instances.
 pub(crate) struct AccountProvisioner {
@@ -56,7 +56,7 @@ impl bento_auth::Provisioner for AccountProvisioner {
 
 impl AccountProvisioner {
     /// Defines the user's network and reloads the firewall. Neither failure
-    /// blocks the account; convergence retries both (SPEC 9.8).
+    /// blocks the account; convergence retries both.
     async fn settle(&self, user: &User) {
         let network = match user_network(self.plan, user.subnet) {
             Ok(network) => network,
@@ -96,13 +96,13 @@ impl AccountProvisioner {
     }
 }
 
-/// The libvirt network of a user's subnet (SPEC 9.1).
+/// The libvirt network of a user's subnet.
 pub(crate) fn user_network(plan: Plan, subnet: Ipv4Prefix) -> anyhow::Result<UserNetwork> {
     let index = plan.index(subnet)?;
     Ok(UserNetwork::new(plan, index)?)
 }
 
-/// The operator names as a set (SPEC 19.6).
+/// The operator names as a set.
 pub(crate) fn operator_predicate(names: &[String]) -> HashSet<String> {
     names.iter().cloned().collect()
 }

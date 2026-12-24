@@ -1,4 +1,4 @@
-//! The runner's own database (SPEC 15.5). It holds no instance rows, only
+//! The runner's own database. It holds no instance rows, only
 //! what must survive a restart or reboot: the highest accepted epoch, the
 //! generation of each object, and the outcome of each finished change.
 //! A runner that forgot them would accept an old controller.
@@ -73,8 +73,7 @@ impl FenceStore for SqliteFence {
     }
 
     fn accept_epoch(&self, epoch: i64) -> Result<(), Error> {
-        // `MAX` keeps a controller from talking this runner backwards
-        // (SPEC 15.8).
+        // `MAX` keeps a controller from talking this runner backwards.
         self.conn().execute(
             "UPDATE fence SET accepted_epoch = MAX(accepted_epoch, ?) WHERE id = 1",
             [epoch],

@@ -1,5 +1,5 @@
 <script lang="ts">
-	// The web terminal (SPEC 17.6): ghostty-web joined to a guest SSH session
+	// The web terminal: ghostty-web joined to a guest SSH session
 	// through a WebSocket. It is the same as `ssh`, not a serial console.
 	import { untrack } from 'svelte';
 	import PlugIcon from 'phosphor-svelte/lib/Plug';
@@ -25,9 +25,8 @@
 	let generation = 0;
 	const encoder = new TextEncoder();
 
-	// Load the module and its WebAssembly parser once, on this tab only
-	// (SPEC 17.6), and wait for the mono font: the terminal measures its
-	// cells when it opens (SPEC 17.3).
+	// Load the module and its WebAssembly parser once, on this tab only, and wait for the mono font: the terminal measures its
+	// cells when it opens.
 	function load(): Promise<Ghostty> {
 		ghostty ??= (async () => {
 			const module = await import('ghostty-web');
@@ -130,7 +129,7 @@
 		term = t;
 
 		// The first size goes in the URL. The server adds start only when the
-		// URL asks, and the page asks only after a click (SPEC 17.6).
+		// URL asks, and the page asks only after a click.
 		const query = new URLSearchParams({ cols: String(t.cols), rows: String(t.rows) });
 		if (start) query.set('start', '1');
 		const scheme = location.protocol === 'https:' ? 'wss:' : 'ws:';

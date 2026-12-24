@@ -103,7 +103,7 @@ fn new_manager_requires_a_storage_dir() {
     ));
 }
 
-/// Zero keeps its meaning (SPEC 10.2): a zero cooldown is no cooldown, not
+/// Zero keeps its meaning: a zero cooldown is no cooldown, not
 /// a request for the default. A zero that has no meaning is refused.
 #[test]
 fn manager_takes_values_as_given() {

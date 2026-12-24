@@ -1,7 +1,7 @@
 <script lang="ts">
-	// The create form (SPEC 18.1 `new`). It offers an architecture only when
-	// the fleet has more than one (SPEC 17.4). Visibility is a second step:
-	// creation always starts `off` (SPEC 14.4).
+	// The create form. It offers an architecture only when
+	// the fleet has more than one. Visibility is a second step:
+	// creation always starts `off`.
 	import { goto } from '$app/navigation';
 	import { page } from '$app/state';
 	import { toast } from 'svelte-sonner';

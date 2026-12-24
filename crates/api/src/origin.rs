@@ -1,6 +1,6 @@
-//! The cross-site request check for the whole control plane (SPEC 13).
+//! The cross-site request check for the whole control plane.
 //!
-//! The session cookie covers the instance domain too (SPEC 13.3). A guest
+//! The session cookie covers the instance domain too. A guest
 //! page at `<name>.<instance_domain>` is same-site with the dashboard, and
 //! `SameSite=Lax` does not stop it from sending an authenticated POST. Only
 //! the `Origin` header tells the two apart.
@@ -60,7 +60,7 @@ async fn check(State(base_domain): State<String>, request: Request<Body>, next: 
 }
 
 /// Refuses every request that changes state and does not come from the
-/// dashboard origin (SPEC 13). Apply it to the final router.
+/// dashboard origin. Apply it to the final router.
 pub fn guard_origin(router: Router, base_domain: &str) -> Router {
     router.layer(middleware::from_fn_with_state(
         base_domain.to_owned(),

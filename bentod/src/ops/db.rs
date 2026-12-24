@@ -1,4 +1,4 @@
-//! `dump-db` and `restore-db` (SPEC 16.3, 16.4).
+//! `dump-db` and `restore-db`.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -17,7 +17,7 @@ fn stamp() -> String {
         .expect("fixed UTC timestamp format")
 }
 
-/// Writes a consistent database copy with SQLite's backup API (SPEC 16.3).
+/// Writes a consistent database copy with SQLite's backup API.
 /// A direct file copy of a WAL database is unsafe.
 pub(crate) async fn run_dump_db(config: &Path, args: &[OsString]) -> Result<()> {
     let app = App::new(config).await?;
@@ -37,7 +37,7 @@ pub(crate) async fn run_dump_db(config: &Path, args: &[OsString]) -> Result<()> 
     result
 }
 
-/// Replaces the database from a copy (SPEC 16.4).
+/// Replaces the database from a copy.
 pub(crate) async fn run_restore_db(config: &Path, args: &[OsString]) -> Result<()> {
     let Some(source) = args.first().map(PathBuf::from) else {
         anyhow::bail!("restore-db needs the database to restore from");
@@ -48,7 +48,7 @@ pub(crate) async fn run_restore_db(config: &Path, args: &[OsString]) -> Result<(
     result
 }
 
-/// Copies the live database aside, then replaces it (SPEC 16.4). A restore
+/// Copies the live database aside, then replaces it. A restore
 /// throws data away, so the safety copy comes first.
 async fn restore(app: &App, source: &Path) -> Result<()> {
     let aside = PathBuf::from(format!("{}.before-restore-{}", app.cfg.db_path, stamp()));

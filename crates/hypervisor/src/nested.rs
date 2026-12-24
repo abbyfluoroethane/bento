@@ -2,8 +2,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-/// The KVM module parameters that say whether nested virtualization is on
-/// (SPEC 6.6), Intel first.
+/// The KVM module parameters that say whether nested virtualization is on, Intel first.
 pub const NESTED_PATHS: [&str; 2] = [
     "/sys/module/kvm_intel/parameters/nested",
     "/sys/module/kvm_amd/parameters/nested",
@@ -35,8 +34,7 @@ impl NestedState {
 }
 
 /// Reads the first existing KVM nested parameter through `read_file`. The
-/// lifecycle layer rejects `nested=true` when the host cannot provide it
-/// (SPEC 6.6); the host preflight reports the same state (SPEC 4.2).
+/// lifecycle layer rejects `nested=true` when the host cannot provide it; the host preflight reports the same state.
 pub fn nested_state(read_file: impl Fn(&Path) -> io::Result<Vec<u8>>) -> NestedState {
     for path in NESTED_PATHS.map(PathBuf::from) {
         if let Ok(raw) = read_file(&path) {

@@ -1,5 +1,5 @@
 //! The controller's view of the runners: health polls, image sync, network
-//! sync, restore, and first-boot cleanup (SPEC 15, 17.7).
+//! sync, restore, and first-boot cleanup.
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -23,7 +23,7 @@ mod phases;
 
 use phases::{HostNet, RestoreState};
 
-/// How often the controller checks each configured runner (SPEC 15.7).
+/// How often the controller checks each configured runner.
 pub(crate) const INTERVAL: Duration = Duration::from_secs(30);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 pub(crate) const IMAGE_TIMEOUT: Duration = Duration::from_secs(30 * 60);
@@ -93,7 +93,7 @@ impl Client for HttpClient {
     }
 }
 
-/// Where a process gets the lease it speaks under (SPEC 15.4). Only the
+/// Where a process gets the lease it speaks under. Only the
 /// controller holds it. Another process of the deployment, such as the SSH
 /// frontend or `bentod sync-images` beside a running `serve`, names the
 /// lease the controller holds rather than taking a second one; the runner
@@ -169,7 +169,7 @@ impl ImageSync {
 
     /// Makes one runner fetch or keep an image and records its answer. The
     /// source is the one for the runner's own architecture; an image with
-    /// none is skipped and answers `None` (SPEC 7.3).
+    /// none is skipped and answers `None`.
     pub(crate) async fn ensure(
         &self,
         host: &Host,
@@ -252,7 +252,7 @@ impl ImageSync {
     }
 
     /// Asks the runner to delete each version that is not current there and
-    /// is no instance's base, then forgets it (SPEC 7.5). The runner holds
+    /// is no instance's base, then forgets it. The runner holds
     /// its store lock while it deletes.
     async fn collect(&self, host: &Host) -> Result<()> {
         for version in self.store.unused_image_versions(host.id).await? {
@@ -339,14 +339,14 @@ pub(crate) enum Applied {
     Unchanged,
 }
 
-/// Restores the instances of one runner after a restart (SPEC 14.5).
+/// Restores the instances of one runner after a restart.
 /// Tests use a recording fake.
 #[async_trait]
 pub(crate) trait HostRestore: Send + Sync {
     async fn restore_host(&self, host_id: HostId) -> Result<()>;
 }
 
-/// Sends each machine the network it should have (SPEC 9.8). The state is a
+/// Sends each machine the network it should have. The state is a
 /// full description and applying it twice changes nothing, so a machine
 /// converges by being told the whole answer again.
 #[derive(Clone)]
@@ -357,12 +357,12 @@ pub(crate) struct NetworkSync {
     plan: bento_network::Plan,
     high_ports: bento_network::PortRange,
     /// The machine running the frontends and `serve`. Every other machine
-    /// permits it to reach a guest's published ports (SPEC 9.7, rule R7).
+    /// permits it to reach a guest's published ports (rule R7).
     controller_host_id: HostId,
     /// What each machine last acknowledged. Saves a call when nothing
     /// changed; correctness does not depend on it.
     hosts: Arc<Mutex<HashMap<HostId, HostNet>>>,
-    /// Routes and proxy ARP of the controller's own machine (SPEC 3.4).
+    /// Routes and proxy ARP of the controller's own machine.
     routes: Arc<dyn bento_network::RouteApplier>,
     local_routed: Arc<std::sync::atomic::AtomicBool>,
     request_timeout: Duration,
@@ -404,7 +404,7 @@ impl NetworkSync {
 
     /// Notes the boot ID a machine reported. Returns true when it changed:
     /// the machine rebooted, so its network is resent and the caller
-    /// restores its instances (SPEC 9.8, 14.5).
+    /// restores its instances.
     pub(crate) async fn note_boot(&self, host_id: HostId, boot_id: Option<&str>) -> bool {
         let changed = self
             .hosts
@@ -423,7 +423,7 @@ impl NetworkSync {
     }
 
     /// Brings one machine's network to what the database says and records
-    /// whether that worked (SPEC 15.7). Returns true when converged: the
+    /// whether that worked. Returns true when converged: the
     /// apply worked, or was skipped because the same state was acknowledged
     /// recently. A skip writes nothing, so it never clears an error.
     pub(crate) async fn converge(&self, host: &Host) -> bool {
@@ -470,7 +470,7 @@ impl NetworkSync {
         )
         .await?;
         // Refused here, so a plan that would black-hole traffic never
-        // leaves the controller (SPEC 9.4).
+        // leaves the controller.
         network.check()?;
 
         let digest = digest_of(&serde_json::to_string(&network)?);
@@ -549,13 +549,13 @@ fn digest_of(body: &str) -> String {
 
 /// Sends instance work to the machine that runs it. Every change names its
 /// object and generation, so a request that arrives late cannot build an
-/// instance the controller has since given up on (SPEC 15.5).
+/// instance the controller has since given up on.
 #[derive(Clone)]
 pub(crate) struct InstanceSync {
     client: Arc<dyn Client>,
     lease: LeaseSource,
     /// The generation comes from the database, not a counter in this
-    /// process, because more than one process dispatches (SPEC 15.5).
+    /// process, because more than one process dispatches.
     store: Store,
     request_timeout: Duration,
 }
@@ -639,7 +639,7 @@ impl InstanceSync {
     }
 
     /// Detaches and deletes the seed of an instance that finished first
-    /// boot (SPEC 14.7).
+    /// boot.
     pub(crate) async fn remove_seed(
         &self,
         host: &Host,
@@ -698,7 +698,7 @@ impl InstanceSync {
         };
         let current = self.lease.lease().await?;
         let digest = digest_of(&serde_json::to_string(&op)?);
-        // The UUID is the object; the name is a label (SPEC 10.2).
+        // The UUID is the object; the name is a label.
         let generation = self
             .store
             .next_dispatch_generation(uuid.to_string(), current.epoch)
@@ -725,8 +725,7 @@ impl InstanceSync {
     }
 }
 
-/// Reads what another machine and its guests use, for the dashboard charts
-/// (SPEC 17.7). A read: no generation, nothing recorded on the runner.
+/// Reads what another machine and its guests use, for the dashboard charts. A read: no generation, nothing recorded on the runner.
 pub(crate) struct RunnerSampler {
     sync: InstanceSync,
 }
@@ -748,7 +747,7 @@ impl crate::metrics::RemoteSampler for RunnerSampler {
 }
 
 /// One machine's hypervisor, reached through its runner. The lifecycle code
-/// above it does not branch on where an instance lives (SPEC 15.6).
+/// above it does not branch on where an instance lives.
 pub(crate) struct RunnerHypervisor {
     sync: InstanceSync,
     host: Host,
@@ -766,7 +765,7 @@ impl RunnerHypervisor {
         removing: bool,
     ) -> std::result::Result<bento_types::State, bento_hypervisor::Error> {
         // A missing domain is `DomainNotFound`, as from a local libvirt; the
-        // lifecycle removes a row whose domain is gone on that (SPEC 14.2).
+        // lifecycle removes a row whose domain is gone on that.
         let listed = bento_hypervisor::Hypervisor::list(self)
             .await?
             .into_iter()
@@ -824,8 +823,7 @@ impl bento_hypervisor::Hypervisor for RunnerHypervisor {
         &self,
         name: &str,
     ) -> std::result::Result<bento_hypervisor::StopResult, bento_hypervisor::Error> {
-        // The machine reports the observed state, not how the stop went
-        // (SPEC 14.1).
+        // The machine reports the observed state, not how the stop went.
         self.act(|instance| Operation::StopInstance { instance }, name, false)
             .await
             .map(|_| bento_hypervisor::StopResult::Graceful)
@@ -900,7 +898,7 @@ pub(crate) struct PollTask {
     /// This machine. The lifecycle poller observes its instances against
     /// local libvirt, so the runner poll leaves them alone.
     local_host_id: Option<HostId>,
-    /// Starts the instances of a runner that restarted (SPEC 14.5).
+    /// Starts the instances of a runner that restarted.
     restore: Option<Arc<dyn HostRestore>>,
     /// Shared with the poll tasks, which keep a `starting` row while a
     /// restore runs for its machine.
@@ -968,7 +966,7 @@ impl PollTask {
             Arc::clone(&self.client),
         );
         let mut sweep = Sweep::default();
-        // A late sweep must not burst calls at every runner (SPEC 15.7).
+        // A late sweep must not burst calls at every runner.
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tokio::select! {
@@ -1023,7 +1021,7 @@ impl PollTask {
                 }
                 converged = network.converge(&host).await;
             }
-            // Healthy and converged: instances may start (SPEC 14.5).
+            // Healthy and converged: instances may start.
             if let Some(restore) = &self.restore
                 && self.restores().try_start(host.id, converged)
             {
@@ -1111,14 +1109,14 @@ impl PollTask {
             Err(error) => self.store.observe_failure(host.id, error).await?,
         };
         // First contact can fold this entry's row into the controller's own
-        // row (SPEC 3.4); the next poll finds that row.
+        // row; the next poll finds that row.
         match self.store.host(host.id).await {
             Ok(_) => {}
             Err(bento_store::Error::NotFound) => return Ok(None),
             Err(error) => return Err(error),
         }
         if before != after {
-            // A stable poll stays quiet (SPEC 15.7).
+            // A stable poll stays quiet.
             tracing::info!(
                 runner_id = host.id.0,
                 runner = %host.name,
@@ -1131,7 +1129,7 @@ impl PollTask {
             return Ok(None);
         }
         // A guest on another machine is not in this machine's libvirt, so
-        // only this poll can keep its row true (SPEC 14.6).
+        // only this poll can keep its row true.
         if self.local_host_id != Some(host.id) {
             match self.observe_instances(&host).await {
                 Ok(0) => {}
@@ -1192,7 +1190,7 @@ impl PollTask {
 
     /// Records the observed state of the instances one machine runs, and
     /// finishes their first boot. It touches only the rows that machine
-    /// holds. A machine that holds none is not asked (SPEC 14.6).
+    /// holds. A machine that holds none is not asked.
     async fn observe_instances(&self, host: &Host) -> Result<usize> {
         let rows = self.store.instances_on_host(host.id).await?;
         if rows.is_empty() {
@@ -1203,7 +1201,7 @@ impl PollTask {
             Ok(Reply::Inventory(inventory)) => inventory,
             Ok(other) => return Err(wrong_reply("inventory", other).into()),
             Err(error) => {
-                // The settle clock restarts after a failed poll (SPEC 14.7).
+                // The settle clock restarts after a failed poll.
                 self.seeds
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
@@ -1234,8 +1232,7 @@ impl PollTask {
         Ok(changed)
     }
 
-    /// Removes the seed of each instance that has run for the settle time
-    /// (SPEC 14.7). A failure is retried on the next poll.
+    /// Removes the seed of each instance that has run for the settle time. A failure is retried on the next poll.
     async fn finish_first_boots(
         &self,
         host: &Host,
@@ -1450,7 +1447,7 @@ mod tests {
     async fn an_action_on_a_missing_remote_domain_is_domain_not_found() {
         // `rm` of a row whose domain is already gone must succeed on a
         // runner as it does locally. It failed with a plain operation
-        // error, so such a row could not be removed (SPEC 14.2).
+        // error, so such a row could not be removed.
         let (_directory, store) = store().await;
         let host = store
             .register_runner("runner-a.example.org", ENDPOINT, UNDERLAY)
@@ -1540,7 +1537,7 @@ mod tests {
     async fn a_remove_with_no_domain_still_reaches_the_runner_to_delete_files() {
         // An earlier remove may have undefined the domain and stopped
         // before the unlink. The row is still there, so the retry must
-        // reach the runner (SPEC 14.2).
+        // reach the runner.
         let (_directory, store) = store().await;
         let host = store
             .register_runner("runner-a.example.org", ENDPOINT, UNDERLAY)
@@ -1620,7 +1617,7 @@ mod tests {
     #[tokio::test]
     async fn a_restore_keeps_starting_for_a_shut_off_domain() {
         // `restore_host` writes `starting` before each start. The poll
-        // must not turn it back into `stopped` (SPEC 14.5).
+        // must not turn it back into `stopped`.
         let state = observe_with_domain(true, vec![web_domain(bento_types::State::Stopped)]).await;
         assert_eq!(state, bento_types::State::Starting);
     }
@@ -1734,8 +1731,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_provision_carries_facts_and_never_a_path() {
-        // The machine renders its own paths from its own configuration
-        // (SPEC 15.2). What travels is the identity, the image
+        // The machine renders its own paths from its own configuration. What travels is the identity, the image
         // version, the size, the network, and the seed.
         let (_directory, store) = store().await;
         let host = store
@@ -1807,7 +1803,7 @@ mod tests {
         // `serve` and the SSH frontend both change instances, under the
         // one lease the controller holds. A runner refuses two orders
         // that claim one generation but want different things, because it
-        // cannot tell which is right (SPEC 15.5). Counting in
+        // cannot tell which is right. Counting in
         // memory would make both processes start at one and collide on
         // their first order for the same instance.
         let (_directory, store) = store().await;
@@ -1899,7 +1895,7 @@ mod tests {
     #[tokio::test]
     async fn a_provision_to_a_machine_that_has_not_reported_its_identity_is_refused() {
         // Addressing a change to a machine the controller cannot name
-        // would let it act on the wrong one (SPEC 15.2).
+        // would let it act on the wrong one.
         let (_directory, store) = store().await;
         let host = store
             .register_runner("runner-a.example.org", ENDPOINT, UNDERLAY)

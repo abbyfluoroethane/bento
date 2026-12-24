@@ -10,8 +10,7 @@ use bento_types::{InstanceId, Token, User, UserId};
 use http::StatusCode;
 use time::OffsetDateTime;
 
-/// Resolves a label to an instance for the post-login redirect check
-/// (SPEC 13). A store error reads as "no such instance", which fails closed.
+/// Resolves a label to an instance for the post-login redirect check. A store error reads as "no such instance", which fails closed.
 pub(crate) struct AuthInstanceNames(pub(crate) Store);
 
 #[async_trait]
@@ -46,7 +45,7 @@ impl bento_auth::UserStore for AuthUsers {
     }
 }
 
-/// Key-linking pairings (SPEC 13.2).
+/// Key-linking pairings.
 pub(crate) struct AuthPairings(pub(crate) Store);
 
 #[async_trait]
@@ -72,7 +71,7 @@ impl bento_auth::PairingStore for AuthPairings {
             Ok(_) => Ok(LinkOutcome::Linked),
             // A lost race, an expiry, and a missing row all read as gone.
             Err(StoreError::NotFound) => Ok(LinkOutcome::Gone),
-            // The key was registered after this pairing began (SPEC 13).
+            // The key was registered after this pairing began.
             Err(StoreError::SshKeyTaken) => Ok(LinkOutcome::KeyTaken),
             Err(error) => Err(backend(error)),
         }
@@ -85,12 +84,12 @@ pub(crate) struct AuthAccess(pub(crate) Store);
 #[async_trait]
 impl bento_auth::AccessStore for AuthAccess {
     async fn has_access(&self, uuid: InstanceId, user_id: UserId) -> Result<bool, BackendError> {
-        // The website is the lowest level: any share opens it (SPEC 13.6).
+        // The website is the lowest level: any share opens it.
         self.0.may_visit(uuid, user_id).await.map_err(backend)
     }
 }
 
-/// API tokens (SPEC 13.4).
+/// API tokens.
 pub(crate) struct AuthTokens(pub(crate) Store);
 
 #[async_trait]
@@ -143,7 +142,7 @@ pub(crate) struct Authenticator {
 impl bento_api::Authenticator for Authenticator {
     async fn user_from_headers(&self, headers: &http::HeaderMap) -> Result<User, ApiError> {
         // A bearer token wins over a cookie, and a bad one is refused rather
-        // than replaced by the cookie (SPEC 13.4).
+        // than replaced by the cookie.
         if let Some(plaintext) = bento_auth::bearer_token(headers) {
             let token = self
                 .service
@@ -167,8 +166,7 @@ impl bento_api::Authenticator for Authenticator {
     }
 }
 
-/// The status of `/access/{uuid}`, which the proxy asks per request
-/// (SPEC 11.4).
+/// The status of `/access/{uuid}`, which the proxy asks per request.
 pub(crate) async fn access_status(
     service: &bento_auth::Service,
     headers: &http::HeaderMap,

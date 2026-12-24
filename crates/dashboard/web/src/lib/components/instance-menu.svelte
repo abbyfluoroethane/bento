@@ -21,7 +21,7 @@
 
 	let { vm }: { vm: Instance } = $props();
 	let confirmDelete = $state(false);
-	// Power and settings need manage; delete needs the owner (SPEC 13.6).
+	// Power and settings need manage; delete needs the owner.
 	const owner = $derived(vm.access === 'owner');
 	const manage = $derived(owner || vm.access === 'manage');
 

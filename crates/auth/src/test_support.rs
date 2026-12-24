@@ -449,7 +449,7 @@ fn build_oidc_service(signups: bool) -> TestOidc {
     }
 }
 
-/// The instance names the redirect check consults (SPEC 13).
+/// The instance names the redirect check consults.
 #[derive(Default)]
 pub(crate) struct FakeInstanceNames(HashSet<String>);
 

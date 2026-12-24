@@ -9,14 +9,14 @@ use crate::state::poll_observation;
 use crate::{Error, Manager, Result};
 
 impl Manager {
-    /// Runs one observed-state poll of this machine (SPEC 14.6): updates all
+    /// Runs one observed-state poll of this machine: updates all
     /// rows together, then finishes first boot for running instances whose
-    /// seed has settled (SPEC 14.7).
+    /// seed has settled.
     pub async fn poll_once(&self) -> Result<()> {
         let domains = match self.hyp.list().await {
             Ok(domains) => domains,
             Err(source) => {
-                // No answer is no proof of an unbroken run (SPEC 14.7).
+                // No answer is no proof of an unbroken run.
                 lock(&self.settle).forget_all();
                 return Err(Error::HypervisorHost {
                     action: "list domains",
@@ -50,7 +50,7 @@ impl Manager {
             .await
             .map_err(Error::Store)?;
 
-        // libvirt is authoritative (SPEC 14.1). A row with no listed domain
+        // libvirt is authoritative. A row with no listed domain
         // is not running, whatever it says. The list is a moment old, so
         // libvirt is asked about that one domain before the row changes: a
         // domain that a start or a create made since is not a missing one.
@@ -78,7 +78,7 @@ impl Manager {
     }
 
     /// Advances the seed settle table with this poll and cleans up the
-    /// instances that settled (SPEC 14.7).
+    /// instances that settled.
     async fn finish_settled_first_boots(
         &self,
         instances: &[Instance],
@@ -129,7 +129,7 @@ impl Manager {
     }
 
     /// Detaches and deletes the owner's public-key seed after a settled
-    /// first boot (SPEC 6.3, 14.7). Redefinition changes the persistent
+    /// first boot. Redefinition changes the persistent
     /// domain; the live device stays until the guest stops. Returns whether
     /// the cleanup is complete: `false` means an action holds the instance or
     /// the row is `provisioning`, and the next poll tries again.
@@ -150,7 +150,7 @@ impl Manager {
             .instance(snapshot.uuid)
             .await
             .map_err(Error::Store)?;
-        // A row a crash left `provisioning` has no settled boot (SPEC 14.4).
+        // A row a crash left `provisioning` has no settled boot.
         if instance.state == State::Provisioning {
             return Ok(false);
         }

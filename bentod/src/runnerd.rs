@@ -1,4 +1,4 @@
-//! The runner service for this machine (SPEC 3.4, 15).
+//! The runner service for this machine.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -24,16 +24,16 @@ struct LocalHost {
     hypervisor: Arc<Client>,
     fence: Arc<Fence>,
     machine_id: String,
-    /// What libvirt says this machine runs (SPEC 6.2).
+    /// What libvirt says this machine runs.
     arch: Arch,
     hostname: String,
     storage_dir: PathBuf,
-    /// Applies the whole nftables table in one transaction (SPEC 9.7).
+    /// Applies the whole nftables table in one transaction.
     firewall: Arc<dyn bento_network::Applier>,
-    /// Applies guest routes and the proxy ARP flag (SPEC 9.4).
+    /// Applies guest routes and the proxy ARP flag.
     routes: Arc<dyn bento_network::RouteApplier>,
     /// Fetches image versions and makes overlays. It has no allowlist: a
-    /// runner fetches what the controller names (SPEC 15.2).
+    /// runner fetches what the controller names.
     images: Arc<bento_images::Store>,
     seeds: Arc<bento_cloudinit::Builder>,
     resizer: Arc<dyn bento_lifecycle::OverlayResizer>,
@@ -49,7 +49,7 @@ where
 }
 
 impl LocalHost {
-    /// A runner builds only guests of its own architecture (SPEC 6.2).
+    /// A runner builds only guests of its own architecture.
     fn check_arch(&self, requested: Arch) -> Result<(), HostError> {
         check_arch(self.arch, requested)
     }
@@ -58,7 +58,7 @@ impl LocalHost {
         self.storage_dir.join(format!("{uuid}.qcow2"))
     }
 
-    /// The seed image exists only until the first boot settles (SPEC 14.7).
+    /// The seed image exists only until the first boot settles.
     fn seed_iso_path(&self, uuid: InstanceId) -> PathBuf {
         self.storage_dir.join(format!("{uuid}-seed.iso"))
     }
@@ -70,7 +70,7 @@ impl LocalHost {
     }
 
     /// Renders a domain with this machine's own paths; the controller sends
-    /// facts, never paths (SPEC 15.6).
+    /// facts, never paths.
     fn render(&self, facts: &DomainFacts<'_>) -> Result<String, HostError> {
         let uuid = facts.instance.uuid;
         bento_hypervisor::domain_xml(&bento_hypervisor::DomainSpec {
@@ -207,7 +207,7 @@ impl Host for LocalHost {
 
     async fn sample(&self) -> Result<Samples, HostError> {
         // A figure the machine cannot read leaves a gap in the chart; the
-        // rest still reports (SPEC 17.7).
+        // rest still reports.
         let memory = bento_hostinfo::read_memory().unwrap_or_default();
         let storage = bento_hostinfo::disk_usage(&self.storage_dir).unwrap_or_default();
         let host = HostSample {
@@ -291,10 +291,10 @@ impl Host for LocalHost {
         network: &bento_network::MachineNetwork,
     ) -> Result<Reply, HostError> {
         // A wrong next hop or a doubly owned slot is a black hole that looks
-        // like a healthy machine, so it never reaches the kernel (SPEC 9.4).
+        // like a healthy machine, so it never reaches the kernel.
         network.check().map_err(failed("check the network"))?;
 
-        // Bridge, then route, then proxy ARP (SPEC 9.4): an ARP answer
+        // Bridge, then route, then proxy ARP: an ARP answer
         // without a usable route is a convincing black hole.
         let networks = network.networks();
         for user in &networks {
@@ -316,7 +316,7 @@ impl Host for LocalHost {
             .map_err(failed("converge the routes"))?;
 
         for bridge in network.proxy_arp_bridges() {
-            // User bridges only, never host-wide (SPEC 9.4).
+            // User bridges only, never host-wide.
             for flag in [InterfaceFlag::Forwarding, InterfaceFlag::ProxyArp] {
                 self.routes
                     .enable_interface_flag(&bridge, flag)
@@ -330,7 +330,7 @@ impl Host for LocalHost {
             .map_err(failed("reload the firewall"))?;
 
         // Only guest traffic across machines can be hidden by another
-        // table's forward policy (SPEC 9.6).
+        // table's forward policy.
         if !network.remote_slots.is_empty() {
             match bento_network::NftApplier::default()
                 .foreign_forward_filters()
@@ -370,7 +370,7 @@ impl Host for LocalHost {
         let overlay = self.overlay_path(uuid);
         let seed_iso = self.seed_iso_path(uuid);
 
-        // Same order and unwinding as a local create (SPEC 14.4): each step
+        // Same order and unwinding as a local create: each step
         // undoes the ones before it.
         self.images
             .create_overlay(&request.base_checksum, &overlay, request.disk_gib)
@@ -405,7 +405,7 @@ impl Host for LocalHost {
         };
 
         // `create` defines and starts; `define` leaves the domain stopped,
-        // as a restore of a desired-stopped instance needs (SPEC 14.5).
+        // as a restore of a desired-stopped instance needs.
         let defined = if request.start {
             Hypervisor::create(self.hypervisor.as_ref(), &xml).await
         } else {
@@ -479,7 +479,7 @@ impl Host for LocalHost {
             .filter(|name| *name != request.instance.name);
         let Some(previous) = previous else {
             // Same name: libvirt replaces the persistent definition. A
-            // running domain takes it at its next start (SPEC 14.2).
+            // running domain takes it at its next start.
             Definer::define(self.hypervisor.as_ref(), &xml)
                 .await
                 .map_err(failed(format!("define {uuid}")))?;
@@ -526,7 +526,7 @@ impl Host for LocalHost {
     }
 }
 
-/// What the overlay really occupies, not its virtual size (SPEC 17.7). A
+/// What the overlay really occupies, not its virtual size. A
 /// file that is not there reads as nothing.
 fn overlay_bytes(path: &Path) -> u64 {
     use std::os::unix::fs::MetadataExt;
@@ -551,7 +551,7 @@ fn paths(failures: &[(PathBuf, std::io::Error)]) -> String {
 
 /// Removes a domain and then its files. It can be run again after any part
 /// failed: a domain or file that is already gone is not an error, and the
-/// controller keeps the row until this succeeds (SPEC 14.2). The files go
+/// controller keeps the row until this succeeds. The files go
 /// only after the domain is undefined, so nothing still writes to them.
 async fn remove_instance(
     hypervisor: &dyn Hypervisor,
@@ -586,7 +586,7 @@ enum DetachError {
     Delete(PathBuf, #[source] std::io::Error),
 }
 
-/// Redefines the domain without the seed, then deletes the file (SPEC 14.7).
+/// Redefines the domain without the seed, then deletes the file.
 /// The running guest keeps its device until it stops. Safe to repeat.
 async fn detach_seed(definer: &dyn Definer, xml: &str, seed: &Path) -> Result<(), DetachError> {
     definer.define(xml).await.map_err(DetachError::Define)?;
@@ -598,7 +598,7 @@ async fn detach_seed(definer: &dyn Definer, xml: &str, seed: &Path) -> Result<()
 }
 
 /// Removes the downloads a crash left. One runner process owns the image
-/// directory, so at start none is in flight (SPEC 7.3).
+/// directory, so at start none is in flight.
 fn sweep_partial_fetches(directory: &Path) -> usize {
     bento_images::stale_downloads(directory)
         .into_iter()
@@ -621,7 +621,7 @@ enum ArchError {
 }
 
 /// The architecture libvirt says it runs; the binary's own only when libvirt
-/// names none (SPEC 6.2).
+/// names none.
 async fn libvirt_arch(hypervisor: &Client) -> Result<Arch, ArchError> {
     let capabilities = hypervisor
         .capabilities()
@@ -641,11 +641,11 @@ pub(crate) async fn run_runner(config: &Path, _args: &[OsString]) -> Result<()> 
 }
 
 async fn runner_inner(app: &App) -> Result<()> {
-    // Validation finishes before the listener starts (SPEC 15.1).
+    // Validation finishes before the listener starts.
     host_checks(app).await?;
     let hypervisor = app.connect_libvirt().await?;
     // The runner knows its machine ID without the controller's database;
-    // the controller stores the same value on its host row (SPEC 16.1).
+    // the controller stores the same value on its host row.
     let machine_id = bento_hostinfo::read_machine_id().context("read the machine identity")?;
     let hostname = bento_hostinfo::read_hostname();
     let arch = libvirt_arch(&hypervisor).await?;
@@ -677,7 +677,7 @@ async fn runner_inner(app: &App) -> Result<()> {
         resizer: Arc::new(bento_lifecycle::QemuImgResizer::default()),
         firewall: Arc::new(bento_network::NftApplier::default()),
         // Bounded to the private range, so convergence never deletes an
-        // operator's static route (SPEC 9.4).
+        // operator's static route.
         routes: Arc::new(bento_network::IpRouteApplier::new(app.plan.range())),
     });
     let router = bento_runner::server::router(fence, local_host);
@@ -707,7 +707,7 @@ enum RenameError {
         #[source]
         source: bento_hypervisor::Error,
     },
-    #[error("a rename needs a stopped domain, and {name} is {state} (SPEC 10.3)")]
+    #[error("a rename needs a stopped domain, and {name} is {state}")]
     NotStopped { name: String, state: State },
     #[error("read the state of {name}")]
     State {
@@ -719,7 +719,7 @@ enum RenameError {
     Define(#[source] bento_hypervisor::Error),
 }
 
-/// Renames one stopped domain (SPEC 10.3). libvirt refuses a second domain
+/// Renames one stopped domain. libvirt refuses a second domain
 /// with the same UUID, so the old name is undefined first with the
 /// hypervisor's own `remove`, which touches no file; `Host::remove` would
 /// delete the disk. When the new definition fails, `old_xml` goes back, so
@@ -838,7 +838,7 @@ mod tests {
     #[tokio::test]
     async fn a_remove_with_no_domain_still_removes_the_files() {
         // A crash between the domain remove and the unlink leaves files
-        // and no domain. The retry must finish the job (SPEC 14.2).
+        // and no domain. The retry must finish the job.
         let storage = tempfile::tempdir().unwrap();
         let overlay = storage
             .path()
@@ -907,7 +907,7 @@ mod tests {
     #[tokio::test]
     async fn a_rename_keeps_the_disk() {
         // A rename once went through `RemoveInstance` and deleted the
-        // overlay (SPEC 15.6).
+        // overlay.
         let storage = tempfile::tempdir().unwrap();
         let overlay = storage
             .path()

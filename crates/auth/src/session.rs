@@ -13,7 +13,7 @@ use crate::{BackendError, Service, cookie_value, encode_cookie_value, random_tok
 pub const SESSION_COOKIE_NAME: &str = "bento_session";
 
 /// One server-side login session. The cookie carries only the opaque ID;
-/// everything else lives on the server (SPEC 13).
+/// everything else lives on the server.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Session {
     pub id: String,
@@ -131,7 +131,7 @@ impl Service {
 
     pub(crate) fn session_cookie(&self, session: &Session) -> HeaderValue {
         // Shared parent of dashboard and instance hosts, so a private
-        // instance sees it (SPEC 13.3). The proxy strips it from guest requests.
+        // instance sees it. The proxy strips it from guest requests.
         cookie_header(
             SESSION_COOKIE_NAME,
             &session.id,

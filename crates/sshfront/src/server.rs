@@ -21,7 +21,7 @@ use crate::session::{Authenticated, process_channel};
 const MAX_SESSION_CHANNELS: usize = 10;
 
 /// How often a silent client is probed. With russh's default of three missed
-/// replies, a vanished client is dropped after about two minutes (SPEC 12).
+/// replies, a vanished client is dropped after about two minutes.
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(30);
 
 /// The sshd wait needs a nonzero timeout and interval.
@@ -44,7 +44,7 @@ pub trait AsyncReadWrite: AsyncRead + AsyncWrite + Unpin {}
 impl<T> AsyncReadWrite for T where T: AsyncRead + AsyncWrite + Unpin {}
 
 /// Resolves a presented public key to a user. The SSH frontend looks keys up
-/// by fingerprint on every connection (SPEC 13.2).
+/// by fingerprint on every connection.
 #[async_trait]
 pub trait KeyStore: Send + Sync {
     async fn ssh_key_by_fingerprint(&self, fingerprint: &str) -> bento_store::Result<SshKey>;
@@ -63,8 +63,8 @@ impl KeyStore for bento_store::Store {
 }
 
 /// Resolves names and authorization. This interface deliberately has no way
-/// to change desired state: SPEC 12 step 7 starts an instance without
-/// recording a user intent.
+/// to change desired state: a connection starts an instance without
+/// recording that the user asked for it.
 #[async_trait]
 pub trait InstanceStore: Send + Sync {
     async fn instance_by_name(&self, name: &str) -> bento_store::Result<Instance>;
@@ -97,14 +97,14 @@ impl InstanceStore for bento_store::Store {
 
 /// Starts a stopped instance on behalf of an SSH connection.
 ///
-/// Implementations must not change desired state (SPEC 12 step 7, 14.2): a
+/// Implementations must not change desired state: a
 /// later host reboot returns the instance to what the user last asked for.
 #[async_trait]
 pub trait Starter: Send + Sync {
     async fn start_instance(&self, instance: Instance) -> Result<(), StartError>;
 }
 
-/// Runs one command line session (SPEC 18.1). The three streams are owned for
+/// Runs one command line session. The three streams are owned for
 /// the duration of the call and correspond to stdin, stdout, and stderr.
 #[async_trait]
 pub trait CliRunner: Send + Sync {
@@ -118,7 +118,7 @@ pub trait CliRunner: Send + Sync {
     ) -> i32;
 }
 
-/// An unknown public key, offered for linking to an account (SPEC 13).
+/// An unknown public key, offered for linking to an account.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PairingRequest {
     /// One authorized_keys line, with no trailing newline.
@@ -140,7 +140,7 @@ pub struct PendingLink {
 }
 
 /// Mints and watches the short-lived links that attach an unknown key to an
-/// account (SPEC 13). An unknown key creates a link and nothing else: no
+/// account. An unknown key creates a link and nothing else: no
 /// user row, subnet, or network.
 #[async_trait]
 pub trait KeyLinker: Send + Sync {
@@ -180,9 +180,9 @@ pub struct ServerConfig {
     pub cli: Arc<dyn CliRunner>,
     /// `None` rejects unknown keys outright, with no link offered.
     pub linker: Option<Arc<dyn KeyLinker>>,
-    /// The one host key every frontend connection sees (SPEC 12).
+    /// The one host key every frontend connection sees.
     pub host_key: Arc<PrivateKey>,
-    /// The frontend key installed in every guest by cloud-init (SPEC 12 step 9).
+    /// The frontend key installed in every guest by cloud-init.
     pub guest_key: Arc<PrivateKey>,
     pub guest_user: String,
     pub dialer: Arc<dyn Dialer>,
@@ -256,7 +256,7 @@ impl Server {
 
     fn ssh_config(&self) -> Arc<server::Config> {
         // One host key for every instance: renames and name reuse raise no
-        // known_hosts warning; authorization protects the instance (SPEC 12).
+        // known_hosts warning; authorization protects the instance.
         Arc::new(server::Config {
             keys: vec![self.host_key.as_ref().clone()],
             keepalive_interval: Some(KEEPALIVE_INTERVAL),
@@ -281,7 +281,7 @@ impl Server {
         factory.run_on_socket(self.ssh_config(), &listener).await
     }
 
-    /// Implements SPEC 12 steps 1-3 and the authentication half of SPEC 13.
+    /// Finds the user of a key. An unknown key may pass, to be offered a link.
     async fn authenticate_key(&self, public_key: &PublicKey) -> Option<Authenticated> {
         let fingerprint = public_key.fingerprint(HashAlg::Sha256).to_string();
         match self.keys.ssh_key_by_fingerprint(&fingerprint).await {
@@ -293,7 +293,7 @@ impl Server {
                 .map(Authenticated::User),
             Err(StoreError::NotFound) if self.linker.is_some() => {
                 // Stored without the trailing newline: the cloud-init seed
-                // rejects control characters (SPEC 4.2).
+                // rejects control characters.
                 let public_key = public_key.to_openssh().ok()?.trim().to_owned();
                 let comment = public_key
                     .split_whitespace()
@@ -352,7 +352,7 @@ enum ConnectionState {
         user: User,
         open_sessions: Arc<AtomicUsize>,
     },
-    /// An unknown key. It gets one link offer per connection (SPEC 13); each
+    /// An unknown key. It gets one link offer per connection; each
     /// offer is a `pairings` row and a polling task.
     Unlinked {
         user_name: String,
@@ -589,7 +589,7 @@ impl russh::client::Handler for GuestClient {
         _server_public_key: &PublicKey,
     ) -> Result<bool, Self::Error> {
         // Guest host keys are generated on first boot and not recorded; the
-        // frontend reached the guest at a Bento-assigned address (SPEC 12).
+        // frontend reached the guest at a Bento-assigned address.
         Ok(true)
     }
 }
@@ -1429,7 +1429,7 @@ mod tests {
                 "window:132x43"
             ]
         );
-        // SPEC 17.6: the web terminal counts as a use, as SSH does.
+        // The web terminal counts as a use, as SSH does.
         assert_eq!(
             instances.touched.lock().unwrap().as_slice(),
             [InstanceId::from_u128(1)]
@@ -1677,7 +1677,7 @@ mod tests {
         }
     }
 
-    /// SPEC 13: an unknown key gets one link. More channels on the same
+    /// An unknown key gets one link. More channels on the same
     /// connection must not mint more `pairings` rows.
     #[tokio::test]
     async fn end_to_end_an_unknown_key_gets_one_link_offer_per_connection() {

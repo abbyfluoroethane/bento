@@ -20,7 +20,7 @@ pub(crate) fn escape(value: &str) -> String {
 }
 
 /// The dashboard's fonts and color tokens, for the pages served before
-/// sign-in (SPEC 17.2, 17.3). The values are the dashboard's: the neutral
+/// sign-in. The values are the dashboard's: the neutral
 /// theme, light and dark, and Catppuccin Latte and Mocha. They are copied
 /// here because these pages cannot load the app's stylesheet.
 ///

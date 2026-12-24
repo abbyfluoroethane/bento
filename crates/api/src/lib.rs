@@ -1,11 +1,11 @@
 //! The control plane's HTTP surface: the JSON API and the web terminal
-//! socket (SPEC 17, 18.3).
+//! socket.
 //!
 //! The dashboard is a single-page app in `bento-dashboard` that reads only
 //! this API, so the API carries every operation the dashboard offers:
 //! instance CRUD, lifecycle actions, rename, copy, resize, port, visibility,
 //! shares, images, machines, metrics, SSH keys, whoami, the operator pages,
-//! and the database download of SPEC 16.3.
+//! and the database download.
 
 mod fleet;
 mod instances;
@@ -52,27 +52,27 @@ pub struct Config {
     pub lifecycle: Arc<dyn Lifecycle>,
     pub auth: Arc<dyn Authenticator>,
 
-    /// Names that may download the database (SPEC 19.6).
+    /// Names that may download the database.
     pub operators: std::collections::HashSet<String>,
 
-    /// The documented database path shown to operators (SPEC 16.3).
+    /// The documented database path shown to operators.
     pub db_path: String,
 
     /// Resource measurements behind the dashboard charts.
     pub metrics: Arc<dyn Metrics>,
-    /// Joins the web terminal to a guest shell (SPEC 17.6).
+    /// Joins the web terminal to a guest shell.
     pub console: Arc<dyn Console>,
     /// The control plane's domain, for the SSH hints the pages show.
     pub base_domain: String,
     /// The domain an instance publishes under, for the `name.<domain>` URLs
-    /// the pages show (SPEC 10.1).
+    /// the pages show.
     pub instance_domain: String,
-    /// Names an instance may not take (SPEC 10.4).
+    /// Names an instance may not take.
     pub reserved_names: Vec<String>,
-    /// The operator defaults a new instance starts from (SPEC 18.1 `new`).
+    /// The operator defaults a new instance starts from.
     pub defaults: CreateDefaults,
     /// Every configuration key as `serve` read it, secrets redacted, for the
-    /// operator's configuration page (SPEC 19.6).
+    /// operator's configuration page.
     pub settings: Vec<Setting>,
 }
 
@@ -125,8 +125,7 @@ pub fn router(config: Arc<Config>) -> Router {
         .route("/api/ssh-keys", get(list_ssh_keys).post(add_ssh_key))
         .route("/api/ssh-keys/{id}", delete(delete_ssh_key))
         .route("/api/db.sqlite", get(dump_db))
-        // The terminal sits under the page path it serves, not under /api
-        // (SPEC 17.6). It needs the session like every route here.
+        // The terminal sits under the page path it serves, not under /api. It needs the session like every route here.
         .route("/vm/{uuid}/terminal/ws", get(terminal::socket))
         .route("/api/", any(not_found))
         .route("/api/{*path}", any(not_found))
@@ -251,14 +250,14 @@ pub(crate) fn mapped_error(error: BackendError) -> Response {
         );
     }
     // JSON and HTML share one status decision, so a placement refusal is
-    // HTTP 409 on both paths (SPEC 8.2).
+    // HTTP 409 on both paths.
     let (status, message) = error_parts(&error);
     error_response(status, message)
 }
 
 pub(crate) use bento_types::{BAD_NAME, valid_name};
 
-/// The refusal for a name the operator reserved (SPEC 10.4). A reserved name
+/// The refusal for a name the operator reserved. A reserved name
 /// has a valid shape, so it needs its own message; `valid_name` cannot
 /// carry the reason.
 pub(crate) fn reserved_response(name: &str) -> axum::response::Response {

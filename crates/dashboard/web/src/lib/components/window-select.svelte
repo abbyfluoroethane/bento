@@ -1,7 +1,7 @@
 <script lang="ts">
 	// The chart window, as the dashboard block picks its range: a toggle
 	// group on wide cards and a select on narrow ones. The sampler holds a
-	// day (SPEC 17.7).
+	// day.
 	import * as Select from '#lib/components/ui/select/index.js';
 	import * as ToggleGroup from '#lib/components/ui/toggle-group/index.js';
 

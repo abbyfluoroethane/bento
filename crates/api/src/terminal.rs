@@ -1,4 +1,4 @@
-//! The web terminal socket (SPEC 17.6). One WebSocket is one guest shell,
+//! The web terminal socket. One WebSocket is one guest shell,
 //! with the same access as `ssh $NAME@` the base domain.
 
 use std::time::Duration;
@@ -16,14 +16,13 @@ use tokio::sync::mpsc;
 
 use crate::{AppState, BackendError, ConsoleEnd, ConsoleTerminal, StatusError, TerminalSize};
 
-/// The largest size a page may ask for, in each direction (SPEC 17.6).
+/// The largest size a page may ask for, in each direction.
 const MAX_CELLS: u32 = 1000;
 const MAX_MESSAGE: usize = 1 << 20;
 /// A stopped instance the page did not ask to start. 4000 to 4999 belong to
 /// the application (RFC 6455 7.4.2).
 pub(crate) const CLOSE_NOT_RUNNING: u16 = 4409;
-/// How often an open terminal re-checks the session and the user's access
-/// (SPEC 17.6). Tests run with a short period because they cannot pause the
+/// How often an open terminal re-checks the session and the user's access. Tests run with a short period because they cannot pause the
 /// clock (tokio `test-util` is off).
 const RECHECK_EVERY: Duration = if cfg!(test) {
     Duration::from_millis(50)
@@ -60,7 +59,7 @@ fn clamped(cols: Option<u32>, rows: Option<u32>) -> TerminalSize {
 
 /// The instance when the user may read it. A malformed UUID, an unknown one,
 /// and one the user may not read all answer `None`: a stranger learns
-/// nothing (SPEC 17.6 step 4).
+/// nothing.
 async fn readable_instance(
     state: &AppState,
     uuid: &str,
@@ -94,8 +93,8 @@ fn refuse(error: BackendError) -> Response {
     (status, message).into_response()
 }
 
-/// Checks SPEC 17.6 steps 2 to 4, then upgrades. The API router has done
-/// step 1: a request that reaches a handler has a session.
+/// Checks the origin and the access, then upgrades. The API router has
+/// checked the session: a request that reaches a handler has one.
 pub(crate) async fn socket(
     State(state): State<AppState>,
     Extension(user): Extension<User>,
@@ -104,7 +103,7 @@ pub(crate) async fn socket(
     headers: HeaderMap,
     upgrade: Result<WebSocketUpgrade, axum::extract::ws::rejection::WebSocketUpgradeRejection>,
 ) -> Response {
-    // Step 2. A browser sends the session cookie with a WebSocket request
+    // A browser sends the session cookie with a WebSocket request
     // from any page on the same site, and an instance subdomain is the same
     // site. Only the `Origin` header tells the dashboard from a guest page.
     let expected = crate::origin::dashboard_origin(&state.0.base_domain);
@@ -118,7 +117,7 @@ pub(crate) async fn socket(
             "the terminal only opens from the dashboard",
         )));
     }
-    // Steps 3 and 4. A user without access gets the same answer as for a
+    // A user without access gets the same answer as for a
     // UUID that does not exist.
     let instance = match readable_instance(&state, &uuid, &user).await {
         Ok(Some(instance)) => instance,
@@ -137,7 +136,7 @@ pub(crate) async fn socket(
 }
 
 /// Returns when the session has ended or the user may no longer read the
-/// instance (SPEC 17.6). A shell outlives the checks made before the upgrade,
+/// instance. A shell outlives the checks made before the upgrade,
 /// so a removed share or a logout must close it. A store error leaves the
 /// shell open, because the answer is unknown.
 async fn access_ended(state: &AppState, headers: &HeaderMap, uuid: InstanceId) {
@@ -226,7 +225,7 @@ async fn run(
     };
 
     // The first future to finish ends the socket; dropping the others closes
-    // the guest connection, so the server keeps no session (SPEC 17.6).
+    // the guest connection, so the server keeps no session.
     let closed = tokio::select! {
         end = session => Closed::Shell(end),
         () = from_browser => Closed::Page,
@@ -341,7 +340,7 @@ mod tests {
     use crate::tests::{fixture, test_uuid};
 
     /// A WebSocket handshake for the web terminal, without the upgrade: the
-    /// checks of SPEC 17.6 answer before it.
+    /// checks before it answer first.
     async fn terminal_handshake(app: &Router, path: &str, origin: Option<&str>) -> StatusCode {
         let mut builder = Request::builder()
             .method(Method::GET)
@@ -365,7 +364,7 @@ mod tests {
         let fx = fixture();
         let path = "/vm/00000000-0000-0000-0000-0000017b573f/terminal/ws";
         // A page on an instance subdomain is same-site and carries the cookie,
-        // so only the Origin header keeps it out (SPEC 17.6 step 2).
+        // so only the Origin header keeps it out.
         for origin in [
             None,
             Some("https://web.bento.example"),
@@ -489,7 +488,7 @@ mod tests {
 
         #[tokio::test]
         async fn an_open_terminal_closes_when_the_share_is_removed() {
-            // Alice reads the VM `db` through a share (SPEC 17.6).
+            // Alice reads the VM `db` through a share.
             let fx = fixture();
             let address = serve(fx.app.clone()).await;
             let mut socket = open(

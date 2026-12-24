@@ -1,4 +1,4 @@
-//! Routes and proxy ARP for the controller's own machine (SPEC 3.4, 9.4).
+//! Routes and proxy ARP for the controller's own machine.
 //!
 //! `serve` writes the nftables table and the user bridges of its own machine.
 //! A machine also needs routes to the slots that other machines own, and proxy
@@ -17,7 +17,7 @@ impl NetworkSync {
     /// `ip` command.
     ///
     /// A route failure is recorded as the machine's network result, which
-    /// placement reads (SPEC 15.7). A bridge that does not exist yet is only
+    /// placement reads. A bridge that does not exist yet is only
     /// logged: the convergence loop creates it, and the next poll retries.
     pub(crate) async fn converge_local(&self) {
         let host_id = self.controller_host_id;
@@ -63,7 +63,7 @@ impl NetworkSync {
             );
         }
 
-        // User bridges only, never host-wide (SPEC 9.4).
+        // User bridges only, never host-wide.
         for bridge in network.proxy_arp_bridges() {
             for flag in [InterfaceFlag::Forwarding, InterfaceFlag::ProxyArp] {
                 if let Err(error) = self.routes.enable_interface_flag(&bridge, flag).await {

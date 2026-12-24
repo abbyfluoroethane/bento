@@ -1,6 +1,6 @@
 # Dashboard app
 
-The Bento dashboard (SPEC 17): SvelteKit, static adapter, shadcn-svelte.
+The Bento dashboard: SvelteKit, static adapter, shadcn-svelte.
 `bentod` embeds the build. Node is needed only to build it.
 
 ```

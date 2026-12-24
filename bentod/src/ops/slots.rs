@@ -1,9 +1,9 @@
-//! `slots`: show, plan, subdivide, and hand out runner slots (SPEC 9.1).
+//! `slots`: show, plan, subdivide, and hand out runner slots.
 //!
 //! Subdividing moves nothing: each slot splits into children that stay with
 //! the old owner. Giving a slot to another machine is the separate step, and
 //! is refused while the slot holds an instance, because moving a slot in use
-//! is the fenced workflow of SPEC 21.4.
+//! needs a workflow that fences the old owner first.
 
 use std::ffi::OsString;
 
@@ -60,7 +60,7 @@ impl Command {
     }
 }
 
-/// What a new runner prefix does to the slot division (SPEC 9.1).
+/// What a new runner prefix does to the slot division.
 #[derive(Debug, PartialEq, Eq)]
 enum PrefixChange {
     Unchanged,
@@ -131,7 +131,7 @@ async fn show_slots(app: &App) -> Result<()> {
 }
 
 /// Prints the network one machine should have, without applying it: what the
-/// controller would send it on its next poll (SPEC 9.8).
+/// controller would send it on its next poll.
 async fn show_plan(app: &App, machine: Option<&str>) -> Result<()> {
     let hosts = app.store.hosts().await?;
     let controller = bento_hostinfo::read_machine_id()?;
@@ -194,9 +194,9 @@ async fn set_prefix(app: &App, prefix: u8) -> Result<()> {
             return Ok(());
         }
         // Merging needs one child evacuated first so both share an owner;
-        // that workflow does not exist yet (SPEC 9.1, 21.4).
+        // that workflow does not exist yet.
         PrefixChange::Merge => anyhow::bail!(
-            "narrowing /{} to /{prefix} merges slots, which is not implemented (SPEC 9.1)",
+            "narrowing /{} to /{prefix} merges slots, which is not implemented",
             before.runner_prefix
         ),
         PrefixChange::Subdivide => {}
@@ -210,7 +210,7 @@ async fn set_prefix(app: &App, prefix: u8) -> Result<()> {
         after.slot_count()
     );
     // Each old slot splits into children that keep the old owner, and every
-    // guest keeps its address and its /24 configuration (SPEC 9.1).
+    // guest keeps its address and its /24 configuration.
     println!(
         "{} slot(s) owned; each new slot kept the owner of the slot it split from. \
          Move one with `bentod slots give`.",
@@ -229,7 +229,7 @@ async fn give_slot(app: &App, slot: SlotNumber, machine: &str) -> Result<()> {
         .find(|host| host.name == machine)
         .ok_or_else(|| anyhow::anyhow!("no machine named {machine:?}"))?;
     if host.underlay.is_none() {
-        // Without an address no machine can route to the slot (SPEC 9.5).
+        // Without an address no machine can route to the slot.
         anyhow::bail!(
             "machine {machine:?} has no underlay address; add one to its \
              [[runners]] entry before giving it a slot"

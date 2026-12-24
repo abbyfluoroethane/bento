@@ -1,6 +1,6 @@
 //! Per-machine state that the poll keeps between sweeps, as explicit state
-//! machines: what was last sent to a machine (SPEC 9.8) and where its restore
-//! stands (SPEC 14.5).
+//! machines: what was last sent to a machine and where its restore
+//! stands.
 
 use std::collections::HashMap;
 use std::time::Duration;
@@ -10,7 +10,7 @@ use tokio::time::Instant;
 
 /// How long an acknowledged network apply counts as current. Kernel state
 /// can change with no restart, and applying is idempotent, so after this
-/// bound the controller sends again (SPEC 9.8).
+/// bound the controller sends again.
 pub(super) const RESEND_AFTER: Duration = Duration::from_secs(5 * 60);
 
 /// What the controller last sent one machine.
@@ -35,7 +35,7 @@ pub(super) struct HostNet {
 impl HostNet {
     /// Notes the boot ID a machine reported. A new ID means a reboot, which
     /// erased the routes and the firewall, so the acknowledged digest is
-    /// forgotten and the next sync resends (SPEC 9.8). Returns whether the
+    /// forgotten and the next sync resends. Returns whether the
     /// ID changed. `None` (unreadable) infers nothing.
     pub(super) fn note_boot(&mut self, boot: Option<&str>) -> bool {
         let Some(boot) = boot else {
@@ -65,7 +65,7 @@ impl HostNet {
     }
 }
 
-/// Where the restore of one machine's instances stands (SPEC 14.5).
+/// Where the restore of one machine's instances stands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Restore {
     /// Restored since the last reboot.
