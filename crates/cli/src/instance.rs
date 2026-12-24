@@ -384,7 +384,7 @@ fn cpu_flag(env: &mut Env<'_>, value: &str) -> Result<u32, i32> {
         Ok(count) => Ok(count),
         Err(_) => Err(flag_error(
             env,
-            format!("invalid value {value:?} for flag -cpu"),
+            format!("invalid value {value:?} for --cpu"),
         )),
     }
 }

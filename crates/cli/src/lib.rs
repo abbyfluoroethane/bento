@@ -44,7 +44,6 @@ pub struct Options {
     /// The operator cooldown setting (SPEC 10.2), used in messages only; the
     /// store enforces it. Zero means no cooldown.
     pub name_cooldown: Duration,
-    /// Time source for last-use formatting.
     /// Time source for last-use rendering; tests fix it.
     pub clock: Arc<dyn Clock>,
 }

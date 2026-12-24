@@ -1376,3 +1376,18 @@ fn fail_words_each_backend_error() {
         assert_eq!(String::from_utf8(err).unwrap(), expected);
     }
 }
+
+#[tokio::test]
+async fn flags_work_where_the_help_puts_them() {
+    for args in [
+        &["rm", "web", "--force"][..],
+        &["new", "api", "--image", "debian-13", "--cpu", "4"],
+        &["resize", "web", "--memory", "8G", "--restart"],
+        &["resize", "--memory", "8G", "web", "--restart"],
+        &["share", "web", "bob", "--level", "manage"],
+    ] {
+        let (_, _, cli) = fixture();
+        let (code, output, error) = run(&cli, user(1, "alice"), "", args).await;
+        assert_eq!(code, 0, "{args:?}: {output}{error}");
+    }
+}
