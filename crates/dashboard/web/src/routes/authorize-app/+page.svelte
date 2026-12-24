@@ -65,8 +65,9 @@
 			<div class="flex flex-col gap-2 text-center">
 				<h1 class="text-lg font-semibold">Connect {name} to Bento?</h1>
 				<p class="text-sm text-muted-foreground">
-					{name} will be able to view, create, change and delete VMs as
-					<span class="font-mono text-foreground">{request.user}</span>.
+					{name} will be able to view, create, change, share and delete VMs as
+					<span class="font-mono text-foreground">{request.user}</span>. It can also make their websites
+					public.
 				</p>
 			</div>
 
