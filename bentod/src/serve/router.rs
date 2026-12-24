@@ -80,6 +80,7 @@ pub(super) async fn build(
             instance_domain: app.cfg.instance_domain.clone(),
             reserved_names: app.cfg.reserved(),
             defaults: bento_api::CreateDefaults {
+                image: app.cfg.default_image().map(str::to_owned),
                 vcpu: app.cfg.defaults.vcpu,
                 memory_mib: app.cfg.defaults.memory_mib,
                 disk_gib: app.cfg.defaults.disk_gib,
