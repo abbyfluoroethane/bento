@@ -1378,6 +1378,7 @@ mod tests {
             arch: bento_types::Arch::X86_64,
             state,
             desired_state: DesiredState::Running,
+            hardware: bento_types::HardwareState::Current,
             address: "10.100.0.2".parse().unwrap(),
             mac: "52:54:00:00:00:02".parse().unwrap(),
             vcpu: 2,

@@ -72,6 +72,19 @@ wire_enum! {
 }
 
 wire_enum! {
+    /// Whether the guest has the hardware its row names. libvirt reads a
+    /// domain's definition only when it starts the domain from off, and a
+    /// reboot keeps the running one. A resize of a running instance is
+    /// therefore stored but not in effect until a full stop and start.
+    #[derive(Default)]
+    pub enum HardwareState("hardware state") {
+        #[default]
+        Current = "current",
+        RestartPending = "restart-pending",
+    }
+}
+
+wire_enum! {
     /// How the HTTP proxy treats requests for an instance name (SPEC 11.4).
     #[derive(Default)]
     pub enum Visibility("visibility") {
@@ -151,6 +164,7 @@ pub struct Instance {
     pub arch: Arch,
     pub state: State,
     pub desired_state: DesiredState,
+    pub hardware: HardwareState,
     pub address: Ipv4Addr,
     pub mac: MacAddr,
     pub vcpu: u32,
@@ -827,6 +841,7 @@ mod tests {
             arch: Arch::X86_64,
             state: State::Stopped,
             desired_state: DesiredState::Stopped,
+            hardware: HardwareState::Current,
             address: Ipv4Addr::new(10, 0, 0, 2),
             mac: MacAddr::from_octets([0; 6]),
             vcpu: 1,

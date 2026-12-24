@@ -10,8 +10,8 @@ use async_trait::async_trait;
 use bento_cloudinit::Seed;
 use bento_hypervisor::{Hypervisor, NestedState};
 use bento_types::{
-    Capacity, Deployment, DesiredState, HostId, Image, ImageVersion, Instance, InstanceId, Placing,
-    Slot, State, User, UserId,
+    Capacity, Deployment, DesiredState, HardwareState, HostId, Image, ImageVersion, Instance,
+    InstanceId, Placing, Slot, State, User, UserId,
 };
 
 use crate::SeamError;
@@ -95,7 +95,11 @@ pub trait Store: Send + Sync {
         capacity: Capacity,
     ) -> SeamResult<()>;
     async fn set_desired_state(&self, uuid: InstanceId, state: DesiredState) -> SeamResult<()>;
+    /// Records an observed state. `stopped` also makes the hardware state
+    /// current, here and in [`Store::update_observed_states`].
     async fn set_observed_state(&self, uuid: InstanceId, state: State) -> SeamResult<()>;
+    async fn set_hardware_state(&self, uuid: InstanceId, hardware: HardwareState)
+    -> SeamResult<()>;
     async fn update_observed_states(&self, states: HashMap<InstanceId, State>) -> SeamResult<()>;
 }
 

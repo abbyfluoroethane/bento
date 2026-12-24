@@ -223,6 +223,7 @@ async fn first_boot_cleanup_uses_the_current_row() {
             memory_mib: 4096,
             disk_gib: 20,
             nested: false,
+            apply: Apply::AtRestart,
         })
         .await
         .unwrap();

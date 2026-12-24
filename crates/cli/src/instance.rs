@@ -4,7 +4,7 @@
 use std::io::{Read, Write};
 
 use bento_hypervisor::StopResult;
-use bento_types::State;
+use bento_types::{HardwareState, State};
 
 use crate::parse::{parse_disk_gib, parse_flags, parse_memory_mib, validate_name};
 use crate::{Cli, CreateRequest, Env, ResizeRequest, confirm};
@@ -284,13 +284,14 @@ impl Cli {
         let flags = match parse_flags(
             env.args,
             &["memory", "cpu", "disk"],
-            &["nested", "no-nested"],
+            &["nested", "no-nested", "restart"],
         ) {
             Ok(flags) => flags,
             Err(error) => return flag_error(env, error),
         };
         if flags.positionals.len() != 1 {
-            return env.usage("resize <name> [--memory --cpu --disk --nested|--no-nested]");
+            return env
+                .usage("resize <name> [--memory --cpu --disk --nested|--no-nested] [--restart]");
         }
         let nested = flags.booleans.get("nested").copied().unwrap_or(false);
         let no_nested = flags.booleans.get("no-nested").copied().unwrap_or(false);
@@ -335,16 +336,24 @@ impl Cli {
                 "resize: name at least one of --memory, --cpu, --disk, --nested, --no-nested",
             );
         }
-        // SPEC 14.2: tell the user before the change that a restart is needed.
+        request.restart = flags.booleans.get("restart").copied().unwrap_or(false);
+        let restarts = request.restart && instance.state != State::Stopped;
         let name = instance.name.clone();
-        let _ = writeln!(
-            env.out,
-            "resize: the change takes effect after a restart of {name}"
-        );
-        if let Err(error) = self.lifecycle.resize(instance, request).await {
-            return env.fail(error);
+        if restarts {
+            let _ = writeln!(env.out, "resize: restarting {name} with its new size");
         }
-        let _ = writeln!(env.out, "resize: {name} updated; run: restart {name}");
+        match self.lifecycle.resize(instance, request).await {
+            Ok(HardwareState::Current) => {
+                let _ = writeln!(env.out, "resize: {name} updated");
+            }
+            Ok(HardwareState::RestartPending) => {
+                let _ = writeln!(
+                    env.out,
+                    "resize: {name} updated; it keeps its old size until you run: restart {name}"
+                );
+            }
+            Err(error) => return env.fail(error),
+        }
         0
     }
 

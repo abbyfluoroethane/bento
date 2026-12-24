@@ -1,8 +1,8 @@
 use bento_cloudinit::Seed;
 use bento_network::GuestNetwork;
 use bento_types::{
-    Arch, Checksum, DesiredState, HostId, Instance, InstanceId, Placing, SlotNumber, State, User,
-    Visibility, error_chain,
+    Arch, Checksum, DesiredState, HardwareState, HostId, Instance, InstanceId, Placing, SlotNumber,
+    State, User, Visibility, error_chain,
 };
 
 use crate::manager::allocate_in_owned_slot;
@@ -80,6 +80,7 @@ impl NewRequest {
             desired_state: DesiredCause::Create
                 .target()
                 .unwrap_or(DesiredState::Running),
+            hardware: HardwareState::Current,
             address,
             mac: bento_network::mac(uuid),
             vcpu: self.vcpu,

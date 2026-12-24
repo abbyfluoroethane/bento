@@ -10,7 +10,7 @@
 use std::collections::HashMap;
 use std::time::Duration;
 
-use bento_types::{DesiredState, InstanceId, State};
+use bento_types::{DesiredState, HardwareState, InstanceId, State};
 use thiserror::Error as ThisError;
 use tokio::time::Instant;
 
@@ -112,6 +112,26 @@ impl ObservedCause {
             _ => None,
         };
         to.ok_or(TransitionRefused { from, cause: self })
+    }
+}
+
+/// Why the hardware state changes. The store applies the one other cause: a
+/// domain that is seen off becomes current, whoever saw it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HardwareCause {
+    /// A resize replaced the definition while the domain ran or was off.
+    Redefined { running: bool },
+    /// The domain started from off, with the stored definition.
+    Started,
+}
+
+impl HardwareCause {
+    pub(crate) fn next(self, from: HardwareState) -> HardwareState {
+        match self {
+            Self::Redefined { running: true } => HardwareState::RestartPending,
+            Self::Redefined { running: false } => from,
+            Self::Started => HardwareState::Current,
+        }
     }
 }
 
@@ -260,6 +280,22 @@ mod tests {
         ];
         for (from, cause, to) in table {
             assert_eq!(cause.next(from).unwrap(), to, "{from:?} {cause:?}");
+        }
+    }
+
+    #[test]
+    fn hardware_is_pending_only_after_a_resize_of_a_running_domain() {
+        use HardwareState::{Current, RestartPending};
+        let running = HardwareCause::Redefined { running: true };
+        let off = HardwareCause::Redefined { running: false };
+        for (from, cause, to) in [
+            (Current, running, RestartPending),
+            (RestartPending, running, RestartPending),
+            (Current, off, Current),
+            (Current, HardwareCause::Started, Current),
+            (RestartPending, HardwareCause::Started, Current),
+        ] {
+            assert_eq!(cause.next(from), to, "{from:?} {cause:?}");
         }
     }
 

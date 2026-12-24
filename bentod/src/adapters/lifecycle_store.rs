@@ -6,7 +6,8 @@ use async_trait::async_trait;
 use bento_lifecycle::SeamError as LifecycleError;
 use bento_store::Store;
 use bento_types::{
-    Capacity, DesiredState, HostId, Image, ImageVersion, Instance, InstanceId, State, User, UserId,
+    Capacity, DesiredState, HardwareState, HostId, Image, ImageVersion, Instance, InstanceId,
+    State, User, UserId,
 };
 use http::StatusCode;
 
@@ -166,6 +167,13 @@ impl bento_lifecycle::Store for LifecycleStore {
         state: State,
     ) -> Result<(), LifecycleError> {
         Ok(self.0.set_observed_state(uuid, state).await?)
+    }
+    async fn set_hardware_state(
+        &self,
+        uuid: InstanceId,
+        hardware: HardwareState,
+    ) -> Result<(), LifecycleError> {
+        Ok(self.0.set_hardware_state(uuid, hardware).await?)
     }
     async fn update_observed_states(
         &self,

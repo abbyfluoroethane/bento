@@ -447,6 +447,7 @@ async fn create_and_resize_hand_the_store_the_configured_capacity() {
             memory_mib: 2048,
             disk_gib: 20,
             nested: false,
+            apply: Apply::AtRestart,
         })
         .await
         .unwrap();

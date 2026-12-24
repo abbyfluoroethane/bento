@@ -7,8 +7,8 @@ use async_trait::async_trait;
 use bento_hypervisor::StopResult;
 use bento_store::Error as StoreError;
 use bento_types::{
-    Access, Arch, ArchStatus, Checksum, DesiredState, HostId, ImageHolder, ImageStatus, Instance,
-    InstanceId, MacAddr, Share, SshKey, State, User, UserId, Visibility,
+    Access, Arch, ArchStatus, Checksum, DesiredState, HardwareState, HostId, ImageHolder,
+    ImageStatus, Instance, InstanceId, MacAddr, Share, SshKey, State, User, UserId, Visibility,
 };
 use russh::keys::ssh_key::{HashAlg, PublicKey};
 use time::OffsetDateTime;
@@ -371,12 +371,17 @@ impl Lifecycle for FakeLifecycle {
         &self,
         _instance: Instance,
         request: ResizeRequest,
-    ) -> Result<(), BackendError> {
+    ) -> Result<HardwareState, BackendError> {
         if let Some(error) = self.failure() {
             return Err(error);
         }
+        let restart = request.restart;
         self.0.lock().unwrap().resized.push(request);
-        Ok(())
+        Ok(if restart {
+            HardwareState::Current
+        } else {
+            HardwareState::RestartPending
+        })
     }
 
     async fn console(
@@ -461,6 +466,7 @@ fn instance(
         arch: Arch::X86_64,
         base_checksum: Checksum::filled(0xaa),
         state,
+        hardware: HardwareState::Current,
         desired_state: if state == State::Stopped {
             DesiredState::Stopped
         } else {
@@ -843,16 +849,36 @@ async fn resize() {
     )
     .await;
     assert_eq!(code, 0, "{error}");
-    assert!(output.contains("after a restart"));
+    assert!(
+        output.contains("keeps its old size until you run: restart web"),
+        "{output}"
+    );
     assert_eq!(
         lifecycle.0.lock().unwrap().resized,
         [ResizeRequest {
             vcpu: Some(4),
             memory_mib: Some(8192),
             disk_gib: None,
-            nested: None
+            nested: None,
+            restart: false,
         }]
     );
+
+    let (_, lifecycle, cli) = fixture();
+    let (code, output, error) = run(
+        &cli,
+        user(1, "alice"),
+        "",
+        &["resize", "--cpu", "4", "--restart", "web"],
+    )
+    .await;
+    assert_eq!(code, 0, "{error}");
+    assert!(
+        output.contains("restarting web with its new size"),
+        "{output}"
+    );
+    assert!(!output.contains("old size"), "{output}");
+    assert!(lifecycle.0.lock().unwrap().resized[0].restart);
 
     let (_, lifecycle, cli) = fixture();
     let (code, _, error) = run(
@@ -909,6 +935,22 @@ web   running  10.100.0.2  debian-13  x86_64   off         3h ago\n\
 NAME    STATE    ADDRESS     OWNER  LAST USE\n\
 theirs  stopped  10.100.1.2  bob    never\n"
     );
+}
+
+#[tokio::test]
+async fn ls_names_an_instance_that_waits_for_a_restart() {
+    let (store, _, cli) = fixture();
+    for row in store.0.lock().unwrap().instances.iter_mut() {
+        if row.name == "web" {
+            row.hardware = HardwareState::RestartPending;
+        }
+    }
+    let (_, output, _) = run(&cli, user(1, "alice"), "", &["ls"]).await;
+    assert!(
+        output.ends_with("web runs with its old size until you run: restart web\n"),
+        "{output}"
+    );
+    assert_eq!(output.matches("old size").count(), 1, "{output}");
 }
 
 #[tokio::test]

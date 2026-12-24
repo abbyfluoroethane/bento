@@ -6,9 +6,9 @@ use async_trait::async_trait;
 use bento_api::{BackendError as ApiError, StatusError as ApiStatusError};
 use bento_cli::{BackendError as CliError, ReadWrite};
 use bento_hypervisor::StopResult;
-use bento_lifecycle::{Manager, NewRequest};
+use bento_lifecycle::{Apply, Manager, NewRequest, ResizeRequest, ResizeResult};
 use bento_store::{Error as StoreError, Store};
-use bento_types::{HostId, Instance, InstanceId, User, UserId, Visibility};
+use bento_types::{HardwareState, HostId, Instance, InstanceId, User, UserId, Visibility};
 use http::StatusCode;
 
 use super::api_store::{api_store_error, backend_error};
@@ -46,6 +46,20 @@ impl From<FirewallReloadFailed> for CliError {
 }
 
 impl Backend {
+    /// Restarts an instance. This and [`Self::resize`] can stop it and start
+    /// it again, so they run to their end even when the browser or the SSH
+    /// client that asked is gone: a dropped request must not leave the
+    /// instance off.
+    async fn restart(&self, uuid: InstanceId) -> bento_lifecycle::Result<()> {
+        let manager = Arc::clone(&self.manager);
+        detached(async move { manager.restart(uuid).await }).await
+    }
+
+    async fn resize(&self, request: ResizeRequest) -> bento_lifecycle::Result<ResizeResult> {
+        let manager = Arc::clone(&self.manager);
+        detached(async move { manager.resize(request).await }).await
+    }
+
     /// Reloads the firewall after `change` was committed (SPEC 9.8).
     async fn reload_firewall_after(
         &self,
@@ -96,6 +110,23 @@ impl Backend {
             disable_ksm: !ksm,
             http_port: 0,
         })
+    }
+}
+
+/// Runs `work` in its own task and waits for it. Dropping the wait leaves the
+/// work running.
+async fn detached<T: Send + 'static>(work: impl Future<Output = T> + Send + 'static) -> T {
+    match tokio::spawn(work).await {
+        Ok(value) => value,
+        Err(error) => std::panic::resume_unwind(error.into_panic()),
+    }
+}
+
+fn apply(restart: bool) -> Apply {
+    if restart {
+        Apply::Now
+    } else {
+        Apply::AtRestart
     }
 }
 
@@ -151,11 +182,7 @@ impl bento_cli::Lifecycle for CliBackend {
     }
 
     async fn restart(&self, instance: Instance) -> Result<(), CliError> {
-        self.0
-            .manager
-            .restart(instance.uuid)
-            .await
-            .map_err(CliError::other)
+        self.0.restart(instance.uuid).await.map_err(CliError::other)
     }
 
     async fn remove(&self, instance: Instance) -> Result<(), CliError> {
@@ -197,19 +224,20 @@ impl bento_cli::Lifecycle for CliBackend {
         &self,
         instance: Instance,
         request: bento_cli::ResizeRequest,
-    ) -> Result<(), CliError> {
-        self.0
-            .manager
-            .resize(bento_lifecycle::ResizeRequest {
+    ) -> Result<HardwareState, CliError> {
+        let result = self
+            .0
+            .resize(ResizeRequest {
                 uuid: instance.uuid,
                 vcpu: request.vcpu.unwrap_or(instance.vcpu),
                 memory_mib: request.memory_mib.unwrap_or(instance.memory_mib),
                 disk_gib: request.disk_gib.unwrap_or(instance.disk_gib),
                 nested: request.nested.unwrap_or(instance.nested),
+                apply: apply(request.restart),
             })
             .await
             .map_err(CliError::other)?;
-        Ok(())
+        Ok(result.hardware)
     }
 
     async fn console(&self, _instance: Instance, _rw: &mut dyn ReadWrite) -> Result<(), CliError> {
@@ -254,6 +282,7 @@ pub(crate) fn api_lifecycle_error(error: bento_lifecycle::Error) -> ApiError {
     let status = match &error {
         E::RenameNeedsStop { .. }
         | E::CopySourceRunning { .. }
+        | E::DiskInUse(_)
         | E::CopyAcrossMachines { .. }
         | E::NestedUnavailable(_)
         | E::StillProvisioning(_)
@@ -347,11 +376,7 @@ impl bento_api::Lifecycle for ApiBackend {
         Ok(())
     }
     async fn restart(&self, uuid: InstanceId) -> Result<(), ApiError> {
-        self.0
-            .manager
-            .restart(uuid)
-            .await
-            .map_err(api_lifecycle_error)
+        self.0.restart(uuid).await.map_err(api_lifecycle_error)
     }
     async fn rename(&self, uuid: InstanceId, new_name: &str) -> Result<(), ApiError> {
         self.0
@@ -362,13 +387,13 @@ impl bento_api::Lifecycle for ApiBackend {
     }
     async fn resize(&self, uuid: InstanceId, spec: bento_api::ResizeSpec) -> Result<(), ApiError> {
         self.0
-            .manager
-            .resize(bento_lifecycle::ResizeRequest {
+            .resize(ResizeRequest {
                 uuid,
                 vcpu: spec.vcpu,
                 memory_mib: spec.memory_mib,
                 disk_gib: spec.disk_gib,
                 nested: spec.nested,
+                apply: apply(spec.restart),
             })
             .await
             .map_err(api_lifecycle_error)?;

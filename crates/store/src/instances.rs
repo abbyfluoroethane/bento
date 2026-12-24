@@ -3,7 +3,8 @@ use std::str::FromStr;
 use std::time::Duration;
 
 use bento_types::{
-    Capacity, Ceiling, DesiredState, HostId, Instance, InstanceId, State, UserId, Visibility,
+    Capacity, Ceiling, DesiredState, HardwareState, HostId, Instance, InstanceId, State, UserId,
+    Visibility,
 };
 use rusqlite::types::Value;
 use rusqlite::{OptionalExtension, Transaction, params, params_from_iter};
@@ -13,7 +14,12 @@ use crate::{Error, Result, Store, format_time, get_u64, parse_time, to_sql_int};
 
 const INSTANCE_COLUMNS: &str = "uuid, name, owner_id, host_id, image_name, base_checksum, \
      state, desired_state, address, mac, vcpu, memory, disk, nested, ksm, \
-     http_port, visibility, created_at, last_seen_at, slot, arch";
+     http_port, visibility, created_at, last_seen_at, slot, arch, hardware";
+
+/// Writes an observed state. A domain that is off has no running hardware to
+/// be out of date, so its next start uses the row as it is.
+const SET_STATE: &str = "UPDATE instances SET state = ?1, \
+     hardware = CASE WHEN ?1 = 'stopped' THEN 'current' ELSE hardware END";
 
 impl Store {
     /// Inserts an instance after checking name cooldown (SPEC 10.2) and
@@ -247,7 +253,23 @@ impl Store {
     /// Records what libvirt reports. Libvirt is authoritative for observed
     /// state (SPEC 14.1).
     pub async fn set_observed_state(&self, uuid: InstanceId, state: State) -> Result<()> {
-        self.update_instance(uuid, "state", Value::Text(state.to_string()))
+        self.with_conn(move |conn| {
+            let sql = format!("{SET_STATE} WHERE uuid = ?2");
+            if conn.execute(&sql, params![state, uuid])? == 0 {
+                return Err(Error::NotFound);
+            }
+            Ok(())
+        })
+        .await
+    }
+
+    /// Records whether the running guest has the size of its row.
+    pub async fn set_hardware_state(
+        &self,
+        uuid: InstanceId,
+        hardware: HardwareState,
+    ) -> Result<()> {
+        self.update_instance(uuid, "hardware", Value::Text(hardware.to_string()))
             .await
     }
 
@@ -263,10 +285,8 @@ impl Store {
         new: State,
     ) -> Result<bool> {
         self.with_tx(move |tx| {
-            let changed = tx.execute(
-                "UPDATE instances SET state = ? WHERE uuid = ? AND state = ?",
-                params![new, uuid, expected],
-            )?;
+            let sql = format!("{SET_STATE} WHERE uuid = ?2 AND state = ?3");
+            let changed = tx.execute(&sql, params![new, uuid, expected])?;
             Ok(changed > 0)
         })
         .await
@@ -308,9 +328,8 @@ impl Store {
             // A `provisioning` row belongs to the `create` or `copy` that
             // inserted it until `finish_provisioning` runs. A poll that
             // finds no domain must not turn it into `stopped` (SPEC 14.4).
-            let mut statement = tx.prepare(
-                "UPDATE instances SET state = ? WHERE uuid = ? AND state <> 'provisioning'",
-            )?;
+            let sql = format!("{SET_STATE} WHERE uuid = ?2 AND state <> 'provisioning'");
+            let mut statement = tx.prepare(&sql)?;
             for (uuid, state) in states {
                 statement.execute(params![state, uuid])?;
             }
@@ -444,6 +463,7 @@ pub(crate) fn scan_instance(row: &rusqlite::Row<'_>) -> rusqlite::Result<Instanc
         arch: row.get(20)?,
         state: row.get(6)?,
         desired_state: row.get(7)?,
+        hardware: row.get(21)?,
         address: parse_enum(8, &row.get::<_, String>(8)?)?,
         mac: row.get(9)?,
         vcpu: row.get(10)?,
@@ -481,7 +501,9 @@ mod tests {
     use std::collections::HashMap;
     use std::time::Duration;
 
-    use bento_types::{Capacity, Ceiling, DesiredState, InstanceId, SlotNumber, State, Visibility};
+    use bento_types::{
+        Capacity, Ceiling, DesiredState, HardwareState, InstanceId, SlotNumber, State, Visibility,
+    };
     use time::Duration as TimeDuration;
 
     use crate::Error;
@@ -516,6 +538,50 @@ mod tests {
         assert!(moved);
         let row = store.instance(instance.uuid).await.unwrap();
         assert_eq!(row.state, State::Stopped);
+    }
+
+    #[tokio::test]
+    async fn a_domain_seen_off_has_no_old_hardware() {
+        let store = new_test_store().await;
+        let (owner, host) = seed_store(&store).await;
+        let instance = test_instance(1, "web", &owner, &host);
+        let uuid = instance.uuid;
+        store
+            .create_instance(instance, Duration::ZERO, Capacity::unbounded())
+            .await
+            .unwrap();
+        let hardware = async || store.instance(uuid).await.unwrap().hardware;
+        assert_eq!(hardware().await, HardwareState::Current);
+
+        let pending = async || {
+            store
+                .set_hardware_state(uuid, HardwareState::RestartPending)
+                .await
+                .unwrap();
+        };
+        pending().await;
+        store
+            .set_observed_state(uuid, State::Running)
+            .await
+            .unwrap();
+        store
+            .update_observed_states(HashMap::from([(uuid, State::Running)]))
+            .await
+            .unwrap();
+        assert_eq!(hardware().await, HardwareState::RestartPending);
+
+        store
+            .update_observed_states(HashMap::from([(uuid, State::Stopped)]))
+            .await
+            .unwrap();
+        assert_eq!(hardware().await, HardwareState::Current);
+
+        pending().await;
+        store
+            .set_observed_state(uuid, State::Stopped)
+            .await
+            .unwrap();
+        assert_eq!(hardware().await, HardwareState::Current);
     }
 
     #[tokio::test]

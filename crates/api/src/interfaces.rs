@@ -179,6 +179,8 @@ pub struct ResizeSpec {
     pub memory_mib: u64,
     pub disk_gib: u64,
     pub nested: bool,
+    /// Stops a running instance for the change and starts it again.
+    pub restart: bool,
 }
 
 /// The consumer-side view of instance lifecycle orchestration (SPEC 14).

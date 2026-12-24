@@ -229,6 +229,7 @@ fn running_instance(name: &str, visibility: Visibility) -> Instance {
         arch: bento_types::Arch::X86_64,
         state: State::Running,
         desired_state: DesiredState::Running,
+        hardware: bento_types::HardwareState::Current,
         address: Ipv4Addr::new(10, 42, 1, 2),
         mac: "02:00:00:00:00:01".parse().unwrap(),
         vcpu: 2,

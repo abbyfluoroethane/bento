@@ -393,6 +393,7 @@ impl Lifecycle for FakeLifecycle {
             base_checksum: Checksum::filled(0xaa),
             state: InstanceState::Starting,
             desired_state: DesiredState::Running,
+            hardware: bento_types::HardwareState::Current,
             address: Ipv4Addr::UNSPECIFIED,
             mac: MacAddr::from_octets([0; 6]),
             vcpu: spec.vcpu,
@@ -482,8 +483,8 @@ impl Lifecycle for FakeLifecycle {
 
     async fn resize(&self, uuid: InstanceId, spec: ResizeSpec) -> Result<(), BackendError> {
         self.record(format!(
-            "resize {uuid} vcpu={} mem={} disk={} nested={}",
-            spec.vcpu, spec.memory_mib, spec.disk_gib, spec.nested
+            "resize {uuid} vcpu={} mem={} disk={} nested={} restart={}",
+            spec.vcpu, spec.memory_mib, spec.disk_gib, spec.nested, spec.restart
         ));
         if let Some(error) = self.error() {
             return Err(error);
@@ -576,6 +577,7 @@ pub(crate) fn instance(
         base_checksum: Checksum::filled(0xaa),
         state,
         desired_state,
+        hardware: bento_types::HardwareState::Current,
         address: if name == "web" {
             "10.42.0.2".parse().unwrap()
         } else {
@@ -1145,7 +1147,9 @@ async fn resize_fills_partial_specs_rejects_shrink_and_accepts_nested_toggle() {
     assert_eq!(response.status, StatusCode::OK);
     assert_eq!(
         fixture.lifecycle.calls.lock().unwrap().as_slice(),
-        &["resize 00000000-0000-0000-0000-0000017b573f vcpu=2 mem=4096 disk=20 nested=false"]
+        &[
+            "resize 00000000-0000-0000-0000-0000017b573f vcpu=2 mem=4096 disk=20 nested=false restart=false"
+        ]
     );
 
     let fixture = self::fixture();

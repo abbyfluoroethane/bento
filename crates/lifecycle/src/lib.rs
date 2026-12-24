@@ -19,7 +19,7 @@ mod restore;
 mod seams;
 mod state;
 
-pub use actions::{ResizeRequest, ResizeResult};
+pub use actions::{Apply, ResizeRequest, ResizeResult};
 pub use error::{Error, Result, SeamError};
 pub use manager::{Config, Manager};
 pub use new::{GUEST_USER, NewRequest};

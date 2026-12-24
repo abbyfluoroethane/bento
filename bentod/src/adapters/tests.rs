@@ -5,6 +5,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use bento_api::Lifecycle as _;
@@ -584,6 +585,47 @@ async fn cli_backend_resize_fills_unchanged_fields() {
 }
 
 #[tokio::test]
+async fn a_dropped_request_does_not_leave_the_instance_off() {
+    let env = Env::new().await;
+    let owner = env.add_user("amber").await;
+    env.add_image().await;
+    let backend = env.backend("");
+    let instance = env.create(&backend, &owner, "web").await;
+    let uuid = instance.uuid;
+    let request = bento_cli::ResizeRequest {
+        memory_mib: Some(4096),
+        restart: true,
+        ..Default::default()
+    };
+    // The browser tab closes as soon as the request is in.
+    let asked = tokio::time::timeout(Duration::ZERO, backend.resize(instance, request)).await;
+    assert!(
+        asked.is_err(),
+        "the resize ended before it could be dropped"
+    );
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let row = env.store.instance(uuid).await.unwrap();
+            if row.memory_mib == 4096 && row.state == State::Running {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the resize did not go on");
+    assert_eq!(env.hypervisor.state("web").await.unwrap(), State::Running);
+    let power: Vec<_> = env
+        .hypervisor
+        .calls()
+        .into_iter()
+        .filter(|call| call == "stop web" || call == "start web")
+        .collect();
+    assert_eq!(power, ["stop web", "start web"]);
+}
+
+#[tokio::test]
 async fn cli_backend_copy_and_remove() {
     let env = Env::new().await;
     let owner = env.add_user("amber").await;
@@ -634,6 +676,7 @@ async fn cli_backend_console_unavailable() {
                 arch: crate::test_fixtures::host_arch(),
                 state: State::Stopped,
                 desired_state: DesiredState::Stopped,
+                hardware: bento_types::HardwareState::Current,
                 address: std::net::Ipv4Addr::UNSPECIFIED,
                 mac: bento_types::MacAddr::from_octets([0; 6]),
                 vcpu: 0,
@@ -1158,6 +1201,7 @@ async fn the_sampler_charts_a_machine_and_a_guest_it_cannot_see_locally() {
                 arch: crate::test_fixtures::host_arch(),
                 state: State::Running,
                 desired_state: DesiredState::Running,
+                hardware: bento_types::HardwareState::Current,
                 address: "10.100.0.2".parse().unwrap(),
                 mac: "ba:c9:e6:00:00:09".parse().unwrap(),
                 vcpu: 2,

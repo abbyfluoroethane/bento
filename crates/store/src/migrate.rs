@@ -117,6 +117,12 @@ const MIGRATIONS: &[Migration] = &[
         run: share_levels,
         foreign_keys_off: false,
     },
+    Migration {
+        version: 15,
+        name: "instance_hardware_state",
+        run: instance_hardware_state,
+        foreign_keys_off: false,
+    },
 ];
 
 /// Records which migrations a database has. Created before any of them
@@ -892,6 +898,18 @@ fn broken_image_references(tx: &Transaction<'_>) -> rusqlite::Result<i64> {
     Ok(total)
 }
 
+/// Says whether a running guest has the size its row names. An older
+/// database never recorded it, so every row starts as current.
+fn instance_hardware_state(tx: &Transaction<'_>) -> rusqlite::Result<()> {
+    if !has_column(tx, "instances", "hardware")? {
+        tx.execute_batch(
+            "ALTER TABLE instances ADD COLUMN hardware TEXT NOT NULL DEFAULT 'current' \
+             CHECK (hardware IN ('current', 'restart-pending'));",
+        )?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1378,6 +1396,7 @@ mod tests {
         };
         let mut expected = columns_before;
         expected.push("arch".to_owned());
+        expected.push("hardware".to_owned());
         assert_eq!(columns_after, expected, "migration 13 adds the arch column");
         // The cascade did not run: the share survived the drop.
         let shares: i64 = conn

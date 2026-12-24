@@ -30,6 +30,8 @@ export interface Instance {
 	owner: string;
 	state: State;
 	desired_state: 'running' | 'stopped';
+	/** `restart-pending`: it runs with an old size until a restart. */
+	hardware: 'current' | 'restart-pending';
 	address: string;
 	mac: string;
 	image: string;
@@ -217,7 +219,8 @@ export const api = {
 			name,
 			disk_gib: diskGib ?? 0
 		}),
-	resize: (uuid: string, spec: Partial<Defaults> & { nested?: boolean }) =>
+	/** `restart` stops a running VM for the change and starts it again. */
+	resize: (uuid: string, spec: Partial<Defaults> & { nested?: boolean; restart?: boolean }) =>
 		call<Instance>('POST', `/api/instances/${enc(uuid)}/resize`, spec),
 	setPort: (uuid: string, port: number) =>
 		call<Instance>('POST', `/api/instances/${enc(uuid)}/port`, { port }),

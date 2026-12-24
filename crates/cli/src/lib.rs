@@ -147,7 +147,7 @@ impl Command {
             Self::Rename => ("rename <old> <new>", "rename an instance"),
             Self::Cp => ("cp <source> <target>", "copy a stopped instance"),
             Self::Resize => (
-                "resize <name> [--memory --cpu --disk --nested|--no-nested]",
+                "resize <name> [--memory --cpu --disk --nested|--no-nested] [--restart]",
                 "change instance resources",
             ),
             Self::Console => ("console <name>", "attach to the serial console"),

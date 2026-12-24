@@ -30,6 +30,11 @@ pub enum Error {
         current_gib: u64,
         requested_gib: u64,
     },
+    /// QEMU holds the write lock of a disk while the domain runs.
+    #[error(
+        "the disk of {0} can only grow while it is off; stop it first, or resize with a restart"
+    )]
+    DiskInUse(String),
     /// A retired image cannot back a new instance (SPEC 7.1).
     #[error("image {0} is retired and cannot back a new instance")]
     ImageRetired(String),

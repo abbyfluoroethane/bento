@@ -156,6 +156,7 @@ pub(crate) mod tests {
                     arch: crate::test_fixtures::host_arch(),
                     state: bento_types::State::Stopped,
                     desired_state: bento_types::DesiredState::Stopped,
+                    hardware: bento_types::HardwareState::Current,
                     address: "10.100.0.2".parse().unwrap(),
                     mac: "52:54:00:00:00:01".parse().unwrap(),
                     vcpu: 2,

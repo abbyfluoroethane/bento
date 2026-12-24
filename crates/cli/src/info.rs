@@ -3,7 +3,7 @@
 
 use std::io::Read;
 
-use bento_types::{Access, Instance, Visibility};
+use bento_types::{Access, HardwareState, Instance, Visibility};
 use russh::keys::ssh_key::{HashAlg, PublicKey, authorized_keys::Entry};
 
 use crate::parse::{ago, parse_flags};
@@ -44,6 +44,15 @@ impl Cli {
                 ]
             }));
             render_table(env.out, &rows);
+            for instance in &own {
+                if instance.hardware == HardwareState::RestartPending {
+                    let _ = writeln!(
+                        env.out,
+                        "{0} runs with its old size until you run: restart {0}",
+                        instance.name
+                    );
+                }
+            }
         }
 
         let mut shared = match self.store.instances_shared_with(env.user.id).await {

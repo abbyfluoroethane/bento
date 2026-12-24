@@ -5,7 +5,8 @@ use async_trait::async_trait;
 use bento_hypervisor::StopResult;
 use bento_store::Error as StoreError;
 use bento_types::{
-    Access, Arch, ImageStatus, Instance, InstanceId, Share, SshKey, User, UserId, Visibility,
+    Access, Arch, HardwareState, ImageStatus, Instance, InstanceId, Share, SshKey, User, UserId,
+    Visibility,
 };
 
 /// Why a call across a CLI integration seam failed. The command line words a
@@ -193,6 +194,8 @@ pub struct ResizeRequest {
     pub memory_mib: Option<u64>,
     pub disk_gib: Option<u64>,
     pub nested: Option<bool>,
+    /// Stops a running instance for the change and starts it again.
+    pub restart: bool,
 }
 
 /// The consumer-side view of the instance lifecycle actions (SPEC 14).
@@ -221,7 +224,12 @@ pub trait Lifecycle: Send + Sync {
         request: CreateRequest,
     ) -> Result<Instance, BackendError>;
     /// Applies a resize; the change needs a restart.
-    async fn resize(&self, instance: Instance, request: ResizeRequest) -> Result<(), BackendError>;
+    /// Returns whether the new size waits for a restart.
+    async fn resize(
+        &self,
+        instance: Instance,
+        request: ResizeRequest,
+    ) -> Result<HardwareState, BackendError>;
     /// Attaches the serial console until the stream or console closes.
     async fn console(&self, instance: Instance, rw: &mut dyn ReadWrite)
     -> Result<(), BackendError>;

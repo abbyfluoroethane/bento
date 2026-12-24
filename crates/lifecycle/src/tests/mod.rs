@@ -14,8 +14,8 @@ use bento_hypervisor::{
 };
 use bento_network::Plan;
 use bento_types::{
-    Arch, Capacity, Checksum, Deployment, DesiredState, HostId, Image, ImageSource, ImageVersion,
-    Instance, InstanceId, Placing, Slot, SlotNumber, SlotState, State, User, UserId,
+    Arch, Capacity, Checksum, Deployment, DesiredState, HardwareState, HostId, Image, ImageSource,
+    ImageVersion, Instance, InstanceId, Placing, Slot, SlotNumber, SlotState, State, User, UserId,
 };
 use tempfile::TempDir;
 use time::macros::datetime;
@@ -146,6 +146,14 @@ fn version(byte: u8, arch: Arch) -> ImageVersion {
         size: 1,
         virtual_size: Some(2 << 30),
         fetched_at: datetime!(2026-08-10 12:00 UTC),
+    }
+}
+
+/// Like the real store: a domain that is off has no old hardware.
+fn set_state(item: &mut Instance, state: State) {
+    item.state = state;
+    if state == State::Stopped {
+        item.hardware = HardwareState::Current;
     }
 }
 
@@ -396,11 +404,26 @@ impl Store for TestStore {
     ) -> std::result::Result<(), SeamError> {
         let mut data = self.data();
         data.mutations.push(format!("observed {uuid} {state}"));
+        let item = data
+            .instances
+            .iter_mut()
+            .find(|item| item.uuid == uuid)
+            .ok_or_else(|| boxed("not found"))?;
+        set_state(item, state);
+        Ok(())
+    }
+    async fn set_hardware_state(
+        &self,
+        uuid: InstanceId,
+        hardware: HardwareState,
+    ) -> std::result::Result<(), SeamError> {
+        let mut data = self.data();
+        data.mutations.push(format!("hardware {uuid} {hardware}"));
         data.instances
             .iter_mut()
             .find(|item| item.uuid == uuid)
             .ok_or_else(|| boxed("not found"))?
-            .state = state;
+            .hardware = hardware;
         Ok(())
     }
     async fn update_observed_states(
@@ -416,7 +439,7 @@ impl Store for TestStore {
             if item.state != State::Provisioning
                 && let Some(state) = states.get(&item.uuid)
             {
-                item.state = *state;
+                set_state(item, *state);
             }
         }
         Ok(())
@@ -917,6 +940,7 @@ fn grow_to_30(uuid: InstanceId) -> ResizeRequest {
         memory_mib: 2048,
         disk_gib: 30,
         nested: false,
+        apply: Apply::AtRestart,
     }
 }
 

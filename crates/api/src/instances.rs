@@ -4,7 +4,8 @@ use axum::http::{Request, StatusCode};
 use axum::response::{IntoResponse, Response};
 use bento_store::Usage;
 use bento_types::{
-    Access, Arch, Checksum, DesiredState, Instance, InstanceId, MacAddr, User, UserId, Visibility,
+    Access, Arch, Checksum, DesiredState, HardwareState, Instance, InstanceId, MacAddr, User,
+    UserId, Visibility,
 };
 use serde::{Deserialize, Serialize};
 use std::net::Ipv4Addr;
@@ -21,6 +22,7 @@ pub(crate) struct InstanceJson {
     pub(crate) owner: String,
     pub(crate) state: bento_types::State,
     pub(crate) desired_state: DesiredState,
+    pub(crate) hardware: HardwareState,
     pub(crate) address: Ipv4Addr,
     pub(crate) mac: MacAddr,
     pub(crate) image: String,
@@ -81,6 +83,7 @@ pub(crate) async fn instance_json(
         owner,
         state: instance.state,
         desired_state: instance.desired_state,
+        hardware: instance.hardware,
         address: instance.address,
         mac: instance.mac,
         image: instance.image_name,
@@ -483,6 +486,10 @@ pub(crate) struct ResizeRequest {
     #[serde(default)]
     disk_gib: u64,
     nested: Option<bool>,
+    /// Stops a running instance for the change and starts it again. Without
+    /// it the new size waits for the next restart.
+    #[serde(default)]
+    restart: bool,
 }
 
 pub(crate) async fn resize_instance(
@@ -510,6 +517,7 @@ pub(crate) async fn resize_instance(
             request.disk_gib
         },
         nested: request.nested.unwrap_or(instance.nested),
+        restart: request.restart,
     };
     if spec.vcpu < 1 || spec.memory_mib < 1 {
         return Ok(error_response(

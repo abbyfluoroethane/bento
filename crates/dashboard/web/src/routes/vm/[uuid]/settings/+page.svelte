@@ -62,8 +62,7 @@
 	const up = $derived(vm.state !== 'stopped');
 	const renaming = $derived(newName !== vm.name && !!newName);
 
-	// A rename and a new size need the VM down: a reboot keeps the running
-	// definition (SPEC 14.2). So stop, change, and start again. The start
+	// A rename needs the VM down. So stop, change, and start again. The start
 	// runs even when the change fails, so a refused change leaves the VM up.
 	async function whileStopped(change: () => Promise<Instance>) {
 		const wasUp = up;
@@ -95,8 +94,16 @@
 	async function applyResources() {
 		busy = 'resize';
 		try {
-			await whileStopped(() =>
-				api.resize(vm.uuid, { vcpu, memory_mib: Math.round(memoryGib * 1024), disk_gib: diskGib, nested })
+			// The server restarts a running VM around the change, so it comes
+			// back even when this page is closed meanwhile.
+			vmPage.set(
+				await api.resize(vm.uuid, {
+					vcpu,
+					memory_mib: Math.round(memoryGib * 1024),
+					disk_gib: diskGib,
+					nested,
+					restart: true
+				})
 			);
 			toast.success('Changes applied');
 		} catch (error) {
