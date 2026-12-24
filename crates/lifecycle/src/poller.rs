@@ -58,7 +58,7 @@ impl Manager {
             .iter()
             .filter(|row| !listed.contains_key(&row.uuid))
         {
-            let domain = match self.hyp.state(&row.name).await {
+            let domain = match self.hyp.state(&row.name, row.uuid).await {
                 Ok(state) => Some(state),
                 Err(bento_hypervisor::Error::DomainNotFound(_)) => None,
                 Err(error) => {

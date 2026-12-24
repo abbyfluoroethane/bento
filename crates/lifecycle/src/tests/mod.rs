@@ -622,7 +622,7 @@ impl Fleet for TestImages {
             if domain.state != State::Stopped {
                 return Err(boxed(&format!("{previous} is {}", domain.state)));
             }
-            bento_hypervisor::Hypervisor::remove(self.fake.as_ref(), previous).await?;
+            self.fake.virsh_remove(previous)?;
             domain.name.clone_from(name);
             domain.xml = format!("<name>{name}</name>");
             self.fake.set_domain(domain);
@@ -646,33 +646,47 @@ impl Hypervisor for RunnerLike {
     async fn create(&self, xml: &str) -> std::result::Result<(), HypervisorError> {
         self.fake.create(xml).await
     }
-    async fn start(&self, name: &str) -> std::result::Result<(), HypervisorError> {
-        self.fake.start(name).await
+    async fn start(
+        &self,
+        name: &str,
+        uuid: InstanceId,
+    ) -> std::result::Result<(), HypervisorError> {
+        self.fake.start(name, uuid).await
     }
     async fn stop(
         &self,
         name: &str,
+        uuid: InstanceId,
     ) -> std::result::Result<bento_hypervisor::StopResult, HypervisorError> {
-        self.fake.stop(name).await
+        self.fake.stop(name, uuid).await
     }
-    async fn reboot(&self, name: &str) -> std::result::Result<(), HypervisorError> {
-        self.fake.reboot(name).await
+    async fn reboot(
+        &self,
+        name: &str,
+        uuid: InstanceId,
+    ) -> std::result::Result<(), HypervisorError> {
+        self.fake.reboot(name, uuid).await
     }
-    async fn remove(&self, name: &str) -> std::result::Result<(), HypervisorError> {
-        let uuid = self.fake.domain(name).map(|domain| domain.uuid);
-        self.fake.remove(name).await?;
-        if let Some(uuid) = uuid {
-            for file in [format!("{uuid}.qcow2"), format!("{uuid}-seed.iso")] {
-                let _ = tokio::fs::remove_file(self.storage_dir.join(file)).await;
-            }
+    async fn remove(
+        &self,
+        name: &str,
+        uuid: InstanceId,
+    ) -> std::result::Result<(), HypervisorError> {
+        self.fake.remove(name, uuid).await?;
+        for file in [format!("{uuid}.qcow2"), format!("{uuid}-seed.iso")] {
+            let _ = tokio::fs::remove_file(self.storage_dir.join(file)).await;
         }
         Ok(())
     }
     async fn list(&self) -> std::result::Result<Vec<DomainInfo>, HypervisorError> {
         self.fake.list().await
     }
-    async fn state(&self, name: &str) -> std::result::Result<State, HypervisorError> {
-        self.fake.state(name).await
+    async fn state(
+        &self,
+        name: &str,
+        uuid: InstanceId,
+    ) -> std::result::Result<State, HypervisorError> {
+        self.fake.state(name, uuid).await
     }
 }
 
@@ -711,23 +725,43 @@ impl Hypervisor for GateHyp {
     async fn create(&self, xml: &str) -> std::result::Result<(), HypervisorError> {
         self.fake.create(xml).await
     }
-    async fn start(&self, name: &str) -> std::result::Result<(), HypervisorError> {
-        self.fake.start(name).await
+    async fn start(
+        &self,
+        name: &str,
+        uuid: InstanceId,
+    ) -> std::result::Result<(), HypervisorError> {
+        self.fake.start(name, uuid).await
     }
-    async fn stop(&self, name: &str) -> std::result::Result<StopResult, HypervisorError> {
-        self.fake.stop(name).await
+    async fn stop(
+        &self,
+        name: &str,
+        uuid: InstanceId,
+    ) -> std::result::Result<StopResult, HypervisorError> {
+        self.fake.stop(name, uuid).await
     }
-    async fn reboot(&self, name: &str) -> std::result::Result<(), HypervisorError> {
-        self.fake.reboot(name).await
+    async fn reboot(
+        &self,
+        name: &str,
+        uuid: InstanceId,
+    ) -> std::result::Result<(), HypervisorError> {
+        self.fake.reboot(name, uuid).await
     }
-    async fn remove(&self, name: &str) -> std::result::Result<(), HypervisorError> {
-        self.fake.remove(name).await
+    async fn remove(
+        &self,
+        name: &str,
+        uuid: InstanceId,
+    ) -> std::result::Result<(), HypervisorError> {
+        self.fake.remove(name, uuid).await
     }
     async fn list(&self) -> std::result::Result<Vec<DomainInfo>, HypervisorError> {
         self.fake.list().await
     }
-    async fn state(&self, name: &str) -> std::result::Result<State, HypervisorError> {
-        let answer = self.fake.state(name).await;
+    async fn state(
+        &self,
+        name: &str,
+        uuid: InstanceId,
+    ) -> std::result::Result<State, HypervisorError> {
+        let answer = self.fake.state(name, uuid).await;
         if self.armed.swap(false, std::sync::atomic::Ordering::SeqCst) {
             self.entered.notify_one();
             self.release.notified().await;
@@ -970,7 +1004,7 @@ async fn seed_restore(f: &Fixture, count: usize) -> Vec<Instance> {
             .create(request(owner.clone(), &format!("vm{index}")))
             .await
             .unwrap();
-        f.fake.stop(&instance.name).await.unwrap();
+        f.fake.virsh_stop(&instance.name).unwrap();
         f.store
             .set_observed_state(instance.uuid, State::Stopped)
             .await

@@ -91,6 +91,65 @@ impl Fake {
         self.lock().force_stop = force;
     }
 
+    /// The domain with this name, and with this UUID when one is given.
+    fn find<'a>(
+        inner: &'a mut Inner,
+        name: &str,
+        uuid: Option<InstanceId>,
+    ) -> Result<&'a mut FakeDomain, Error> {
+        inner
+            .domains
+            .get_mut(name)
+            .filter(|domain| uuid.is_none_or(|uuid| domain.uuid == uuid))
+            .ok_or_else(|| Error::DomainNotFound(name.to_string()))
+    }
+
+    fn do_start(&self, name: &str, uuid: Option<InstanceId>) -> Result<(), Error> {
+        let mut inner = self.lock();
+        Self::begin(&mut inner, "start", name)?;
+        Self::find(&mut inner, name, uuid)?.state = State::Running;
+        Ok(())
+    }
+
+    fn do_stop(&self, name: &str, uuid: Option<InstanceId>) -> Result<StopResult, Error> {
+        let mut inner = self.lock();
+        Self::begin(&mut inner, "stop", name)?;
+        let force_stop = inner.force_stop;
+        let domain = Self::find(&mut inner, name, uuid)?;
+        if domain.state == State::Stopped {
+            return Ok(StopResult::AlreadyStopped);
+        }
+        domain.state = State::Stopped;
+        Ok(if force_stop {
+            StopResult::Forced
+        } else {
+            StopResult::Graceful
+        })
+    }
+
+    fn do_remove(&self, name: &str, uuid: Option<InstanceId>) -> Result<(), Error> {
+        let mut inner = self.lock();
+        Self::begin(&mut inner, "remove", name)?;
+        Self::find(&mut inner, name, uuid)?;
+        inner.domains.remove(name);
+        Ok(())
+    }
+
+    /// Starts a domain by name alone, as an operator does with `virsh`.
+    pub fn virsh_start(&self, name: &str) -> Result<(), Error> {
+        self.do_start(name, None)
+    }
+
+    /// Stops a domain by name alone, as an operator does with `virsh`.
+    pub fn virsh_stop(&self, name: &str) -> Result<StopResult, Error> {
+        self.do_stop(name, None)
+    }
+
+    /// Removes a domain by name alone, as an operator does with `virsh`.
+    pub fn virsh_remove(&self, name: &str) -> Result<(), Error> {
+        self.do_remove(name, None)
+    }
+
     /// Returns the recorded `"operation name"` calls.
     pub fn calls(&self) -> Vec<String> {
         self.lock().calls.clone()
@@ -125,56 +184,25 @@ impl Hypervisor for Fake {
         Ok(())
     }
 
-    async fn start(&self, name: &str) -> Result<(), Error> {
-        let mut inner = self.lock();
-        Self::begin(&mut inner, "start", name)?;
-        let domain = inner
-            .domains
-            .get_mut(name)
-            .ok_or_else(|| Error::DomainNotFound(name.to_string()))?;
-        domain.state = State::Running;
-        Ok(())
+    async fn start(&self, name: &str, uuid: InstanceId) -> Result<(), Error> {
+        self.do_start(name, Some(uuid))
     }
 
-    async fn stop(&self, name: &str) -> Result<StopResult, Error> {
-        let mut inner = self.lock();
-        Self::begin(&mut inner, "stop", name)?;
-        let force_stop = inner.force_stop;
-        let domain = inner
-            .domains
-            .get_mut(name)
-            .ok_or_else(|| Error::DomainNotFound(name.to_string()))?;
-        if domain.state == State::Stopped {
-            return Ok(StopResult::AlreadyStopped);
-        }
-        domain.state = State::Stopped;
-        Ok(if force_stop {
-            StopResult::Forced
-        } else {
-            StopResult::Graceful
-        })
+    async fn stop(&self, name: &str, uuid: InstanceId) -> Result<StopResult, Error> {
+        self.do_stop(name, Some(uuid))
     }
 
-    async fn reboot(&self, name: &str) -> Result<(), Error> {
+    async fn reboot(&self, name: &str, uuid: InstanceId) -> Result<(), Error> {
         let mut inner = self.lock();
         Self::begin(&mut inner, "reboot", name)?;
-        let domain = inner
-            .domains
-            .get(name)
-            .ok_or_else(|| Error::DomainNotFound(name.to_string()))?;
-        if domain.state != State::Running {
+        if Self::find(&mut inner, name, Some(uuid))?.state != State::Running {
             return Err(Error::NotRunning(name.to_string()));
         }
         Ok(())
     }
 
-    async fn remove(&self, name: &str) -> Result<(), Error> {
-        let mut inner = self.lock();
-        Self::begin(&mut inner, "remove", name)?;
-        if inner.domains.remove(name).is_none() {
-            return Err(Error::DomainNotFound(name.to_string()));
-        }
-        Ok(())
+    async fn remove(&self, name: &str, uuid: InstanceId) -> Result<(), Error> {
+        self.do_remove(name, Some(uuid))
     }
 
     async fn list(&self) -> Result<Vec<DomainInfo>, Error> {
@@ -193,14 +221,10 @@ impl Hypervisor for Fake {
         Ok(domains)
     }
 
-    async fn state(&self, name: &str) -> Result<State, Error> {
+    async fn state(&self, name: &str, uuid: InstanceId) -> Result<State, Error> {
         let mut inner = self.lock();
         Self::begin(&mut inner, "state", name)?;
-        inner
-            .domains
-            .get(name)
-            .map(|domain| domain.state)
-            .ok_or_else(|| Error::DomainNotFound(name.to_string()))
+        Self::find(&mut inner, name, Some(uuid)).map(|domain| domain.state)
     }
 }
 
@@ -241,19 +265,28 @@ mod tests {
         let domain = fake.domain("bento-web").unwrap();
         assert_eq!(domain.uuid, base_spec().uuid);
         assert!(!domain.autostart);
-        assert_eq!(fake.state("bento-web").await.unwrap(), State::Running);
-
-        assert_eq!(fake.stop("bento-web").await.unwrap(), StopResult::Graceful);
-        assert_eq!(fake.state("bento-web").await.unwrap(), State::Stopped);
         assert_eq!(
-            fake.stop("bento-web").await.unwrap(),
+            fake.state("bento-web", base_spec().uuid).await.unwrap(),
+            State::Running
+        );
+
+        assert_eq!(
+            fake.stop("bento-web", base_spec().uuid).await.unwrap(),
+            StopResult::Graceful
+        );
+        assert_eq!(
+            fake.state("bento-web", base_spec().uuid).await.unwrap(),
+            State::Stopped
+        );
+        assert_eq!(
+            fake.stop("bento-web", base_spec().uuid).await.unwrap(),
             StopResult::AlreadyStopped
         );
-        fake.start("bento-web").await.unwrap();
-        fake.reboot("bento-web").await.unwrap();
-        fake.remove("bento-web").await.unwrap();
+        fake.start("bento-web", base_spec().uuid).await.unwrap();
+        fake.reboot("bento-web", base_spec().uuid).await.unwrap();
+        fake.remove("bento-web", base_spec().uuid).await.unwrap();
         assert!(matches!(
-            fake.state("bento-web").await,
+            fake.state("bento-web", base_spec().uuid).await,
             Err(Error::DomainNotFound(name)) if name == "bento-web"
         ));
     }
@@ -278,19 +311,19 @@ mod tests {
     async fn fake_unknown_domain_errors() {
         let fake = Fake::default();
         assert!(matches!(
-            fake.start("ghost").await,
+            fake.start("ghost", base_spec().uuid).await,
             Err(Error::DomainNotFound(_))
         ));
         assert!(matches!(
-            fake.stop("ghost").await,
+            fake.stop("ghost", base_spec().uuid).await,
             Err(Error::DomainNotFound(_))
         ));
         assert!(matches!(
-            fake.reboot("ghost").await,
+            fake.reboot("ghost", base_spec().uuid).await,
             Err(Error::DomainNotFound(_))
         ));
         assert!(matches!(
-            fake.remove("ghost").await,
+            fake.remove("ghost", base_spec().uuid).await,
             Err(Error::DomainNotFound(_))
         ));
     }
@@ -330,14 +363,27 @@ mod tests {
                 Ok(())
             }
         });
-        assert!(fake.start("bento-web").await.is_err());
+        assert!(fake.start("bento-web", base_spec().uuid).await.is_err());
 
         fake.clear_hook();
         fake.set_force_stop(true);
-        assert_eq!(fake.stop("bento-web").await.unwrap(), StopResult::Forced);
+        assert_eq!(
+            fake.stop("bento-web", base_spec().uuid).await.unwrap(),
+            StopResult::Forced
+        );
         assert_eq!(
             fake.calls().first().map(String::as_str),
             Some("create bento-web")
         );
+    }
+
+    #[tokio::test]
+    async fn fake_treats_a_domain_with_another_uuid_as_missing() {
+        let fake = fake_with_domain().await;
+        assert!(matches!(
+            fake.remove("bento-web", InstanceId::from_u128(9)).await,
+            Err(Error::DomainNotFound(_))
+        ));
+        assert!(fake.domain("bento-web").is_some());
     }
 }

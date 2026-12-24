@@ -42,7 +42,7 @@ impl Manager {
                 target_host: request.host_id,
             });
         }
-        match self.hyp.state(&source.name).await {
+        match self.hyp.state(&source.name, source.uuid).await {
             Ok(State::Stopped) | Err(HypervisorError::DomainNotFound(_)) => {}
             Ok(state) => {
                 return Err(Error::CopySourceRunning {
