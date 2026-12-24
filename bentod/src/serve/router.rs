@@ -145,7 +145,8 @@ pub(super) async fn build(
     if let Some(mcp) = &mcp {
         router = router.merge(mcp.protocol_router());
     }
-    Ok((router, sessions))
+    // Last, so it covers the connector's routes too.
+    Ok((bento_api::refuse_framing(router), sessions))
 }
 
 fn build_auth(

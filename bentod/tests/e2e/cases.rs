@@ -364,3 +364,19 @@ async fn reconcile_finds_nothing_to_report() {
         "reconcile reported a disagreement:\n{report}"
     );
 }
+
+/// A guest page is on the same site as the dashboard, so a frame of the
+/// dashboard in it would carry the person's session.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_control_plane_cannot_be_framed() {
+    let mut bento = Bento::start().await;
+    for path in ["/", "/settings/account", "/login", "/api/whoami"] {
+        let answer = bento.get_anonymous(path).await;
+        assert_eq!(answer.headers["x-frame-options"], "DENY", "{path}");
+        assert_eq!(
+            answer.headers["content-security-policy"], "frame-ancestors 'none'",
+            "{path}"
+        );
+    }
+    bento.shutdown();
+}
