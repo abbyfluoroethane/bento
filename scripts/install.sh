@@ -99,10 +99,10 @@ mkdir "$dir"
 
 if has_unit bentod-serve; then
     if [ -x "$bin_dir/bentod" ]; then
-        # The installed binary makes the copy, never the new one.
-        # dump-db opens the store, and opening it runs the migrations:
-        # the new binary would migrate the live database under the
-        # running serve before it copied it.
+        # The installed binary makes the copy, never the new one. In
+        # releases before dump-db stopped migrating, the new binary would
+        # migrate the live database under the running serve before it
+        # copied it.
         config=$(serve_config)
         # Its log goes to the screen only when the copy fails.
         if ! log=$("$bin_dir/bentod" --config "$config" dump-db "$dir/bento.db" 2>&1); then
