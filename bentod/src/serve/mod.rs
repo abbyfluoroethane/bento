@@ -137,13 +137,23 @@ pub(crate) async fn run_serve(config: &Path, _args: &[OsString]) -> Result<()> {
     );
     let result = serve(&app, lease_receiver, cancellation.clone()).await;
     cancellation.cancel();
-    log_join("lease renewal", renewal.await);
+    let renewed = match renewal.await {
+        Ok(renewed) => renewed,
+        Err(error) => {
+            log_join("lease renewal", Err(error));
+            Ok(())
+        }
+    };
     let release = app.store.release_lease(holder_id).await;
     if let Err(error) = &release {
         tracing::warn!(%error, "controller lease release failed");
     }
     app.close().await;
     result?;
+    // The server drains without an error when the lease goes, so the lease
+    // is what decides the exit code. A clean exit would leave the control
+    // plane down: the unit restarts only on failure.
+    renewed.context("controller lease")?;
     release.context("release controller lease")?;
     Ok(())
 }
