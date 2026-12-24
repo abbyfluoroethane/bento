@@ -1,3 +1,5 @@
+# The Rust that Fedora 44 ships, which every machine of the fleet builds
+# with. Move it when `dnf upgrade` moves `rust`.
 [toolchain]
-channel = "1.100.0"
+channel = "1.100.1"
 components = ["rustfmt", "clippy"]

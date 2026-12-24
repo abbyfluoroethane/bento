@@ -172,6 +172,7 @@ cat > "$work/ssh" <<EOF
 echo "ssh \$*" >> "$work/ssh.log"
 case "\$*" in
 *"tar -xzf"*) cat > "$work/sent.tar.gz" ;;
+*"misao "*"rustc --version"*) echo "\${MISAO_RUSTC:-rustc $channel (0000000 2026-01-01)}" ;;
 *"rustc --version"*) echo "\${REMOTE_RUSTC:-rustc $channel (0000000 2026-01-01)}" ;;
 *"uname -m"*) echo x86_64 ;;
 *"make binaries"*) echo "compiling" ;;
@@ -210,6 +211,20 @@ expect "ssh -t tsukasa 'sudo systemctl restart bentod-runner'" "$out" "restart s
 out=$(REMOTE_RUSTC="rustc 1.1.0 (0000000 2020-01-01)" runners) && fail "another compiler must fail"
 expect "tsukasa has rustc 1.1.0" "$out" "compiler mismatch"
 grep -q "make binaries" "$work/ssh.log" && fail "no build with the wrong compiler"
+
+# One runner that cannot build stops the run before any runner changes.
+cp "$work/bento.toml" "$work/two.toml"
+cat >> "$work/bento.toml" <<'EOF'
+
+[[runners]]
+name = "misao"
+endpoint = "http://10.0.0.249:10443"
+EOF
+out=$(MISAO_RUSTC="rustc 1.1.0 (0000000 2020-01-01)" runners) && fail "one bad runner must fail the run"
+expect "misao has rustc 1.1.0" "$out" "the bad runner is named"
+expect "nothing was sent or installed" "$out" "nothing changes"
+grep -qE "tar -xzf|install.sh" "$work/ssh.log" && fail "a good runner must stay as it was"
+mv "$work/two.toml" "$work/bento.toml"
 
 printf 'commit=other\nprotocol=0\nschema=0\n' > "$work/other-BUILD"
 out=$(REMOTE_BUILD=$work/other-BUILD runners) && fail "another BUILD must fail"
