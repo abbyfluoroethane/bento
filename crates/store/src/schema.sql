@@ -190,6 +190,31 @@ CREATE TABLE IF NOT EXISTS everyone_shares (
     created_at    TEXT    NOT NULL
 );
 
+-- What the OAuth server behind the MCP endpoint keeps: the
+-- clients that registered, codes in flight, access and refresh tokens, and
+-- the marks a revocation leaves. One table, because the OAuth library
+-- defines the records and Bento only stores them: `body` is the record as
+-- JSON, and the other columns are what a lookup needs. A token, a code or
+-- a refresh token is stored under its SHA-256 and blanked in its own
+-- record. A redeemed code's record names the tokens it produced until the
+-- code would have expired, about a minute.
+CREATE TABLE IF NOT EXISTS oauth_records (
+    kind       TEXT    NOT NULL,
+    key        TEXT    NOT NULL,
+    body       TEXT    NOT NULL,
+    client     TEXT,
+    family     TEXT,
+    subject    TEXT,
+    alt        TEXT,
+    expires_at INTEGER, -- nanoseconds since 1970, NULL for no expiry
+    PRIMARY KEY (kind, key)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS oauth_records_client ON oauth_records (client);
+CREATE INDEX IF NOT EXISTS oauth_records_family ON oauth_records (family);
+CREATE INDEX IF NOT EXISTS oauth_records_subject ON oauth_records (subject);
+CREATE UNIQUE INDEX IF NOT EXISTS oauth_records_alt ON oauth_records (kind, alt)
+    WHERE alt IS NOT NULL;
+
 -- Cooldown record. Rows are kept after the cooldown expires;
 -- readers compare released_at against the configured cooldown.
 CREATE TABLE IF NOT EXISTS released_names (

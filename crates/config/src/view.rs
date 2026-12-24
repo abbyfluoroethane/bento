@@ -101,6 +101,8 @@ impl Config {
         );
         put("oidc", "allow_signup", self.oidc.allow_signup.to_string());
 
+        put("mcp", "enabled", self.mcp.enabled.to_string());
+
         put("runner", "listen", self.runner.listen.clone());
         put("runner", "fence_db", self.runner.fence_db.clone());
         put(

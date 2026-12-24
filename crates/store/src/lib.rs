@@ -19,6 +19,7 @@ mod instances;
 mod lease;
 pub(crate) mod migrate;
 mod names;
+mod oauth;
 mod observations;
 mod pairings;
 mod placement;
@@ -28,6 +29,7 @@ mod sshkeys;
 mod tokens;
 mod users;
 
+pub use oauth::{OauthFilter, OauthRecord, OauthTx};
 pub use observations::{HostSeen, NetworkResult, Observation};
 pub use placement::Placement;
 pub use users::Usage;

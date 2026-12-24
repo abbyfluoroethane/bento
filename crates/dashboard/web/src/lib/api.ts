@@ -122,6 +122,30 @@ export interface SshKey {
 	created_at: string;
 }
 
+/** Whether the MCP connector is on, and the URL an app connects to. */
+export interface McpStatus {
+	enabled: boolean;
+	url: string | null;
+}
+
+/** An app asking to act as you. The app chose its own name. */
+export interface McpRequest {
+	client_name: string | null;
+	client_id: string;
+	/** Where you are sent after you answer. The app cannot choose this freely. */
+	redirect_host: string;
+	user: string;
+}
+
+/** An app you have connected. */
+export interface McpApp {
+	client_id: string;
+	name: string | null;
+	redirect_host: string | null;
+	/** Seconds since 1970. */
+	connected_at: number;
+}
+
 export interface UserRow {
 	name: string;
 	email: string;
@@ -251,6 +275,13 @@ export const api = {
 	addSshKey: (publicKey: string, comment: string) =>
 		call<SshKey>('POST', '/api/ssh-keys', { public_key: publicKey, comment }),
 	removeSshKey: (id: number) => call<void>('DELETE', `/api/ssh-keys/${id}`),
+
+	mcpStatus: () => call<McpStatus>('GET', '/api/mcp/status'),
+	mcpRequest: (id: string) => call<McpRequest>('GET', `/api/mcp/requests/${enc(id)}`),
+	answerMcpRequest: (id: string, approve: boolean) =>
+		call<{ redirect: string }>('POST', `/api/mcp/requests/${enc(id)}`, { approve }),
+	mcpApps: () => call<{ apps: McpApp[] }>('GET', '/api/mcp/apps'),
+	disconnectMcpApp: (clientId: string) => call<void>('DELETE', `/api/mcp/apps/${enc(clientId)}`),
 
 	users: () => call<UserRow[]>('GET', '/api/users'),
 	config: () => call<Config>('GET', '/api/config')

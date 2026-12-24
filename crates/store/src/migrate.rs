@@ -123,6 +123,12 @@ const MIGRATIONS: &[Migration] = &[
         run: instance_hardware_state,
         foreign_keys_off: false,
     },
+    Migration {
+        version: 16,
+        name: "oauth_records",
+        run: oauth_records,
+        foreign_keys_off: false,
+    },
 ];
 
 /// Records which migrations a database has. Created before any of them
@@ -435,6 +441,32 @@ fn share_levels(tx: &Transaction<'_>) -> rusqlite::Result<()> {
              level         TEXT    NOT NULL CHECK (level IN ('visit', 'connect', 'manage')),
              created_at    TEXT    NOT NULL
          );",
+    )
+}
+
+/// Adds the table the OAuth server behind the MCP endpoint keeps its
+/// records in.
+///
+/// `schema.sql` creates it for a new database. This migration exists so
+/// an upgraded database gets it too, and so the version is recorded.
+fn oauth_records(tx: &Transaction<'_>) -> rusqlite::Result<()> {
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS oauth_records (
+             kind       TEXT    NOT NULL,
+             key        TEXT    NOT NULL,
+             body       TEXT    NOT NULL,
+             client     TEXT,
+             family     TEXT,
+             subject    TEXT,
+             alt        TEXT,
+             expires_at INTEGER,
+             PRIMARY KEY (kind, key)
+         ) WITHOUT ROWID;
+         CREATE INDEX IF NOT EXISTS oauth_records_client ON oauth_records (client);
+         CREATE INDEX IF NOT EXISTS oauth_records_family ON oauth_records (family);
+         CREATE INDEX IF NOT EXISTS oauth_records_subject ON oauth_records (subject);
+         CREATE UNIQUE INDEX IF NOT EXISTS oauth_records_alt ON oauth_records (kind, alt)
+             WHERE alt IS NOT NULL;",
     )
 }
 

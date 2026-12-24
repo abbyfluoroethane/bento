@@ -222,6 +222,7 @@ mod tests {
             "/vm/00000000-0000-0000-0000-0000017b573f",
             "/vm/00000000-0000-0000-0000-0000017b573f/settings",
             "/settings/account",
+            "/authorize-app",
         ] {
             let (status, headers, body) = get(path, None).await;
             assert_eq!((status, body.as_str()), (StatusCode::OK, "<app>"), "{path}");

@@ -14,8 +14,8 @@ use bento_types::HostId;
 use super::oidc;
 use crate::adapters::{
     AccountProvisioner, ApiBackend, ApiStore, AuthAccess, AuthInstanceNames, AuthPairings,
-    AuthTokens, AuthUsers, Authenticator, Backend, Console, Starter, access_status,
-    operator_predicate,
+    AuthTokens, AuthUsers, Authenticator, Backend, Console, McpCaller, McpViewers, Starter,
+    access_status, operator_predicate,
 };
 use crate::firewall::Firewall;
 use crate::keys::authorized_key_line;
@@ -56,42 +56,74 @@ pub(super) async fn build(
         frontend_key,
         bento_lifecycle::GUEST_USER.to_owned(),
     );
-    let http = Arc::new(bento_api::Config {
-        store: Arc::new(ApiStore(app.store.clone())),
-        lifecycle: Arc::new(ApiBackend(Backend {
-            manager,
+    let lifecycle: Arc<dyn bento_api::Lifecycle> = Arc::new(ApiBackend(Backend {
+        manager,
+        store: app.store.clone(),
+        host_id,
+        frontend_key: Some(frontend_public),
+        firewall: Some(firewall),
+    }));
+    let console: Arc<dyn bento_api::Console> = Arc::new(Console(guests));
+    // The API is built once for the dashboard and, when the connector is
+    // on, once more for its tools. The two differ only in who they believe
+    // about the caller.
+    let api_config = |auth: Arc<dyn bento_api::Authenticator>| {
+        Arc::new(bento_api::Config {
+            store: Arc::new(ApiStore(app.store.clone())),
+            lifecycle: lifecycle.clone(),
+            auth,
+            operators: operator_predicate(&app.cfg.operators),
+            db_path: app.cfg.db_path.clone(),
+            metrics: sampler.clone(),
+            console: console.clone(),
+            base_domain: app.cfg.base_domain.clone(),
+            instance_domain: app.cfg.instance_domain.clone(),
+            reserved_names: app.cfg.reserved(),
+            defaults: bento_api::CreateDefaults {
+                vcpu: app.cfg.defaults.vcpu,
+                memory_mib: app.cfg.defaults.memory_mib,
+                disk_gib: app.cfg.defaults.disk_gib,
+            },
+            settings: app
+                .cfg
+                .entries()
+                .into_iter()
+                .map(|entry| bento_api::Setting {
+                    section: entry.section,
+                    key: entry.key,
+                    value: entry.value,
+                })
+                .collect(),
+        })
+    };
+    let http = api_config(Arc::new(Authenticator {
+        service: auth.clone(),
+        store: app.store.clone(),
+    }));
+
+    // The MCP connector. Its tools call a copy of the API that
+    // is given to it and mounted nowhere.
+    let mcp = if app.cfg.mcp.enabled {
+        let mcp = bento_mcp::Mcp::new(bento_mcp::Config {
+            origin: format!("https://{}", app.cfg.base_domain),
+            base_domain: app.cfg.base_domain.clone(),
+            instance_domain: app.cfg.instance_domain.clone(),
             store: app.store.clone(),
-            host_id,
-            frontend_key: Some(frontend_public),
-            firewall: Some(firewall),
-        })),
-        auth: Arc::new(Authenticator {
-            service: auth.clone(),
-            store: app.store.clone(),
-        }),
-        operators: operator_predicate(&app.cfg.operators),
-        db_path: app.cfg.db_path.clone(),
-        metrics: sampler,
-        console: Arc::new(Console(guests)),
-        base_domain: app.cfg.base_domain.clone(),
-        instance_domain: app.cfg.instance_domain.clone(),
-        reserved_names: app.cfg.reserved(),
-        defaults: bento_api::CreateDefaults {
-            vcpu: app.cfg.defaults.vcpu,
-            memory_mib: app.cfg.defaults.memory_mib,
-            disk_gib: app.cfg.defaults.disk_gib,
-        },
-        settings: app
-            .cfg
-            .entries()
-            .into_iter()
-            .map(|entry| bento_api::Setting {
-                section: entry.section,
-                key: entry.key,
-                value: entry.value,
-            })
-            .collect(),
-    });
+            viewers: Arc::new(McpViewers {
+                service: auth.clone(),
+                store: app.store.clone(),
+            }),
+            api: bento_api::router(api_config(Arc::new(McpCaller {
+                store: app.store.clone(),
+            }))),
+            login_path: "/login".to_owned(),
+        })?;
+        mcp.spawn_sweeper();
+        tracing::info!(url = mcp.url(), "the MCP connector is on");
+        Some(mcp)
+    } else {
+        None
+    };
 
     // The dashboard app assumes a session, so a signed-out visitor is
     // answered by the gate instead.
@@ -100,12 +132,20 @@ pub(super) async fn build(
     let router = Router::new()
         .merge(bento_api::router(http))
         .merge(auth_routes().with_state(auth))
+        .merge(match &mcp {
+            Some(mcp) => mcp.dashboard_router(),
+            None => bento_mcp::disabled_router(),
+        })
         .merge(dashboard);
     // One guard over every route, so a route added later is covered.
-    Ok((
-        bento_api::guard_origin(router, &app.cfg.base_domain),
-        sessions,
-    ))
+    let mut router = bento_api::guard_origin(router, &app.cfg.base_domain);
+    // The one exception is the OAuth and MCP endpoints: a
+    // client on another origin posts to them, and none of them changes
+    // anything on the strength of a cookie.
+    if let Some(mcp) = &mcp {
+        router = router.merge(mcp.protocol_router());
+    }
+    Ok((router, sessions))
 }
 
 fn build_auth(

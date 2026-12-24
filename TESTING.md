@@ -165,3 +165,12 @@ The data is in memory and the charts are generated, so they show the "Sample
 data" badge. The terminal refuses the dev server, because its origin is not the
 base domain; the socket has its own tests in
 `crates/api/src/terminal.rs`.
+
+The dev server also runs the MCP connector over a scratch database,
+with the demo viewer always signed in. An MCP client on the same machine can
+connect to `http://127.0.0.1:18080/mcp` and work on the demo data, and the
+consent page and the Connected apps list can be looked at that way. Its origin
+is plain HTTP on loopback, which a real deployment never is. The connector's own
+tests are in `crates/mcp/src/tests.rs`: they run whole connections over the
+real database, and `crates/mcp/src/storage.rs` runs the OAuth library's storage
+conformance suite.
