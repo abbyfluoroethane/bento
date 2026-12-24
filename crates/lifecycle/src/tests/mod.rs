@@ -922,6 +922,25 @@ fn build_fixture(
     }
 }
 
+/// A second manager over the same store, storage directory, and libvirt, as
+/// `sshd` has beside `serve`. It shares no memory lock with the first.
+fn another_process(f: &Fixture, hypervisor: Arc<dyn Hypervisor>) -> Manager {
+    Manager::new(Config {
+        host_id: HostId(1),
+        resizer: f.resizer.clone(),
+        nested: nested_off(),
+        ..Config::new(
+            hypervisor,
+            f.store.clone(),
+            f.images.clone(),
+            f.iso.clone(),
+            Plan::new("10.77.0.0/16").unwrap(),
+            f.manager.storage_dir.clone(),
+        )
+    })
+    .unwrap()
+}
+
 fn request(owner: User, name: &str) -> NewRequest {
     NewRequest {
         name: name.into(),

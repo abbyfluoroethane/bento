@@ -257,7 +257,7 @@ async fn restore_leaves_a_provisioning_row_whose_create_runs_in_this_process() {
     let f = fixture(false, false);
     let instance = setup(&f).await;
     leave_provisioning(&f, &instance).await;
-    let _create_holds_the_lock = f.manager.lock_instance(instance.uuid).await;
+    let _create_holds_the_lock = f.manager.lock_instance(instance.uuid).await.unwrap();
 
     f.manager.restore().await.unwrap();
 
@@ -366,13 +366,30 @@ async fn restore_host_shows_starting_while_it_works() {
 }
 
 #[tokio::test]
+async fn restore_leaves_a_provisioning_row_whose_create_runs_in_another_process() {
+    // `sshd` creates while `serve` restarts.
+    let f = fixture(false, false);
+    let instance = setup(&f).await;
+    leave_provisioning(&f, &instance).await;
+    let sshd = another_process(&f, f.fake.clone());
+    let _create_holds_the_lock = sshd.lock_instance(instance.uuid).await.unwrap();
+
+    f.manager.restore().await.unwrap();
+
+    assert_eq!(
+        f.store.instance(instance.uuid).await.unwrap().state,
+        State::Provisioning
+    );
+}
+
+#[tokio::test]
 async fn two_restores_of_one_machine_start_a_vm_once() {
     let f = fixture(false, false);
     let instances = seed_restore(&f, 1).await;
     move_to_runner(&f);
     // Both calls read the queue, then wait for the lock. The one that
     // gets it second must read the row again and see `starting`.
-    let held = f.manager.lock_instance(instances[0].uuid).await;
+    let held = f.manager.lock_instance(instances[0].uuid).await.unwrap();
 
     let (first, second, ()) = tokio::join!(
         f.manager.restore_host(HostId(2)),

@@ -131,6 +131,10 @@ pub enum Error {
     },
     #[error("network plan: {0}")]
     Network(#[from] bento_network::Error),
+    /// The lock file that keeps the processes of this machine off one
+    /// instance could not be used.
+    #[error("locking the instance failed")]
+    Lock(#[source] std::io::Error),
     #[error("copying the overlay failed")]
     Io(#[source] std::io::Error),
     #[error("{name} was not running after {waited:?}: last state {last}")]

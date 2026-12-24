@@ -10,6 +10,7 @@ mod copy;
 mod error;
 pub mod first_boot;
 mod fs;
+mod locks;
 mod manager;
 mod new;
 mod poller;

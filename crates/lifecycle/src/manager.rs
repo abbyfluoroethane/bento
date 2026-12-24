@@ -8,9 +8,9 @@ use async_trait::async_trait;
 use bento_hypervisor::{AutostartClearer, Definer, DomainSpec, Hypervisor};
 use bento_network::{AddressStore, Ipv4Prefix, Plan, Slots, UserNetwork};
 use bento_types::{HostId, Instance, InstanceId, SlotNumber, User};
-use tokio::sync::OwnedMutexGuard;
 
 use crate::first_boot::SeedTracker;
+use crate::locks::InstanceGuard;
 use crate::seams::{HostNested, IsoBuilder, NestedProbe, OverlayResizer};
 use crate::{Error, Fleet, QemuImgResizer, Result, Store};
 
@@ -107,7 +107,8 @@ pub struct Manager {
     pub(crate) start_wait: Duration,
     /// One lock per instance UUID. An action that checks a fact and then
     /// acts on it holds the lock across both, so actions on one instance
-    /// never interleave.
+    /// never interleave. An [`InstanceGuard`] adds the lock file
+    /// that covers the other processes.
     locks: Mutex<HashMap<InstanceId, Arc<tokio::sync::Mutex<()>>>>,
     /// Machines with a restore running now, with the number of calls. The
     /// poll and a runner's observer read it through
@@ -185,14 +186,29 @@ impl Manager {
     /// Waits for the action lock of one instance. Hold the guard from the
     /// first read of the row to the last write, and read the row again after
     /// taking it. A holder must not take the lock again for the same UUID.
-    pub(crate) async fn lock_instance(&self, uuid: InstanceId) -> OwnedMutexGuard<()> {
-        self.lock_for(uuid).lock_owned().await
+    ///
+    /// It holds against every process that uses this storage directory:
+    /// `sshd` starts instances that `serve` may be copying.
+    pub(crate) async fn lock_instance(&self, uuid: InstanceId) -> Result<InstanceGuard> {
+        let process = self.lock_for(uuid).lock_owned().await;
+        InstanceGuard::wait(process, &self.lock_path(uuid))
+            .await
+            .map_err(Error::Lock)
     }
 
     /// Takes the lock only when no action holds it, so that one slow action
-    /// cannot stall a background sweep of every other instance.
-    pub(crate) fn try_lock_instance(&self, uuid: InstanceId) -> Option<OwnedMutexGuard<()>> {
-        self.lock_for(uuid).try_lock_owned().ok()
+    /// cannot stall a background sweep of every other instance. A lock file
+    /// that cannot be used counts as held.
+    pub(crate) fn try_lock_instance(&self, uuid: InstanceId) -> Option<InstanceGuard> {
+        let process = self.lock_for(uuid).try_lock_owned().ok()?;
+        InstanceGuard::attempt(process, &self.lock_path(uuid)).unwrap_or_else(|error| {
+            tracing::warn!(%uuid, %error, "instance not locked; skipped");
+            None
+        })
+    }
+
+    fn lock_path(&self, uuid: InstanceId) -> PathBuf {
+        self.storage_dir.join(format!("{uuid}.lock"))
     }
 
     /// Drops the lock and the first-boot entry of an instance whose row is
@@ -207,8 +223,8 @@ impl Manager {
     pub(crate) async fn locked_instance(
         &self,
         uuid: InstanceId,
-    ) -> Result<(OwnedMutexGuard<()>, Instance)> {
-        let guard = self.lock_instance(uuid).await;
+    ) -> Result<(InstanceGuard, Instance)> {
+        let guard = self.lock_instance(uuid).await?;
         let instance = self.store.instance(uuid).await.map_err(Error::Store)?;
         Ok((guard, instance))
     }

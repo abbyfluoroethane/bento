@@ -76,8 +76,8 @@ impl Manager {
 
     /// Handles the rows of one machine that are still `provisioning` when a
     /// restore starts. Each is a create that a crash cut short,
-    /// unless that create runs in this process: its action lock is then held
-    /// and the row is left alone.
+    /// unless that create still runs, here or in `sshd`: its action lock is
+    /// then held and the row is left alone.
     ///
     /// A row whose domain exists takes the state libvirt shows. A row with
     /// no domain becomes a stopped instance with desired state stopped, so
@@ -191,7 +191,13 @@ impl Manager {
         // while an earlier batch runs, and it wins over the list read above.
         // A second restore of the same machine sees `starting` here and
         // skips the row.
-        let _guard = self.lock_instance(queued.uuid).await;
+        let _guard = match self.lock_instance(queued.uuid).await {
+            Ok(guard) => guard,
+            Err(error) => {
+                tracing::warn!(instance = %queued.name, error = %error_chain(&error), "not locked; not started");
+                return None;
+            }
+        };
         let Ok(mut instance) = self.store.instance(queued.uuid).await else {
             tracing::info!(instance = %queued.name, "gone; skipped");
             return None;

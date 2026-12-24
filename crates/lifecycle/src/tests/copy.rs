@@ -226,6 +226,61 @@ async fn copy_waits_for_a_concurrent_start_of_the_source() {
 }
 
 #[tokio::test]
+async fn copy_holds_off_an_ssh_connection_in_another_process() {
+    // `sshd` starts a stopped instance for a connection. It once shared no
+    // lock with the copy in `serve`, which gave a torn copy.
+    let mut f = fixture(false, false);
+    let instance = setup(&f).await;
+    f.manager.stop(instance.uuid).await.unwrap();
+    let owner = f.store.data().users[&UserId(1)].clone();
+    let sshd = another_process(&f, f.fake.clone());
+    let gate = GateHyp::new(f.fake.clone());
+    f.manager.hyp = gate.clone();
+    gate.arm();
+
+    let (copied, started, ()) = tokio::join!(
+        f.manager.copy(instance.uuid, copy_request(owner, "web2")),
+        async {
+            gate.entered.notified().await;
+            sshd.start_for_connection(instance.uuid).await
+        },
+        gate.release_later(),
+    );
+
+    copied.unwrap();
+    started.unwrap();
+    let calls = f.fake.calls();
+    let created = calls.iter().position(|call| call == "create web2").unwrap();
+    let started = calls.iter().position(|call| call == "start web").unwrap();
+    assert!(created < started, "the source started mid-copy: {calls:?}");
+}
+
+#[tokio::test]
+async fn a_copy_whose_source_was_started_outside_bento_is_discarded() {
+    let mut f = fixture(false, false);
+    let instance = setup(&f).await;
+    f.manager.stop(instance.uuid).await.unwrap();
+    let owner = f.store.data().users[&UserId(1)].clone();
+    let gate = GateHyp::new(f.fake.clone());
+    f.manager.hyp = gate.clone();
+    gate.arm();
+
+    let (copied, ()) = tokio::join!(
+        f.manager.copy(instance.uuid, copy_request(owner, "web2")),
+        async {
+            // The copy has seen "stopped" and has not read the disk yet.
+            gate.entered.notified().await;
+            f.fake.virsh_start("web").unwrap();
+            gate.release.notify_one();
+        },
+    );
+
+    assert!(matches!(copied, Err(Error::CopySourceRunning { .. })));
+    assert_eq!(f.store.data().instances.len(), 1);
+    assert!(f.fake.domain("web2").is_none());
+}
+
+#[tokio::test]
 async fn a_copy_holds_the_row_provisioning_until_it_ends() {
     let f = fixture(false, false);
     let source = setup(&f).await;

@@ -152,7 +152,7 @@ impl Manager {
             .map_err(Error::Store)?;
         // Held until the create ends, so a remove, a start, or the first-boot
         // cleanup cannot act on a half-built instance.
-        let _guard = self.lock_instance(uuid).await;
+        let _guard = self.lock_instance(uuid).await?;
         self.store
             .create_instance(instance.clone(), self.cooldown, capacity)
             .await

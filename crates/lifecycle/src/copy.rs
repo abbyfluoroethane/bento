@@ -13,7 +13,8 @@ impl Manager {
     /// network identity, and seed. Its disk may grow but never shrink.
     pub async fn copy(&self, source_uuid: InstanceId, request: NewRequest) -> Result<Instance> {
         // The lock covers the stopped check and the whole file copy, so a
-        // start of the source cannot tear the copy.
+        // start of the source, here or from an SSH connection in `sshd`,
+        // cannot tear the copy.
         let (_source_guard, source) = self.locked_instance(source_uuid).await?;
         Self::refuse_provisioning(&source)?;
         if request.name.is_empty() {
@@ -42,16 +43,7 @@ impl Manager {
                 target_host: request.host_id,
             });
         }
-        match self.hyp.state(&source.name, source.uuid).await {
-            Ok(State::Stopped) | Err(HypervisorError::DomainNotFound(_)) => {}
-            Ok(state) => {
-                return Err(Error::CopySourceRunning {
-                    name: source.name,
-                    state,
-                });
-            }
-            Err(error) => return Err(Error::hypervisor("state", &source.name, error)),
-        }
+        self.check_source_stopped(&source).await?;
         let subnet = request.owner.subnet;
         let (address, slot) = allocate_in_owned_slot(&self.store, request.host_id, subnet).await?;
         let capacity = self
@@ -75,7 +67,7 @@ impl Manager {
         );
         // Nothing else knows this UUID yet. Holding the lock from before the
         // row exists keeps a remove from racing the rest of the copy.
-        let _guard = self.lock_instance(uuid).await;
+        let _guard = self.lock_instance(uuid).await?;
         self.store
             .create_instance(instance.clone(), self.cooldown, capacity)
             .await
@@ -84,6 +76,11 @@ impl Manager {
             copy_file(&self.overlay_path(source_uuid), &self.overlay_path(uuid)).await
         {
             return Err(self.unwind_copy(&instance, Error::Io(error)).await);
+        }
+        // The lock binds only Bento. A guest that something else started
+        // meanwhile, such as `virsh`, wrote to the disk under the copy.
+        if let Err(error) = self.check_source_stopped(&source).await {
+            return Err(self.unwind_copy(&instance, error).await);
         }
         if request.disk_gib > source.disk_gib
             && let Err(error) = self
@@ -115,5 +112,17 @@ impl Manager {
         }
         instance.state = self.end_provisioning(&instance, State::Running).await;
         Ok(instance)
+    }
+
+    /// Asks libvirt, not the row, whether the source of a copy is stopped.
+    async fn check_source_stopped(&self, source: &Instance) -> Result<()> {
+        match self.hyp.state(&source.name, source.uuid).await {
+            Ok(State::Stopped) | Err(HypervisorError::DomainNotFound(_)) => Ok(()),
+            Ok(state) => Err(Error::CopySourceRunning {
+                name: source.name.clone(),
+                state,
+            }),
+            Err(error) => Err(Error::hypervisor("state", &source.name, error)),
+        }
     }
 }
