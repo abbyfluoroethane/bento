@@ -10,8 +10,9 @@ BINARIES = bentod bento-monitor
 # compiles bentod builds it first; the deployed binary needs no Node.
 WEB = crates/dashboard/web
 
+# npm 11 by name: Fedora 44 ships npm 10, which refuses this lockfile.
 $(WEB)/node_modules/.package-lock.json: $(WEB)/package-lock.json
-	cd $(WEB) && npm ci
+	cd $(WEB) && npx -y npm@11 ci
 
 dashboard: $(WEB)/node_modules/.package-lock.json
 	cd $(WEB) && npm run build

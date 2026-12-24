@@ -137,7 +137,8 @@ under `[[images.sources]]`.
 Rust stable, from `rust-toolchain.toml`. The channel is pinned to the
 release that Fedora ships (the `rust` package), so a `dnf` build and a
 `rustup` build use the same compiler. `rustup` picks it up on its own.
-You also need Node 24 or later with npm to build the dashboard app.
+You also need Node 22.18 or later to build the dashboard app. The build
+fetches npm 11 itself, because Fedora 44's npm 10 refuses the lockfile.
 `make build` builds the app, then produces `target/release/bentod` with
 it embedded, so the deployed artifact is one file and needs no Node
 runtime. The same build produces
@@ -767,7 +768,9 @@ Each runner needs the compiler that `rust-toolchain.toml` pins, in the
 login environment of your SSH user. On Fedora, `dnf install rust cargo
 gcc make` gives the same release when the pin follows Fedora. A
 `rustup` install also works: it reads the pin from the tree. The command
-stops before it builds when the `rustc` of a runner is another release.
+checks every runner first, and changes none of them when one has another
+release. Run `dnf upgrade` on every machine before a deploy. When Fedora has
+moved to a new Rust, move the pin to it.
 
 Two builds for two architectures cannot have the same checksum, so the
 check is the `BUILD` file, not the binary. Before it sends the tree, the

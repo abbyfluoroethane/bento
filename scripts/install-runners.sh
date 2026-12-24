@@ -107,14 +107,38 @@ tar -C "$root" --null -T "$work/files" -czf "$work/source.tar.gz"
 # rustup install puts cargo.
 remote_env='[ -f "$HOME/.cargo/env" ] && . "$HOME/.cargo/env";'
 
+# Every runner is checked before any is changed, so a machine that cannot
+# build does not leave the fleet on two versions. The pin goes over on its
+# own, because a rustup there reads it from the directory, and the tree of
+# the last run still holds the old one.
+unready=0
+for target in "${targets[@]}"; do
+    if ! "$ssh" -o BatchMode=yes "$target" true; then
+        echo "install-runners: cannot reach $target over SSH; add a Host $target entry to ~/.ssh/config" >&2
+        unready=1
+        continue
+    fi
+    if ! version=$("$ssh" "$target" "$remote_env mkdir -p $build_dir/pin && cd $build_dir/pin &&
+        cat > rust-toolchain.toml && rustc --version" < "$root/rust-toolchain.toml" 2> /dev/null); then
+        echo "install-runners: $target has no rustc; install Rust $channel there (dnf install rust cargo gcc make)" >&2
+        unready=1
+        continue
+    fi
+    case " $version " in
+    *" $channel "*) ;;
+    *)
+        echo "install-runners: $target has $version, not the $channel that rust-toolchain.toml pins; run dnf upgrade there, or move the pin if Fedora has moved" >&2
+        unready=1
+        ;;
+    esac
+done
+[ "$unready" -eq 0 ] || die "nothing was sent or installed"
+
 tty=()
 [ -t 0 ] && tty=(-t)
 restarts=()
 for target in "${targets[@]}"; do
     echo "== $target"
-    "$ssh" -o BatchMode=yes "$target" true ||
-        die "cannot reach $target over SSH; add a Host $target entry to ~/.ssh/config"
-
     # Swap the tree in and carry target/ over, so files deleted here go
     # there too and the build stays incremental.
     "$ssh" "$target" "set -e; mkdir -p $build_dir; cd $build_dir; rm -rf src.new; mkdir src.new;
@@ -123,12 +147,7 @@ for target in "${targets[@]}"; do
         die "cannot unpack the source on $target"
 
     # Inside the tree, so a rustup there reads rust-toolchain.toml.
-    version=$("$ssh" "$target" "$remote_env cd $build_dir/src && rustc --version" 2> /dev/null) ||
-        die "$target has no rustc; install Rust $channel there (dnf install rust cargo gcc make)"
-    case " $version " in
-    *" $channel "*) ;;
-    *) die "$target has $version, not the $channel that rust-toolchain.toml pins" ;;
-    esac
+    version=$("$ssh" "$target" "$remote_env cd $build_dir/src && rustc --version")
     arch=$("$ssh" "$target" uname -m)
     echo "  build     $commit on $target ($arch, $version)"
 
