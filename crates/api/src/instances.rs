@@ -76,6 +76,9 @@ pub(crate) async fn instance_json(
         owners.insert(instance.owner_id, owner.clone());
         owner
     };
+    // A stored 0 means the default port. A client that gets the 0 shows it,
+    // and the settings form refuses to send it back.
+    let http_port = instance.effective_http_port();
     InstanceJson {
         uuid: instance.uuid,
         name: instance.name,
@@ -93,7 +96,7 @@ pub(crate) async fn instance_json(
         disk_gib: instance.disk_gib,
         nested: instance.nested,
         ksm: instance.ksm,
-        http_port: instance.http_port,
+        http_port,
         visibility: instance.visibility,
         created_at: rfc3339(instance.created_at),
         last_seen_at: optional_rfc3339(instance.last_seen_at),
