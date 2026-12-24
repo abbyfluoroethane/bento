@@ -206,6 +206,7 @@ pub struct Config {
     pub listen: Listen,
     pub defaults: Defaults,
     pub oidc: Oidc,
+    pub mcp: Mcp,
     pub runner: Runner,
 
     /// The runner endpoints the controller may call.
@@ -340,6 +341,14 @@ impl Default for Oidc {
             allow_signup: true,
         }
     }
+}
+
+/// The MCP connector. Off unless the operator turns it on: it
+/// lets an app a user approves act as that user.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Mcp {
+    pub enabled: bool,
 }
 
 /// One row of the operator image allowlist: a name and one source for each
@@ -483,6 +492,7 @@ impl Default for Config {
             listen: Listen::default(),
             defaults: Defaults::default(),
             oidc: Oidc::default(),
+            mcp: Mcp::default(),
             runner: Runner::default(),
             runners: Vec::new(),
             images: Vec::new(),
@@ -556,6 +566,7 @@ struct RawConfig {
     /// Retired with TLS termination. Any content loads.
     acme: Option<toml::Table>,
     oidc: Option<Oidc>,
+    mcp: Option<Mcp>,
     /// Retired with bootc support. Any content loads, with a warning.
     bootc: Option<toml::Table>,
     runner: Option<Runner>,
@@ -588,6 +599,7 @@ impl RawConfig {
             operators,
             defaults,
             oidc,
+            mcp,
             runner,
             runners,
             images,
@@ -1388,6 +1400,16 @@ endpoint = "http://10.0.0.97:10443"
         )
         .unwrap();
         assert!(!closed.oidc.allow_signup);
+    }
+
+    /// The connector is something an operator turns on.
+    #[test]
+    fn the_mcp_connector_is_off_unless_turned_on() {
+        let cfg = Config::parse("base_domain = \"b.example\"").unwrap();
+        assert!(!cfg.mcp.enabled);
+        let on = Config::parse("base_domain = \"b.example\"\n[mcp]\nenabled = true").unwrap();
+        assert!(on.mcp.enabled);
+        assert!(Config::parse("base_domain = \"b.example\"\n[mcp]\nnope = 1").is_err());
     }
 
     /// A file written for the Bento that terminated TLS still loads when

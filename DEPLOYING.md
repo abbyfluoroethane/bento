@@ -990,6 +990,34 @@ its allowed list, which refuses every user.
 Names listed in `operators` in the config get the operator-only dashboard
 controls: the database download, the users page, and the configuration page.
 
+### Connecting an AI app (MCP)
+
+Bento can act as an MCP server, so a user can connect an app such as Claude and
+manage their VMs from it. It is off by default. To turn it on, add this to
+`bento.toml` and restart `serve`:
+
+```toml
+[mcp]
+enabled = true
+```
+
+A user then adds `https://<base_domain>/mcp` as a connector in their app. The
+URL is also on their Account page, under Connected apps. The app sends them to
+Bento to sign in and allow it, and it then acts as that user, with their access
+and no more. They can disconnect it from the same page.
+
+- The connector is served by the control plane on the dashboard's domain, so the
+  TLS terminator of section 5 needs no change.
+- An app that connects from the internet, such as claude.ai, reaches Bento from
+  its provider's servers. It only works if the dashboard is reachable from the
+  internet. An app on the user's own machine, such as Claude Code, works
+  wherever that machine can reach the dashboard.
+- The release that adds the connector applies database migration 16 at its
+  first start, whether or not the connector is on. Take a copy with
+  `bentod dump-db` before upgrading.
+- A `bentod` older than this key refuses to start with `[mcp]` in the file.
+  Remove it before rolling back.
+
 ## 8. Backups
 
 `bentod dump-db` writes a consistent copy through the SQLite backup API.

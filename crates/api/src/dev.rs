@@ -65,6 +65,19 @@ impl crate::Metrics for TwoNodes {
 /// the fakes on `$BENTO_DEV_PORT`, for driving a browser during
 /// development. `npm run dev` in `crates/dashboard/web` proxies to it.
 /// Skipped unless the variable is set; runs until killed.
+/// The dev server has one account, and it is always signed in.
+struct DemoViewer(bento_mcp::Viewer);
+
+#[async_trait::async_trait]
+impl bento_mcp::Viewers for DemoViewer {
+    async fn session(&self, _headers: &axum::http::HeaderMap) -> Option<bento_mcp::Viewer> {
+        Some(self.0.clone())
+    }
+    async fn by_id(&self, id: i64) -> Option<bento_mcp::Viewer> {
+        (id == self.0.id).then(|| self.0.clone())
+    }
+}
+
 #[tokio::test]
 async fn dev_server() {
     let Ok(port) = std::env::var("BENTO_DEV_PORT") else {
@@ -103,14 +116,43 @@ async fn dev_server() {
             }],
         );
     }
+    // The MCP connector, over a scratch database, so the consent
+    // page and the Connected apps list can be looked at and an MCP client
+    // on this machine can connect to the demo data. Everyone is the demo
+    // viewer here, and the origin is plain HTTP on loopback.
+    let oauth_dir = tempfile::tempdir().unwrap();
+    let mcp = bento_mcp::Mcp::new(bento_mcp::Config {
+        origin: format!("http://127.0.0.1:{port}"),
+        base_domain: "bento.example.org".to_owned(),
+        instance_domain: "bento.example.org".to_owned(),
+        store: bento_store::Store::open(oauth_dir.path().join("oauth.db"))
+            .await
+            .unwrap(),
+        viewers: std::sync::Arc::new(DemoViewer(bento_mcp::Viewer {
+            id: fx.alice.id.0,
+            // `seed_demo` renamed the fixture's first account.
+            name: "abby".to_owned(),
+        })),
+        api: fx.app.clone(),
+        login_path: "/dev/sign-in".to_owned(),
+    })
+    .unwrap();
+    mcp.spawn_sweeper();
+
     // The sign-in page is normally served by the gate, which this server
     // has no use for; it is mounted here so it can be looked at.
-    let app = fx.app.clone().merge(bento_dashboard::router()).route(
-        "/dev/sign-in",
-        axum::routing::get(|| async {
-            axum::response::Html(bento_auth::sign_in_page(Some("id.example.org")))
-        }),
-    );
+    let app = fx
+        .app
+        .clone()
+        .merge(mcp.dashboard_router())
+        .merge(mcp.protocol_router())
+        .merge(bento_dashboard::router())
+        .route(
+            "/dev/sign-in",
+            axum::routing::get(|| async {
+                axum::response::Html(bento_auth::sign_in_page(Some("id.example.org")))
+            }),
+        );
     let listener = tokio::net::TcpListener::bind(format!("127.0.0.1:{port}"))
         .await
         .unwrap();

@@ -6,18 +6,29 @@
 	import AppSidebar from '#lib/components/app-sidebar.svelte';
 	import SiteHeader from '#lib/components/site-header.svelte';
 	import ConfirmHost from '#lib/components/confirm-host.svelte';
+	import { page } from '$app/state';
 	import { session } from '#lib/session.svelte.js';
 	import type { LayoutProps } from './$types';
 
 	let { children }: LayoutProps = $props();
 
-	$effect(() => session.start());
+	// The consent page is one question from another app. It
+	// stands alone, without the sidebar, so nothing on it is a way to
+	// wander off before answering.
+	const alone = $derived(page.url.pathname.replace(/\/$/, '') === '/authorize-app');
+
+	$effect(() => {
+		if (!alone) session.start();
+	});
 </script>
 
 <ModeWatcher />
 <Toaster richColors closeButton />
 <ConfirmHost />
 
+{#if alone}
+	{@render children()}
+{:else}
 <Sidebar.Provider
 	style="--sidebar-width: calc(var(--spacing) * 72); --header-height: calc(var(--spacing) * 12);"
 >
@@ -31,3 +42,4 @@
 		</div>
 	</Sidebar.Inset>
 </Sidebar.Provider>
+{/if}

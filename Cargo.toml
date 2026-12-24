@@ -18,6 +18,7 @@ members = [
     "crates/dashboard",
     "crates/sshfront",
     "crates/cli",
+    "crates/mcp",
     "bentod",
     "bento-monitor",
 ]
@@ -47,6 +48,7 @@ bento-api = { path = "crates/api" }
 bento-dashboard = { path = "crates/dashboard" }
 bento-sshfront = { path = "crates/sshfront" }
 bento-cli = { path = "crates/cli" }
+bento-mcp = { path = "crates/mcp" }
 
 # Every TLS user is pinned to the `ring` crypto provider. The host has no
 # cmake and no clang, which aws-lc-rs needs to build; ring builds with cc

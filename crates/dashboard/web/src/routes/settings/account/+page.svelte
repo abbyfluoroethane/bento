@@ -2,6 +2,7 @@
 	// The account tab: who you are, your SSH keys, how the dashboard looks, and sign-out.
 	import KeyRoundIcon from 'phosphor-svelte/lib/Key';
 	import LogOutIcon from 'phosphor-svelte/lib/SignOut';
+	import PlugsIcon from 'phosphor-svelte/lib/PlugsConnected';
 	import { toast } from 'svelte-sonner';
 	import Page from '#lib/components/page.svelte';
 	import Section from '#lib/components/section.svelte';
@@ -19,7 +20,7 @@
 	import ConfirmDialog from '#lib/components/confirm-dialog.svelte';
 	import ErrorAlert from '#lib/components/error-alert.svelte';
 	import CopyField from '#lib/components/copy-field.svelte';
-	import { api, message, signOut, type SshKey } from '#lib/api.js';
+	import { api, message, signOut, type McpApp, type McpStatus, type SshKey } from '#lib/api.js';
 	import { ago, date, gib, mib } from '#lib/format.js';
 	import { session } from '#lib/session.svelte.js';
 	import { appearance, modes, palettes, type Mode, type Palette } from '#lib/theme.js';
@@ -59,6 +60,33 @@
 			adding = false;
 		}
 	}
+
+	// Apps connected through the MCP connector. The section is
+	// there only when the operator has turned the connector on.
+	let mcp = $state<McpStatus | null>(null);
+	let apps = $state<McpApp[] | null>(null);
+	let appsError = $state<string | null>(null);
+	let disconnecting = $state<McpApp | null>(null);
+
+	async function loadApps() {
+		try {
+			apps = (await api.mcpApps()).apps;
+			appsError = null;
+		} catch (e) {
+			appsError = message(e);
+		}
+	}
+	api.mcpStatus().then(
+		(status) => {
+			mcp = status;
+			if (status.enabled) void loadApps();
+		},
+		// Without an answer the section stays hidden.
+		() => (mcp = null)
+	);
+
+	const appName = (app: McpApp) => app.name?.trim() || 'Unnamed app';
+	const connected = (app: McpApp) => ago(new Date(app.connected_at * 1000).toISOString());
 
 	// Each palette in both modes, as a preview swatch.
 	const swatches: Record<Palette, [string, string]> = {
@@ -212,6 +240,54 @@
 </div>
 </Section>
 
+	{#if mcp?.enabled && mcp.url}
+		<Section title="Connected apps" side>
+			<div class="flex max-w-2xl flex-col gap-6">
+				<Field.Field>
+					<Field.Label>MCP server URL</Field.Label>
+					<CopyField label="MCP server URL" value={mcp.url} />
+					<Field.Description>
+						Add this URL as a connector in Claude or another MCP app. You'll be asked to allow it here.
+					</Field.Description>
+				</Field.Field>
+				<div class="flex flex-col gap-2">
+					{#if appsError}
+						<ErrorAlert title="Failed to load connected apps" message={appsError} retry={loadApps} />
+					{:else if !apps}
+						<Skeleton class="h-14 w-full" />
+					{:else if apps.length === 0}
+						<Empty.Root class="border border-dashed">
+							<Empty.Header>
+								<Empty.Media variant="icon"><PlugsIcon /></Empty.Media>
+								<Empty.Title>No connected apps</Empty.Title>
+							</Empty.Header>
+						</Empty.Root>
+					{:else}
+						<Item.Group class="gap-2">
+							{#each apps as app (app.client_id)}
+								<Item.Root variant="outline" size="sm">
+									<Item.Media variant="icon"><PlugsIcon /></Item.Media>
+									<Item.Content class="min-w-0">
+										<Item.Title>{appName(app)}</Item.Title>
+										{#if app.redirect_host}
+											<Item.Description class="truncate font-mono">{app.redirect_host}</Item.Description>
+										{/if}
+										<Item.Description>connected {connected(app)}</Item.Description>
+									</Item.Content>
+									<Item.Actions>
+										<Button size="sm" variant="outline" onclick={() => (disconnecting = app)}>
+											Disconnect
+										</Button>
+									</Item.Actions>
+								</Item.Root>
+							{/each}
+						</Item.Group>
+					{/if}
+				</div>
+			</div>
+		</Section>
+	{/if}
+
 	<Section title="Command line" side>
 <div class="flex max-w-2xl flex-col gap-4">
 <CopyField label="help command" value="ssh {session.me?.base_domain ?? location.hostname} help" />
@@ -243,5 +319,31 @@
 	{#snippet description()}
 		<span class="font-mono">{removing?.fingerprint}</span> will no longer be able to sign in over
 		SSH.
+	{/snippet}
+</ConfirmDialog>
+
+<ConfirmDialog
+	destructive
+	bind:open={
+		() => disconnecting !== null,
+		(open) => {
+			if (!open) disconnecting = null;
+		}
+	}
+	title="Disconnect {disconnecting ? appName(disconnecting) : 'this app'}?"
+	action="Disconnect"
+	onConfirm={async () => {
+		if (!disconnecting) return;
+		try {
+			await api.disconnectMcpApp(disconnecting.client_id);
+			toast.success('App disconnected');
+			await loadApps();
+		} catch (e) {
+			toast.error('Failed to disconnect the app', { description: message(e) });
+		}
+	}}
+>
+	{#snippet description()}
+		It will no longer be able to access your Bento account. You can connect it again later.
 	{/snippet}
 </ConfirmDialog>

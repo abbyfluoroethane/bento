@@ -724,6 +724,7 @@ pub(crate) fn fixture_with(metrics: Arc<dyn Metrics>, operators: &[&str]) -> Fix
         instance_domain: "bento.example".to_string(),
         reserved_names: vec!["www".to_string(), "bento".to_string()],
         defaults: CreateDefaults {
+            image: None,
             vcpu: 2,
             memory_mib: 2048,
             disk_gib: 20,
@@ -1523,6 +1524,7 @@ async fn database_download_is_a_consistent_operator_only_snapshot() {
         instance_domain: "bento.example".to_string(),
         reserved_names: vec!["www".to_string(), "bento".to_string()],
         defaults: CreateDefaults {
+            image: None,
             vcpu: 2,
             memory_mib: 2048,
             disk_gib: 20,

@@ -123,6 +123,16 @@ client_secret = ""
 # refuse those logins and freeze the user list at whoever exists now.
 allow_signup = true
 
+# The MCP connector: lets a user connect an AI app such as
+# Claude to Bento. The app acts as that user after they approve it in the
+# dashboard, and the user can disconnect it there. It is served at
+# https://<base_domain>/mcp. An app that connects from the internet, such
+# as claude.ai, can only reach it if the dashboard is reachable from the
+# internet. Off by default. A bentod older than this key refuses to start
+# with it in the file, so remove it before rolling back.
+[mcp]
+enabled = false
+
 # Operator image allowlist. One source for each architecture the
 # image is offered for. Each machine fetches the source for its own
 # architecture with `bentod fetch-images`, verifies it, and stores it by

@@ -9,6 +9,7 @@ mod backend;
 mod fleet;
 mod images;
 mod lifecycle_store;
+mod mcp;
 mod proxy;
 mod ssh;
 
@@ -22,6 +23,7 @@ pub(crate) use backend::{ApiBackend, Backend, CliBackend};
 pub(crate) use fleet::{RunnerFleet, RunnerRestore};
 pub(crate) use images::ImageDb;
 pub(crate) use lifecycle_store::{LifecycleStore, LocalCapacity};
+pub(crate) use mcp::{McpCaller, McpViewers};
 pub(crate) use proxy::{ProxySource, RemoteSession};
 pub(crate) use ssh::{CliRunner, Console, Linker, Starter};
 

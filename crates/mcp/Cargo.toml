@@ -1,0 +1,36 @@
+[package]
+name = "bento-mcp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+axum.workspace = true
+bento-store.workspace = true
+bento-types.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+# The OAuth 2.1 authorization server. `http` is its endpoint
+# service. The default feature is its RustCrypto backend, which is pure
+# Rust; the `aws-lc` and `fips` features must stay off on this host.
+oauth-as = { version = "1.2.0", features = ["http"] }
+percent-encoding.workspace = true
+# The MCP protocol itself: the official Rust SDK. Its Streamable HTTP server
+# is a tower service, mounted in the axum router. No client, no TLS.
+rmcp = { version = "3.15.0", default-features = false, features = ["server", "macros", "transport-streamable-http-server"] }
+schemars = "1.0"
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tower.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+base64.workspace = true
+oauth-as = { version = "1.2.0", features = ["http", "test-util"] }
+tempfile.workspace = true
