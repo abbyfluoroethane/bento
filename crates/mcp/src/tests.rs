@@ -88,7 +88,7 @@ fn fake_api(calls: Arc<Mutex<Vec<String>>>) -> Router {
             let user = record(&calls, &Method::GET, "/api/instances", &headers);
             async move {
                 let instances = if user == "1" {
-                    json!([{ "uuid": "u-blog", "name": "blog", "state": "running", "access": "owner" }])
+                    json!([{ "uuid": "u-blog", "name": "blog", "state": "running", "access": "owner", "visibility": "private" }])
                 } else {
                     json!([])
                 };

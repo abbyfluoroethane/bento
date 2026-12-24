@@ -110,7 +110,7 @@ export interface Defaults {
 export interface CreateOptions {
 	images: string[];
 	arches: Arch[];
-	defaults: Defaults;
+	defaults: Defaults & { image: string | null };
 	reserved_names: string[];
 }
 

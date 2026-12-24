@@ -724,6 +724,7 @@ pub(crate) fn fixture_with(metrics: Arc<dyn Metrics>, operators: &[&str]) -> Fix
         instance_domain: "bento.example".to_string(),
         reserved_names: vec!["www".to_string(), "bento".to_string()],
         defaults: CreateDefaults {
+            image: None,
             vcpu: 2,
             memory_mib: 2048,
             disk_gib: 20,
@@ -1176,6 +1177,18 @@ async fn resize_fills_partial_specs_rejects_shrink_and_accepts_nested_toggle() {
 }
 
 #[tokio::test]
+async fn an_instance_with_no_port_of_its_own_shows_the_default() {
+    let fixture = fixture();
+    for row in fixture.store.data.lock().unwrap().instances.values_mut() {
+        row.http_port = 0;
+    }
+    let path = "/api/instances/00000000-0000-0000-0000-0000017b573f";
+    let response = request(&fixture.app, Method::GET, path, "").await;
+    let instance: InstanceJson = decode(&response);
+    assert_eq!(instance.http_port, bento_types::DEFAULT_HTTP_PORT);
+}
+
+#[tokio::test]
 async fn port_range_is_checked_and_the_lifecycle_updates_the_row() {
     for (body, expected) in [
         (r#"{"port":8080}"#, StatusCode::OK),
@@ -1511,6 +1524,7 @@ async fn database_download_is_a_consistent_operator_only_snapshot() {
         instance_domain: "bento.example".to_string(),
         reserved_names: vec!["www".to_string(), "bento".to_string()],
         defaults: CreateDefaults {
+            image: None,
             vcpu: 2,
             memory_mib: 2048,
             disk_gib: 20,

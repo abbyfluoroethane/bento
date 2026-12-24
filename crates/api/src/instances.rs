@@ -11,8 +11,9 @@ use serde::{Deserialize, Serialize};
 use std::net::Ipv4Addr;
 
 use crate::{
-    AppState, BAD_NAME, BackendError, CreateSpec, HandlerError, Lifecycle, ResizeSpec, StatusError,
-    decode_json, error_response, json_response, optional_rfc3339, rfc3339, valid_name,
+    AppState, BAD_NAME, BackendError, CreateDefaults, CreateSpec, HandlerError, Lifecycle,
+    ResizeSpec, StatusError, decode_json, error_response, json_response, optional_rfc3339, rfc3339,
+    valid_name,
 };
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -76,6 +77,9 @@ pub(crate) async fn instance_json(
         owners.insert(instance.owner_id, owner.clone());
         owner
     };
+    // A stored 0 means the default port. A client that gets the 0 shows it,
+    // and the settings form refuses to send it back.
+    let http_port = instance.effective_http_port();
     InstanceJson {
         uuid: instance.uuid,
         name: instance.name,
@@ -93,7 +97,7 @@ pub(crate) async fn instance_json(
         disk_gib: instance.disk_gib,
         nested: instance.nested,
         ksm: instance.ksm,
-        http_port: instance.http_port,
+        http_port,
         visibility: instance.visibility,
         created_at: rfc3339(instance.created_at),
         last_seen_at: optional_rfc3339(instance.last_seen_at),
@@ -253,6 +257,33 @@ pub(crate) struct CreateRequest {
     ksm: Option<bool>,
 }
 
+/// Fills what a create left out, an empty image or a zero size, with the
+/// operator's defaults.
+fn with_defaults(spec: CreateSpec, defaults: &CreateDefaults) -> Result<CreateSpec, StatusError> {
+    let image = if spec.image.is_empty() {
+        defaults.image.clone().ok_or_else(|| {
+            StatusError::new(
+                StatusCode::BAD_REQUEST,
+                "image is required: this Bento has no default image",
+            )
+        })?
+    } else {
+        spec.image
+    };
+    let or = |value, default| if value == 0 { default } else { value };
+    Ok(CreateSpec {
+        image,
+        vcpu: if spec.vcpu == 0 {
+            defaults.vcpu
+        } else {
+            spec.vcpu
+        },
+        memory_mib: or(spec.memory_mib, defaults.memory_mib),
+        disk_gib: or(spec.disk_gib, defaults.disk_gib),
+        ..spec
+    })
+}
+
 pub(crate) async fn create_instance(
     State(state): State<AppState>,
     Extension(user): Extension<User>,
@@ -264,9 +295,6 @@ pub(crate) async fn create_instance(
     }
     if bento_types::is_reserved(&request.name, &state.0.reserved_names) {
         return Ok(crate::reserved_response(&request.name));
-    }
-    if request.image.is_empty() {
-        return Ok(error_response(StatusCode::BAD_REQUEST, "image is required"));
     }
     let arch = match request.arch.as_deref().map(str::parse::<bento_types::Arch>) {
         None => None,
@@ -290,6 +318,7 @@ pub(crate) async fn create_instance(
         nested: request.nested,
         ksm: request.ksm.unwrap_or(true),
     };
+    let spec = with_defaults(spec, &state.0.defaults)?;
     let instance = state.0.lifecycle.create(user.clone(), spec).await?;
     let mut owners = std::collections::HashMap::from([(user.id, user.name.clone())]);
     Ok(json_response(
@@ -594,4 +623,47 @@ pub(crate) async fn set_visibility(
         .set_visibility(instance.uuid, visibility)
         .await?;
     refreshed(&state, instance.uuid, &user).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn asked(image: &str, vcpu: u32, memory_mib: u64, disk_gib: u64) -> CreateSpec {
+        CreateSpec {
+            name: "web".into(),
+            image: image.into(),
+            arch: None,
+            vcpu,
+            memory_mib,
+            disk_gib,
+            nested: false,
+            ksm: true,
+        }
+    }
+
+    #[test]
+    fn a_create_gets_the_default_of_each_value_it_leaves_out() {
+        let defaults = CreateDefaults {
+            image: Some("debian-13".into()),
+            vcpu: 2,
+            memory_mib: 2048,
+            disk_gib: 20,
+        };
+        for (given, filled) in [
+            (asked("", 0, 0, 0), asked("debian-13", 2, 2048, 20)),
+            (asked("", 4, 0, 0), asked("debian-13", 4, 2048, 20)),
+            (asked("fedora-44", 1, 512, 5), asked("fedora-44", 1, 512, 5)),
+        ] {
+            assert_eq!(with_defaults(given, &defaults).unwrap(), filled);
+        }
+
+        let none = CreateDefaults {
+            image: None,
+            ..defaults
+        };
+        let refused = with_defaults(asked("", 0, 0, 0), &none).unwrap_err();
+        assert_eq!(refused.http_status(), StatusCode::BAD_REQUEST);
+        assert!(with_defaults(asked("fedora-44", 0, 0, 0), &none).is_ok());
+    }
 }

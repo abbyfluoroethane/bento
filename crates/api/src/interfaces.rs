@@ -155,8 +155,7 @@ pub trait Store: Send + Sync + 'static {
     async fn dump_db(&self, destination: &Path) -> Result<(), BackendError>;
 }
 
-/// What the dashboard sends to create an instance. Zero resource values mean
-/// "use the operator default"; the lifecycle layer applies those defaults.
+/// A new instance, with every default already filled in.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CreateSpec {
     pub name: String,
@@ -287,9 +286,12 @@ pub trait Metrics: Send + Sync + 'static {
     async fn user(&self, user_id: UserId) -> Result<UserMetrics, BackendError>;
 }
 
-/// The operator's defaults for a new instance, shown in the form.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// The operator's defaults for a new instance. The form shows them, and a
+/// create that leaves a value out gets them.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CreateDefaults {
+    /// `None` makes every create name its image.
+    pub image: Option<String>,
     pub vcpu: u32,
     pub memory_mib: u64,
     pub disk_gib: u64,

@@ -151,14 +151,17 @@ pub(crate) async fn instance_metrics(
 
 #[derive(Debug, Serialize, Deserialize)]
 pub(crate) struct DefaultsJson {
+    /// The image a create gets when it names none.
+    pub(crate) image: Option<String>,
     pub(crate) vcpu: u32,
     pub(crate) memory_mib: u64,
     pub(crate) disk_gib: u64,
 }
 
-impl From<crate::CreateDefaults> for DefaultsJson {
-    fn from(defaults: crate::CreateDefaults) -> Self {
+impl From<&crate::CreateDefaults> for DefaultsJson {
+    fn from(defaults: &crate::CreateDefaults) -> Self {
         Self {
+            image: defaults.image.clone(),
             vcpu: defaults.vcpu,
             memory_mib: defaults.memory_mib,
             disk_gib: defaults.disk_gib,
@@ -199,7 +202,7 @@ pub(crate) async fn create_options(
         &CreateOptionsJson {
             images,
             arches,
-            defaults: state.0.defaults.into(),
+            defaults: (&state.0.defaults).into(),
             reserved_names: state.0.reserved_names.clone(),
         },
     ))
@@ -287,7 +290,7 @@ pub(crate) async fn show_config(
             base_domain: state.0.base_domain.clone(),
             instance_domain: state.0.instance_domain.clone(),
             db_path: state.0.db_path.clone(),
-            defaults: state.0.defaults.into(),
+            defaults: (&state.0.defaults).into(),
             reserved_names: state.0.reserved_names.clone(),
             operators,
             settings: state.0.settings.clone(),

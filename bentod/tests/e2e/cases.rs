@@ -364,3 +364,70 @@ async fn reconcile_finds_nothing_to_report() {
         "reconcile reported a disagreement:\n{report}"
     );
 }
+
+/// A guest page is on the same site as the dashboard, so a frame of the
+/// dashboard in it would carry the person's session.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_control_plane_cannot_be_framed() {
+    let mut bento = Bento::start().await;
+    for path in [
+        "/",
+        "/settings/account",
+        "/login",
+        "/api/whoami",
+        // Where a person lets an app act as them.
+        "/authorize-app",
+        "/oauth/authorize",
+    ] {
+        let answer = bento.get_anonymous(path).await;
+        assert_eq!(answer.headers["x-frame-options"], "DENY", "{path}");
+        assert_eq!(
+            answer.headers["content-security-policy"], "frame-ancestors 'none'",
+            "{path}"
+        );
+    }
+    bento.shutdown();
+}
+
+/// The connector on the shipped binary: a client finds its way to the
+/// authorization server, and nothing but a token of that server opens `/mcp`.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_mcp_endpoint_wants_a_token_of_its_own() {
+    let mut bento = Bento::start().await;
+    let metadata = bento
+        .get_anonymous("/.well-known/oauth-protected-resource/mcp")
+        .await
+        .expect_status(200)
+        .json();
+    assert_eq!(metadata["resource"], "https://e2e.test/mcp");
+    let refused = bento
+        .post_anonymous("/mcp", json!({}))
+        .await
+        .expect_status(401);
+    assert!(
+        refused.headers["www-authenticate"]
+            .to_str()
+            .unwrap()
+            .contains("oauth-protected-resource/mcp")
+    );
+    // An API token of the same user is not one.
+    bento.post("/mcp", json!({})).await.expect_status(401);
+
+    // The API gives a create the configured image and sizes.
+    let created = bento
+        .post("/api/instances", json!({ "name": "web" }))
+        .await
+        .expect_status(201)
+        .json();
+    assert_eq!(created["image"], IMAGE_NAME);
+    assert_eq!(
+        (
+            &created["vcpu"],
+            &created["memory_mib"],
+            &created["disk_gib"]
+        ),
+        (&json!(1), &json!(512), &json!(1))
+    );
+    assert_eq!(created["http_port"], 80);
+    bento.shutdown();
+}

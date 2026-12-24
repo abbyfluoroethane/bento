@@ -121,8 +121,69 @@ struct UpdateVm {
     nested: Option<bool>,
     /// The port inside the VM that its website is served from.
     http_port: Option<u16>,
-    /// Who can open the VM's website: `off`, `private` or `public`.
-    visibility: Option<String>,
+    /// Who can open the VM's website.
+    visibility: Option<Website>,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+#[schemars(inline)]
+enum Website {
+    /// No website.
+    Off,
+    /// You and the people you share the VM with.
+    Private,
+    /// Anyone on the internet who has the address.
+    Public,
+}
+
+impl Website {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Private => "private",
+            Self::Public => "public",
+        }
+    }
+}
+
+/// The parts of an update that are done. An update is more than one
+/// request, so a refusal halfway has to say what changed before it.
+/// The step that was refused may still have done part of its work, such as
+/// a size that was saved before the start failed, so no refusal says that
+/// nothing changed.
+#[derive(Default)]
+struct Applied(Vec<&'static str>);
+
+const CHECK: &str = "Call get_vm to see the VM as it is now.";
+
+impl Applied {
+    fn refuse(&self, error: Refusal) -> Refusal {
+        if self.0.is_empty() {
+            return format!("{error}. {CHECK}");
+        }
+        format!("{error}. Already changed: {}. {CHECK}", self.0.join(", "))
+    }
+}
+
+impl UpdateVm {
+    /// The body of a resize, or `None` when no size changes.
+    fn resize_body(&self) -> Option<Value> {
+        let mut fields = serde_json::Map::new();
+        if let Some(vcpu) = self.vcpu {
+            fields.insert("vcpu".to_owned(), json!(vcpu));
+        }
+        if let Some(memory) = self.memory_mib {
+            fields.insert("memory_mib".to_owned(), json!(memory));
+        }
+        if let Some(disk) = self.disk_gib {
+            fields.insert("disk_gib".to_owned(), json!(disk));
+        }
+        if let Some(nested) = self.nested {
+            fields.insert("nested".to_owned(), json!(nested));
+        }
+        (!fields.is_empty()).then_some(Value::Object(fields))
+    }
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -242,6 +303,25 @@ impl Tools {
             .ok_or_else(|| format!("no VM named {name:?} is visible to you"))
     }
 
+    /// Refuses a name no VM may have. Whether another VM has it is known
+    /// only when it is claimed.
+    async fn check_name(&self, caller: &Caller, name: &str) -> Result<(), Refusal> {
+        if !bento_types::valid_name(name) {
+            return Err(bento_types::BAD_NAME.to_owned());
+        }
+        let options = self
+            .api(caller, Method::GET, "/api/create-options", None)
+            .await?;
+        let reserved = options
+            .get("reserved_names")
+            .and_then(Value::as_array)
+            .is_some_and(|all| all.iter().any(|one| one.as_str() == Some(name)));
+        if reserved {
+            return Err(bento_types::reserved_name_message(name));
+        }
+        Ok(())
+    }
+
     /// Adds what a person would want next to a VM: how to reach it.
     fn describe(&self, mut vm: Value) -> Value {
         let name = vm.get("name").and_then(Value::as_str).map(str::to_owned);
@@ -250,10 +330,16 @@ impl Tools {
                 "ssh".to_owned(),
                 json!(format!("ssh {name}@{}", self.base_domain)),
             );
-            fields.insert(
-                "url".to_owned(),
-                json!(format!("https://{name}.{}", self.instance_domain)),
-            );
+            // An address that answers nothing is worse than none.
+            if matches!(
+                fields.get("visibility").and_then(Value::as_str),
+                Some("private" | "public")
+            ) {
+                fields.insert(
+                    "url".to_owned(),
+                    json!(format!("https://{name}.{}", self.instance_domain)),
+                );
+            }
         }
         vm
     }
@@ -374,7 +460,8 @@ impl Tools {
     }
 
     /// Lists the images a new VM can be made from, the architectures this
-    /// Bento has nodes for, the default sizes and the names that are reserved.
+    /// Bento has nodes for, the default image and sizes, and the names that
+    /// are reserved.
     #[tool(annotations(title = "List images", read_only_hint = true))]
     async fn list_images(
         &self,
@@ -453,8 +540,8 @@ impl Tools {
         )
     }
 
-    /// Creates a VM and starts it. It gets its own address, an SSH login
-    /// under its name and a private website at its subdomain.
+    /// Creates a VM and starts it. It gets its own address and an SSH login
+    /// under its name. Its website is off until update_vm sets a visibility.
     #[tool(annotations(title = "Create a VM", destructive_hint = false))]
     async fn create_vm(
         &self,
@@ -530,7 +617,8 @@ impl Tools {
     /// Changes a VM: its name, size, website port or website visibility.
     /// A new name or size needs the VM down, so a running VM is stopped,
     /// changed and started again, which closes any open sessions. The port
-    /// and the visibility apply at once. Needs manage access.
+    /// and the visibility apply at once. A refusal says what had already
+    /// changed. Needs manage access.
     #[tool(annotations(title = "Change a VM", destructive_hint = true))]
     async fn update_vm(
         &self,
@@ -542,80 +630,66 @@ impl Tools {
         done(
             async {
                 let vm = self.find(caller, &input.name).await?;
-                let uuid = uuid_of(&vm)?;
-                let path = |action: &str| format!("/api/instances/{uuid}/{action}");
-                let mut last = vm.clone();
-
-                if let Some(port) = input.http_port {
-                    last = self
-                        .api(
-                            caller,
-                            Method::POST,
-                            &path("port"),
-                            Some(json!({ "port": port })),
-                        )
-                        .await?;
-                }
-                if let Some(visibility) = &input.visibility {
-                    last = self
-                        .api(
-                            caller,
-                            Method::POST,
-                            &path("visibility"),
-                            Some(json!({ "visibility": visibility })),
-                        )
-                        .await?;
-                }
-
-                let resize = input.vcpu.is_some()
-                    || input.memory_mib.is_some()
-                    || input.disk_gib.is_some()
-                    || input.nested.is_some();
+                let path = |action: &str| -> Result<String, Refusal> {
+                    Ok(format!("/api/instances/{}/{action}", uuid_of(&vm)?))
+                };
                 let rename = input.new_name.as_deref().filter(|new| *new != input.name);
-                if resize || rename.is_some() {
-                    last = self
-                        .while_stopped(caller, &vm, async || {
-                            let mut after = Value::Null;
-                            if resize {
-                                let mut body = json!({});
-                                let fields = body.as_object_mut().expect("an object");
-                                if let Some(vcpu) = input.vcpu {
-                                    fields.insert("vcpu".to_owned(), json!(vcpu));
-                                }
-                                if let Some(memory) = input.memory_mib {
-                                    fields.insert("memory_mib".to_owned(), json!(memory));
-                                }
-                                if let Some(disk) = input.disk_gib {
-                                    fields.insert("disk_gib".to_owned(), json!(disk));
-                                }
-                                if let Some(nested) = input.nested {
-                                    fields.insert("nested".to_owned(), json!(nested));
-                                }
+                if let Some(new_name) = rename {
+                    // Asked before the VM stops for a name it cannot have.
+                    self.check_name(caller, new_name).await?;
+                }
+                let resize = input.resize_body();
+
+                let mut applied = Applied::default();
+                let outcome: Result<(), Refusal> = async {
+                    if let Some(new_name) = rename {
+                        // The new size goes in the same stop.
+                        self.while_stopped(caller, &vm, async || {
+                            let body = json!({ "new_name": new_name });
+                            let mut after = self
+                                .api(caller, Method::POST, &path("rename")?, Some(body))
+                                .await?;
+                            applied.0.push("name");
+                            if let Some(body) = resize {
                                 after = self
-                                    .api(caller, Method::POST, &path("resize"), Some(body))
+                                    .api(caller, Method::POST, &path("resize")?, Some(body))
                                     .await?;
-                            }
-                            if let Some(new_name) = rename {
-                                after = self
-                                    .api(
-                                        caller,
-                                        Method::POST,
-                                        &path("rename"),
-                                        Some(json!({ "new_name": new_name })),
-                                    )
-                                    .await?;
+                                applied.0.push("size");
                             }
                             Ok(after)
                         })
                         .await?;
-                    // The stop and the start changed the state since.
-                    if let Ok(now) = self
-                        .api(caller, Method::GET, &format!("/api/instances/{uuid}"), None)
-                        .await
-                    {
-                        last = now;
+                    } else if let Some(mut body) = resize {
+                        // One request: Bento stops and starts the VM itself.
+                        body["restart"] = json!(true);
+                        self.api(caller, Method::POST, &path("resize")?, Some(body))
+                            .await?;
+                        applied.0.push("size");
                     }
+                    if let Some(port) = input.http_port {
+                        let body = json!({ "port": port });
+                        self.api(caller, Method::POST, &path("port")?, Some(body))
+                            .await?;
+                        applied.0.push("port");
+                    }
+                    if let Some(visibility) = input.visibility {
+                        let body = json!({ "visibility": visibility.as_str() });
+                        self.api(caller, Method::POST, &path("visibility")?, Some(body))
+                            .await?;
+                        applied.0.push("visibility");
+                    }
+                    Ok(())
                 }
+                .await;
+                outcome.map_err(|error| applied.refuse(error))?;
+                let last = self
+                    .api(
+                        caller,
+                        Method::GET,
+                        &format!("/api/instances/{}", uuid_of(&vm)?),
+                        None,
+                    )
+                    .await?;
                 Ok(self.describe(last))
             }
             .await,

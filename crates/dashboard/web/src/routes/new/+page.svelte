@@ -46,7 +46,8 @@
 			options = await api.createOptions();
 			// The images page links here with an image chosen.
 			const asked = page.url.searchParams.get('image');
-			image = asked && options.images.includes(asked) ? asked : (options.images[0] ?? '');
+			const first = [asked, options.defaults.image].find((name) => name && options?.images.includes(name));
+			image = first ?? options.images[0] ?? '';
 			vcpu = options.defaults.vcpu;
 			memoryGib = options.defaults.memory_mib / 1024;
 			diskGib = options.defaults.disk_gib;

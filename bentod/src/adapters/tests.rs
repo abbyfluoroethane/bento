@@ -147,6 +147,8 @@ impl Definer for FakeDefiner {
     }
 }
 
+mod mcp;
+
 struct Env {
     _temp: tempfile::TempDir,
     store: Store,
