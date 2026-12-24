@@ -12,32 +12,212 @@ impl Store {
     /// exist.
     pub async fn dump_db(&self, destination: impl AsRef<Path>) -> Result<()> {
         let destination = destination.as_ref().to_path_buf();
-        self.with_conn(move |source| {
-            let display = path_text(&destination);
-            match OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&destination)
-            {
-                Ok(file) => drop(file),
-                Err(source) if source.kind() == std::io::ErrorKind::AlreadyExists => {
-                    return Err(Error::DumpDestinationExists { path: display });
-                }
-                Err(source) => {
-                    return Err(Error::DumpDestination {
-                        path: display,
-                        source,
-                    });
-                }
-            }
-
-            let mut target = Connection::open(&destination)?;
-            let backup = Backup::new(source, &mut target)?;
-            backup.run_to_completion(128, Duration::from_millis(1), None)?;
-            Ok(())
-        })
-        .await
+        self.with_conn(move |source| dump_into(source, &destination))
+            .await
     }
+}
+
+fn dump_into(source: &Connection, destination: &Path) -> Result<()> {
+    let display = path_text(destination);
+    match OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(destination)
+    {
+        Ok(file) => drop(file),
+        Err(source) if source.kind() == std::io::ErrorKind::AlreadyExists => {
+            return Err(Error::DumpDestinationExists { path: display });
+        }
+        Err(source) => {
+            return Err(Error::DumpDestination {
+                path: display,
+                source,
+            });
+        }
+    }
+
+    let mut target = Connection::open(destination)?;
+    let backup = Backup::new(source, &mut target)?;
+    backup.run_to_completion(128, Duration::from_millis(1), None)?;
+    Ok(())
+}
+
+/// How far a restore raises the controller epoch when the epoch of the
+/// replaced database cannot be read. Every `serve` start raises it by one,
+/// and a runner refuses an epoch below the highest it accepted,
+/// so this is more starts than can lie between a backup and its restore.
+const UNKNOWN_EPOCH_MARGIN: i64 = 1_000_000;
+
+/// What a restore did with the database it replaced.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Replaced {
+    /// It was readable. A consistent copy is at the path the caller gave.
+    Copied,
+    /// It was damaged. Its files moved, as they were, to the path the
+    /// caller gave.
+    MovedAside,
+    /// There was none.
+    Missing,
+}
+
+/// Replaces the database at `live` with the one at `source`,
+/// and keeps what it replaces at `aside`.
+///
+/// It does not open `live` as a [`Store`], so it works on the two databases
+/// a restore exists for: one that a newer build has migrated, which
+/// [`Store::open`] refuses, and one that is damaged. The units must be
+/// stopped.
+///
+/// The copy is prepared and checked first, as in [`Store::restore_db`]. A
+/// failure before the swap leaves `live` as it was.
+pub async fn restore_file(
+    live: impl AsRef<Path>,
+    source: impl AsRef<Path>,
+    aside: impl AsRef<Path>,
+) -> Result<Replaced> {
+    let live = live.as_ref().to_path_buf();
+    let source = source.as_ref().to_path_buf();
+    let aside = aside.as_ref().to_path_buf();
+    tokio::task::spawn_blocking(move || restore_over(&live, &source, &aside, &Clock::System))
+        .await?
+}
+
+fn restore_over(live: &Path, source: &Path, aside: &Path, clock: &Clock) -> Result<Replaced> {
+    // The move below would replace it.
+    if aside.exists() {
+        return Err(Error::DumpDestinationExists {
+            path: path_text(aside),
+        });
+    }
+    let exists = live.try_exists().map_err(|error| Error::ReplaceLive {
+        path: path_text(live),
+        source: error,
+    })?;
+    if exists {
+        match restore_in_place(live, source, aside, clock) {
+            Ok(()) => return Ok(Replaced::Copied),
+            Err(InPlace::Damaged) => {}
+            Err(InPlace::Failed(error)) => return Err(error),
+        }
+    }
+
+    let from = open_source(source)?;
+    let temporary = TemporaryDatabase::create(live)?;
+    let prepared = prepare_copy(&from, &temporary.path, Fences::Unknown, clock)
+        .map_err(|error| Error::RestoreNotApplied(Box::new(error)))?;
+    drop(from);
+    // One file with no WAL beside it, so a rename moves all of it.
+    prepared.pragma_update(None, "journal_mode", "DELETE")?;
+    prepared
+        .close()
+        .map_err(|(_, error)| Error::Sqlite(error))?;
+
+    let replace = |error| Error::ReplaceLive {
+        path: path_text(live),
+        source: error,
+    };
+    if exists {
+        // The new file gets the mode of the one it replaces.
+        let mode = std::fs::metadata(live).map_err(replace)?.permissions();
+        std::fs::set_permissions(&temporary.path, mode).map_err(replace)?;
+    }
+    std::fs::File::open(&temporary.path)
+        .and_then(|file| file.sync_all())
+        .map_err(replace)?;
+    // The WAL files go too, also when the main file is gone: SQLite would
+    // replay an old WAL into the new file.
+    for suffix in ["-wal", "-shm", ""] {
+        match std::fs::rename(with_suffix(live, suffix), with_suffix(aside, suffix)) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(replace(error)),
+        }
+    }
+    std::fs::rename(&temporary.path, live).map_err(replace)?;
+    if let Some(parent) = live
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        std::fs::File::open(parent)
+            .and_then(|directory| directory.sync_all())
+            .map_err(replace)?;
+    }
+    Ok(if exists {
+        Replaced::MovedAside
+    } else {
+        Replaced::Missing
+    })
+}
+
+/// Why a restore could not go through the open live database.
+enum InPlace {
+    /// SQLite cannot read it.
+    Damaged,
+    Failed(Error),
+}
+
+impl From<Error> for InPlace {
+    fn from(error: Error) -> Self {
+        use rusqlite::ErrorCode::{DatabaseCorrupt, NotADatabase};
+        match error {
+            Error::Sqlite(rusqlite::Error::SqliteFailure(failure, _))
+                if matches!(failure.code, DatabaseCorrupt | NotADatabase) =>
+            {
+                Self::Damaged
+            }
+            error => Self::Failed(error),
+        }
+    }
+}
+
+/// The usual restore: a copy of the live database goes to `aside`, and the
+/// prepared copy goes into the live file in one transaction.
+fn restore_in_place(
+    live: &Path,
+    source: &Path,
+    aside: &Path,
+    clock: &Clock,
+) -> std::result::Result<(), InPlace> {
+    // The source errors come first. A damaged source must read as a failure,
+    // not as a damaged live database.
+    let from = open_source(source).map_err(InPlace::Failed)?;
+    // A plain connection: no baseline, no migration, no version check.
+    let mut target = Connection::open_with_flags(live, OpenFlags::SQLITE_OPEN_READ_WRITE)
+        .map_err(Error::Sqlite)?;
+    target
+        .busy_timeout(Duration::from_millis(5000))
+        .map_err(Error::Sqlite)?;
+    let (epoch, generations) = read_fences(&target)?;
+    if let Err(error) = dump_into(&target, aside) {
+        // A half-written copy would stand in the way of the move.
+        if !matches!(error, Error::DumpDestinationExists { .. }) {
+            let _ = std::fs::remove_file(aside);
+        }
+        return Err(error.into());
+    }
+    let temporary = TemporaryDatabase::create(live).map_err(InPlace::Failed)?;
+    let prepared = prepare_copy(
+        &from,
+        &temporary.path,
+        Fences::Known { epoch, generations },
+        clock,
+    )
+    .map_err(|error| InPlace::Failed(Error::RestoreNotApplied(Box::new(error))))?;
+    if let Err(error) = replace_pages(&prepared, &mut target) {
+        let error = InPlace::from(error);
+        if matches!(error, InPlace::Damaged) {
+            // The move puts the damaged file itself here.
+            let _ = std::fs::remove_file(aside);
+        }
+        return Err(error);
+    }
+    Ok(())
+}
+
+fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_os_string();
+    name.push(suffix);
+    PathBuf::from(name)
 }
 
 impl Store {
@@ -70,6 +250,42 @@ impl Store {
 }
 
 fn restore_into(target: &mut Connection, source: &Path, clock: &Clock) -> Result<()> {
+    let from = open_source(source)?;
+    let (epoch, generations) = read_fences(target)?;
+    let live_path = target
+        .path()
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from)
+        .ok_or(rusqlite::Error::InvalidPath(PathBuf::new()))?;
+
+    let temporary = TemporaryDatabase::create(&live_path)?;
+    let prepared = prepare_copy(
+        &from,
+        &temporary.path,
+        Fences::Known { epoch, generations },
+        clock,
+    )
+    .map_err(|error| Error::RestoreNotApplied(Box::new(error)))?;
+    drop(from);
+
+    // Nothing above wrote to the live database.
+    replace_pages(&prepared, target)?;
+    drop(prepared);
+    drop(temporary);
+    Ok(())
+}
+
+/// Copies every page of `prepared` into `target` in one step, which is one
+/// write transaction.
+fn replace_pages(prepared: &Connection, target: &mut Connection) -> Result<()> {
+    let backup = Backup::new(prepared, target)?;
+    backup.run_to_completion(i32::MAX, Duration::from_millis(1), None)?;
+    Ok(())
+}
+
+/// Opens the database to restore from, and refuses one that this build
+/// cannot use.
+fn open_source(source: &Path) -> Result<Connection> {
     let display = path_text(source);
     // Read-only, so a source that is not a database is refused here rather
     // than created as an empty one.
@@ -86,26 +302,18 @@ fn restore_into(target: &mut Connection, source: &Path, clock: &Clock) -> Result
     // A copy that a later build migrated is refused before anything is
     // written.
     migrate::check_source(&from)?;
-    let (live_epoch, live_generations) = read_fences(target)?;
-    let live_path = target
-        .path()
-        .filter(|path| !path.is_empty())
-        .map(PathBuf::from)
-        .ok_or(rusqlite::Error::InvalidPath(PathBuf::new()))?;
+    Ok(from)
+}
 
-    let temporary = TemporaryDatabase::create(&live_path)?;
-    let prepared = prepare_copy(&from, &temporary.path, live_epoch, live_generations, clock)
-        .map_err(|error| Error::RestoreNotApplied(Box::new(error)))?;
-    drop(from);
-
-    // Nothing above wrote to the live database.
-    {
-        let backup = Backup::new(&prepared, target)?;
-        backup.run_to_completion(i32::MAX, Duration::from_millis(1), None)?;
-    }
-    drop(prepared);
-    drop(temporary);
-    Ok(())
+/// The fences of the replaced database, which the restored one must not
+/// fall below.
+enum Fences {
+    Known {
+        epoch: i64,
+        generations: Vec<(String, i64)>,
+    },
+    /// The replaced database is damaged or gone.
+    Unknown,
 }
 
 /// Copies `from` to `path`, migrates and fixes the copy, and checks it.
@@ -113,8 +321,7 @@ fn restore_into(target: &mut Connection, source: &Path, clock: &Clock) -> Result
 fn prepare_copy(
     from: &Connection,
     path: &Path,
-    live_epoch: i64,
-    live_generations: Vec<(String, i64)>,
+    fences: Fences,
     clock: &Clock,
 ) -> Result<Connection> {
     let mut copy = Connection::open(path)?;
@@ -128,12 +335,17 @@ fn prepare_copy(
     // Keep the higher epoch and generations: a runner refuses an epoch
     // below the one it accepted, so a lower one would fence the controller
     // out. The copy may carry a holder from when it was
-    // taken; the units are stopped, so none is valid.
+    // taken; the units are stopped, so none is valid. The epoch floors
+    // every generation, so with unknown fences raising it is enough.
+    let (live_epoch, margin, live_generations) = match fences {
+        Fences::Known { epoch, generations } => (epoch, 0, generations),
+        Fences::Unknown => (0, UNKNOWN_EPOCH_MARGIN, Vec::new()),
+    };
     let tx = copy.transaction_with_behavior(TransactionBehavior::Immediate)?;
     tx.execute(
         "UPDATE controller_lease \
-         SET epoch = max(epoch, ?), holder_id = NULL, expires_at = NULL WHERE id = 1",
-        [live_epoch],
+         SET epoch = max(epoch, ?) + ?, holder_id = NULL, expires_at = NULL WHERE id = 1",
+        [live_epoch, margin],
     )?;
     for (object_id, generation) in live_generations {
         tx.execute(
@@ -233,6 +445,7 @@ fn read_fences(conn: &Connection) -> Result<(i64, Vec<(String, i64)>)> {
 #[cfg(test)]
 mod tests {
     use bento_types::Capacity;
+    use std::path::PathBuf;
     use std::time::Duration;
 
     use crate::Store;
@@ -549,5 +762,100 @@ mod tests {
             .unwrap();
         assert_eq!(mode, "wal");
         assert_eq!(files_beside(&live), files_before);
+    }
+
+    /// A database file with one user, and a backup made before a later epoch.
+    async fn live_and_backup(directory: &std::path::Path) -> (PathBuf, PathBuf) {
+        let (live, backup) = (directory.join("bento.db"), directory.join("backup.db"));
+        let ttl = Duration::from_secs(30);
+        let store = Store::open(&live).await.unwrap();
+        seed_store(&store).await;
+        store.dump_db(&backup).await.unwrap();
+        for _ in 0..3 {
+            store.acquire_lease("a", ttl).await.unwrap();
+            store.release_lease("a").await.unwrap();
+        }
+        store.close().await.unwrap();
+        (live, backup)
+    }
+
+    async fn next_epoch(live: &std::path::Path) -> i64 {
+        let store = Store::open(live).await.unwrap();
+        assert!(store.user_by_name("alice").await.is_ok());
+        let lease = store
+            .acquire_lease("b", Duration::from_secs(30))
+            .await
+            .unwrap();
+        store.close().await.unwrap();
+        lease.epoch
+    }
+
+    #[tokio::test]
+    async fn restore_file_undoes_an_upgrade_that_migrated_the_live_database() {
+        // The rollback that install.sh prints: the old build restores its
+        // copy over a database that the new build migrated.
+        let directory = tempfile::tempdir().unwrap();
+        let (live, backup) = live_and_backup(directory.path()).await;
+        let newer = rusqlite::Connection::open(&live).unwrap();
+        newer
+            .execute_batch(
+                "CREATE TABLE from_the_future (x); \
+                 INSERT INTO schema_migrations (version, name, applied_at) VALUES (999, 'future', 'x');",
+            )
+            .unwrap();
+        drop(newer);
+        assert!(matches!(
+            Store::open(&live).await,
+            Err(crate::Error::SchemaTooNew { recorded: 999, .. })
+        ));
+
+        let aside = directory.path().join("aside.db");
+        let replaced = super::restore_file(&live, &backup, &aside).await.unwrap();
+
+        assert_eq!(replaced, super::Replaced::Copied);
+        // The epoch follows the replaced database, not the backup.
+        assert_eq!(next_epoch(&live).await, 4);
+        let kept = rusqlite::Connection::open(&aside).unwrap();
+        assert!(kept.prepare("SELECT x FROM from_the_future").is_ok());
+    }
+
+    #[tokio::test]
+    async fn restore_file_replaces_a_damaged_live_database_and_keeps_it() {
+        let directory = tempfile::tempdir().unwrap();
+        let (live, backup) = live_and_backup(directory.path()).await;
+        let damaged = vec![0xAA_u8; 8192];
+        std::fs::write(&live, &damaged).unwrap();
+        // An old WAL must not be replayed into the restored file.
+        std::fs::write(directory.path().join("bento.db-wal"), b"stale").unwrap();
+
+        let aside = directory.path().join("aside.db");
+        let replaced = super::restore_file(&live, &backup, &aside).await.unwrap();
+
+        assert_eq!(replaced, super::Replaced::MovedAside);
+        assert_eq!(std::fs::read(&aside).unwrap(), damaged);
+        // No runner can have accepted a higher epoch.
+        assert!(next_epoch(&live).await > super::UNKNOWN_EPOCH_MARGIN);
+    }
+
+    #[tokio::test]
+    async fn restore_file_fills_an_empty_place_and_refuses_a_bad_source() {
+        let directory = tempfile::tempdir().unwrap();
+        let (live, backup) = live_and_backup(directory.path()).await;
+        let aside = directory.path().join("aside.db");
+
+        let elsewhere = directory.path().join("new-machine.db");
+        assert_eq!(
+            super::restore_file(&elsewhere, &backup, &aside)
+                .await
+                .unwrap(),
+            super::Replaced::Missing
+        );
+        assert!(next_epoch(&elsewhere).await > super::UNKNOWN_EPOCH_MARGIN);
+
+        let garbage = directory.path().join("garbage.db");
+        std::fs::write(&garbage, vec![0xAB_u8; 8192]).unwrap();
+        assert!(super::restore_file(&live, &garbage, &aside).await.is_err());
+        assert!(!aside.exists());
+        assert_eq!(next_epoch(&live).await, 4);
     }
 }

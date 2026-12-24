@@ -720,10 +720,9 @@ restart command for the units on this machine and the rollback
 command. If the build is already installed, it does nothing.
 
 **The installed binary makes the database copy, never the new one.**
-`dump-db` opens the store, and opening the store applies the
-migrations. A copy made by the new binary would migrate the live
-database under the running `serve` first, and then the copy would be
-worth nothing.
+`dump-db` does not migrate the database, but in older builds it did. A
+copy made by such a build would migrate the live database under the
+running `serve` first, and then the copy would be worth nothing.
 
 `BUILD` records the commit, the runner protocol version, and the newest
 migration. The install compares it with the build it replaces:
@@ -996,12 +995,34 @@ controls: the database download, the users page, and the configuration page.
 **Never copy the database file directly** — WAL makes that unsafe. Back
 it up together with the image and storage directories.
 
+**Back up these too, and keep a copy on another machine:**
+
+* `key_dir` (by default `/var/lib/bento/keys`). `frontend_ed25519_key` is
+  the key that opens every guest, and each guest trusts only that key. If
+  you lose it, SSH and the web terminal fail for every existing guest. Keep
+  the backup secret.
+* `/etc/bento/`, which holds the configuration.
+* `/etc/machine-id` of the controller machine. Bento knows a machine by
+  this ID. A replacement machine with a new ID becomes a new machine, and
+  the old one keeps its instances.
+
+To replace a lost controller machine, install Bento, put back
+`/etc/machine-id`, `/etc/bento/`, and `key_dir`, run `bentod restore-db`,
+and then start the units. The guests of that machine are lost unless you
+also put back its storage and image directories.
+
 `bentod restore-db <copy>` puts one back. Stop the three units first: a
 restore replaces the whole database and does not coordinate with a
 running writer. It copies the current database aside before it replaces
 it, to `<db_path>.before-restore-<stamp>`, so a restore of the wrong file
 is still recoverable. It then applies any schema migrations the copy has
 not had, which is what lets an older backup come back on a newer build.
+
+A restore also works when the current database is newer than the build,
+as in a rollback, and when it is damaged or missing. A damaged database
+moves to the `.before-restore-` name as it is. Bento then cannot read the
+last controller epoch, so it continues from a much higher one, and the
+runners accept the restored controller.
 
 `bento-monitor` has both on the Config tab: `b` copies the database
 beside itself, and `r` offers the newest `.backup-` copy that is there.
