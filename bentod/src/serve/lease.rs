@@ -1,18 +1,25 @@
 //! The controller lease: acquire at startup, renew while serving, stop the
 //! process the moment it cannot be proven held.
 
-use std::ops::ControlFlow;
+use std::future::Future;
 use std::time::Duration;
 
 use anyhow::{Context as _, Result, bail};
 use bento_store::Store;
 use bento_types::Lease;
 use tokio::sync::watch;
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
-use super::every;
-
 pub(super) const TTL: Duration = Duration::from_secs(30);
+
+/// The pause between attempts after a renewal the store could not answer.
+const RETRY_EVERY: Duration = Duration::from_secs(1);
+
+/// How long after the last success the renewal still tries again. One
+/// attempt can block for the store's 5-second busy timeout, so this leaves
+/// room for one before the lease runs out.
+const GIVE_UP_AFTER: Duration = Duration::from_secs(20);
 
 /// What one renewal attempt means for this process.
 #[derive(Debug)]
@@ -21,8 +28,8 @@ pub(super) enum Renewal {
     Held(Lease),
     /// Another process took over; this one must not dispatch.
     Lost,
-    /// The store could not say. The lease cannot be proven held, so this
-    /// process stops before it dispatches stale work.
+    /// The store could not say. The lease lasts until its expiry, so there
+    /// is time to ask again.
     Unknown(bento_store::Error),
 }
 
@@ -47,42 +54,68 @@ pub(super) async fn acquire(store: &Store, holder_id: String) -> Result<Lease> {
 }
 
 /// Renews every third of the TTL. The lease already has a full TTL, so the
-/// first renewal comes one period after the start. A lost or unprovable lease
-/// cancels `cancellation`, which stops the whole control plane.
+/// first renewal comes one period after the start.
+///
+/// A store that cannot answer, such as one another process keeps locked, is
+/// asked again until [`GIVE_UP_AFTER`] has passed since the last success:
+/// until then the lease is still held. A lease that is lost, or that cannot
+/// be proven held for that long, cancels `cancellation`, which stops the
+/// whole control plane, and returns the reason, so the process exits with
+/// an error and systemd starts it again.
 pub(super) fn spawn_renewal(
     store: Store,
     holder_id: String,
     sender: watch::Sender<Lease>,
     cancellation: CancellationToken,
-) -> tokio::task::JoinHandle<()> {
+) -> tokio::task::JoinHandle<Result<()>> {
     tokio::spawn(async move {
-        every(TTL / 3, &cancellation, || async {
-            let renewal =
-                Renewal::from_store(store.renew_lease(holder_id.clone(), TTL).await);
-            match renewal {
-                Renewal::Held(lease) => {
-                    sender.send_replace(lease);
-                    ControlFlow::Continue(())
-                }
-                Renewal::Lost => {
-                    tracing::error!(
-                        "controller lease lost; this process has been replaced and must not dispatch"
-                    );
-                    cancellation.cancel();
-                    ControlFlow::Break(())
-                }
-                Renewal::Unknown(error) => {
-                    tracing::error!(
-                        %error,
-                        "controller lease renewal failed; this process must not dispatch"
-                    );
-                    cancellation.cancel();
-                    ControlFlow::Break(())
-                }
-            }
-        })
-        .await;
+        let renew = || store.renew_lease(holder_id.clone(), TTL);
+        let result = renew_until_cancelled(renew, &sender, &cancellation).await;
+        if let Err(error) = &result {
+            tracing::error!(
+                error = %format!("{error:#}"),
+                "controller lease not held; this process must not dispatch"
+            );
+        }
+        cancellation.cancel();
+        result
     })
+}
+
+async fn renew_until_cancelled<F, Fut>(
+    mut renew: F,
+    sender: &watch::Sender<Lease>,
+    cancellation: &CancellationToken,
+) -> Result<()>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<Lease, bento_store::Error>>,
+{
+    // The monotonic clock: a wall clock step must not shorten the wait.
+    let mut renewed = Instant::now();
+    let mut wait = TTL / 3;
+    loop {
+        tokio::select! {
+            () = cancellation.cancelled() => return Ok(()),
+            () = tokio::time::sleep(wait) => {}
+        }
+        let started = Instant::now();
+        match Renewal::from_store(renew().await) {
+            Renewal::Held(lease) => {
+                sender.send_replace(lease);
+                renewed = started;
+                wait = TTL / 3;
+            }
+            Renewal::Lost => bail!("another controller took the lease"),
+            Renewal::Unknown(error) if renewed.elapsed() < GIVE_UP_AFTER => {
+                tracing::warn!(%error, "controller lease renewal failed; trying again");
+                wait = RETRY_EVERY;
+            }
+            Renewal::Unknown(error) => {
+                return Err(error).context("renew the controller lease");
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -143,7 +176,63 @@ mod tests {
 
         let task = spawn_renewal(store, "controller-a".into(), sender, cancellation.clone());
         tokio::time::advance(TTL).await;
-        task.await.unwrap();
+        // The error is what makes the process exit non-zero.
+        assert!(task.await.unwrap().is_err());
         assert!(cancellation.is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_renewal_is_not_an_error() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::open(directory.path().join("bento.db"))
+            .await
+            .unwrap();
+        let mine = store.acquire_lease("controller-a", TTL).await.unwrap();
+        let (sender, _receiver) = watch::channel(mine);
+        let cancellation = CancellationToken::new();
+        let task = spawn_renewal(store, "controller-a".into(), sender, cancellation.clone());
+        cancellation.cancel();
+        assert!(task.await.unwrap().is_ok());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_store_that_answers_again_in_time_keeps_the_control_plane_up() {
+        let (sender, _receiver) = watch::channel(lease());
+        let cancellation = CancellationToken::new();
+        let mut attempts = 0;
+        let renew = || {
+            attempts += 1;
+            // Two failures, then a store that answers.
+            let answer = match attempts {
+                1 | 2 => Err(bento_store::Error::NotFound),
+                _ => Ok(lease()),
+            };
+            if attempts == 6 {
+                cancellation.cancel();
+            }
+            std::future::ready(answer)
+        };
+
+        renew_until_cancelled(renew, &sender, &cancellation)
+            .await
+            .unwrap();
+
+        assert_eq!(attempts, 6);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_store_that_never_answers_ends_with_an_error_before_the_lease_does() {
+        let (sender, _receiver) = watch::channel(lease());
+        let cancellation = CancellationToken::new();
+        let started = Instant::now();
+        let renew = || std::future::ready(Err(bento_store::Error::NotFound));
+
+        let error = renew_until_cancelled(renew, &sender, &cancellation)
+            .await
+            .unwrap_err();
+
+        assert!(error.to_string().contains("renew the controller lease"));
+        assert!(started.elapsed() >= GIVE_UP_AFTER);
+        assert!(started.elapsed() < TTL);
     }
 }
