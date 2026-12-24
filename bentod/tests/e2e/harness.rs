@@ -721,6 +721,9 @@ client_id = ""
 client_secret = ""
 allow_signup = false
 
+[mcp]
+enabled = true
+
 {images}
 {extra}"#,
         socket = socket.display(),
