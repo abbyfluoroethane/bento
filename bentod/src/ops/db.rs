@@ -3,10 +3,11 @@
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
-use anyhow::Result;
+use anyhow::{Context as _, Result};
+use bento_store::{Replaced, Store, restore_file};
 use time::macros::format_description;
 
-use crate::setup::App;
+use crate::setup::load_config;
 
 /// A UTC timestamp for file names.
 fn stamp() -> String {
@@ -19,44 +20,58 @@ fn stamp() -> String {
 
 /// Writes a consistent database copy with SQLite's backup API.
 /// A direct file copy of a WAL database is unsafe.
+///
+/// It never migrates the live database. An install makes its copy while the
+/// old `serve` still runs, and the binary that makes it can be newer than
+/// that `serve`.
 pub(crate) async fn run_dump_db(config: &Path, args: &[OsString]) -> Result<()> {
-    let app = App::new(config).await?;
+    let cfg = load_config(config)?;
     let destination = args.first().map_or_else(
         || PathBuf::from(format!("bento-{}.db", stamp())),
         PathBuf::from,
     );
-    let result = app.store.dump_db(&destination).await.map_err(Into::into);
+    let store = if Path::new(&cfg.db_path).exists() {
+        Store::open_read_only(&cfg.db_path).await
+    } else {
+        // Installed and never started. An empty database is the honest copy.
+        Store::open(&cfg.db_path).await
+    }
+    .with_context(|| format!("open database {}", cfg.db_path))?;
+    let result = store.dump_db(&destination).await.map_err(Into::into);
     if result.is_ok() {
         println!(
             "wrote a consistent copy of {} to {}",
-            app.cfg.db_path,
+            cfg.db_path,
             destination.display()
         );
     }
-    app.close().await;
+    if let Err(error) = store.close().await {
+        tracing::warn!(%error, "closing database");
+    }
     result
 }
 
-/// Replaces the database from a copy.
+/// Replaces the database from a copy and keeps what it
+/// replaces. It does not open the live database as this build's own, so it
+/// also works on one that a newer build migrated, as in a rollback, and on
+/// a damaged one.
 pub(crate) async fn run_restore_db(config: &Path, args: &[OsString]) -> Result<()> {
     let Some(source) = args.first().map(PathBuf::from) else {
         anyhow::bail!("restore-db needs the database to restore from");
     };
-    let app = App::new(config).await?;
-    let result = restore(&app, &source).await;
-    app.close().await;
-    result
-}
-
-/// Copies the live database aside, then replaces it. A restore
-/// throws data away, so the safety copy comes first.
-async fn restore(app: &App, source: &Path) -> Result<()> {
-    let aside = PathBuf::from(format!("{}.before-restore-{}", app.cfg.db_path, stamp()));
-    app.store.dump_db(&aside).await?;
-    println!("copied {} to {}", app.cfg.db_path, aside.display());
-
-    app.store.restore_db(source).await?;
-    println!("restored {} from {}", app.cfg.db_path, source.display());
+    let cfg = load_config(config)?;
+    let aside = PathBuf::from(format!("{}.before-restore-{}", cfg.db_path, stamp()));
+    let replaced = restore_file(&cfg.db_path, &source, &aside).await?;
+    match replaced {
+        Replaced::Copied => println!("copied {} to {}", cfg.db_path, aside.display()),
+        Replaced::MovedAside => println!(
+            "{} is damaged; moved it to {}",
+            cfg.db_path,
+            aside.display()
+        ),
+        Replaced::Missing => println!("there was no database at {}", cfg.db_path),
+    }
+    println!("restored {} from {}", cfg.db_path, source.display());
     println!("stop the bentod units before a restore and start them after it");
     Ok(())
 }

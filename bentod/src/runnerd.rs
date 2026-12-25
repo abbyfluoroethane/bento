@@ -32,6 +32,7 @@ struct LocalHost {
     firewall: Arc<dyn bento_network::Applier>,
     /// Applies guest routes and the proxy ARP flag.
     routes: Arc<dyn bento_network::RouteApplier>,
+    firewalld: bento_network::Firewalld,
     /// Fetches image versions and makes overlays. It has no allowlist: a
     /// runner fetches what the controller names.
     images: Arc<bento_images::Store>,
@@ -95,7 +96,7 @@ impl LocalHost {
     /// vanished between the action and this read reads as stopped: the
     /// action itself worked.
     async fn observed(&self, instance: &InstanceRef) -> State {
-        match self.hypervisor.state(&instance.name).await {
+        match self.hypervisor.state(&instance.name, instance.uuid).await {
             Ok(state) => state,
             Err(error) => {
                 tracing::debug!(name = %instance.name, %error, "state after an action");
@@ -394,10 +395,15 @@ impl Host for LocalHost {
         // Only guest traffic across machines can be hidden by another
         // table's forward policy.
         if !network.remote_slots.is_empty() {
+            let admitted =
+                crate::runners::admit_guest_range(&self.firewalld, network.private_range).await;
             match bento_network::NftApplier::default()
                 .foreign_forward_filters()
                 .await
-            {
+                .map(|mut tables| {
+                    tables.retain(|table| !(admitted && table.starts_with("inet firewalld ")));
+                    tables
+                }) {
                 Ok(tables) if !tables.is_empty() => tracing::warn!(
                     tables = tables.join(", "),
                     "another nftables table filters the forward hook; a guest of another machine \
@@ -460,7 +466,7 @@ impl Host for LocalHost {
 
     async fn start(&self, instance: &InstanceRef) -> Result<State, HostError> {
         self.hypervisor
-            .start(&instance.name)
+            .start(&instance.name, instance.uuid)
             .await
             .map_err(failed(format!("start {}", instance.name)))?;
         Ok(self.observed(instance).await)
@@ -469,7 +475,7 @@ impl Host for LocalHost {
     async fn stop(&self, instance: &InstanceRef) -> Result<State, HostError> {
         // The controller stores the observed state, not how the stop went.
         self.hypervisor
-            .stop(&instance.name)
+            .stop(&instance.name, instance.uuid)
             .await
             .map_err(failed(format!("stop {}", instance.name)))?;
         Ok(self.observed(instance).await)
@@ -477,7 +483,7 @@ impl Host for LocalHost {
 
     async fn reboot(&self, instance: &InstanceRef) -> Result<State, HostError> {
         self.hypervisor
-            .reboot(&instance.name)
+            .reboot(&instance.name, instance.uuid)
             .await
             .map_err(failed(format!("reboot {}", instance.name)))?;
         Ok(self.observed(instance).await)
@@ -526,7 +532,7 @@ impl Host for LocalHost {
         rename_domain(
             self.hypervisor.as_ref(),
             self.hypervisor.as_ref(),
-            previous,
+            &old,
             &xml,
             old_xml,
         )
@@ -647,12 +653,9 @@ async fn remove_instance(
     instance: &InstanceRef,
     files: &[PathBuf],
 ) -> Result<(), RemoveError> {
-    let domains = hypervisor.list().await.map_err(RemoveError::Domain)?;
-    if let Some(domain) = domains.iter().find(|one| one.uuid == instance.uuid) {
-        match hypervisor.remove(&domain.name).await {
-            Ok(()) | Err(bento_hypervisor::Error::DomainNotFound(_)) => {}
-            Err(error) => return Err(RemoveError::Domain(error)),
-        }
+    match hypervisor.remove(&instance.name, instance.uuid).await {
+        Ok(()) | Err(bento_hypervisor::Error::DomainNotFound(_)) => {}
+        Err(error) => return Err(RemoveError::Domain(error)),
     }
     // Try every file, so one bad path does not keep the others on disk.
     let mut failures = Vec::new();
@@ -764,13 +767,17 @@ async fn runner_inner(app: &App) -> Result<()> {
         arch,
         hostname,
         storage_dir: PathBuf::from(&app.cfg.storage_dir),
-        images: Arc::new(bento_images::Store::standalone(&app.cfg.image_dir)),
+        images: Arc::new(
+            bento_images::Store::standalone(&app.cfg.image_dir)
+                .with_overlay_dir(&app.cfg.storage_dir),
+        ),
         seeds: Arc::new(bento_cloudinit::Builder::default()),
         resizer: Arc::new(bento_lifecycle::QemuImgResizer::default()),
         firewall: Arc::new(bento_network::NftApplier::default()),
         // Bounded to the private range, so convergence never deletes an
         // operator's static route.
         routes: Arc::new(bento_network::IpRouteApplier::new(app.plan.range())),
+        firewalld: bento_network::Firewalld::default(),
     });
     let router = bento_runner::server::router(fence, local_host);
 
@@ -819,20 +826,19 @@ enum RenameError {
 async fn rename_domain(
     hypervisor: &dyn Hypervisor,
     definer: &dyn Definer,
-    previous: &str,
+    old: &InstanceRef,
     xml: &str,
     old_xml: Result<String, HostError>,
 ) -> Result<(), RenameError> {
-    match hypervisor.state(previous).await {
-        Ok(State::Stopped) => {
-            hypervisor
-                .remove(previous)
-                .await
-                .map_err(|source| RenameError::Undefine {
-                    name: previous.to_owned(),
-                    source,
-                })?
-        }
+    let previous = old.name.as_str();
+    match hypervisor.state(previous, old.uuid).await {
+        Ok(State::Stopped) => hypervisor
+            .remove(previous, old.uuid)
+            .await
+            .map_err(|source| RenameError::Undefine {
+                name: previous.to_owned(),
+                source,
+            })?,
         Ok(state) => {
             return Err(RenameError::NotStopped {
                 name: previous.to_owned(),
@@ -1127,7 +1133,7 @@ mod tests {
             refuse: None,
         };
 
-        rename_domain(fake.as_ref(), &definer, "web", &xml("api"), Ok(xml("web")))
+        rename_domain(fake.as_ref(), &definer, &web(), &xml("api"), Ok(xml("web")))
             .await
             .unwrap();
 
@@ -1148,7 +1154,7 @@ mod tests {
             refuse: None,
         };
 
-        let error = rename_domain(fake.as_ref(), &definer, "web", &xml("api"), Ok(xml("web")))
+        let error = rename_domain(fake.as_ref(), &definer, &web(), &xml("api"), Ok(xml("web")))
             .await
             .unwrap_err();
 
@@ -1167,7 +1173,7 @@ mod tests {
         };
 
         assert!(
-            rename_domain(fake.as_ref(), &definer, "web", &xml("api"), Ok(xml("web")))
+            rename_domain(fake.as_ref(), &definer, &web(), &xml("api"), Ok(xml("web")))
                 .await
                 .is_err()
         );

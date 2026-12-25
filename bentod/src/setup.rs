@@ -23,14 +23,21 @@ pub(crate) struct App {
     pub(crate) store: Store,
 }
 
+/// Loads the configuration without opening the database.
+pub(crate) fn load_config(config_path: &Path) -> Result<Config> {
+    let cfg = Config::load(config_path)?;
+    // Retired keys load with a warning.
+    for key in &cfg.retired_keys {
+        tracing::warn!(key, "retired configuration key has no effect; remove it");
+    }
+    Ok(cfg)
+}
+
 impl App {
-    /// Loads the configuration and opens the database.
+    /// Loads the configuration and opens the database, which applies any
+    /// migration this build adds.
     pub(crate) async fn new(config_path: &Path) -> Result<Self> {
-        let cfg = Config::load(config_path)?;
-        // Retired keys load with a warning.
-        for key in &cfg.retired_keys {
-            tracing::warn!(key, "retired configuration key has no effect; remove it");
-        }
+        let cfg = load_config(config_path)?;
         let plan = Plan::from_prefix(cfg.private_range)?;
         let store = Store::open(&cfg.db_path)
             .await
@@ -76,13 +83,16 @@ impl App {
 
     /// Returns the content-addressed image store over the database.
     pub(crate) fn image_store(&self, host_id: HostId) -> Arc<ImageStore> {
-        Arc::new(ImageStore::new(
-            &self.cfg.image_dir,
-            ImageDb {
-                store: self.store.clone(),
-                host_id,
-            },
-        ))
+        Arc::new(
+            ImageStore::new(
+                &self.cfg.image_dir,
+                ImageDb {
+                    store: self.store.clone(),
+                    host_id,
+                },
+            )
+            .with_overlay_dir(&self.cfg.storage_dir),
+        )
     }
 
     /// The host row of this machine, keyed by its machine ID.

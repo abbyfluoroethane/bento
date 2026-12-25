@@ -19,6 +19,7 @@ use tokio::task::JoinSet;
 use tokio::time::Instant;
 
 mod local;
+pub(crate) use local::admit_guest_range;
 mod phases;
 
 use phases::{HostNet, RestoreState};
@@ -259,24 +260,37 @@ impl ImageSync {
     /// its store lock while it deletes.
     async fn collect(&self, host: &Host) -> Result<()> {
         for version in self.store.unused_image_versions(host.id).await? {
-            let reply = self
-                .dispatch(
-                    host,
-                    format!("image:{}", version.checksum),
-                    "release",
-                    Operation::ReleaseImage {
-                        checksum: version.checksum.clone(),
-                    },
-                )
-                .await?;
-            let Reply::ImageReleased { deleted, .. } = reply else {
-                return Err(wrong_reply("image release", reply).into());
-            };
-            self.store
-                .release_host_image(host.id, &version.checksum)
-                .await?;
-            tracing::info!(runner = %host.name, checksum = %version.checksum, deleted, "runner image version released");
+            // One version the runner keeps, such as one that a disk there
+            // still uses, does not hold up the others. Its row stays, so a
+            // later pass asks again.
+            if let Err(error) = self.release(host, &version.checksum).await {
+                tracing::warn!(
+                    runner = %host.name,
+                    checksum = %version.checksum,
+                    error = %format!("{error:#}"),
+                    "runner image version not released"
+                );
+            }
         }
+        Ok(())
+    }
+
+    async fn release(&self, host: &Host, checksum: &Checksum) -> Result<()> {
+        let reply = self
+            .dispatch(
+                host,
+                format!("image:{checksum}"),
+                "release",
+                Operation::ReleaseImage {
+                    checksum: checksum.clone(),
+                },
+            )
+            .await?;
+        let Reply::ImageReleased { deleted, .. } = reply else {
+            return Err(wrong_reply("image release", reply).into());
+        };
+        self.store.release_host_image(host.id, checksum).await?;
+        tracing::info!(runner = %host.name, %checksum, deleted, "runner image version released");
         Ok(())
     }
 
@@ -368,6 +382,7 @@ pub(crate) struct NetworkSync {
     /// Routes and proxy ARP of the controller's own machine.
     routes: Arc<dyn bento_network::RouteApplier>,
     local_routed: Arc<std::sync::atomic::AtomicBool>,
+    firewalld: Arc<bento_network::Firewalld>,
     request_timeout: Duration,
 }
 
@@ -389,6 +404,11 @@ impl NetworkSync {
             hosts: Arc::default(),
             routes: Arc::new(bento_network::IpRouteApplier::new(plan.range())),
             local_routed: Arc::default(),
+            // A test must not change the firewall of the machine it runs on.
+            #[cfg(test)]
+            firewalld: Arc::new(bento_network::Firewalld::new("/nonexistent/firewall-cmd")),
+            #[cfg(not(test))]
+            firewalld: Arc::default(),
             request_timeout: REQUEST_TIMEOUT,
         }
     }
@@ -826,36 +846,30 @@ impl RunnerHypervisor {
         &self,
         op: impl Fn(bento_runner::InstanceRef) -> Operation,
         name: &str,
+        uuid: InstanceId,
         removing: bool,
     ) -> std::result::Result<bento_types::State, bento_hypervisor::Error> {
+        // The UUID picks the domain; a name can belong to another guest.
         // A missing domain is `DomainNotFound`, as from a local libvirt; the
         // lifecycle removes a row whose domain is gone on that.
-        let listed = bento_hypervisor::Hypervisor::list(self)
-            .await?
-            .into_iter()
-            .find(|domain| domain.name == name)
-            .map(|domain| domain.uuid);
-        let not_found = || bento_hypervisor::Error::DomainNotFound(name.to_owned());
-        let uuid = match listed {
-            Some(uuid) => uuid,
+        let domains = bento_hypervisor::Hypervisor::list(self).await?;
+        let name_is_taken = domains.iter().any(|domain| domain.name == name);
+        let listed = domains.into_iter().find(|domain| domain.uuid == uuid);
+        let name = match listed {
+            // The machine's own label, which a rename whose reply was lost
+            // leaves different from the row's.
+            Some(domain) => domain.name,
             // A remove whose domain is gone may still have files to delete,
             // because an earlier attempt can stop between undefine and
-            // unlink. The row names the instance, so the request goes out.
-            None if removing => self
-                .sync
-                .store
-                .instance_by_name(name)
-                .await
-                .ok()
-                .filter(|row| row.host_id == self.host.id)
-                .map(|row| row.uuid)
-                .ok_or_else(not_found)?,
-            None => return Err(not_found()),
+            // unlink. The files carry the UUID, so the request goes out.
+            // A runner from before the UUID check removes by name alone, so
+            // it must not get a name that another guest has: the UUID
+            // stands in for it, and no domain has that name.
+            None if removing && name_is_taken => uuid.to_string(),
+            None if removing => name.to_owned(),
+            None => return Err(bento_hypervisor::Error::DomainNotFound(name.to_owned())),
         };
-        let instance = bento_runner::InstanceRef {
-            uuid,
-            name: name.to_owned(),
-        };
+        let instance = bento_runner::InstanceRef { uuid, name };
         self.sync
             .change(&self.host, op(instance))
             .await
@@ -873,10 +887,15 @@ impl bento_hypervisor::Hypervisor for RunnerHypervisor {
         ))
     }
 
-    async fn start(&self, name: &str) -> std::result::Result<(), bento_hypervisor::Error> {
+    async fn start(
+        &self,
+        name: &str,
+        uuid: InstanceId,
+    ) -> std::result::Result<(), bento_hypervisor::Error> {
         self.act(
             |instance| Operation::StartInstance { instance },
             name,
+            uuid,
             false,
         )
         .await
@@ -886,27 +905,43 @@ impl bento_hypervisor::Hypervisor for RunnerHypervisor {
     async fn stop(
         &self,
         name: &str,
+        uuid: InstanceId,
     ) -> std::result::Result<bento_hypervisor::StopResult, bento_hypervisor::Error> {
         // The machine reports the observed state, not how the stop went.
-        self.act(|instance| Operation::StopInstance { instance }, name, false)
-            .await
-            .map(|_| bento_hypervisor::StopResult::Graceful)
+        self.act(
+            |instance| Operation::StopInstance { instance },
+            name,
+            uuid,
+            false,
+        )
+        .await
+        .map(|_| bento_hypervisor::StopResult::Graceful)
     }
 
-    async fn reboot(&self, name: &str) -> std::result::Result<(), bento_hypervisor::Error> {
+    async fn reboot(
+        &self,
+        name: &str,
+        uuid: InstanceId,
+    ) -> std::result::Result<(), bento_hypervisor::Error> {
         self.act(
             |instance| Operation::RebootInstance { instance },
             name,
+            uuid,
             false,
         )
         .await
         .map(|_| ())
     }
 
-    async fn remove(&self, name: &str) -> std::result::Result<(), bento_hypervisor::Error> {
+    async fn remove(
+        &self,
+        name: &str,
+        uuid: InstanceId,
+    ) -> std::result::Result<(), bento_hypervisor::Error> {
         self.act(
             |instance| Operation::RemoveInstance { instance },
             name,
+            uuid,
             true,
         )
         .await
@@ -940,11 +975,12 @@ impl bento_hypervisor::Hypervisor for RunnerHypervisor {
     async fn state(
         &self,
         name: &str,
+        uuid: InstanceId,
     ) -> std::result::Result<bento_types::State, bento_hypervisor::Error> {
         self.list()
             .await?
             .into_iter()
-            .find(|domain| domain.name == name)
+            .find(|domain| domain.uuid == uuid)
             .map(|domain| domain.state)
             .ok_or_else(|| bento_hypervisor::Error::DomainNotFound(name.to_owned()))
     }
@@ -1528,9 +1564,13 @@ mod tests {
         };
         let hypervisor = RunnerHypervisor::new(sync, host);
 
-        let error = bento_hypervisor::Hypervisor::start(&hypervisor, "gone")
-            .await
-            .unwrap_err();
+        let error = bento_hypervisor::Hypervisor::start(
+            &hypervisor,
+            "gone",
+            crate::test_fixtures::test_uuid("gone"),
+        )
+        .await
+        .unwrap_err();
 
         assert!(
             matches!(error, bento_hypervisor::Error::DomainNotFound(ref name) if name == "gone"),
@@ -1538,21 +1578,43 @@ mod tests {
         );
         // Only the inventory read went out; nothing was sent to start.
         assert_eq!(client.calls.lock().unwrap().len(), 1);
+    }
 
-        // With no row either, a remove has nothing to name and also
-        // sends nothing.
-        client
-            .replies
-            .lock()
-            .unwrap()
-            .push_back(Ok(Reply::Inventory(bento_runner::Inventory {
-                domains: vec![],
-            })));
-        let error = bento_hypervisor::Hypervisor::remove(&hypervisor, "gone")
+    #[tokio::test]
+    async fn a_remote_remove_never_names_another_guest_with_the_same_name() {
+        let (_directory, store) = store().await;
+        let host = store
+            .register_runner("runner-a.example.org", ENDPOINT, UNDERLAY)
             .await
-            .unwrap_err();
-        assert!(matches!(error, bento_hypervisor::Error::DomainNotFound(_)));
-        assert_eq!(client.calls.lock().unwrap().len(), 2);
+            .unwrap();
+        // The machine runs a newer `web`; the row removed is an older one.
+        let client = Arc::new(FakeClient::new(vec![
+            Ok(Reply::Inventory(bento_runner::Inventory {
+                domains: vec![web_domain(bento_types::State::Running)],
+            })),
+            Ok(Reply::Changed {
+                state: bento_types::State::Stopped,
+            }),
+        ]));
+        let sync = InstanceSync {
+            client: client.clone(),
+            lease: LeaseSource::Held(lease()),
+            store: store.clone(),
+            request_timeout: REQUEST_TIMEOUT,
+        };
+        let hypervisor = RunnerHypervisor::new(sync, host);
+        let older = bento_types::InstanceId::from_u128(0xdead);
+
+        bento_hypervisor::Hypervisor::remove(&hypervisor, "web", older)
+            .await
+            .unwrap();
+
+        let calls = client.calls.lock().unwrap();
+        assert!(matches!(
+            &calls[1].1.op,
+            Operation::RemoveInstance { instance }
+                if instance.uuid == older && instance.name != "web"
+        ));
     }
 
     /// A row for `web` on `host_id`, with the rows it needs.
@@ -1624,9 +1686,13 @@ mod tests {
         };
         let hypervisor = RunnerHypervisor::new(sync, host);
 
-        bento_hypervisor::Hypervisor::remove(&hypervisor, "web")
-            .await
-            .unwrap();
+        bento_hypervisor::Hypervisor::remove(
+            &hypervisor,
+            "web",
+            crate::test_fixtures::test_uuid("web"),
+        )
+        .await
+        .unwrap();
 
         let calls = client.calls.lock().unwrap();
         assert_eq!(calls.len(), 2, "the remove went out after the inventory");

@@ -66,6 +66,8 @@ pub enum Error {
     EmptyOverlay,
     #[error("image version {checksum} is not in the store (expected {})", path.display())]
     MissingBacking { checksum: Checksum, path: PathBuf },
+    #[error("image version {0} still backs a disk on this machine")]
+    InUse(Checksum),
     #[error("a background task failed")]
     Task(#[source] tokio::task::JoinError),
     #[error("{context}: {output}")]
@@ -345,6 +347,8 @@ pub struct Store {
     pub(crate) client: Arc<dyn Doer>,
     pub(crate) runner: Arc<dyn Runner>,
     pub(crate) qemu_img: OsString,
+    /// Where this machine keeps its overlays, when the caller named it.
+    pub(crate) overlay_dir: Option<PathBuf>,
 
     // Serializes version creation and deletion in this process; the flock
     // on LOCK_FILE_NAME does so across processes.
@@ -363,6 +367,7 @@ impl Store {
             client: Arc::new(ReqwestClient::default()),
             runner: Arc::new(CommandRunner),
             qemu_img: OsString::from("qemu-img"),
+            overlay_dir: None,
             lock: Arc::new(Mutex::new(())),
         }
     }
@@ -388,6 +393,15 @@ impl Store {
     /// Sets the qemu-img binary path.
     pub fn with_qemu_img(mut self, path: impl Into<OsString>) -> Self {
         self.qemu_img = path.into();
+        self
+    }
+
+    /// Names the directory that holds this machine's overlays. A version
+    /// that backs one of them is then never deleted, whatever the database
+    /// says: a database restored from an older copy does not know every
+    /// guest.
+    pub fn with_overlay_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.overlay_dir = Some(dir.into());
         self
     }
 

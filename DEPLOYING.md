@@ -132,6 +132,30 @@ An entry that still uses `url` and `checksum` directly is read as the source for
 the architecture of the machine that reads the file, with a warning. Move it
 under `[[images.sources]]`.
 
+### Getting the binaries
+
+Each release on GitHub has one archive per architecture,
+`bento-x86_64-linux.tar.gz` and `bento-aarch64-linux.tar.gz`. The binaries
+are static, so they run on any distribution and need no Rust or Node.
+Download them, check that this repository's workflow built them, and
+install:
+
+```
+gh release download --repo abbyfluoroethane/bento --pattern 'bento-*'
+sha256sum --check bento-*.sha256
+gh attestation verify bento-x86_64-linux.tar.gz --repo abbyfluoroethane/bento
+tar -xzf bento-x86_64-linux.tar.gz
+sudo bento-x86_64-linux/install.sh
+```
+
+The archive also holds `bento.example.toml` for section 4. The Install tab
+of `bento-monitor` builds from a source tree, so with an archive do the
+binary and configuration steps by hand; the other steps work.
+
+A push to `main` or a pull request makes the same archives as workflow
+artifacts, for tests only. They expire after 14 days. To publish a release,
+set `version` in `Cargo.toml`, and push the tag `v<version>`.
+
 ### Building the binary
 
 Rust stable, from `rust-toolchain.toml`. The channel is pinned to the
@@ -210,9 +234,10 @@ network, not in the virtual machines running on it.
 
 ### The host firewall
 
-**Do this before you give a second machine a slot.** A host firewall on a
-Bento machine has to let guest traffic be forwarded onto the user
-bridges. Bento cannot arrange that from its own rules.
+A host firewall on a Bento machine has to let guest traffic be forwarded
+onto the user bridges. **On a machine that runs firewalld, Bento arranges
+this itself.** With any other firewall, do it by hand before you give a
+second machine a slot.
 
 nftables runs every base chain at a hook. Bento's `accept` ends only its
 own chain; the packet still meets the next table's, and one `drop` or
@@ -223,62 +248,65 @@ This costs nothing on one machine, because nothing is forwarded from off
 the machine. It matters the moment a guest on one machine has to reach a
 guest on another: the packet arrives on the underlay interface and has to
 be forwarded onto a user bridge. A firewall that rejects it produces the
-same signature as a missing route — the guest sees nothing, and every
+same signature as a missing route: the guest sees nothing, and every
 Bento rule still looks right.
 
-On a Fedora or RHEL machine running firewalld, give the bridges and the
-guest range a zone that accepts, on **every** Bento machine:
+When another machine owns a slot and firewalld runs, `bentod runner` and
+`bentod serve` each check their own machine and write two permanent
+settings if they are not in effect:
+
+* The zone `bento`, with `private_range` as its source and the services
+  `http` and `https`. These are the ports that Bento's own table lets a
+  guest reach on the host.
+* The policy `bento-forward`, from `ANY` to `ANY`, which accepts forwarded
+  traffic to and from `private_range`. It does not open a port of the host.
+
+Bento then reloads firewalld once. **A reload drops runtime rules that you
+did not save with `--permanent`**, so save them first. The settings name no
+bridge, so a new user needs no change. Bento owns this zone and this policy;
+put your own rules in another zone. Look at them with:
 
 ```
-firewall-cmd --permanent --new-zone=bento
-firewall-cmd --permanent --zone=bento --set-target=ACCEPT
-firewall-cmd --permanent --zone=bento --add-source=10.100.0.0/16
-firewall-cmd --permanent --zone=bento --add-interface=bento0
-firewall-cmd --permanent --zone=bento --add-interface=bento1
-firewall-cmd --reload
+firewall-cmd --zone=bento --list-all
+firewall-cmd --policy=bento-forward --list-all
 ```
-
-Use your own `private_range` in place of `10.100.0.0/16`, and name every
-user bridge you have. Add the bridge of each new user as you create one;
-`ip -br addr | grep bento` lists them.
-
-The source line is the one that matters. A zone holding only the
-interfaces governs traffic *leaving* those bridges, and firewalld judges
-a forwarded packet by where it came *from*. Adding the guest range as a
-source is what lets a guest packet arriving over the underlay be
-forwarded onto a bridge. It is also the durable half: a source rule names
-no interface, so it keeps working when libvirt destroys and recreates a
-bridge, which drops that bridge out of the zone until the next reload.
 
 This does not widen what a guest may reach. Bento's own table still
 carries the whole policy: it permits traffic only between two addresses
 of the same user, and it permits a frontend on another machine only to an
-instance's published ports. The firewalld change stops
-the host firewall from pre-empting that decision; Bento still makes it.
+instance's published ports.
 
-On a machine whose network is already protected, turning the host
-firewall off is the other answer, and it leaves Bento's table as the one
-policy for guest traffic:
+Older versions of this document gave the `bento` zone the target `ACCEPT`.
+Bento changes it to `default`, because `ACCEPT` opened every port of the
+host to a packet with a source in the guest range.
+
+If the change fails, the log has `firewalld not configured` with the reason,
+and Bento does not try again until the unit restarts. One cause is
+another zone that already has `private_range` as a source.
+
+**Bento does not open the runner port.** That port has no authentication,
+so open it yourself, and only to the controller. On each runner, with the
+address of the controller and the zone of the underlay interface:
 
 ```
-systemctl disable --now firewalld
+firewall-cmd --permanent --zone=<zone> --add-rich-rule='rule family="ipv4" source address="10.0.0.188" port port="10443" protocol="tcp" accept'
+firewall-cmd --reload
 ```
 
-That is the same trust decision as section 2: the network is the
-boundary. It does not widen what a guest may reach, because Bento's table
-still carries the whole guest policy.
+`firewall-cmd --get-zone-of-interface=<interface>` names the zone. The
+public ports of the controller (section 2) are also yours to open.
 
-On a machine with no host firewall, there is nothing to do. `bentod
-runner` names any other table it finds filtering the forward hook, once
-the machine has a slot another machine routes to:
+`bentod runner` names any other table it finds filtering the forward hook,
+once the machine has a slot another machine routes to:
 
 ```
 another nftables table filters the forward hook; Bento cannot accept
-what it rejects  tables="inet firewalld filter_FORWARD"
+what it rejects  tables="ip filter FORWARD"
 ```
 
-That message is advice, not a fault. It appears on any machine running
-firewalld, including one that is configured correctly.
+That message is advice, not a fault. It appears when Docker or libvirt has
+a table there, even one that rejects nothing. It leaves out firewalld when
+the settings above are in effect.
 
 ## 3. DNS
 
@@ -720,10 +748,9 @@ restart command for the units on this machine and the rollback
 command. If the build is already installed, it does nothing.
 
 **The installed binary makes the database copy, never the new one.**
-`dump-db` opens the store, and opening the store applies the
-migrations. A copy made by the new binary would migrate the live
-database under the running `serve` first, and then the copy would be
-worth nothing.
+`dump-db` does not migrate the database, but in older builds it did. A
+copy made by such a build would migrate the live database under the
+running `serve` first, and then the copy would be worth nothing.
 
 `BUILD` records the commit, the runner protocol version, and the newest
 migration. The install compares it with the build it replaces:
@@ -733,7 +760,21 @@ migration. The install compares it with the build it replaces:
 * A new protocol version means the machines cannot talk across the
   change. Install every machine, then restart them all together.
 
-**`make install-runners` builds on every other runner.** It reads the
+**From release archives**, no machine compiles. Put the archives of every
+architecture you have, with their `.sha256` files, in one directory. Install
+this machine with `sudo bento-<arch>-linux/install.sh`, and then run:
+
+```
+make install-runners BUNDLES=<dir>
+bento-x86_64-linux/install-runners.sh --bundles <dir>    # the same, with no source tree
+```
+
+Each runner gets the archive for its `uname -m`, over SSH. The command checks
+every archive and runner first, and changes nothing if one is missing, does
+not match its checksum, or comes from another build. The runner needs the same
+`Host` entry as below, and no compiler.
+
+**Without archives, `make install-runners` builds on every other runner.** It reads the
 `[[runners]]` of `/etc/bento/bento.toml`, skips the entry at this
 machine's own `[runner] listen` address, and connects to each other
 runner **by its name**. Each runner therefore needs a `Host` entry in
@@ -1024,12 +1065,34 @@ and no more. They can disconnect it from the same page.
 **Never copy the database file directly** — WAL makes that unsafe. Back
 it up together with the image and storage directories.
 
+**Back up these too, and keep a copy on another machine:**
+
+* `key_dir` (by default `/var/lib/bento/keys`). `frontend_ed25519_key` is
+  the key that opens every guest, and each guest trusts only that key. If
+  you lose it, SSH and the web terminal fail for every existing guest. Keep
+  the backup secret.
+* `/etc/bento/`, which holds the configuration.
+* `/etc/machine-id` of the controller machine. Bento knows a machine by
+  this ID. A replacement machine with a new ID becomes a new machine, and
+  the old one keeps its instances.
+
+To replace a lost controller machine, install Bento, put back
+`/etc/machine-id`, `/etc/bento/`, and `key_dir`, run `bentod restore-db`,
+and then start the units. The guests of that machine are lost unless you
+also put back its storage and image directories.
+
 `bentod restore-db <copy>` puts one back. Stop the three units first: a
 restore replaces the whole database and does not coordinate with a
 running writer. It copies the current database aside before it replaces
 it, to `<db_path>.before-restore-<stamp>`, so a restore of the wrong file
 is still recoverable. It then applies any schema migrations the copy has
 not had, which is what lets an older backup come back on a newer build.
+
+A restore also works when the current database is newer than the build,
+as in a rollback, and when it is damaged or missing. A damaged database
+moves to the `.before-restore-` name as it is. Bento then cannot read the
+last controller epoch, so it continues from a much higher one, and the
+runners accept the restored controller.
 
 `bento-monitor` has both on the Config tab: `b` copies the database
 beside itself, and `r` offers the newest `.backup-` copy that is there.

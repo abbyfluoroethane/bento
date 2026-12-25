@@ -46,7 +46,7 @@ async fn rename_same_name_is_noop() {
 async fn rename_row_without_domain() {
     let f = fixture(false, false);
     let instance = setup(&f).await;
-    f.fake.remove("web").await.unwrap();
+    f.fake.virsh_remove("web").unwrap();
     f.manager.rename(instance.uuid, "api").await.unwrap();
     assert_eq!(f.store.instance(instance.uuid).await.unwrap().name, "api");
 }

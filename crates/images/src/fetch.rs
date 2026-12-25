@@ -1,3 +1,4 @@
+use std::ffi::OsStr;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
@@ -254,8 +255,8 @@ impl Store {
             .as_u64()
     }
 
-    /// Deletes the versions this machine no longer needs: not current and
-    /// not the base of an instance. It holds the lock for the whole pass,
+    /// Deletes the versions this machine no longer needs: not current, not
+    /// the base of an instance, and not the backing file of a disk here. It holds the lock for the whole pass,
     /// so a concurrent overlay create cannot lose its backing file.
     async fn collect(&self) -> Result<()> {
         let _guard = self.acquire_lock().await?;
@@ -264,8 +265,22 @@ impl Store {
             .unused()
             .await
             .map_err(|error| dependency("list unused versions", error))?;
+        if unused.is_empty() {
+            return Ok(());
+        }
+        let backing = self.backing_files().await?;
         let mut errors = Vec::new();
         for version in unused {
+            // The version keeps its row, so a later pass deletes it once
+            // the disk is gone.
+            if backing.contains(OsStr::new(&version.checksum.file_name())) {
+                tracing::warn!(
+                    image = %version.image_name,
+                    checksum = %version.checksum,
+                    "image version kept: a disk that no instance names still uses it"
+                );
+                continue;
+            }
             if let Err(error) = self.db.release(&version.checksum).await {
                 errors.push(dependency(format!("release {}", version.checksum), error));
                 continue;
@@ -287,11 +302,20 @@ impl Store {
     }
 
     /// Deletes one version file on a machine that has no database; the
-    /// controller decided it is unused. Returns whether a file
-    /// was there. It takes the store lock, so an overlay create cannot lose
+    /// controller decided it is unused. It refuses with
+    /// [`Error::InUse`] when a disk here is backed by it, because the
+    /// controller can only judge by its rows. Returns whether a file was
+    /// there. It takes the store lock, so an overlay create cannot lose
     /// its backing file.
     pub async fn release_file(&self, checksum: &Checksum) -> Result<bool> {
         let _guard = self.acquire_lock().await?;
+        if self
+            .backing_files()
+            .await?
+            .contains(OsStr::new(&checksum.file_name()))
+        {
+            return Err(Error::InUse(checksum.clone()));
+        }
         let path = self.path(checksum);
         match tokio::fs::remove_file(&path).await {
             Ok(()) => Ok(true),
@@ -697,6 +721,60 @@ mod tests {
         assert!(store.path(&current).exists());
         assert!(store.path(&older).exists());
         assert!(!store.path(&orphan).exists());
+    }
+
+    #[tokio::test]
+    async fn a_version_that_backs_a_disk_is_kept_whatever_the_database_says() {
+        // A database restored from an older copy does not know every guest.
+        let overlays = tempfile::tempdir().unwrap();
+        let used = Checksum::filled(0x33);
+        let spare = Checksum::filled(0x44);
+        let db = FakeDb::new();
+        db.hold(version("debian-13", Arch::X86_64, used.clone()), false);
+        db.hold(version("debian-13", Arch::X86_64, spare.clone()), false);
+        let (store, _temp) = new_test_store(db.clone(), serving(""));
+        let store = store.with_overlay_dir(overlays.path());
+        for checksum in [&used, &spare] {
+            std::fs::write(store.path(checksum), "base").unwrap();
+        }
+        let overlay = overlays.path().join("guest.qcow2");
+        std::fs::write(
+            &overlay,
+            crate::backing::tests::qcow2_backed_by(&store.path(&used)),
+        )
+        .unwrap();
+
+        store.collect().await.unwrap();
+        assert!(store.path(&used).exists());
+        assert!(!store.path(&spare).exists());
+        assert_eq!(db.released(), std::slice::from_ref(&spare));
+
+        // A runner refuses the same request from its controller.
+        assert!(matches!(
+            store.release_file(&used).await,
+            Err(Error::InUse(checksum)) if checksum == used
+        ));
+        assert!(store.path(&used).exists());
+
+        // Once the disk is gone, the version can go.
+        std::fs::remove_file(&overlay).unwrap();
+        assert!(store.release_file(&used).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn nothing_is_deleted_when_the_overlays_cannot_be_read() {
+        let checksum = Checksum::filled(0x55);
+        let db = FakeDb::new();
+        db.hold(version("debian-13", Arch::X86_64, checksum.clone()), false);
+        let (store, temp) = new_test_store(db.clone(), serving(""));
+        let store = store.with_overlay_dir(temp.path().join("not-mounted"));
+        std::fs::write(store.path(&checksum), "base").unwrap();
+
+        assert!(store.collect().await.is_err());
+        assert!(store.release_file(&checksum).await.is_err());
+
+        assert!(store.path(&checksum).exists());
+        assert!(db.released().is_empty());
     }
 
     #[tokio::test]

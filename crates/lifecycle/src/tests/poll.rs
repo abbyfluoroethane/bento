@@ -68,7 +68,7 @@ async fn reconcile_ignores_instances_on_other_hosts() {
 async fn poll_once_updates_observed_state() {
     let f = fixture(false, false);
     let instance = setup(&f).await;
-    f.fake.stop("web").await.unwrap();
+    f.fake.virsh_stop("web").unwrap();
     f.manager.poll_once().await.unwrap();
     assert_eq!(
         f.store.instance(instance.uuid).await.unwrap().state,
@@ -111,9 +111,9 @@ async fn a_stop_between_two_polls_starts_the_first_boot_time_again() {
     f.manager.poll_once().await.unwrap();
     tokio::time::advance(Duration::from_secs(90)).await;
     // The guest stops before cloud-init is known to have read the seed.
-    f.fake.stop("web").await.unwrap();
+    f.fake.virsh_stop("web").unwrap();
     f.manager.poll_once().await.unwrap();
-    f.fake.start("web").await.unwrap();
+    f.fake.virsh_start("web").unwrap();
     tokio::time::advance(Duration::from_secs(60)).await;
     f.manager.poll_once().await.unwrap(); // the time starts here
     tokio::time::advance(Duration::from_secs(60)).await;
@@ -131,7 +131,7 @@ async fn a_domain_that_is_not_listed_starts_the_first_boot_time_again() {
     f.manager.poll_once().await.unwrap();
     tokio::time::advance(Duration::from_secs(100)).await;
     let domain = f.fake.domain("web").unwrap();
-    f.fake.remove("web").await.unwrap();
+    f.fake.virsh_remove("web").unwrap();
     f.manager.poll_once().await.unwrap();
     f.fake.set_domain(domain);
     tokio::time::advance(Duration::from_secs(100)).await;
@@ -143,7 +143,7 @@ async fn a_domain_that_is_not_listed_starts_the_first_boot_time_again() {
 async fn poll_once_skips_first_boot_while_stopped() {
     let f = fixture(true, false);
     let instance = setup(&f).await;
-    f.fake.stop("web").await.unwrap();
+    f.fake.virsh_stop("web").unwrap();
     f.manager.poll_once().await.unwrap();
     assert!(f.manager.seed_iso_path(instance.uuid).exists());
 }
@@ -242,7 +242,7 @@ async fn poll_once_marks_a_row_without_a_domain_stopped() {
     // not stay running.
     let f = fixture(false, false);
     let instance = setup(&f).await;
-    f.fake.remove("web").await.unwrap();
+    f.fake.virsh_remove("web").unwrap();
 
     f.manager.poll_once().await.unwrap();
 
@@ -257,7 +257,7 @@ async fn poll_does_not_downgrade_starting() {
     // While restore starts instances, the user sees `starting`. A poll that finds the domain still shut off must not undo it.
     let f = fixture(false, false);
     let instance = setup(&f).await;
-    f.fake.stop("web").await.unwrap();
+    f.fake.virsh_stop("web").unwrap();
     f.store
         .set_observed_state(instance.uuid, State::Starting)
         .await
@@ -283,7 +283,7 @@ async fn poll_does_not_downgrade_starting() {
 async fn poll_corrects_a_starting_row_without_a_domain() {
     let f = fixture(false, false);
     let instance = setup(&f).await;
-    f.fake.remove("web").await.unwrap();
+    f.fake.virsh_remove("web").unwrap();
     f.store
         .set_observed_state(instance.uuid, State::Starting)
         .await
@@ -319,7 +319,7 @@ async fn poll_leaves_a_provisioning_row_alone() {
     );
 
     // No domain: the row is not "stopped" either.
-    f.fake.remove("web").await.unwrap();
+    f.fake.virsh_remove("web").unwrap();
     f.manager.poll_once().await.unwrap();
     assert_eq!(
         f.store.instance(instance.uuid).await.unwrap().state,

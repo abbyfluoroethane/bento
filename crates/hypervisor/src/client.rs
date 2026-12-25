@@ -98,22 +98,28 @@ pub struct DomainInfo {
 }
 
 /// The consumer-facing libvirt surface.
+///
+/// A method that names one domain takes its name and its UUID, and acts
+/// only when both match. A name can pass to another instance, for example
+/// after a database restore, and acting on the name alone would then reach
+/// a guest that is not the caller's. A mismatch is
+/// [`Error::DomainNotFound`]: the instance the caller means has no domain.
 #[async_trait]
 pub trait Hypervisor: Send + Sync {
     /// Defines a domain, clears libvirt autostart, and starts it.
     async fn create(&self, xml: &str) -> Result<(), Error>;
     /// Starts an already-defined domain.
-    async fn start(&self, name: &str) -> Result<(), Error>;
+    async fn start(&self, name: &str, uuid: InstanceId) -> Result<(), Error>;
     /// Requests ACPI shutdown, waits, and destroys only after the timeout.
-    async fn stop(&self, name: &str) -> Result<StopResult, Error>;
+    async fn stop(&self, name: &str, uuid: InstanceId) -> Result<StopResult, Error>;
     /// Requests a guest reboot.
-    async fn reboot(&self, name: &str) -> Result<(), Error>;
+    async fn reboot(&self, name: &str, uuid: InstanceId) -> Result<(), Error>;
     /// Destroys a running domain and undefines it with its NVRAM file.
-    async fn remove(&self, name: &str) -> Result<(), Error>;
+    async fn remove(&self, name: &str, uuid: InstanceId) -> Result<(), Error>;
     /// Lists defined and running domains with their observed state.
     async fn list(&self) -> Result<Vec<DomainInfo>, Error>;
     /// Reads one domain's observed state.
-    async fn state(&self, name: &str) -> Result<State, Error>;
+    async fn state(&self, name: &str, uuid: InstanceId) -> Result<State, Error>;
 }
 
 /// One reading of what a domain is using, for the dashboard charts.
@@ -222,6 +228,18 @@ impl Client {
         }
     }
 
+    /// Looks a domain up and refuses one that only shares the name. Later
+    /// calls pass the returned [`Domain`], which libvirt resolves by UUID,
+    /// so a rename in between cannot redirect them.
+    async fn lookup_exact(&self, name: &str, uuid: InstanceId) -> Result<Domain, Error> {
+        let domain = self.lookup(name).await?;
+        if InstanceId::from_bytes(domain.uuid) == uuid {
+            Ok(domain)
+        } else {
+            Err(Error::DomainNotFound(name.to_string()))
+        }
+    }
+
     /// Destroys a domain. `VIR_ERR_OPERATION_INVALID` from a domain that
     /// stopped on its own is success: the goal state holds.
     async fn destroy(&self, domain: &Domain, operation: String) -> Result<(), Error> {
@@ -306,16 +324,16 @@ impl Hypervisor for Client {
         Ok(())
     }
 
-    async fn start(&self, name: &str) -> Result<(), Error> {
-        let domain = self.lookup(name).await?;
+    async fn start(&self, name: &str, uuid: InstanceId) -> Result<(), Error> {
+        let domain = self.lookup_exact(name, uuid).await?;
         self.api
             .domain_create(&domain)
             .await
             .map_err(|error| operation_error(format!("start domain {name}"), error))
     }
 
-    async fn stop(&self, name: &str) -> Result<StopResult, Error> {
-        let domain = self.lookup(name).await?;
+    async fn stop(&self, name: &str, uuid: InstanceId) -> Result<StopResult, Error> {
+        let domain = self.lookup_exact(name, uuid).await?;
         if self.domain_state(&domain).await? == State::Stopped {
             return Ok(StopResult::AlreadyStopped);
         }
@@ -352,16 +370,16 @@ impl Hypervisor for Client {
         Ok(StopResult::Forced)
     }
 
-    async fn reboot(&self, name: &str) -> Result<(), Error> {
-        let domain = self.lookup(name).await?;
+    async fn reboot(&self, name: &str, uuid: InstanceId) -> Result<(), Error> {
+        let domain = self.lookup_exact(name, uuid).await?;
         self.api
             .domain_reboot(&domain, 0)
             .await
             .map_err(|error| operation_error(format!("reboot domain {name}"), error))
     }
 
-    async fn remove(&self, name: &str) -> Result<(), Error> {
-        let domain = self.lookup(name).await?;
+    async fn remove(&self, name: &str, uuid: InstanceId) -> Result<(), Error> {
+        let domain = self.lookup_exact(name, uuid).await?;
         if self.domain_state(&domain).await? != State::Stopped {
             self.destroy(&domain, format!("destroy domain {name}"))
                 .await?;
@@ -396,8 +414,8 @@ impl Hypervisor for Client {
         Ok(infos)
     }
 
-    async fn state(&self, name: &str) -> Result<State, Error> {
-        let domain = self.lookup(name).await?;
+    async fn state(&self, name: &str, uuid: InstanceId) -> Result<State, Error> {
+        let domain = self.lookup_exact(name, uuid).await?;
         self.domain_state(&domain).await
     }
 }
@@ -515,6 +533,13 @@ mod tests {
     use super::*;
     use crate::LibvirtError;
 
+    /// The UUID of every domain [`FakeApi::add`] makes.
+    const ADDED_UUID: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+
+    fn added_uuid() -> InstanceId {
+        InstanceId::from_bytes(ADDED_UUID)
+    }
+
     const DOMAIN_RUNNING: i32 = 1;
     const DOMAIN_SHUTOFF: i32 = 5;
 
@@ -620,11 +645,7 @@ mod tests {
                 ApiDomain {
                     domain: Domain {
                         name: name.to_string(),
-                        uuid: {
-                            let mut uuid = [0; 16];
-                            uuid[0] = 1;
-                            uuid
-                        },
+                        uuid: ADDED_UUID,
                         id,
                     },
                     state,
@@ -1048,7 +1069,10 @@ mod tests {
         api.lock().shutdown_after_polls = 3;
         let client = test_client(api.clone());
         let started = tokio::time::Instant::now();
-        assert_eq!(client.stop("web").await.unwrap(), StopResult::Graceful);
+        assert_eq!(
+            client.stop("web", added_uuid()).await.unwrap(),
+            StopResult::Graceful
+        );
         assert!(!api.lock().calls.iter().any(|call| call == "destroy"));
         assert_eq!(started.elapsed(), 3 * DEFAULT_POLL_INTERVAL);
     }
@@ -1059,7 +1083,10 @@ mod tests {
         api.add("web", DOMAIN_RUNNING);
         let client = test_client(api.clone());
         let started = tokio::time::Instant::now();
-        assert_eq!(client.stop("web").await.unwrap(), StopResult::Forced);
+        assert_eq!(
+            client.stop("web", added_uuid()).await.unwrap(),
+            StopResult::Forced
+        );
         assert_eq!(api.lock().domains["web"].state, DOMAIN_SHUTOFF);
         assert_eq!(started.elapsed(), DEFAULT_STOP_TIMEOUT);
     }
@@ -1070,7 +1097,7 @@ mod tests {
         api.add("web", DOMAIN_SHUTOFF);
         let client = test_client(api.clone());
         assert_eq!(
-            client.stop("web").await.unwrap(),
+            client.stop("web", added_uuid()).await.unwrap(),
             StopResult::AlreadyStopped
         );
         assert!(
@@ -1087,7 +1114,7 @@ mod tests {
         api.add("web", DOMAIN_RUNNING);
         let client = test_client(api);
         assert!(
-            tokio::time::timeout(Duration::from_millis(10), client.stop("web"))
+            tokio::time::timeout(Duration::from_millis(10), client.stop("web", added_uuid()))
                 .await
                 .is_err()
         );
@@ -1099,7 +1126,7 @@ mod tests {
             let api = Arc::new(FakeApi::default());
             api.add("web", state);
             let client = test_client(api.clone());
-            client.remove("web").await.unwrap();
+            client.remove("web", added_uuid()).await.unwrap();
             let inner = api.lock();
             assert!(!inner.domains.contains_key("web"));
             assert_eq!(
@@ -1114,7 +1141,7 @@ mod tests {
         let api = Arc::new(FakeApi::default());
         api.add("web", DOMAIN_RUNNING);
         let client = test_client(api.clone());
-        client.remove("web").await.unwrap();
+        client.remove("web", added_uuid()).await.unwrap();
         assert_eq!(api.lock().undefine_flags, [DOMAIN_UNDEFINE_NVRAM]);
 
         let api = Arc::new(FakeApi::default());
@@ -1138,8 +1165,11 @@ mod tests {
             .collect();
         assert_eq!(by_name["running-vm"], State::Running);
         assert_eq!(by_name["stopped-vm"], State::Stopped);
-        assert_eq!(client.state("running-vm").await.unwrap(), State::Running);
-        assert!(client.state("missing").await.is_err());
+        assert_eq!(
+            client.state("running-vm", added_uuid()).await.unwrap(),
+            State::Running
+        );
+        assert!(client.state("missing", added_uuid()).await.is_err());
     }
 
     #[test]
@@ -1251,7 +1281,7 @@ mod tests {
         );
         let client = test_client(api);
         assert!(matches!(
-            client.state("ghost").await,
+            client.state("ghost", added_uuid()).await,
             Err(Error::DomainNotFound(_))
         ));
     }
@@ -1323,7 +1353,7 @@ mod tests {
         }
         let client = test_client(api);
         assert_eq!(
-            client.stop("web").await.unwrap(),
+            client.stop("web", added_uuid()).await.unwrap(),
             StopResult::AlreadyStopped
         );
     }
@@ -1336,7 +1366,7 @@ mod tests {
             .err_on
             .insert("shutdown".to_string(), invalid("busy"));
         let client = test_client(api);
-        assert!(client.stop("web").await.is_err());
+        assert!(client.stop("web", added_uuid()).await.is_err());
     }
 
     #[tokio::test]
@@ -1351,7 +1381,7 @@ mod tests {
             inner.fail_after_effect.insert("destroy".to_string());
         }
         let client = test_client(api.clone());
-        client.remove("web").await.unwrap();
+        client.remove("web", added_uuid()).await.unwrap();
         assert!(api.lock().domains.is_empty());
     }
 
@@ -1365,5 +1395,39 @@ mod tests {
         let domains = client.list().await.unwrap();
         assert_eq!(domains.len(), 1);
         assert_eq!(domains[0].name, "kept");
+    }
+
+    #[tokio::test]
+    async fn an_action_leaves_another_domain_with_the_same_name_alone() {
+        let api = Arc::new(FakeApi::default());
+        api.add("web", DOMAIN_RUNNING);
+        let client = test_client(api.clone());
+        let other = InstanceId::from_u128(2);
+
+        assert!(matches!(
+            client.remove("web", other).await,
+            Err(Error::DomainNotFound(name)) if name == "web"
+        ));
+        assert!(matches!(
+            client.stop("web", other).await,
+            Err(Error::DomainNotFound(_))
+        ));
+        assert!(matches!(
+            client.start("web", other).await,
+            Err(Error::DomainNotFound(_))
+        ));
+        assert!(matches!(
+            client.reboot("web", other).await,
+            Err(Error::DomainNotFound(_))
+        ));
+        assert!(matches!(
+            client.state("web", other).await,
+            Err(Error::DomainNotFound(_))
+        ));
+
+        // Nothing past the lookup reached libvirt.
+        let inner = api.lock();
+        assert!(inner.calls.iter().all(|call| call == "lookup"));
+        assert_eq!(inner.domains["web"].state, DOMAIN_RUNNING);
     }
 }

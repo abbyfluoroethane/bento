@@ -176,8 +176,31 @@ async fn remove() {
 async fn remove_tolerates_missing_domain() {
     let f = fixture(false, false);
     let instance = setup(&f).await;
-    f.fake.remove("web").await.unwrap();
+    f.fake.virsh_remove("web").unwrap();
     f.manager.remove(instance.uuid).await.unwrap();
+    assert!(f.store.data().instances.is_empty());
+}
+
+#[tokio::test]
+async fn remove_spares_another_guest_with_the_same_name() {
+    // After a database restore, an old row can carry a name that a newer
+    // guest now uses in libvirt. Removing the row must not touch that guest.
+    let f = fixture(false, false);
+    let instance = setup(&f).await;
+    f.fake.virsh_remove("web").unwrap();
+    let newer = bento_hypervisor::FakeDomain {
+        name: "web".into(),
+        uuid: InstanceId::from_u128(0xbeef),
+        xml: String::new(),
+        state: State::Running,
+        autostart: false,
+    };
+    f.fake.set_domain(newer.clone());
+
+    assert!(f.manager.stop(instance.uuid).await.is_err());
+    f.manager.remove(instance.uuid).await.unwrap();
+
+    assert_eq!(f.fake.domain("web"), Some(newer));
     assert!(f.store.data().instances.is_empty());
 }
 
@@ -434,7 +457,7 @@ async fn two_connections_start_a_stopped_instance_without_an_error() {
     // session sees a stale `stopped` row, and must not fail.
     let f = fixture(false, false);
     let instance = setup(&f).await;
-    f.fake.stop("web").await.unwrap();
+    f.fake.virsh_stop("web").unwrap();
     let starts = Arc::new(Mutex::new(0_u32));
     f.fake.set_hook({
         let starts = starts.clone();
@@ -491,7 +514,7 @@ async fn a_remove_works_on_a_provisioning_row_with_no_domain() {
     let f = fixture(false, false);
     let instance = setup(&f).await;
     leave_provisioning(&f, &instance).await;
-    f.fake.remove("web").await.unwrap();
+    f.fake.virsh_remove("web").unwrap();
 
     f.manager.remove(instance.uuid).await.unwrap();
 
@@ -674,7 +697,7 @@ async fn a_pending_size_is_current_however_the_domain_goes_off_and_on() {
     resize().await.unwrap();
     f.manager.poll_once().await.unwrap();
     assert_eq!(hardware().await, HardwareState::RestartPending, "still on");
-    f.fake.stop("web").await.unwrap();
+    f.fake.virsh_stop("web").unwrap();
     f.manager.poll_once().await.unwrap();
     assert_eq!(hardware().await, HardwareState::Current);
 
@@ -682,7 +705,7 @@ async fn a_pending_size_is_current_however_the_domain_goes_off_and_on() {
     f.manager.start(uuid).await.unwrap();
     shrink_back().await;
     assert_eq!(hardware().await, HardwareState::RestartPending);
-    f.fake.stop("web").await.unwrap();
+    f.fake.virsh_stop("web").unwrap();
     f.manager.start_for_connection(uuid).await.unwrap();
     assert_eq!(hardware().await, HardwareState::Current);
 }

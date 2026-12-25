@@ -3,6 +3,8 @@ name: CI
 on:
   push:
     branches: [main]
+    # A version tag also publishes a release, after every job passes.
+    tags: ["v*"]
   pull_request:
   workflow_dispatch:
 
@@ -91,3 +93,152 @@ jobs:
 
       - name: End-to-end tests
         run: cargo test --package bentod --test e2e -- --nocapture
+
+  # One static binary per architecture, so a deployment does not compile on
+  # its own machines. Each builds on a runner of its own architecture, which
+  # needs no cross toolchain.
+  build:
+    name: build (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    env:
+      TARGET: ${{ matrix.arch }}-unknown-linux-musl
+
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install the pinned toolchain and the musl target
+        run: |
+          rustup show active-toolchain || rustup toolchain install
+          rustup target add "$TARGET"
+          rustc --version
+
+      # musl-gcc compiles the C that is built in: SQLite and ring. The
+      # end-to-end suite needs the other two.
+      - name: Install the musl C compiler and the test tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends --yes musl-tools qemu-utils xorriso
+          echo "CC_${TARGET//-/_}=musl-gcc" >> "$GITHUB_ENV"
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: musl-${{ matrix.arch }}
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version-file: crates/dashboard/web/package.json
+          cache: npm
+          cache-dependency-path: crates/dashboard/web/package-lock.json
+
+      - name: Build the dashboard
+        run: make dashboard
+
+      - name: Build the static binaries
+        run: cargo build --release --locked --target "$TARGET" --package bentod --package bento-monitor
+
+      # What install.sh takes: the two binaries and BUILD in one directory.
+      # A pull request builds a merge commit that no branch holds, so BUILD
+      # names the commit under review and the pull request.
+      - name: Pack the release directory
+        env:
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          name=bento-${{ matrix.arch }}-linux
+          mkdir -p "dist/$name"
+          cp "target/$TARGET/release/bentod" "target/$TARGET/release/bento-monitor" "dist/$name/"
+          commit=$(git rev-parse --short=7 HEAD)
+          [ -z "$PR_HEAD" ] || commit=${PR_HEAD:0:7}-pr$PR_NUMBER
+          BENTO_COMMIT=$commit scripts/build-info.sh "$PWD/dist/$name"
+          cp scripts/install.sh scripts/install-runners.sh bento.example.toml DEPLOYING.md LICENSE "dist/$name/"
+          tar -C dist -czf "dist/$name.tar.gz" "$name"
+          (cd dist && sha256sum "$name.tar.gz" > "$name.tar.gz.sha256")
+          ls -lh "dist/$name" "dist/$name.tar.gz"
+
+      # `bentod` with no known command prints its usage and exits 2, which
+      # proves that it loads and runs. A library it needs, or a libc newer
+      # than the distribution's, would stop it first with 126 or 127.
+      - name: Run the binaries on several distributions
+        run: |
+          for binary in bentod bento-monitor; do
+            file "dist/bento-${{ matrix.arch }}-linux/$binary"
+            if readelf -d "dist/bento-${{ matrix.arch }}-linux/$binary" | grep NEEDED; then
+              echo "$binary is not static"; exit 1
+            fi
+          done
+          for image in debian:12 rockylinux:9 fedora:44 alpine:3; do
+            status=0
+            docker run --rm -v "$PWD/dist/bento-${{ matrix.arch }}-linux:/bento:ro" "$image" \
+              /bento/bentod --help || status=$?
+            echo "$image: exit $status"
+            [ "$status" -eq 0 ] || [ "$status" -eq 2 ] || exit 1
+          done
+
+      # musl has its own resolver and allocator, so the suite drives the
+      # packed file itself and not a glibc build of the same source.
+      - name: End-to-end tests against the packed binary
+        env:
+          BENTO_E2E_BIN: ${{ github.workspace }}/dist/bento-${{ matrix.arch }}-linux/bentod
+        run: |
+          if [ ! -e /dev/kvm ]; then
+            sudo mknod /dev/kvm c 10 232
+            sudo chmod 666 /dev/kvm
+          fi
+          cargo test --release --locked --target "$TARGET" --package bentod --test e2e -- --nocapture
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bento-${{ matrix.arch }}-linux
+          path: |
+            dist/*.tar.gz
+            dist/*.tar.gz.sha256
+          if-no-files-found: error
+          retention-days: 14
+
+  # Publishes what `build` packed. It compiles nothing, so the files that
+  # were tested are the files that ship.
+  release:
+    name: release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [test, build]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Check that the tag is the workspace version
+        run: |
+          version=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"$/\1/p' Cargo.toml)
+          [ "$GITHUB_REF_NAME" = "v$version" ] || {
+            echo "tag $GITHUB_REF_NAME does not match version $version in Cargo.toml"; exit 1; }
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Check the archives
+        run: cd dist && sha256sum --check ./*.sha256
+
+      # The checksum shows that a file is whole. The attestation shows that
+      # this workflow built it: `gh attestation verify` checks it.
+      - uses: actions/attest-build-provenance@v3
+        with:
+          subject-path: dist/*.tar.gz
+
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --generate-notes

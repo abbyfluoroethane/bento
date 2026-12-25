@@ -7,6 +7,9 @@ Bento has two test tiers. Both run on every push, on x86_64 and on arm64.
 | Unit | `make unit` | Each crate against fake seams, in one process |
 | End-to-end | `make e2e` | The shipped `bentod` binary, over real sockets |
 
+CI runs the end-to-end tier a second time against the packed static binary.
+`BENTO_E2E_BIN` names a `bentod` for the suite to drive instead of its own build.
+
 `make test` runs both. `make check` adds the format check, the lint, and the install script tests (`make script-test`, `scripts/install_test.sh`).
 
 ## The unit tier

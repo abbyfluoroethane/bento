@@ -11,10 +11,21 @@
 # nothing. It prints the restart and the rollback instead.
 #
 # Usage: install.sh [release-dir]
-# The release directory holds bentod, bento-monitor, and BUILD.
+# The release directory holds bentod, bento-monitor, and BUILD. Without
+# an argument it is the directory of this script when BUILD is there, as
+# in an unpacked release, and otherwise the target/release of the tree.
 set -euo pipefail
 
-release=${1:-$(cd "$(dirname "$0")/.." && pwd)/target/release}
+here=$(cd "$(dirname "$0")" && pwd)
+hint="run make build first"
+if [ $# -gt 0 ]; then
+    release=$1
+elif [ -f "$here/BUILD" ]; then
+    release=$here
+    hint="unpack the release again"
+else
+    release=$(cd "$here/.." && pwd)/target/release
+fi
 # The defaults are the runbook paths. Tests move them.
 bin_dir=${BENTO_BIN_DIR:-/usr/local/bin}
 state_dir=${BENTO_STATE_DIR:-/var/lib/bento}
@@ -36,9 +47,9 @@ field() {
 }
 
 for name in "${binaries[@]}"; do
-    [ -x "$release/$name" ] || die "$release/$name is missing; run make build first"
+    [ -x "$release/$name" ] || die "$release/$name is missing; $hint"
 done
-[ -f "$release/BUILD" ] || die "$release/BUILD is missing; run make build first"
+[ -f "$release/BUILD" ] || die "$release/BUILD is missing; $hint"
 [ -w "$bin_dir" ] || die "cannot write $bin_dir; run it with sudo"
 
 # A build is its commit and the checksum of its bentod. Two builds of
@@ -99,10 +110,10 @@ mkdir "$dir"
 
 if has_unit bentod-serve; then
     if [ -x "$bin_dir/bentod" ]; then
-        # The installed binary makes the copy, never the new one.
-        # dump-db opens the store, and opening it runs the migrations:
-        # the new binary would migrate the live database under the
-        # running serve before it copied it.
+        # The installed binary makes the copy, never the new one. In
+        # releases before dump-db stopped migrating, the new binary would
+        # migrate the live database under the running serve before it
+        # copied it.
         config=$(serve_config)
         # Its log goes to the screen only when the copy fails.
         if ! log=$("$bin_dir/bentod" --config "$config" dump-db "$dir/bento.db" 2>&1); then

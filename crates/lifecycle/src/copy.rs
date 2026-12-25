@@ -36,7 +36,12 @@ impl Manager {
         if request.nested && (here || !source.nested) {
             self.check_nested()?;
         }
-        match self.hyp_for(&source).await?.state(&source.name).await {
+        match self
+            .hyp_for(&source)
+            .await?
+            .state(&source.name, source.uuid)
+            .await
+        {
             Ok(State::Stopped) | Err(HypervisorError::DomainNotFound(_)) => {}
             Ok(state) => {
                 return Err(Error::CopySourceRunning {
