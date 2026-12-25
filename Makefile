@@ -55,9 +55,10 @@ install:
 
 # Sends this tree to every other runner over SSH, builds it there for
 # that machine's architecture, and installs it. Run it as yourself, not
-# with sudo.
+# with sudo. With BUNDLES=<dir> it sends the release archives in that
+# directory instead, and builds nothing.
 install-runners:
-	@scripts/install-runners.sh
+	@scripts/install-runners.sh $(if $(BUNDLES),--bundles "$(BUNDLES)")
 
 # Start the monitor against this host, without installing it first.
 monitor: dashboard
