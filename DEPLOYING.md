@@ -210,9 +210,10 @@ network, not in the virtual machines running on it.
 
 ### The host firewall
 
-**Do this before you give a second machine a slot.** A host firewall on a
-Bento machine has to let guest traffic be forwarded onto the user
-bridges. Bento cannot arrange that from its own rules.
+A host firewall on a Bento machine has to let guest traffic be forwarded
+onto the user bridges. **On a machine that runs firewalld, Bento arranges
+this itself.** With any other firewall, do it by hand before you give a
+second machine a slot.
 
 nftables runs every base chain at a hook. Bento's `accept` ends only its
 own chain; the packet still meets the next table's, and one `drop` or
@@ -223,62 +224,65 @@ This costs nothing on one machine, because nothing is forwarded from off
 the machine. It matters the moment a guest on one machine has to reach a
 guest on another: the packet arrives on the underlay interface and has to
 be forwarded onto a user bridge. A firewall that rejects it produces the
-same signature as a missing route — the guest sees nothing, and every
+same signature as a missing route: the guest sees nothing, and every
 Bento rule still looks right.
 
-On a Fedora or RHEL machine running firewalld, give the bridges and the
-guest range a zone that accepts, on **every** Bento machine:
+When another machine owns a slot and firewalld runs, `bentod runner` and
+`bentod serve` each check their own machine and write two permanent
+settings if they are not in effect:
+
+* The zone `bento`, with `private_range` as its source and the services
+  `http` and `https`. These are the ports that Bento's own table lets a
+  guest reach on the host.
+* The policy `bento-forward`, from `ANY` to `ANY`, which accepts forwarded
+  traffic to and from `private_range`. It does not open a port of the host.
+
+Bento then reloads firewalld once. **A reload drops runtime rules that you
+did not save with `--permanent`**, so save them first. The settings name no
+bridge, so a new user needs no change. Bento owns this zone and this policy;
+put your own rules in another zone. Look at them with:
 
 ```
-firewall-cmd --permanent --new-zone=bento
-firewall-cmd --permanent --zone=bento --set-target=ACCEPT
-firewall-cmd --permanent --zone=bento --add-source=10.100.0.0/16
-firewall-cmd --permanent --zone=bento --add-interface=bento0
-firewall-cmd --permanent --zone=bento --add-interface=bento1
-firewall-cmd --reload
+firewall-cmd --zone=bento --list-all
+firewall-cmd --policy=bento-forward --list-all
 ```
-
-Use your own `private_range` in place of `10.100.0.0/16`, and name every
-user bridge you have. Add the bridge of each new user as you create one;
-`ip -br addr | grep bento` lists them.
-
-The source line is the one that matters. A zone holding only the
-interfaces governs traffic *leaving* those bridges, and firewalld judges
-a forwarded packet by where it came *from*. Adding the guest range as a
-source is what lets a guest packet arriving over the underlay be
-forwarded onto a bridge. It is also the durable half: a source rule names
-no interface, so it keeps working when libvirt destroys and recreates a
-bridge, which drops that bridge out of the zone until the next reload.
 
 This does not widen what a guest may reach. Bento's own table still
 carries the whole policy: it permits traffic only between two addresses
 of the same user, and it permits a frontend on another machine only to an
-instance's published ports. The firewalld change stops
-the host firewall from pre-empting that decision; Bento still makes it.
+instance's published ports.
 
-On a machine whose network is already protected, turning the host
-firewall off is the other answer, and it leaves Bento's table as the one
-policy for guest traffic:
+Older versions of this document gave the `bento` zone the target `ACCEPT`.
+Bento changes it to `default`, because `ACCEPT` opened every port of the
+host to a packet with a source in the guest range.
+
+If the change fails, the log has `firewalld not configured` with the reason,
+and Bento does not try again until the unit restarts. One cause is
+another zone that already has `private_range` as a source.
+
+**Bento does not open the runner port.** That port has no authentication,
+so open it yourself, and only to the controller. On each runner, with the
+address of the controller and the zone of the underlay interface:
 
 ```
-systemctl disable --now firewalld
+firewall-cmd --permanent --zone=<zone> --add-rich-rule='rule family="ipv4" source address="10.0.0.188" port port="10443" protocol="tcp" accept'
+firewall-cmd --reload
 ```
 
-That is the same trust decision as section 2: the network is the
-boundary. It does not widen what a guest may reach, because Bento's table
-still carries the whole guest policy.
+`firewall-cmd --get-zone-of-interface=<interface>` names the zone. The
+public ports of the controller (section 2) are also yours to open.
 
-On a machine with no host firewall, there is nothing to do. `bentod
-runner` names any other table it finds filtering the forward hook, once
-the machine has a slot another machine routes to:
+`bentod runner` names any other table it finds filtering the forward hook,
+once the machine has a slot another machine routes to:
 
 ```
 another nftables table filters the forward hook; Bento cannot accept
-what it rejects  tables="inet firewalld filter_FORWARD"
+what it rejects  tables="ip filter FORWARD"
 ```
 
-That message is advice, not a fault. It appears on any machine running
-firewalld, including one that is configured correctly.
+That message is advice, not a fault. It appears when Docker or libvirt has
+a table there, even one that rejects nothing. It leaves out firewalld when
+the settings above are in effect.
 
 ## 3. DNS
 

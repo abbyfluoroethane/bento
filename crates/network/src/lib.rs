@@ -2,6 +2,7 @@
 //! the Bento nftables table.
 
 mod apply;
+mod firewalld;
 mod libvirt;
 mod mac;
 mod machine;
@@ -14,6 +15,7 @@ use std::net::Ipv4Addr;
 
 pub use apply::{Applier, ApplyError, NftApplier, reload};
 pub use bento_types::{Ipv4Prefix, MacAddr, SlotNumber};
+pub use firewalld::{Firewalld, FirewalldOutcome};
 pub use libvirt::UserNetwork;
 pub use mac::mac;
 pub use machine::{MachineNetwork, MachineUser, RemoteSlot};

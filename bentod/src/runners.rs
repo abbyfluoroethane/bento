@@ -19,6 +19,7 @@ use tokio::task::JoinSet;
 use tokio::time::Instant;
 
 mod local;
+pub(crate) use local::admit_guest_range;
 mod phases;
 
 use phases::{HostNet, RestoreState};
@@ -378,6 +379,7 @@ pub(crate) struct NetworkSync {
     /// Routes and proxy ARP of the controller's own machine.
     routes: Arc<dyn bento_network::RouteApplier>,
     local_routed: Arc<std::sync::atomic::AtomicBool>,
+    firewalld: Arc<bento_network::Firewalld>,
     request_timeout: Duration,
 }
 
@@ -399,6 +401,11 @@ impl NetworkSync {
             hosts: Arc::default(),
             routes: Arc::new(bento_network::IpRouteApplier::new(plan.range())),
             local_routed: Arc::default(),
+            // A test must not change the firewall of the machine it runs on.
+            #[cfg(test)]
+            firewalld: Arc::new(bento_network::Firewalld::new("/nonexistent/firewall-cmd")),
+            #[cfg(not(test))]
+            firewalld: Arc::default(),
             request_timeout: REQUEST_TIMEOUT,
         }
     }
