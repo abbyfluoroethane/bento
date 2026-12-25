@@ -111,6 +111,15 @@ impl Store for FakeStore {
         Ok(usage)
     }
 
+    async fn host_name(&self, id: HostId) -> Result<String, BackendError> {
+        // The names the placeholder and the second test machine report.
+        match id {
+            HostId(1) => Ok("runner.example.org".to_string()),
+            HostId(2) => Ok("runner-b.example.org".to_string()),
+            _ => Err(not_found_error()),
+        }
+    }
+
     async fn instance(&self, uuid: InstanceId) -> Result<Instance, BackendError> {
         self.data
             .lock()

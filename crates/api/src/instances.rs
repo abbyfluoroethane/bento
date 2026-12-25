@@ -4,10 +4,11 @@ use axum::http::{Request, StatusCode};
 use axum::response::{IntoResponse, Response};
 use bento_store::Usage;
 use bento_types::{
-    Access, Arch, Checksum, DesiredState, HardwareState, Instance, InstanceId, MacAddr, User,
-    UserId, Visibility,
+    Access, Arch, Checksum, DesiredState, HardwareState, HostId, Instance, InstanceId, MacAddr,
+    User, UserId, Visibility,
 };
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::net::Ipv4Addr;
 
 use crate::{
@@ -21,6 +22,9 @@ pub(crate) struct InstanceJson {
     pub(crate) uuid: InstanceId,
     pub(crate) name: String,
     pub(crate) owner: String,
+    /// The name of the machine that holds the instance, from the `hosts`
+    /// table. A machine has one before its first metrics reading.
+    pub(crate) node: String,
     pub(crate) state: bento_types::State,
     pub(crate) desired_state: DesiredState,
     pub(crate) hardware: HardwareState,
@@ -43,11 +47,51 @@ pub(crate) struct InstanceJson {
     pub(crate) access: String,
 }
 
+/// The account and machine names already looked up for one response, so a
+/// list asks for each one time.
+pub(crate) struct Names {
+    owners: HashMap<UserId, String>,
+    nodes: HashMap<HostId, String>,
+}
+
+impl Names {
+    pub(crate) fn of(viewer: &User) -> Self {
+        Self {
+            owners: HashMap::from([(viewer.id, viewer.name.clone())]),
+            nodes: HashMap::new(),
+        }
+    }
+
+    async fn owner(&mut self, state: &AppState, id: UserId) -> String {
+        if let Some(name) = self.owners.get(&id) {
+            return name.clone();
+        }
+        let name = state
+            .0
+            .store
+            .user_by_id(id)
+            .await
+            .map(|user| user.name)
+            .unwrap_or_default();
+        self.owners.insert(id, name.clone());
+        name
+    }
+
+    async fn node(&mut self, state: &AppState, id: HostId) -> String {
+        if let Some(name) = self.nodes.get(&id) {
+            return name.clone();
+        }
+        let name = state.0.store.host_name(id).await.unwrap_or_default();
+        self.nodes.insert(id, name.clone());
+        name
+    }
+}
+
 pub(crate) async fn instance_json(
     state: &AppState,
     instance: Instance,
     viewer: &User,
-    owners: &mut std::collections::HashMap<UserId, String>,
+    names: &mut Names,
 ) -> InstanceJson {
     let access = if instance.owner_id == viewer.id {
         "owner".to_owned()
@@ -64,19 +108,8 @@ pub(crate) async fn instance_json(
             .unwrap_or(Access::Connect)
             .to_string()
     };
-    let owner = if let Some(owner) = owners.get(&instance.owner_id) {
-        owner.clone()
-    } else {
-        let owner = state
-            .0
-            .store
-            .user_by_id(instance.owner_id)
-            .await
-            .map(|user| user.name)
-            .unwrap_or_default();
-        owners.insert(instance.owner_id, owner.clone());
-        owner
-    };
+    let owner = names.owner(state, instance.owner_id).await;
+    let node = names.node(state, instance.host_id).await;
     // A stored 0 means the default port. A client that gets the 0 shows it,
     // and the settings form refuses to send it back.
     let http_port = instance.effective_http_port();
@@ -84,6 +117,7 @@ pub(crate) async fn instance_json(
         uuid: instance.uuid,
         name: instance.name,
         owner,
+        node,
         state: instance.state,
         desired_state: instance.desired_state,
         hardware: instance.hardware,
@@ -141,10 +175,10 @@ pub(crate) async fn list_instances(
     let owned = state.0.store.instances_by_owner(user.id).await?;
     let shared = state.0.store.instances_shared_with(user.id).await?;
     let usage = state.0.store.usage_for(user.id).await?;
-    let mut owners = std::collections::HashMap::from([(user.id, user.name.clone())]);
+    let mut names = Names::of(&user);
     let mut instances = Vec::with_capacity(owned.len() + shared.len());
     for instance in owned.into_iter().chain(shared) {
-        instances.push(instance_json(&state, instance, &user, &mut owners).await);
+        instances.push(instance_json(&state, instance, &user, &mut names).await);
     }
     instances.sort_by(|left, right| left.name.cmp(&right.name));
     Ok(json_response(
@@ -187,10 +221,10 @@ pub(crate) async fn get_instance(
     if !can_read_instance(&state, &instance, &user).await {
         return Err(not_found().into());
     }
-    let mut owners = std::collections::HashMap::from([(user.id, user.name.clone())]);
+    let mut names = Names::of(&user);
     Ok(json_response(
         StatusCode::OK,
-        &instance_json(&state, instance, &user, &mut owners).await,
+        &instance_json(&state, instance, &user, &mut names).await,
     ))
 }
 
@@ -320,10 +354,10 @@ pub(crate) async fn create_instance(
     };
     let spec = with_defaults(spec, &state.0.defaults)?;
     let instance = state.0.lifecycle.create(user.clone(), spec).await?;
-    let mut owners = std::collections::HashMap::from([(user.id, user.name.clone())]);
+    let mut names = Names::of(&user);
     Ok(json_response(
         StatusCode::CREATED,
-        &instance_json(&state, instance, &user, &mut owners).await,
+        &instance_json(&state, instance, &user, &mut names).await,
     ))
 }
 
@@ -414,10 +448,10 @@ pub(crate) async fn refreshed(
     user: &User,
 ) -> Result<Response, HandlerError> {
     let instance = state.0.store.instance(uuid).await?;
-    let mut owners = std::collections::HashMap::from([(user.id, user.name.clone())]);
+    let mut names = Names::of(user);
     Ok(json_response(
         StatusCode::OK,
-        &instance_json(state, instance, user, &mut owners).await,
+        &instance_json(state, instance, user, &mut names).await,
     ))
 }
 
@@ -497,10 +531,10 @@ pub(crate) async fn copy_instance(
         .lifecycle
         .copy(user.clone(), source.uuid, spec)
         .await?;
-    let mut owners = std::collections::HashMap::from([(user.id, user.name.clone())]);
+    let mut names = Names::of(&user);
     Ok(json_response(
         StatusCode::CREATED,
-        &instance_json(&state, instance, &user, &mut owners).await,
+        &instance_json(&state, instance, &user, &mut names).await,
     ))
 }
 
