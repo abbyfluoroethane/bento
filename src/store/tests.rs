@@ -250,13 +250,24 @@ async fn a_machine_network_names_the_others() {
     let (one, two) = (fleet.hosts[0], fleet.hosts[1]);
     let vm = fleet.place("a", 2).unwrap();
     fleet.store.set_visibility(vm.uuid, crate::types::Visibility::Public).unwrap();
-    let network = |host| fleet.store.machine_network(host, one, range(), (3000, 9999)).unwrap();
+    // The second runner listens on an address that is not its underlay.
+    let config = crate::config::Config::parse(
+        "base_domain = 'b.example'\nvm_private_access = ['172.20.0.0/24']\n\
+         dns = ['10.0.0.53', 'fd00::53']\n[[runners]]\nname = 'two'\n\
+         endpoint = 'http://192.168.60.11:1'\nunderlay = '192.168.1.11'",
+    )
+    .unwrap();
+    let network = |host| fleet.store.machine_network(host, one, &config).unwrap();
     let (here, there) = (network(one), network(two));
     assert_eq!(here.remote_slots, [(1, [192, 168, 1, 10].into())]);
     assert_eq!(here.published, [(vm.address, 80)]);
     assert!(here.frontends.is_empty() && there.published.is_empty());
     assert_eq!(there.frontends, [std::net::Ipv4Addr::new(192, 168, 1, 1)]);
-    assert_eq!(there.management.len(), 2);
+    assert_eq!(there.management.len(), 3);
+    assert!(there.management.contains(&[192, 168, 60, 11].into()));
+    // What the operator opened goes to every machine; a runner has no such key.
+    assert_eq!(there.vm_private_access, config.vm_private_access);
+    assert_eq!(there.resolvers, [std::net::Ipv4Addr::new(10, 0, 0, 53)]);
 }
 
 #[tokio::test(flavor = "multi_thread")]

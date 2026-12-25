@@ -117,8 +117,7 @@ fn plan(config: &Config, store: &Store, machine: &str) -> Result<()> {
     let own = crate::node::machine_id()?;
     let controller = hosts.iter().find(|host| host.machine_id.as_ref() == Some(&own));
     let controller = controller.context("run this on the controller, after serve started once")?;
-    let ports = (config.listen.proxy_port_min, config.listen.proxy_port_max);
-    let network = store.machine_network(host.id, controller.id, config.private_range, ports)?;
+    let network = store.machine_network(host.id, controller.id, config)?;
     for (to, via) in network.routes() {
         println!("ip route replace {to} via {via}");
     }

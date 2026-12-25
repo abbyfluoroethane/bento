@@ -10,7 +10,7 @@
 namespaces, with real processes, routes, bridges, nftables, SSH, and `qemu-img`
 disks. Only libvirt (`tests/e2e/libvirtd.rs`, which speaks its RPC protocol) and the
 guests are simulated. `BENTO_E2E_BIN` tests another binary, such as the static one.
-It needs `nft`, `ip`, `qemu-img`, `ping`, `ssh`, unprivileged user namespaces, and a
+It needs `nft`, `ip`, `qemu-img`, `ping`, `ssh`, `bash`, unprivileged user namespaces, and a
 `/dev/kvm` that exists.
 
 Not covered: a guest that boots, cloud-init, UEFI, and firewalld. Before a release,

@@ -8,17 +8,20 @@
 pub mod cli;
 pub mod guest;
 pub mod keys;
+mod lobby;
 
 use std::sync::Arc;
 use std::time::Duration;
 
 use russh::keys::{HashAlg, PrivateKey, PublicKey};
-use russh::server::{self, Auth, Handle, Msg, Server as _, Session as Connection};
+use russh::server::{self, Auth, Handle, Msg, Session as Connection, VerifiedPublicKey};
 use russh::{Channel, ChannelId, ChannelMsg, ChannelOpenFailure};
-use tokio::sync::{Semaphore, mpsc};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{Semaphore, mpsc, oneshot};
 
 use self::cli::{Client, Console};
 use self::guest::{End, Guests, Input, Output, Pty, Session, Start};
+use self::lobby::{Lobby, Place};
 use crate::config::Config;
 use crate::error::{Context, Result};
 use crate::store::Store;
@@ -27,6 +30,9 @@ use crate::types::{Access, Time, User, random_token, secret_hash};
 /// Sessions one connection may have open.
 const MAX_SESSIONS: usize = 10;
 const LINK_TTL: Duration = Duration::from_secs(180);
+/// How long a connection has to sign in. One that waits for a link has this
+/// much longer than the link lives.
+const LOGIN_TIMEOUT: Duration = Duration::from_secs(30);
 
 struct Frontend {
     config: Arc<Config>,
@@ -45,36 +51,85 @@ pub async fn serve(config: Arc<Config>) -> Result<()> {
         store,
         config: Arc::clone(&config),
     });
-    let listener = tokio::net::TcpListener::bind(config.listen.ssh)
+    // Each connection and each VM session holds one. The default limit is 1024.
+    crate::raise_file_limit()?;
+    let listener = TcpListener::bind(config.listen.ssh)
         .await
         .with_context(|| format!("listen on {}", config.listen.ssh))?;
     tracing::info!(listen = %config.listen.ssh, "SSH frontend listening");
-    let settings = Arc::new(server::Config {
-        keys: vec![PrivateKey::clone(&host_key)],
-        keepalive_interval: Some(Duration::from_secs(30)),
-        // OpenSSH first asks which methods there are, as a login that fails.
-        // Answering that late would add a second to every command.
-        auth_rejection_time_initial: Some(Duration::ZERO),
-        ..server::Config::default()
-    });
-    let mut acceptor = Acceptor(frontend);
+    let mut settings = server::Config::default();
+    settings.keys = vec![PrivateKey::clone(&host_key)];
+    settings.keepalive_interval = Some(Duration::from_secs(30));
+    // OpenSSH first asks which methods there are, as a login that fails.
+    // Answering that late would add a second to every command.
+    settings.auth_rejection_time_initial = Some(Duration::ZERO);
     tokio::select! {
-        result = acceptor.run_on_socket(settings, &listener) => Ok(result?),
-        () = crate::shutdown() => Ok(()),
+        () = accept(frontend, Arc::new(settings), listener) => {}
+        () = crate::shutdown() => {}
+    }
+    Ok(())
+}
+
+/// Accepts connections for as long as the process runs.
+async fn accept(frontend: Arc<Frontend>, settings: Arc<server::Config>, listener: TcpListener) {
+    let lobby = Arc::new(Lobby::default());
+    loop {
+        let (stream, peer) = match listener.accept().await {
+            Ok(accepted) => accepted,
+            Err(error) => {
+                // Out of file descriptors, for example. Others may close.
+                tracing::warn!("accept: {error}");
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                continue;
+            }
+        };
+        // Without a place the stream is dropped, which closes it.
+        let Some(place) = lobby.enter(peer.ip()) else {
+            tracing::debug!(%peer, "too many connections have not signed in");
+            continue;
+        };
+        tokio::spawn(connection(Arc::clone(&frontend), Arc::clone(&settings), stream, place));
     }
 }
 
-struct Acceptor(Arc<Frontend>);
+/// Serves one connection. Until a registered key signs in, it keeps its place
+/// in the lobby and has a deadline.
+async fn connection(
+    frontend: Arc<Frontend>,
+    settings: Arc<server::Config>,
+    stream: TcpStream,
+    place: Place,
+) {
+    let (sign_in, signed_in) = oneshot::channel();
+    let visitor = Visitor {
+        frontend,
+        login: String::new(),
+        who: None,
+        sign_in: Some(sign_in),
+        sessions: Arc::new(Semaphore::new(MAX_SESSIONS)),
+    };
+    // Dropping this closes the connection, whatever it waits for. A russh
+    // handle cannot do that while a key exchange is under way.
+    let session = async { server::start_stream(settings, stream, visitor).await?.1.await };
+    tokio::select! {
+        result = session => if let Err(error) = result {
+            tracing::debug!("SSH connection: {error:#}");
+        },
+        () = deadline(signed_in, place) => {}
+    }
+}
 
-impl server::Server for Acceptor {
-    type Handler = Visitor;
-    fn new_client(&mut self, _: Option<std::net::SocketAddr>) -> Visitor {
-        Visitor {
-            frontend: Arc::clone(&self.0),
-            login: String::new(),
-            who: None,
-            sessions: Arc::new(Semaphore::new(MAX_SESSIONS)),
+/// Resolves when a connection has had its time, which for a registered user is
+/// never. `signed_in` says whether the key that signed in is registered.
+async fn deadline(signed_in: oneshot::Receiver<bool>, place: Place) {
+    match tokio::time::timeout(LOGIN_TIMEOUT, signed_in).await {
+        Ok(Ok(true)) => {
+            drop(place);
+            std::future::pending().await
         }
+        // A stranger waits for someone to use the link.
+        Ok(Ok(false)) => tokio::time::sleep(LINK_TTL + LOGIN_TIMEOUT).await,
+        _ => {}
     }
 }
 
@@ -91,19 +146,25 @@ struct Visitor {
     /// The user name in `ssh NAME@bento`.
     login: String,
     who: Option<Who>,
+    /// Tells `deadline` who signed in.
+    sign_in: Option<oneshot::Sender<bool>>,
     sessions: Arc<Semaphore>,
 }
 
 impl server::Handler for Visitor {
     type Error = anyhow::Error;
 
-    async fn auth_publickey(&mut self, login: &str, key: &PublicKey) -> Result<Auth> {
+    async fn auth_publickey(&mut self, login: &str, key: VerifiedPublicKey<'_>) -> Result<Auth> {
+        let key = key.public_key;
         let fingerprint = key.fingerprint(HashAlg::Sha256).to_string();
         self.login = login.to_owned();
         self.who = Some(match self.frontend.store.user_with_key(&fingerprint)? {
             Some(user) => Who::User(user),
             None => Who::Stranger(Box::new(key.clone())),
         });
+        if let Some(sign_in) = self.sign_in.take() {
+            let _ = sign_in.send(matches!(self.who, Some(Who::User(_))));
+        }
         Ok(Auth::Accept)
     }
 

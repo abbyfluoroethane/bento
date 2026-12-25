@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
-use russh::keys::{PrivateKey, PrivateKeyWithHashAlg, PublicKey};
+use russh::keys::{PrivateKey, PrivateKeyWithHashAlg, PublicKeyOrCertificate};
 use russh::{Channel, ChannelMsg, Disconnect, client};
 use tokio::sync::mpsc;
 use tokio::time::Instant;
@@ -158,11 +158,9 @@ impl Guests {
     }
 
     async fn login(&self, address: Ipv4Addr) -> Result<client::Handle<AnyHost>> {
-        let config = Arc::new(client::Config {
-            keepalive_interval: Some(Duration::from_secs(30)),
-            ..client::Config::default()
-        });
-        let connect = client::connect(config, (address, 22), AnyHost);
+        let mut config = client::Config::default();
+        config.keepalive_interval = Some(Duration::from_secs(30));
+        let connect = client::connect(Arc::new(config), (address, 22), AnyHost);
         let mut guest = tokio::time::timeout(Duration::from_secs(10), connect).await??;
         let key = PrivateKeyWithHashAlg::new(Arc::clone(&self.key), None);
         if !guest.authenticate_publickey(GUEST_USER, key).await?.success() {
@@ -188,10 +186,17 @@ async fn notice(session: &Session, text: &str) {
 
 /// Accepts any host key. A VM's key is new on first boot, and the path to it
 /// is Bento's own bridge.
+///
+/// It takes nothing else from a VM: russh refuses every channel that the VM
+/// opens, unless a method here accepts it. Whoever is root there could
+/// otherwise open them until this process runs out of memory.
 struct AnyHost;
 impl client::Handler for AnyHost {
     type Error = russh::Error;
-    async fn check_server_key(&mut self, _: &PublicKey) -> std::result::Result<bool, Self::Error> {
+    async fn check_server_key(
+        &mut self,
+        _: &PublicKeyOrCertificate,
+    ) -> std::result::Result<bool, Self::Error> {
         Ok(true)
     }
 }

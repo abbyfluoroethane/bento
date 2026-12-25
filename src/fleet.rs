@@ -106,9 +106,7 @@ impl Fleet {
             Arc::clone(locks.entry(host).or_default())
         };
         let _one_at_a_time = lock.lock().await;
-        let ports = (self.config.listen.proxy_port_min, self.config.listen.proxy_port_max);
-        let network =
-            self.store.machine_network(host, self.local, self.config.private_range, ports)?;
+        let network = self.store.machine_network(host, self.local, &self.config)?;
         let applied = self.call::<()>(host, Op::Network { network }).await;
         let error = applied.as_ref().err().map(|error| format!("network: {error:#}"));
         self.store.record_network(host, error.as_deref())?;
