@@ -136,6 +136,15 @@ rm "$work/release/BUILD"
 out=$(UNITS=$controller install) && fail "a missing BUILD must fail the install"
 expect "BUILD is missing; run make build first" "$out" "missing BUILD"
 
+# In an unpacked release, install.sh without an argument installs the
+# directory it is in.
+fresh abc7777 1 7
+cp "$here/install.sh" "$work/release/install.sh"
+out=$(cd / && UNITS=bentod-runner BENTO_BIN_DIR=$work/bin BENTO_STATE_DIR=$work/state \
+    BENTO_SYSTEMCTL=$work/systemctl "$work/release/install.sh" 2>&1) || fail "an unpacked release must install: $out"
+expect "installed abc7777" "$out" "unpacked release"
+grep -q "new monitor" "$work/bin/bento-monitor" || fail "an unpacked release installs its monitor"
+
 # Only the newest BENTO_KEEP backups stay.
 fresh fff6666 1 7
 for n in 1 2 3; do
@@ -233,6 +242,76 @@ grep -q "install.sh" "$work/ssh.log" && fail "no install after a BUILD mismatch"
 
 out=$(SUMS_DIFFER=bbbb runners) && fail "an installed binary that differs must fail"
 expect "tsukasa has a different bentod" "$out" "checksum mismatch"
+
+# --bundles: each runner gets the archive of its architecture, and nothing
+# is built. tsukasa is x86_64 and misao is aarch64.
+cat >> "$work/bento.toml" <<'EOF'
+
+[[runners]]
+name = "misao"
+endpoint = "http://10.0.0.249:10443"
+EOF
+bundle() { # bundle <arch> <commit>
+    local name=bento-$1-linux
+    rm -rf "$work/pack"
+    mkdir -p "$work/pack/$name" "$work/dist"
+    echo "bentod $1" > "$work/pack/$name/bentod"
+    echo "monitor $1" > "$work/pack/$name/bento-monitor"
+    printf 'commit=%s\nprotocol=1\nschema=7\n' "$2" > "$work/pack/$name/BUILD"
+    cp "$here/install.sh" "$work/pack/$name/"
+    tar -C "$work/pack" -czf "$work/dist/$name.tar.gz" "$name"
+    (cd "$work/dist" && sha256sum "$name.tar.gz" > "$name.tar.gz.sha256")
+}
+# A fake ssh that keeps what each runner was sent and reports the
+# checksums of that archive as the installed ones.
+cat > "$work/ssh" <<EOF
+#!/usr/bin/env bash
+echo "ssh \$*" >> "$work/ssh.log"
+case "\$*" in *misao*) host=misao arch=aarch64 ;; *) host=tsukasa arch=x86_64 ;; esac
+case "\$*" in
+*"uname -m"*) echo \$arch ;;
+*"tar -xzf"*) rm -rf "$work/on-\$host"; mkdir "$work/on-\$host"; tar -xzf - -C "$work/on-\$host" ;;
+*install.sh*) echo "  restart   sudo systemctl restart bentod-runner" ;;
+*sha256sum*) [ -z "\${SUMS_DIFFER:-}" ] || { echo "bbbb  x"; exit 0; }
+    command="\$*"
+    sha256sum "$work/on-\$host/bento-\$arch-linux/\${command##*/}" ;;
+esac
+EOF
+bundles() {
+    rm -rf "$work/ssh.log" "$work"/on-*
+    BENTO_CONFIG=$work/bento.toml BENTO_SSH=$work/ssh \
+        "$here/install-runners.sh" --bundles "$work/dist" 2>&1 < /dev/null
+}
+bundle x86_64 abc1234
+bundle aarch64 abc1234
+out=$(bundles) || fail "the bundles must install: $out"
+log=$(cat "$work/ssh.log")
+grep -q "bentod x86_64" "$work/on-tsukasa/bento-x86_64-linux/bentod" || fail "tsukasa gets x86_64"
+grep -q "bentod aarch64" "$work/on-misao/bento-aarch64-linux/bentod" || fail "misao gets aarch64"
+refuse "rustc" "$log" "a bundle needs no compiler"
+refuse "make binaries" "$log" "a bundle is not built"
+expect "holds the aarch64 build of abc1234" "$out" "bundle checksum check"
+expect "ssh -t misao 'sudo systemctl restart bentod-runner'" "$out" "bundle restart summary"
+
+out=$(SUMS_DIFFER=1 bundles) && fail "a bundle that installs other bytes must fail"
+expect "different bentod" "$out" "bundle checksum mismatch"
+
+# Every problem is found before a runner changes.
+unchanged() { # unchanged <what>
+    if grep -qE "tar -xzf|install.sh" "$work/ssh.log"; then fail "$1: a runner changed"; fi
+}
+bundle aarch64 def5678
+out=$(bundles) && fail "two builds must not mix"
+expect "from different builds" "$out" "mixed builds"
+unchanged "mixed builds"
+echo damage >> "$work/dist/bento-aarch64-linux.tar.gz"
+out=$(bundles) && fail "a damaged archive must fail"
+expect "does not match its .sha256" "$out" "damaged archive"
+unchanged "damaged archive"
+rm "$work/dist/bento-aarch64-linux.tar.gz"
+out=$(bundles) && fail "a missing architecture must fail"
+expect "misao is aarch64" "$out" "missing architecture"
+unchanged "missing architecture"
 
 if [ "$failures" -gt 0 ]; then
     echo "install_test: $failures failed" >&2
