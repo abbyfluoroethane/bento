@@ -780,6 +780,8 @@ fn write_stubs(bin: &Path) {
     // Routes need `CAP_NET_ADMIN` and would change the real routing table.
     write_stub(&bin.join("ip"), "#!/bin/sh\nexit 0\n");
     write_stub(&bin.join("sysctl"), "#!/bin/sh\nexit 0\n");
+    // Reports that firewalld is not running, so the real one is not changed.
+    write_stub(&bin.join("firewall-cmd"), "#!/bin/sh\nexit 252\n");
     write_stub(
         &bin.join("nft"),
         "#!/bin/sh\n\
@@ -806,7 +808,11 @@ fn write_stub(path: &Path, script: &str) {
 }
 
 fn command(config: &Path, dir: &Path) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_bentod"));
+    // CI points this at the packed static binary, so the suite drives the
+    // file that ships and not a build of its own.
+    let bentod =
+        std::env::var_os("BENTO_E2E_BIN").unwrap_or_else(|| env!("CARGO_BIN_EXE_bentod").into());
+    let mut command = Command::new(bentod);
     command
         .arg("--config")
         .arg(config)
