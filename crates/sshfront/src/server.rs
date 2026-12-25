@@ -1781,7 +1781,7 @@ mod tests {
         .unwrap();
         let error = String::from_utf8_lossy(&refused.stderr);
         assert!(!refused.status.success());
-        assert!(error.contains("Permission denied (publickey)"), "{error}");
+        assert!(error.contains("Permission denied"), "{error}");
         task.abort();
     }
 

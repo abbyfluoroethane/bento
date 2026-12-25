@@ -876,7 +876,7 @@ const SHELL_SETUP: &str = "Run `check` in the background and read its output as 
     can wait up to 3 minutes. If it shows the person's name, email and subnet, the key is linked \
     and `ssh` works. If it prints a link, give the person the link and the fingerprint at once, \
     and let them confirm in their own browser. Then run `check` again. If it says `Permission \
-    denied (publickey)`, this machine offered no usable key: ask the person before you make one \
+    denied`, this machine offered no usable key: ask the person before you make one \
     with `ssh-keygen -t ed25519`.";
 
 /// A VM as a list shows it. The fields that go are the ones nobody picks a
