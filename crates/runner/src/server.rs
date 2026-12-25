@@ -132,6 +132,11 @@ mod tests {
                 state: bento_types::State::Running,
             })
         }
+        async fn copy(&self, _: &crate::CopyRequest) -> Result<crate::Reply, HostError> {
+            Ok(crate::Reply::Provisioned {
+                state: bento_types::State::Running,
+            })
+        }
         async fn apply_network(
             &self,
             _: &bento_network::MachineNetwork,
@@ -271,6 +276,9 @@ mod tests {
         }
         async fn provision(&self, p: &crate::ProvisionRequest) -> Result<crate::Reply, HostError> {
             FakeHost.provision(p).await
+        }
+        async fn copy(&self, c: &crate::CopyRequest) -> Result<crate::Reply, HostError> {
+            FakeHost.copy(c).await
         }
         async fn apply_network(
             &self,

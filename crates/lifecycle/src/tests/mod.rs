@@ -469,6 +469,14 @@ struct TestImages {
     /// Makes `provision` create the domain and then report an error, as a
     /// runner does when its reply is lost.
     lose_reply: Mutex<bool>,
+    /// Every copy sent to another machine, in order.
+    copied: Mutex<Vec<CopySpec>>,
+    /// Makes `copy` report a timeout while the machine still builds. The
+    /// build ends before the next `discard`, as the runner's lock has it.
+    copy_times_out: Mutex<bool>,
+    unfinished: Mutex<Option<CopySpec>>,
+    /// Makes a `discard` end without an answer.
+    discard_fails: std::sync::atomic::AtomicBool,
     /// Makes `provision` announce itself and wait, so a test can run
     /// another action while a create is in flight.
     gate: Mutex<Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>,
@@ -493,16 +501,77 @@ impl TestImages {
             disk_resized: Mutex::new(Vec::new()),
             disk_error: Mutex::new(None),
             lose_reply: Mutex::new(false),
+            copied: Mutex::new(Vec::new()),
+            copy_times_out: Mutex::new(false),
+            unfinished: Mutex::new(None),
+            discard_fails: std::sync::atomic::AtomicBool::new(false),
             gate: Mutex::new(None),
             fake,
             iso,
             storage_dir,
         }
     }
+
+    /// Where a runner keeps the files of a copy, apart from this machine's.
+    fn runner_dir(&self) -> PathBuf {
+        self.storage_dir.join("runner")
+    }
+
+    /// What a runner does for a copy, with the disk of the source.
+    async fn build_copy(&self, spec: &CopySpec) -> std::result::Result<State, SeamError> {
+        let new = &spec.provision.instance;
+        let source = self.storage_dir.join(format!("{}.qcow2", spec.source.uuid));
+        tokio::fs::create_dir_all(self.runner_dir()).await?;
+        tokio::fs::copy(
+            source,
+            self.runner_dir().join(format!("{}.qcow2", new.uuid)),
+        )
+        .await?;
+        self.fake.set_domain(FakeDomain {
+            name: new.name.clone(),
+            uuid: new.uuid,
+            xml: String::new(),
+            state: State::Running,
+            autostart: false,
+        });
+        Ok(State::Running)
+    }
 }
 
 #[async_trait]
 impl Fleet for TestImages {
+    async fn copy(&self, spec: &CopySpec) -> std::result::Result<State, SeamError> {
+        self.copied.lock().unwrap().push(spec.clone());
+        if let Some(error) = self.error.lock().unwrap().clone() {
+            return Err(boxed(&error));
+        }
+        if *self.copy_times_out.lock().unwrap() {
+            *self.unfinished.lock().unwrap() = Some(spec.clone());
+            return Err(boxed("timed out"));
+        }
+        self.build_copy(spec).await
+    }
+
+    async fn discard(&self, instance: &Instance) -> std::result::Result<(), SeamError> {
+        let unfinished = self.unfinished.lock().unwrap().take();
+        if let Some(spec) = unfinished {
+            self.build_copy(&spec).await?;
+        }
+        if self.discard_fails.load(std::sync::atomic::Ordering::SeqCst)
+            || self.unreachable.lock().unwrap().contains(&instance.host_id)
+        {
+            return Err(boxed("runner unreachable"));
+        }
+        let domains = self.fake.list().await?;
+        if let Some(domain) = domains.iter().find(|one| one.uuid == instance.uuid) {
+            self.fake.remove(&domain.name).await?;
+        }
+        self.unwind(instance.uuid).await;
+        let copied = self.runner_dir().join(format!("{}.qcow2", instance.uuid));
+        let _ = tokio::fs::remove_file(copied).await;
+        Ok(())
+    }
+
     async fn provision(&self, spec: &ProvisionSpec) -> std::result::Result<State, SeamError> {
         self.placed_on.lock().unwrap().push(spec.host_id);
         self.calls.lock().unwrap().push(format!(

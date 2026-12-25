@@ -16,6 +16,7 @@ use crate::firewall::Firewall;
 
 /// What the command line and the HTTP API share: the lifecycle manager and
 /// the firewall that follows each change.
+#[derive(Clone)]
 pub(crate) struct Backend {
     pub(crate) manager: Arc<Manager>,
     pub(crate) store: Store,
@@ -58,6 +59,23 @@ impl Backend {
     async fn resize(&self, request: ResizeRequest) -> bento_lifecycle::Result<ResizeResult> {
         let manager = Arc::clone(&self.manager);
         detached(async move { manager.resize(request).await }).await
+    }
+
+    /// Copies an instance, then reloads the firewall. A disk copy can take
+    /// minutes, so both run to their end when the client that asked is gone:
+    /// a dropped request would leave a row that never ends `provisioning`.
+    async fn copy(
+        &self,
+        source: InstanceId,
+        request: NewRequest,
+    ) -> bento_lifecycle::Result<(Instance, Result<(), FirewallReloadFailed>)> {
+        let backend = self.clone();
+        detached(async move {
+            let instance = backend.manager.copy(source, request).await?;
+            let reloaded = backend.reload_firewall_after("instance copied").await;
+            Ok((instance, reloaded))
+        })
+        .await
     }
 
     /// Reloads the firewall after `change` was committed.
@@ -210,13 +228,12 @@ impl bento_cli::Lifecycle for CliBackend {
     ) -> Result<Instance, CliError> {
         let (owner_id, spec) = create_spec(request);
         let request = self.0.new_request(owner_id, spec).await?;
-        let instance = self
+        let (instance, reloaded) = self
             .0
-            .manager
             .copy(source.uuid, request)
             .await
             .map_err(CliError::other)?;
-        self.0.reload_firewall_after("instance copied").await?;
+        reloaded?;
         Ok(instance)
     }
 
@@ -282,7 +299,6 @@ pub(crate) fn api_lifecycle_error(error: bento_lifecycle::Error) -> ApiError {
         E::RenameNeedsStop { .. }
         | E::CopySourceRunning { .. }
         | E::DiskInUse(_)
-        | E::CopyAcrossMachines { .. }
         | E::NestedUnavailable(_)
         | E::StillProvisioning(_)
         | E::ImageRetired(_)
@@ -326,13 +342,12 @@ impl bento_api::Lifecycle for ApiBackend {
             .new_request(owner.id, spec)
             .await
             .map_err(backend_error)?;
-        let instance = self
+        let (instance, reloaded) = self
             .0
-            .manager
             .copy(source, request)
             .await
             .map_err(api_lifecycle_error)?;
-        self.0.reload_firewall_after("instance copied").await?;
+        reloaded?;
         Ok(instance)
     }
     async fn create(&self, owner: User, spec: bento_api::CreateSpec) -> Result<Instance, ApiError> {

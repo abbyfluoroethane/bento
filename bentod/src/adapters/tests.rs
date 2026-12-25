@@ -75,6 +75,20 @@ impl Fleet for FakeImages {
         Ok(bento_types::State::Running)
     }
 
+    async fn copy(
+        &self,
+        spec: &bento_lifecycle::CopySpec,
+    ) -> Result<State, bento_lifecycle::SeamError> {
+        Err(format!("unexpected remote copy of {}", spec.source.name).into())
+    }
+
+    async fn discard(
+        &self,
+        instance: &bento_types::Instance,
+    ) -> Result<(), bento_lifecycle::SeamError> {
+        Err(format!("unexpected discard of {}", instance.name).into())
+    }
+
     async fn deprovision(
         &self,
         _host_id: HostId,
@@ -178,8 +192,8 @@ impl Env {
             bento_lifecycle::Manager::new(bento_lifecycle::Config {
                 definer: Some(Arc::new(FakeDefiner(hypervisor.clone()))),
                 // The manager and the backend must agree which machine
-                // this is. A copy checks that its source runs here, and a mismatch would refuse a copy
-                // of an instance that is in fact local.
+                // this is. A mismatch would send a copy of an instance that
+                // is in fact local to a runner.
                 host_id: host.id,
                 nested: Arc::new(bento_lifecycle::FixedNested(
                     bento_hypervisor::NestedState::On("nested".into()),
@@ -294,14 +308,6 @@ fn client_refusals_from_lifecycle_are_not_server_errors() {
             E::CopySourceRunning {
                 name: "web".into(),
                 state: bento_types::State::Running,
-            },
-            http::StatusCode::CONFLICT,
-        ),
-        (
-            E::CopyAcrossMachines {
-                name: "web".into(),
-                source_host: bento_types::HostId(2),
-                target_host: bento_types::HostId(1),
             },
             http::StatusCode::CONFLICT,
         ),

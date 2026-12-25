@@ -10,7 +10,7 @@ pub(crate) async fn remove_file(path: &Path) -> std::io::Result<()> {
 
 /// Copies to a fresh UUID path. An existing destination is a logic error
 /// and is never overwritten. Disk files are private to the daemon.
-pub(crate) async fn copy_file(source: &Path, destination: &Path) -> std::io::Result<()> {
+pub async fn copy_file(source: &Path, destination: &Path) -> std::io::Result<()> {
     let mut input = tokio::fs::File::open(source).await?;
     let mut options = tokio::fs::OpenOptions::new();
     options.write(true).create_new(true).mode(0o600);

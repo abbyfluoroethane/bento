@@ -131,6 +131,11 @@ impl Host for FakeHost {
             state: bento_types::State::Running,
         })
     }
+    async fn copy(&self, _: &crate::CopyRequest) -> Result<crate::Reply, HostError> {
+        Ok(crate::Reply::Provisioned {
+            state: bento_types::State::Running,
+        })
+    }
     async fn apply_network(
         &self,
         _: &bento_network::MachineNetwork,
@@ -507,6 +512,9 @@ async fn a_refused_request_never_reaches_the_host() {
         async fn provision(&self, _: &crate::ProvisionRequest) -> Result<crate::Reply, HostError> {
             panic!("the host was asked despite a refusal");
         }
+        async fn copy(&self, _: &crate::CopyRequest) -> Result<crate::Reply, HostError> {
+            panic!("the host was asked despite a refusal");
+        }
         async fn apply_network(
             &self,
             _: &bento_network::MachineNetwork,
@@ -591,6 +599,7 @@ fn the_envelope_is_json_both_ways() {
 struct Recording {
     log: std::sync::Mutex<Vec<&'static str>>,
     stop_gate: tokio::sync::Notify,
+    copy_gate: tokio::sync::Notify,
 }
 
 impl Recording {
@@ -598,6 +607,7 @@ impl Recording {
         Recording {
             log: Default::default(),
             stop_gate: tokio::sync::Notify::new(),
+            copy_gate: tokio::sync::Notify::new(),
         }
     }
     fn note(&self, what: &'static str) {
@@ -628,6 +638,12 @@ impl Host for Recording {
     async fn provision(&self, p: &crate::ProvisionRequest) -> Result<crate::Reply, HostError> {
         FakeHost.provision(p).await
     }
+    async fn copy(&self, c: &crate::CopyRequest) -> Result<crate::Reply, HostError> {
+        self.note("copy begins");
+        self.copy_gate.notified().await;
+        self.note("copy ends");
+        FakeHost.copy(c).await
+    }
     async fn apply_network(
         &self,
         n: &bento_network::MachineNetwork,
@@ -650,6 +666,7 @@ impl Host for Recording {
         FakeHost.reboot(i).await
     }
     async fn remove(&self, i: &InstanceRef) -> Result<bento_types::State, HostError> {
+        self.note("remove");
         FakeHost.remove(i).await
     }
     async fn redefine(&self, r: &RedefineRequest) -> Result<bento_types::State, HostError> {
@@ -828,4 +845,179 @@ fn admission_decisions_over_one_ledger() {
     let mut read = envelope(Operation::Inventory);
     read.epoch = 5;
     assert_eq!(decide_with(&read, &ledger), Decision::Read);
+}
+
+/// A clock a test moves by hand.
+#[derive(Clone)]
+struct SetClock(std::sync::Arc<std::sync::atomic::AtomicI64>);
+
+impl SetClock {
+    fn set(&self, seconds: i64) {
+        self.0.store(seconds, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+impl Clock for SetClock {
+    fn now(&self) -> OffsetDateTime {
+        at(self.0.load(std::sync::atomic::Ordering::SeqCst))
+    }
+}
+
+/// A fence at 1000 seconds, which is when [`envelope`] is sent.
+fn fence_and_clock() -> (Fence, SetClock) {
+    let clock = SetClock(std::sync::Arc::new(1_000.into()));
+    let fence = Fence::new(
+        MACHINE,
+        Box::new(SqliteFence::in_memory().unwrap()),
+        FenceConfig {
+            max_skew: Duration::from_secs(60),
+            clock: std::sync::Arc::new(clock.clone()),
+        },
+    );
+    (fence, clock)
+}
+
+fn clone_ref() -> InstanceRef {
+    InstanceRef {
+        uuid: InstanceId::from_u128(2),
+        name: "clone".into(),
+    }
+}
+
+/// A copy of [`instance`] into [`clone_ref`], fenced on the new instance.
+fn copy_of_web(generation: i64) -> Envelope {
+    let mac: bento_types::MacAddr = "52:54:00:00:00:02".parse().unwrap();
+    let provision = ProvisionRequest {
+        instance: clone_ref(),
+        base_checksum: bento_types::Checksum::filled(0),
+        arch: bento_types::Arch::Aarch64,
+        disk_gib: 20,
+        vcpu: 1,
+        memory_mib: 512,
+        nested: false,
+        ksm: true,
+        network: "bento-user-0".into(),
+        mac,
+        seed: bento_cloudinit::Seed {
+            instance_id: clone_ref().uuid,
+            hostname: "clone".into(),
+            user_name: "bento".into(),
+            authorized_keys: Vec::new(),
+            mac,
+            address_cidr: "10.100.0.130/24".parse().unwrap(),
+            gateway: "10.100.0.1".parse().unwrap(),
+            dns: "1.1.1.1".parse().unwrap(),
+        },
+        start: true,
+    };
+    let mut copy = change(generation, "digest-copy", "r-copy");
+    copy.object.as_mut().unwrap().object_id = clone_ref().uuid.to_string();
+    copy.op = Operation::CopyInstance {
+        copy: Box::new(CopyRequest {
+            provision,
+            source: instance(),
+            grow: false,
+        }),
+    };
+    copy
+}
+
+fn remove_clone(generation: i64) -> Envelope {
+    let mut remove = change(generation, "digest-remove", "r-remove");
+    remove.object.as_mut().unwrap().object_id = clone_ref().uuid.to_string();
+    remove.op = Operation::RemoveInstance {
+        instance: clone_ref(),
+    };
+    remove
+}
+
+/// Lets a gated copy go on once `clock` reads `seconds`.
+async fn end_copy_at(host: &Recording, clock: &SetClock, seconds: i64) {
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(host.log(), ["copy begins"], "something ran during the copy");
+    clock.set(seconds);
+    host.copy_gate.notify_one();
+}
+
+#[tokio::test]
+async fn a_start_of_the_source_waits_for_the_copy_to_end() {
+    // The start names the source and the copy names the clone. Only the
+    // second lock of the copy keeps them apart. The copy takes ten minutes,
+    // longer than the clock skew and the lease allow a new request.
+    let (fence, clock) = fence_and_clock();
+    let host = Recording::new();
+
+    let (copied, started, ()) = tokio::join!(
+        serve_one(&fence, &host, copy_of_web(1)),
+        serve_one(&fence, &host, change(1, "digest-start", "r-start")),
+        end_copy_at(&host, &clock, 1_600),
+    );
+
+    assert!(matches!(copied.unwrap(), Outcome::Done(_)));
+    assert!(matches!(started.unwrap(), Outcome::Done(_)));
+    assert_eq!(
+        host.log(),
+        ["copy begins", "copy ends", "start begins", "start ends"]
+    );
+    assert_eq!(fence.locked_objects(), 0);
+}
+
+#[tokio::test]
+async fn a_remove_that_waited_for_a_long_copy_still_removes_its_result() {
+    // The controller gave up on the copy and asks for its result to go.
+    // Judged after the wait, the remove was refused for clock skew or an
+    // expired lease, and the clone ran on.
+    for waited in [40, 61, 1_800] {
+        let (fence, clock) = fence_and_clock();
+        let host = Recording::new();
+
+        let (_, removed, ()) = tokio::join!(
+            serve_one(&fence, &host, copy_of_web(1)),
+            serve_one(&fence, &host, remove_clone(2)),
+            end_copy_at(&host, &clock, 1_000 + waited),
+        );
+
+        let removed = removed.unwrap();
+        assert!(matches!(removed, Outcome::Done(_)), "{waited}: {removed:?}");
+        assert_eq!(host.log(), ["copy begins", "copy ends", "remove"]);
+    }
+}
+
+#[tokio::test]
+async fn a_copy_that_arrives_after_its_remove_is_refused() {
+    let (fence, _clock) = fence_and_clock();
+    let host = Recording::new();
+    serve_one(&fence, &host, remove_clone(2)).await.unwrap();
+
+    let late = serve_one(&fence, &host, copy_of_web(1)).await.unwrap();
+
+    assert!(
+        matches!(late, Outcome::Refused(Refusal::StaleGeneration { .. })),
+        "{late:?}"
+    );
+    assert_eq!(host.log(), ["remove"]);
+}
+
+#[tokio::test]
+async fn a_controller_replaced_while_its_change_waited_is_refused() {
+    let (fence, _clock) = fence_and_clock();
+    let host = Recording::new();
+    let held = fence.lock_object(&instance().uuid.to_string()).await;
+
+    let (outcome, ()) = tokio::join!(
+        serve_one(&fence, &host, change(1, "digest-start", "r-old")),
+        async {
+            let mut newer = remove_clone(1);
+            newer.epoch = 2;
+            serve_one(&fence, &host, newer).await.unwrap();
+            drop(held);
+        }
+    );
+
+    let outcome = outcome.unwrap();
+    assert!(
+        matches!(outcome, Outcome::Refused(Refusal::StaleEpoch { .. })),
+        "{outcome:?}"
+    );
+    assert_eq!(host.log(), ["remove"]);
 }

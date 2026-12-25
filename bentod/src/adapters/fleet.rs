@@ -141,6 +141,25 @@ impl bento_lifecycle::Fleet for RunnerFleet {
         Ok(runners.provision(&host, spec).await?)
     }
 
+    async fn copy(&self, spec: &bento_lifecycle::CopySpec) -> Result<State, LifecycleError> {
+        let host_id = spec.provision.host_id;
+        if host_id == self.host_id {
+            // The manager copies this machine's own overlays itself.
+            return Err(Box::new(FleetError::LocalCopy));
+        }
+        let (runners, host) = self.remote(host_id, "copy an instance").await?;
+        Ok(runners.copy(&host, spec).await?)
+    }
+
+    async fn discard(&self, instance: &Instance) -> Result<(), LifecycleError> {
+        if instance.host_id == self.host_id {
+            // A build on this machine removed its own files when it failed.
+            return Ok(());
+        }
+        let (runners, host) = self.remote(instance.host_id, "remove an instance").await?;
+        Ok(runners.discard(&host, instance).await?)
+    }
+
     async fn hypervisor(&self, host_id: HostId) -> Option<Arc<dyn bento_hypervisor::Hypervisor>> {
         if host_id == self.host_id {
             return Some(self.hypervisor.clone());
@@ -227,6 +246,8 @@ enum FleetError {
     NoRunnerEndpoints(&'static str),
     #[error("this machine redefines its own domains locally, not through the fleet")]
     LocalRedefine,
+    #[error("this machine copies its own disks locally, not through the fleet")]
+    LocalCopy,
     #[error("this machine resizes its own disks locally, not through the fleet")]
     LocalResize,
 }

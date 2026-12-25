@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 
 /// The protocol this build speaks. A runner accepts only this version.
-pub const PROTOCOL_VERSION: u32 = 3;
+pub const PROTOCOL_VERSION: u32 = 4;
 
 /// One request from the controller to one runner. Every field outside `op`
 /// answers one question: may this request act at all? The fence checks
@@ -89,6 +89,11 @@ pub enum Operation {
     /// never paths: the runner knows where its storage is.
     ProvisionInstance {
         provision: Box<ProvisionRequest>,
+    },
+    /// Build an instance from the disk of another one on this machine. The
+    /// source must be stopped, and nothing changes it.
+    CopyInstance {
+        copy: Box<CopyRequest>,
     },
     /// Start a domain that is already defined.
     StartInstance {
@@ -170,6 +175,18 @@ pub struct ProvisionRequest {
     pub start: bool,
 }
 
+/// What a machine needs to build an instance from the disk of another one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CopyRequest {
+    /// The new instance. Its overlay starts as the source's, so
+    /// `base_checksum` names the version the source already uses.
+    pub provision: ProvisionRequest,
+    /// The instance whose overlay is copied, on this same machine.
+    pub source: InstanceRef,
+    /// Whether `disk_gib` is larger than the source's disk.
+    pub grow: bool,
+}
+
 /// An image the controller wants a runner to have. A runner fetches what
 /// the URL serves now and reports the checksum it got.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -209,6 +226,7 @@ impl Operation {
             | Operation::ReleaseImage { .. }
             | Operation::ApplyNetwork { .. }
             | Operation::ProvisionInstance { .. }
+            | Operation::CopyInstance { .. }
             | Operation::StartInstance { .. }
             | Operation::StopInstance { .. }
             | Operation::RebootInstance { .. }
@@ -216,6 +234,16 @@ impl Operation {
             | Operation::RedefineInstance { .. }
             | Operation::RemoveSeed { .. }
             | Operation::ResizeDisk { .. } => true,
+        }
+    }
+
+    /// An object this change reads and must find at rest, besides the one it
+    /// names. The runner locks it too, so that nothing starts the source of
+    /// a copy while its disk is read.
+    pub fn also_locks(&self) -> Option<String> {
+        match self {
+            Operation::CopyInstance { copy } => Some(copy.source.uuid.to_string()),
+            _ => None,
         }
     }
 }

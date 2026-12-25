@@ -286,8 +286,8 @@ impl Manager {
         }
     }
 
-    /// Removes the row and the local files of a copy that failed. A copy is
-    /// built here, so this side made the files and removes them.
+    /// Removes the row and the local files of a copy that failed on this
+    /// machine. This side made the files, so it removes them.
     pub(crate) async fn unwind_copy(&self, instance: &Instance, cause: Error) -> Error {
         if let Err(error) = bento_cloudinit::delete(self.seed_iso_path(instance.uuid)) {
             tracing::warn!(instance = %instance.name, error = %error_chain(&error), "seed ISO not removed");
@@ -308,46 +308,31 @@ impl Manager {
         // An error from another machine does not prove that it did nothing:
         // a timeout or a lost reply can follow a finished create. The row
         // is the only record of that domain and its address, so it goes only
-        // after the machine confirms the domain is gone.
+        // after the machine confirms the domain is gone. A domain that is
+        // not listed proves nothing: the machine may still be building it.
+        // The discard waits for that build to end.
         if sent
             && instance.host_id != self.host_id
-            && let Err(unconfirmed) = self.remove_remote_domain(instance).await
+            && let Err(unconfirmed) = self.fleet.discard(instance).await
         {
             tracing::warn!(
                 instance = %instance.name,
                 error = %error_chain(&cause),
-                "create failed, row kept"
+                unconfirmed = %error_chain(&*unconfirmed),
+                "build failed, row kept"
             );
             // Desired stopped keeps restore from starting a domain that may
             // be half built.
             self.keep_row_stopped(instance).await;
             return Error::RowKept {
                 name: instance.name.clone(),
-                unconfirmed: Box::new(unconfirmed),
+                unconfirmed: Box::new(Error::Fleet(unconfirmed)),
                 cause: Box::new(cause),
             };
         }
         self.delete_failed_row(instance).await;
-        tracing::warn!(instance = %instance.name, error = %error_chain(&cause), "create failed, partial work unwound");
+        tracing::warn!(instance = %instance.name, error = %error_chain(&cause), "build failed, partial work unwound");
         cause
-    }
-
-    /// Removes the domain of an instance that failed to build on another
-    /// machine, when that machine has one. A domain is matched by UUID, never
-    /// by name alone, so a domain that belongs to something else stays.
-    async fn remove_remote_domain(&self, instance: &Instance) -> Result<()> {
-        let hyp = self.hyp_for(instance).await?;
-        let domains = hyp
-            .list()
-            .await
-            .map_err(|source| Error::hypervisor("list domains", &instance.name, source))?;
-        if !domains.iter().any(|domain| domain.uuid == instance.uuid) {
-            return Ok(());
-        }
-        match hyp.remove(&instance.name).await {
-            Ok(()) | Err(bento_hypervisor::Error::DomainNotFound(_)) => Ok(()),
-            Err(source) => Err(Error::hypervisor("remove", &instance.name, source)),
-        }
     }
 }
 

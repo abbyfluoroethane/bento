@@ -14,19 +14,6 @@ a session cookie.
 
 **Fix.** A command (`ssh bento token`) or a dashboard button.
 
-## 5. A copy of an instance on another machine is refused
-
-**What happens.** `cp` answers 409 when the source runs on a runner, and when the
-copy would be placed on a machine other than the source's.
-
-**Cause.** A copy is a file copy of the overlay on the machine that holds it. The
-runner has no copy operation. Copying between machines is a transfer.
-
-**Fix.** A runner operation that copies, grows, and seeds an overlay,
-and later a verified transfer.
-
-**Meanwhile.** Create a new instance.
-
 ## 6. No command sets machine enablement, placement, or slot state
 
 **What happens.** `hosts.enabled`, `hosts.placement` (`draining`, `removed`), and
@@ -118,3 +105,18 @@ runner or the proxy fails to bind, whichever starts second.
 
 **Fix.** Include `runner.listen` in the overlap check of the controller
 role, or give the runner another default port.
+
+## 14. A start over SSH can tear a copy on the controller's machine
+
+**What happens.** A copy of an instance on the controller's own machine can read
+its disk while the instance starts, when someone connects to the source over SSH
+during the copy. The clone can then have a damaged file system. A copy on a
+runner does not have this problem: the runner locks the source.
+
+**Cause.** The lock on the source is in the memory of one process. `bentod sshd`
+is another process with its own lifecycle manager, and it starts a stopped
+instance on connect.
+
+**Fix.** A lock that both processes take, such as a file lock beside the overlay.
+
+**Meanwhile.** Do not connect to an instance while it is copied.
