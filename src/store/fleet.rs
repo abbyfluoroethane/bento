@@ -1,11 +1,12 @@
 //! Machines, slots, and the image versions each machine holds.
 
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr};
 
 use rusqlite::{OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize};
 
 use super::{Store, all, first, one};
+use crate::config::Config;
 use crate::error::{Result, bail};
 use crate::net::{self, MachineNetwork};
 use crate::types::{Arch, Checksum, Host, HostId, ImageSource, Prefix, Time, Visibility};
@@ -308,9 +309,9 @@ impl Store {
         &self,
         host: HostId,
         controller: HostId,
-        private_range: Prefix,
-        high_ports: (u16, u16),
+        config: &Config,
     ) -> Result<MachineNetwork> {
+        let private_range = config.private_range;
         let hosts = self.hosts()?;
         let underlay =
             |id: HostId| hosts.iter().find(|host| host.id == id).and_then(|h| h.underlay);
@@ -321,6 +322,10 @@ impl Store {
         let published =
             self.vms_on(host)?.into_iter().filter(|vm| vm.visibility != Visibility::Off);
         let mut management: Vec<Ipv4Addr> = hosts.iter().filter_map(|host| host.underlay).collect();
+        // A runner can listen on another address than the one for its VMs.
+        management.extend(
+            config.runners.iter().filter_map(|runner| runner.host().parse::<Ipv4Addr>().ok()),
+        );
         management.sort();
         management.dedup();
         Ok(MachineNetwork {
@@ -328,12 +333,21 @@ impl Store {
             runner_prefix: self.runner_prefix()?,
             subnets,
             published: published.map(|vm| (vm.address, vm.http_port)).collect(),
-            high_ports,
+            high_ports: (config.listen.proxy_port_min, config.listen.proxy_port_max),
             remote_slots: slots
                 .filter_map(|(slot, owner, _)| Some((slot, underlay(owner)?)))
                 .collect(),
             frontends: underlay(controller).filter(|_| host != controller).into_iter().collect(),
             management,
+            vm_private_access: config.vm_private_access.clone(),
+            resolvers: config
+                .dns
+                .iter()
+                .filter_map(|address| match address {
+                    IpAddr::V4(address) => Some(*address),
+                    IpAddr::V6(_) => None,
+                })
+                .collect(),
         })
     }
 

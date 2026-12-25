@@ -152,11 +152,21 @@ pub async fn shutdown() {
     }
 }
 
+/// Raises the soft limit on open files to the hard one. systemd gives a service 1024.
+pub fn raise_file_limit() -> Result<()> {
+    use rustix::process::{Resource, getrlimit, setrlimit};
+    let mut limit = getrlimit(Resource::Nofile);
+    limit.current = limit.maximum;
+    setrlimit(Resource::Nofile, limit).context("raise the limit on open files")
+}
+
 /// How long the lease lasts after its last renewal. A controller that dies
 /// blocks the next one for this long.
 const LEASE_TTL: Duration = Duration::from_secs(30);
 
 async fn serve(config: Config) -> Result<()> {
+    // Every request and every open terminal holds a socket.
+    raise_file_limit()?;
     check::require(&config).await?;
     let store = Arc::new(Store::open(&config.db_path)?);
     let holder = random_token();

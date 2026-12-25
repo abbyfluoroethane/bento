@@ -12,11 +12,14 @@ use std::time::{Duration, Instant};
 
 use libvirtd::Libvirtd;
 use reqwest::Method;
-use russh::keys::{HashAlg, PrivateKey, PublicKey};
-use russh::server::{self, Auth, Msg, Server as _};
+use russh::client;
+use russh::keys::{HashAlg, PrivateKey, PrivateKeyWithHashAlg, PublicKey, PublicKeyOrCertificate};
+use russh::server::{self, Auth, Msg, Server as _, VerifiedPublicKey};
 use russh::{Channel, ChannelId};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpSocket, TcpStream};
 
 /// Runs a shell command and returns what it printed.
 pub fn sh(command: &str) -> String {
@@ -137,6 +140,7 @@ impl Fleet {
                  url = 'http://192.168.50.10/base.qcow2'\n"
             ),
         );
+        open_private_networks(&one);
         sh(&format!("chmod -R o+x {}", root.display()));
 
         let mut fleet = Self {
@@ -217,7 +221,7 @@ impl Fleet {
 
     /// Asks the runner directly, as the controller does.
     async fn rpc(&self, epoch: i64, op: Value) -> (u16, String) {
-        let body = json!({ "protocol": 5, "machine_id": null, "epoch": epoch, "op": op });
+        let body = json!({ "protocol": 6, "machine_id": null, "epoch": epoch, "op": op });
         let request = self.http.post("http://192.168.50.11:10443/rpc").json(&body);
         let response = request.send().await.unwrap();
         (response.status().as_u16(), response.text().await.unwrap())
@@ -260,6 +264,13 @@ async fn a_fleet_from_first_start_to_last_delete() {
     a_removal_waits_for_the_build(&fleet).await;
     access_follows_the_shares(&fleet).await;
     people_reach_a_vm(&mut fleet).await;
+    every_kind_of_key_signs_in(&fleet).await;
+    sshd_offers_no_slow_key_exchange(&fleet).await;
+    a_vm_opens_no_channels(&fleet).await;
+    sshd_outlives_running_out_of_descriptors(&fleet).await;
+    one_address_gets_a_few_connections(&fleet).await;
+    a_connection_that_does_not_sign_in_is_cut_off(&fleet).await;
+    the_proxy_guards_the_control_plane(&mut fleet).await;
     a_reboot_brings_back_what_should_run(&mut fleet).await;
 
     for name in ["a", "b", "c"] {
@@ -337,9 +348,107 @@ async fn the_firewall_separates_people(fleet: &Fleet) {
     // This address belongs to the slot of the other machine.
     sh(&format!("{a} ip addr add 10.100.0.200/32 dev eth0"));
     assert!(!reaches(&a, "-I 10.100.0.200 10.100.0.129"), "a VM used an address it was not given");
+    vms_stay_off_private_networks(fleet, &a, &reaches);
+    every_private_access_list_loads(fleet);
 
     let path = format!("/api/instances/{}", bobs["uuid"].as_str().unwrap());
     fleet.ok(2, Method::DELETE, &path, Value::Null).await;
+}
+
+/// The second network holds the runners, which must stay closed all the same.
+const PRIVATE_ACCESS: &str = "vm_private_access = ['172.20.0.0/24', '192.168.50.0/24']";
+const RESOLVER: &str = "172.31.0.53";
+
+/// Opens private networks to VMs, and gives them a resolver on another one.
+/// Only the controller's file has these keys.
+fn open_private_networks(controller: &Machine) {
+    let path = controller.directory.join("bento.toml");
+    let config = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(path, format!("{PRIVATE_ACCESS}\ndns = ['{RESOLVER}']\n{config}")).unwrap();
+}
+
+/// A VM reaches the internet, and of the private networks only what the
+/// operator opened. A device behind machine one stands in for all of them.
+fn vms_stay_off_private_networks(fleet: &Fleet, vm: &str, reaches: &impl Fn(&str, &str) -> bool) {
+    let device = Command::new("unshare").args(["-n", "sleep", "100"]).spawn().unwrap();
+    let pid = device.id();
+    let _device = Process(device);
+    let device = format!("nsenter -t {pid} -n");
+    sh(&format!(
+        "until [ $(readlink /proc/{pid}/ns/net) != $(readlink /proc/self/ns/net) ]; do sleep 0.05; done
+         set -e
+         ip link add device type veth peer name eth0 netns {pid}
+         ip addr add 192.168.77.1/24 dev device
+         ip link set device up
+         echo 1 > /proc/sys/net/ipv4/conf/device/forwarding
+         {device} ip addr add 192.168.77.20/24 dev eth0
+         {device} ip link set eth0 up"
+    ));
+    // Cloud metadata, a Tailscale address, a stand-in for the internet, the
+    // two open networks, and the resolver.
+    let elsewhere = ["169.254.169.254", "100.64.0.7", "203.0.113.7", "172.20.0.7", "192.168.50.99"];
+    for address in elsewhere.into_iter().chain([RESOLVER]) {
+        sh(&format!("{device} ip addr add {address}/32 dev eth0"));
+        sh(&format!("ip route add {address}/32 via 192.168.77.20"));
+    }
+
+    for closed in ["192.168.77.20", "169.254.169.254", "100.64.0.7", RESOLVER] {
+        assert!(!reaches(vm, closed), "a VM reached {closed}");
+    }
+    for open in ["203.0.113.7", "172.20.0.7", "192.168.50.99"] {
+        assert!(reaches(vm, open), "a VM did not reach {open}");
+    }
+    assert!(!reaches(vm, "192.168.50.11"), "vm_private_access opened a runner");
+
+    // The device notes each port that a packet arrives on.
+    sh(&format!(
+        "{device} nft -f - <<'END'
+         table ip seen {{
+             set ports {{ type inet_proto . inet_service; flags dynamic; }}
+             chain input {{
+                 type filter hook input priority filter;
+                 meta l4proto {{ tcp, udp }} add @ports {{ meta l4proto . th dport }}
+             }}
+         }}
+END"
+    ));
+    for port in [53, 54] {
+        for protocol in ["udp", "tcp"] {
+            // Nothing listens, and a dropped TCP connection only times out.
+            let send = format!("echo >/dev/{protocol}/{RESOLVER}/{port}");
+            sh(&format!("{vm} timeout 1 bash -c '{send}' 2>/dev/null || true"));
+        }
+    }
+    let seen = sh(&format!("{device} nft list set ip seen ports"));
+    assert!(seen.contains("udp . 53") && seen.contains("tcp . 53"), "no DNS: {seen}");
+    assert!(!seen.contains(". 54"), "a VM reached another port of the resolver: {seen}");
+
+    // A runner gets both keys from the controller, and the plan shows them.
+    let there = sh(&format!("{} nft list table inet bento", fleet.enter));
+    for table in [there, fleet.command("slots plan two")] {
+        assert!(table.contains("172.20.0.0/24") && table.contains(RESOLVER), "{table}");
+    }
+}
+
+/// nft must load the table whatever the operator lists, or a machine keeps its
+/// old one.
+fn every_private_access_list_loads(fleet: &Fleet) {
+    let path = fleet.one.directory.join("bento.toml");
+    let config = std::fs::read_to_string(&path).unwrap();
+    let nested = "'192.168.0.0/24', '192.168.0.0/16', '192.168.0.0/24', '192.168.1.1/32'";
+    for (range, open) in [
+        ("10.100.0.0/16", ""),
+        ("10.100.0.0/16", nested),
+        ("203.0.113.0/24", "'10.0.0.0/24', '10.0.0.0/8'"),
+    ] {
+        let keys = format!("private_range = '{range}'\nvm_private_access = [{open}]");
+        std::fs::write(&path, config.replacen(PRIVATE_ACCESS, &keys, 1)).unwrap();
+        let plan = fleet.command("slots plan two");
+        let table = &plan[plan.find("table inet bento").unwrap()..];
+        std::fs::write(fleet.root.join("plan.nft"), table).unwrap();
+        sh(&format!("unshare -n nft -f {}/plan.nft", fleet.root.display()));
+    }
+    std::fs::write(path, config).unwrap();
 }
 
 async fn a_failed_create_leaves_nothing(fleet: &Fleet) {
@@ -456,7 +565,8 @@ async fn people_reach_a_vm(fleet: &mut Fleet) {
     let ssh = tokio::net::TcpListener::bind("10.100.0.2:22").await.unwrap();
     tokio::spawn(async move {
         let key = PrivateKey::random(&mut rand::rng(), russh::keys::Algorithm::Ed25519).unwrap();
-        let config = server::Config { keys: vec![key], ..server::Config::default() };
+        let mut config = server::Config::default();
+        config.keys = vec![key];
         Guest(known).run_on_socket(Arc::new(config), &ssh).await.unwrap();
     });
     let web = tokio::net::TcpListener::bind("10.100.0.2:8000").await.unwrap();
@@ -504,6 +614,272 @@ async fn people_reach_a_vm(fleet: &mut Fleet) {
     let (status, seen) = visit(10443).await;
     assert!(status == 200 && seen.contains("mine=1") && !seen.contains("bento_session"), "{seen}");
     assert_eq!(visit(3000).await.0, 302);
+}
+
+/// The dashboard's side of the proxy: everything still works through it, and
+/// a body that does not arrive stays there.
+async fn the_proxy_guards_the_control_plane(fleet: &mut Fleet) {
+    restart_with_sign_in_and_mcp(fleet).await;
+    let session = sign_in_through_the_proxy(fleet).await;
+    an_app_connects_through_the_proxy(fleet, &session).await;
+    the_terminal_and_the_download_pass_the_proxy(fleet, &session).await;
+    tokio::join!(slow_bodies_stay_at_the_proxy(fleet), a_vm_takes_a_long_upload(fleet));
+}
+
+/// A sign-in provider that says everyone is `sub-ada`. The code it gets back
+/// is the nonce it has to sign.
+async fn sign_in_provider() -> &'static str {
+    const ISSUER: &str = "http://127.0.0.1:18080";
+    let discovery = json!({
+        "issuer": ISSUER,
+        "authorization_endpoint": format!("{ISSUER}/authorize"),
+        "token_endpoint": format!("{ISSUER}/token"),
+        "jwks_uri": format!("{ISSUER}/keys"),
+    });
+    let secret = [7_u8; 32];
+    let k = base64::Engine::encode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, secret);
+    let keys = json!({ "keys": [{ "kty": "oct", "k": k }] });
+    let token = async move |axum::Form(form): axum::Form<Vec<(String, String)>>| {
+        let nonce = form.into_iter().find(|(name, _)| name == "code").unwrap().1;
+        let claims = json!({
+            "iss": ISSUER, "aud": "bento", "exp": 4_000_000_000_u64,
+            "sub": "sub-ada", "nonce": nonce,
+        });
+        let header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::HS256);
+        let key = jsonwebtoken::EncodingKey::from_secret(&secret);
+        let id_token = jsonwebtoken::encode(&header, &claims, &key).unwrap();
+        axum::Json(json!({ "id_token": id_token }))
+    };
+    let provider = axum::Router::new()
+        .route(
+            "/.well-known/openid-configuration",
+            axum::routing::get(async move || axum::Json(discovery)),
+        )
+        .route("/keys", axum::routing::get(async move || axum::Json(keys)))
+        .route("/token", axum::routing::post(token));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:18080").await.unwrap();
+    tokio::spawn(async { axum::serve(listener, provider).await.unwrap() });
+    ISSUER
+}
+
+/// Starts the controller again, last in `services`, with the soft limit on
+/// open files that systemd gives.
+async fn restart_with_sign_in_and_mcp(fleet: &mut Fleet) {
+    let issuer = sign_in_provider().await;
+    let path = fleet.one.directory.join("bento.toml");
+    let mut config = std::fs::read_to_string(&path).unwrap();
+    config += &format!(
+        "[oidc]\nissuer = '{issuer}'\nclient_id = 'bento'\nclient_secret = 's'\n\
+         [mcp]\nenabled = true\n"
+    );
+    std::fs::write(&path, config).unwrap();
+    let database = rusqlite::Connection::open(fleet.one.directory.join("bento.db")).unwrap();
+    database.execute("UPDATE users SET oidc_subject = 'sub-ada' WHERE id = 1", []).unwrap();
+
+    // The second process, after the other runner. It gives up its lease.
+    let mut old = fleet.services.remove(1);
+    sh(&format!("kill {}", old.0.id()));
+    assert!(old.0.wait().unwrap().success());
+    let serve = fleet.one.bentod("prlimit --nofile=1024:", "serve");
+    let limits = format!("/proc/{}/limits", serve.0.id());
+    fleet.services.push(serve);
+    eventually("the control plane", async || {
+        fleet.http.get("http://127.0.0.1:10080/access/x").send().await.is_ok()
+    })
+    .await;
+    let limits = std::fs::read_to_string(limits).unwrap();
+    let files = limits.lines().find(|line| line.starts_with("Max open files")).unwrap();
+    let files: Vec<&str> = files.split_whitespace().collect();
+    assert_eq!(files[3], files[4], "serve raises its soft limit to the hard one: {files:?}");
+}
+
+/// A request to the dashboard's host name, through the proxy.
+fn dashboard(fleet: &Fleet, method: Method, path: &str) -> reqwest::RequestBuilder {
+    let url = format!("http://127.0.0.1:10443{path}");
+    let request = fleet.http.request(method, url).header("host", "bento.test");
+    request.timeout(Duration::from_secs(5))
+}
+
+/// The login redirect and the callback. Returns the session's cookie.
+async fn sign_in_through_the_proxy(fleet: &Fleet) -> String {
+    eventually("sign-in", async || {
+        let response = dashboard(fleet, Method::GET, "/login").send().await.unwrap();
+        response.status() == 302
+    })
+    .await;
+    let login = dashboard(fleet, Method::GET, "/login").send().await.unwrap();
+    let to = reqwest::Url::parse(login.headers()["location"].to_str().unwrap()).unwrap();
+    let query = |name: &str| to.query_pairs().find(|(key, _)| key == name).unwrap().1.into_owned();
+    let cookie = login.headers()["set-cookie"].to_str().unwrap().split(';').next().unwrap();
+    let path = format!("/callback?state={}&code={}", query("state"), query("nonce"));
+    let back = dashboard(fleet, Method::GET, &path).header("cookie", cookie).send().await.unwrap();
+    assert_eq!(back.status(), 302);
+    let cookies = back.headers().get_all("set-cookie").iter();
+    let session = cookies.filter_map(|value| value.to_str().unwrap().split(';').next());
+    session.into_iter().find(|c| c.starts_with("bento_session=")).unwrap().to_owned()
+}
+
+/// The OAuth flow of an MCP app, and a call of a tool.
+async fn an_app_connects_through_the_proxy(fleet: &Fleet, session: &str) {
+    // In pieces, so that it goes in chunks.
+    let register = br#"{"redirect_uris":["http://localhost/cb"]}"#;
+    let pieces = register.chunks(8).map(Ok::<_, std::io::Error>);
+    let response = dashboard(fleet, Method::POST, "/oauth/register")
+        .header("content-type", "application/json")
+        .body(reqwest::Body::wrap_stream(futures_util::stream::iter(pieces)))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 201);
+    let client: Value = response.json().await.unwrap();
+    let client = client["client_id"].as_str().unwrap();
+
+    let verifier = "v".repeat(43);
+    let challenge = base64::Engine::encode(
+        &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+        Sha256::digest(&verifier),
+    );
+    let path = format!(
+        "/oauth/authorize?response_type=code&client_id={client}&redirect_uri=http://localhost/cb\
+         &code_challenge={challenge}&code_challenge_method=S256"
+    );
+    let request = dashboard(fleet, Method::GET, &path).header("cookie", session);
+    let consent = request.send().await.unwrap();
+    let location = consent.headers()["location"].to_str().unwrap();
+    let id = location.strip_prefix("/authorize-app?request=").expect(location);
+    let approve = dashboard(fleet, Method::POST, &format!("/api/mcp/requests/{id}"))
+        .header("cookie", session)
+        .header("origin", "https://bento.test")
+        .json(&json!({ "approve": true }));
+    let answer: Value = approve.send().await.unwrap().json().await.unwrap();
+    let redirect = reqwest::Url::parse(answer["redirect"].as_str().unwrap()).unwrap();
+    let code = redirect.query_pairs().find(|(name, _)| name == "code").unwrap().1;
+
+    let form = format!(
+        "grant_type=authorization_code&client_id={client}&code={code}\
+         &code_verifier={verifier}&redirect_uri=http://localhost/cb"
+    );
+    let token = dashboard(fleet, Method::POST, "/oauth/token")
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body(form);
+    let token: Value = token.send().await.unwrap().json().await.unwrap();
+    let call = dashboard(fleet, Method::POST, "/mcp")
+        .bearer_auth(token["access_token"].as_str().expect("an access token"))
+        .header("accept", "application/json, text/event-stream")
+        .json(&json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": { "name": "list_vms", "arguments": {} },
+        }));
+    let response = call.send().await.unwrap();
+    let (status, said) = (response.status(), response.text().await.unwrap());
+    assert!(status == 200 && said.contains("10.100.0.2"), "{status} {said}");
+}
+
+async fn the_terminal_and_the_download_pass_the_proxy(fleet: &Fleet, session: &str) {
+    let request = dashboard(fleet, Method::GET, "/api/db.sqlite").header("cookie", session);
+    let database = request.send().await.unwrap().bytes().await.unwrap();
+    assert!(database.starts_with(b"SQLite format 3\0"), "{database:?}");
+
+    // `b` is stopped, so its terminal says that and closes, with code 4409.
+    let id = fleet.vm("b").await["uuid"].as_str().unwrap().to_owned();
+    let mut socket = through_the_proxy(&format!(
+        "GET /vm/{id}/terminal/ws HTTP/1.1\r\nHost: bento.test\r\nOrigin: https://bento.test\r\n\
+         Cookie: {session}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\
+         Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+    ))
+    .await;
+    let mut said = Vec::new();
+    eventually("the terminal's answer", async || {
+        socket.read_buf(&mut said).await.unwrap();
+        said.windows(4).any(|w| w[0] == 0x88 && w[2..] == 4409_u16.to_be_bytes())
+    })
+    .await;
+    assert!(said.starts_with(b"HTTP/1.1 101"));
+}
+
+/// Opens a connection to the proxy and sends the start of a request.
+async fn through_the_proxy(start: &str) -> tokio::net::TcpStream {
+    let mut socket = tokio::net::TcpStream::connect("127.0.0.1:10443").await.unwrap();
+    socket.write_all(start.as_bytes()).await.unwrap();
+    socket
+}
+
+/// Everything the proxy says until it closes.
+async fn until_closed(socket: &mut (impl tokio::io::AsyncRead + Unpin)) -> String {
+    let mut said = Vec::new();
+    let all = async { while socket.read_buf(&mut said).await.is_ok_and(|read| read > 0) {} };
+    tokio::time::timeout(Duration::from_secs(20), all).await.expect("the proxy closes");
+    String::from_utf8_lossy(&said).into_owned()
+}
+
+/// The control plane has few descriptors. Requests whose bodies do not arrive
+/// must not take them.
+async fn slow_bodies_stay_at_the_proxy(fleet: &Fleet) {
+    // Started last, by `restart_with_sign_in_and_mcp`.
+    let serve = fleet.services.last().unwrap().0.id();
+    sh(&format!("prlimit --pid {serve} --nofile=64:"));
+
+    let head = "POST /oauth/token HTTP/1.1\r\nHost: bento.test\r\n\
+                Content-Type: application/x-www-form-urlencoded\r\n";
+    let started = Instant::now();
+    let mut held = Vec::new();
+    for _ in 0..100 {
+        held.push(through_the_proxy(&format!("{head}Content-Length: 1000\r\n\r\ncode=")).await);
+    }
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let who = dashboard(fleet, Method::GET, "/api/whoami")
+        .header("x-bento-internal", &fleet.key)
+        .header("x-bento-user", 1);
+    let answer = who.send().await.expect("the control plane still answers");
+    assert_eq!(answer.status(), 200);
+
+    // Too large is refused at once, by its length or by what arrived.
+    let mut long = through_the_proxy(&format!("{head}Content-Length: 1000000\r\n\r\n")).await;
+    assert!(until_closed(&mut long).await.starts_with("HTTP/1.1 413"));
+    let chunk = "x".repeat((64 << 10) + 1);
+    let chunked = format!("{head}Transfer-Encoding: chunked\r\n\r\n20000\r\n{chunk}");
+    let mut long = through_the_proxy(&chunked).await;
+    assert!(until_closed(&mut long).await.starts_with("HTTP/1.1 413"));
+
+    // The deadline is for the whole body: a byte now and then does not move it.
+    let (mut read, mut write) = held.pop().unwrap().into_split();
+    let trickle = tokio::spawn(async move {
+        while write.write_all(b"x").await.is_ok() {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    });
+    let said = until_closed(&mut read).await;
+    assert!(said.starts_with("HTTP/1.1 408"), "{said}");
+    trickle.abort();
+    for socket in &mut held {
+        let said = until_closed(socket).await;
+        assert!(said.starts_with("HTTP/1.1 408") && said.contains("connection: close"), "{said}");
+    }
+    let took = started.elapsed();
+    assert!(took > Duration::from_secs(9) && took < Duration::from_secs(20), "{took:?}");
+    sh(&format!("prlimit --pid {serve} --nofile=1024:"));
+}
+
+/// A VM's requests have no limit and no deadline: an upload larger and slower
+/// than the dashboard would take arrives whole.
+async fn a_vm_takes_a_long_upload(fleet: &Fleet) {
+    let site = tokio::net::TcpListener::bind("10.100.0.2:8001").await.unwrap();
+    let count = async |body: axum::body::Bytes| body.len().to_string();
+    let router =
+        axum::Router::new().fallback(count).layer(axum::extract::DefaultBodyLimit::disable());
+    tokio::spawn(async { axum::serve(site, router).await.unwrap() });
+    assert_eq!(fleet.act("a", "port", json!({ "port": 8001 })).await.0, 200);
+
+    let pieces = futures_util::stream::unfold(0, async |sent| {
+        if sent == 2 {
+            return None;
+        }
+        tokio::time::sleep(Duration::from_secs(11 * sent)).await;
+        Some((Ok::<_, std::io::Error>(vec![0_u8; 4 << 20]), sent + 1))
+    });
+    let request = fleet.http.post("http://127.0.0.1:10443/").header("host", "a.bento.test");
+    let response = request.body(reqwest::Body::wrap_stream(pieces)).send().await.unwrap();
+    assert_eq!(response.text().await.unwrap(), (8 << 20).to_string());
 }
 
 /// A request can wait behind a long build. A controller that was replaced
@@ -558,8 +934,13 @@ impl server::Server for Guest {
 struct GuestLogin(String);
 impl server::Handler for GuestLogin {
     type Error = russh::Error;
-    async fn auth_publickey(&mut self, user: &str, key: &PublicKey) -> Result<Auth, Self::Error> {
-        let known = user == "bento" && key.fingerprint(HashAlg::Sha256).to_string() == self.0;
+    async fn auth_publickey(
+        &mut self,
+        user: &str,
+        key: VerifiedPublicKey<'_>,
+    ) -> Result<Auth, Self::Error> {
+        let fingerprint = key.public_key.fingerprint(HashAlg::Sha256).to_string();
+        let known = user == "bento" && fingerprint == self.0;
         Ok(if known { Auth::Accept } else { Auth::reject() })
     }
     async fn channel_open_session(
@@ -578,12 +959,174 @@ impl server::Handler for GuestLogin {
         session: &mut server::Session,
     ) -> Result<(), Self::Error> {
         session.channel_success(channel)?;
+        if command == b"open channels" {
+            open_channels(session.handle(), channel);
+            return Ok(());
+        }
         let command = String::from_utf8_lossy(command);
         session.data(channel, format!("guest ran: {command}").into_bytes())?;
         session.exit_status_request(channel, if command == "exit" { 7 } else { 0 })?;
         session.eof(channel)?;
         session.close(channel)
     }
+}
+
+/// `ssh TARGET@bento COMMAND` with a key in the test directory, and all that it
+/// printed.
+fn ssh_with(fleet: &Fleet, key: &str, options: &str, target: &str, command: &str) -> String {
+    // `ssh` keeps the first value of an option.
+    sh(&format!(
+        "timeout 10 ssh -F none {options} -p 2222 -i {} -o IdentitiesOnly=yes \
+         -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR \
+         {target}@127.0.0.1 {command} 2>&1 || true",
+        fleet.root.join(key).display()
+    ))
+}
+
+/// Ed25519 is the key of every other step.
+async fn every_kind_of_key_signs_in(fleet: &Fleet) {
+    for (kind, algorithm) in [
+        ("rsa -b 3072", "rsa-sha2-512"),
+        ("rsa -b 2048", "rsa-sha2-256"),
+        ("ecdsa -b 256", "ecdsa-sha2-nistp256"),
+        ("ecdsa -b 384", "ecdsa-sha2-nistp384"),
+        ("ecdsa -b 521", "ecdsa-sha2-nistp521"),
+    ] {
+        let key = fleet.root.join(algorithm);
+        sh(&format!("ssh-keygen -q -t {kind} -N '' -f {}", key.display()));
+        let public = std::fs::read_to_string(key.with_extension("pub")).unwrap();
+        fleet.ok(1, Method::POST, "/api/ssh-keys", json!({ "public_key": public })).await;
+        let option = format!("-o PubkeyAcceptedAlgorithms={algorithm}");
+        let said = ssh_with(fleet, algorithm, &option, "x", "whoami");
+        assert!(said.contains("ada"), "{algorithm}: {said}");
+    }
+}
+
+/// A large Diffie-Hellman group costs the server a third of a second of CPU,
+/// and anyone can ask for it before signing in.
+async fn sshd_offers_no_slow_key_exchange(fleet: &Fleet) {
+    for kex in [
+        "diffie-hellman-group14-sha256",
+        "diffie-hellman-group16-sha512",
+        "diffie-hellman-group18-sha512",
+        "diffie-hellman-group-exchange-sha256",
+    ] {
+        let option = format!("-o KexAlgorithms={kex} -o LogLevel=INFO");
+        let said = ssh_with(fleet, "ada", &option, "x", "whoami");
+        assert!(said.contains("no matching key exchange method"), "{kex}: {said}");
+    }
+}
+
+/// Root in a VM controls its SSH server, which may open channels to whoever
+/// logs in. Each one that is taken costs memory until the connection ends.
+async fn a_vm_opens_no_channels(fleet: &Fleet) {
+    assert_eq!(ssh_with(fleet, "ada", "", "a", "'open channels'"), "accepted 0");
+}
+
+/// The guest's side of that: it tries every kind of channel, and says how many
+/// were taken.
+fn open_channels(to: server::Handle, id: ChannelId) {
+    tokio::spawn(async move {
+        let taken = [
+            to.channel_open_session().await.is_ok(),
+            to.channel_open_agent().await.is_ok(),
+            to.channel_open_x11("127.0.0.1", 1).await.is_ok(),
+            to.channel_open_direct_tcpip("host", 1, "127.0.0.1", 1).await.is_ok(),
+            to.channel_open_forwarded_tcpip("host", 1, "127.0.0.1", 1).await.is_ok(),
+            to.channel_open_direct_streamlocal("/socket").await.is_ok(),
+            to.channel_open_forwarded_streamlocal("/socket").await.is_ok(),
+        ];
+        let count = taken.into_iter().filter(|&taken| taken).count();
+        let _ = to.data(id, format!("accepted {count}").into_bytes()).await;
+        let _ = to.exit_status_request(id, 0).await;
+        let _ = to.eof(id).await;
+        let _ = to.close(id).await;
+    });
+}
+
+/// `accept` fails when the process has no descriptor left. That must not end
+/// it, and every session with it.
+async fn sshd_outlives_running_out_of_descriptors(fleet: &Fleet) {
+    let is_sshd =
+        |pid: &u32| std::fs::read(format!("/proc/{pid}/cmdline")).unwrap().ends_with(b"\0sshd\0");
+    let sshd = fleet.services.iter().map(|service| service.0.id()).find(is_sshd).unwrap();
+    let soft = sh(&format!("prlimit --pid {sshd} --nofile --noheadings --output SOFT"));
+    sh(&format!("prlimit --pid {sshd} --nofile=1:"));
+    let _waiting = TcpStream::connect("127.0.0.1:2222").await.unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    sh(&format!("prlimit --pid {sshd} --nofile={}:", soft.trim()));
+    let said = ssh_with(fleet, "ada", "", "x", "whoami");
+    assert!(said.contains("ada"), "{said}");
+}
+
+/// A connection to the SSH frontend from one of the loopback addresses.
+async fn connect_from(address: &str) -> TcpStream {
+    let socket = TcpSocket::new_v4().unwrap();
+    socket.bind(format!("{address}:0").parse().unwrap()).unwrap();
+    socket.connect("127.0.0.1:2222".parse().unwrap()).await.unwrap()
+}
+
+/// Whether the server says hello, and does not just close.
+async fn greeted(connection: &mut TcpStream) -> bool {
+    matches!(connection.read(&mut [0]).await, Ok(1))
+}
+
+/// Takes any host key.
+struct Trusting;
+impl client::Handler for Trusting {
+    type Error = russh::Error;
+    async fn check_server_key(&mut self, _: &PublicKeyOrCertificate) -> Result<bool, Self::Error> {
+        Ok(true)
+    }
+}
+
+/// Signs in to the SSH frontend as ada, and stays.
+async fn stay_signed_in(fleet: &Fleet) -> client::Handle<Trusting> {
+    let config = Arc::new(client::Config::default());
+    let mut connection = client::connect(config, "127.0.0.1:2222", Trusting).await.unwrap();
+    let key = russh::keys::load_secret_key(fleet.root.join("ada"), None).unwrap();
+    let key = PrivateKeyWithHashAlg::new(Arc::new(key), None);
+    assert!(connection.authenticate_publickey("x", key).await.unwrap().success());
+    connection
+}
+
+/// Connections that nobody signed in on must not crowd out other people.
+async fn one_address_gets_a_few_connections(fleet: &Fleet) {
+    let mut idle = Vec::new();
+    for _ in 0..16 {
+        let mut connection = connect_from("127.0.0.2").await;
+        assert!(greeted(&mut connection).await);
+        idle.push(connection);
+    }
+    assert!(!greeted(&mut connect_from("127.0.0.2").await).await, "a 17th connection was served");
+    let said = ssh_with(fleet, "ada", "", "x", "whoami");
+    assert!(said.contains("ada"), "{said}");
+    drop(idle);
+    eventually("the places", async || greeted(&mut connect_from("127.0.0.2").await).await).await;
+
+    // Signing in gives the place back.
+    let mut sessions = Vec::new();
+    for _ in 0..20 {
+        sessions.push(stay_signed_in(fleet).await);
+    }
+}
+
+/// Neither silence nor half a key exchange keeps a connection open.
+async fn a_connection_that_does_not_sign_in_is_cut_off(fleet: &Fleet) {
+    let user = stay_signed_in(fleet).await;
+    let silent = connect_from("127.0.0.3").await;
+    // This one stops in the middle of the key exchange.
+    let mut stalled = connect_from("127.0.0.3").await;
+    stalled.write_all(b"SSH-2.0-stalled\r\n").await.unwrap();
+    let started = Instant::now();
+    let closed = async |mut connection: TcpStream| {
+        let mut received = Vec::new();
+        let read = connection.read_to_end(&mut received);
+        tokio::time::timeout(Duration::from_secs(40), read).await.expect("still open").unwrap();
+    };
+    tokio::join!(closed(silent), closed(stalled));
+    assert!(started.elapsed() > Duration::from_secs(25), "cut off too soon");
+    user.channel_open_session().await.expect("a user was cut off too");
 }
 
 /// Serves the API of a simulated fleet for work on the dashboard:

@@ -49,6 +49,12 @@ a VM can be created when `bentod images` shows a holder.
 | `runner.listen` | `127.0.0.1:10443` | the controller |
 
 - If the machine's own sshd has port 22, move one of the two.
+- Before a registered key signs in, `sshd` serves 16 connections from one address
+  (an IPv6 /64) and 512 in all, each for 30 seconds, or 3.5 minutes while a link
+  waits. A forwarder or NAT in front makes everyone one address.
+- SSH key exchange is `curve25519-sha256` or `mlkem768x25519-sha256`, from users
+  and to VMs. Diffie-Hellman is not offered, so a client in FIPS mode cannot
+  connect.
 - The proxy logs each high port that another program holds, and serves the rest.
 
 > **The runner port has no authentication.** Whoever reaches it controls the
@@ -62,6 +68,17 @@ a VM can be created when `bentod images` shows a holder.
 
 Bento's own nftables table, `inet bento`, keeps VMs away from the runner port,
 from the machines, and from the VMs of other people.
+
+**VMs reach the internet, not your networks.** A VM cannot open a connection to a
+private or special-use IPv4 address: your LAN, Tailscale (`100.64.0.0/10`),
+link-local addresses such as cloud metadata, and the like. Name the networks it
+may reach in `vm_private_access`, on the controller. A resolver from `dns` with a
+private address needs no entry: VMs reach its port 53 and nothing else there.
+
+The machines stay closed whatever these keys say, so a resolver on one of them
+does not answer VMs. Bento knows a machine by the addresses in its `[[runners]]`
+entry (`underlay`, and `endpoint` when that is an IPv4 address). Its other
+addresses are ordinary ones, which `vm_private_access` can open.
 
 **The host firewall must forward VM traffic between machines.** A `drop` or
 `reject` in any nftables table is final, whatever Bento's table accepts. With
@@ -197,8 +214,12 @@ first, and then restart them together.** VMs run on throughout.
 ### From 0.9 to 0.10
 
 0.10 uses the same database, disks, keys, and configuration, and it takes over
-running VMs. Upgrade all machines together (protocol 3 or 4 to 5).
+running VMs. Upgrade all machines together (protocol 3 or 4 to 6).
 
+- **VMs no longer reach private networks** (section 2). If yours used the LAN,
+  list it in `vm_private_access`. Connections that are open at the upgrade stay
+  open. 0.9 refuses a config file with a key it does not know, so remove this one
+  before going back.
 - On the controller, `systemctl disable --now bentod-runner`: `serve` does that work
   now. Keep its `[[runners]]` entry, and check that the endpoint is exactly its
   `runner.listen` address.

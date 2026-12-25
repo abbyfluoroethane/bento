@@ -14,7 +14,8 @@ use axum::body::Body;
 use axum::response::{Html, IntoResponse};
 use http::header::{self, HeaderMap, HeaderName, HeaderValue};
 use http::{Request, Response, StatusCode, Uri};
-use hyper::body::Incoming;
+use http_body_util::BodyExt;
+use hyper::body::{Body as _, Incoming};
 use hyper::service::service_fn;
 use hyper_util::client::legacy::Client;
 use hyper_util::client::legacy::connect::HttpConnector;
@@ -33,6 +34,11 @@ const RECHECK_EVERY: Duration = Duration::from_secs(30);
 /// How stale `last_seen_at` may get. Writing it for every request would make
 /// every request a database write.
 const SEEN_EVERY: Duration = Duration::from_secs(60);
+/// The largest body the control plane is sent. Its routes take small JSON and
+/// forms, and an SSH key is the longest thing a person pastes into one.
+const BODY_LIMIT: usize = 64 << 10;
+/// How long a visitor has to send all of it.
+const BODY_DEADLINE: Duration = Duration::from_secs(10);
 
 struct Proxy {
     config: Config,
@@ -54,7 +60,7 @@ pub async fn serve(config: Config) -> Result<()> {
     let proxy = Arc::new(Proxy { config, store, client, control });
 
     // One listener for each port, about 7000. The default limit is 1024.
-    raise_file_limit()?;
+    crate::raise_file_limit()?;
     let listen = &proxy.config.listen;
     if !listen.https.ip().is_loopback() {
         tracing::warn!(address = %listen.https, "the proxy speaks plain HTTP; keep it behind a TLS terminator");
@@ -80,13 +86,6 @@ pub async fn serve(config: Config) -> Result<()> {
     // Every connection holds a receiver until it is done.
     let _ = tokio::time::timeout(Duration::from_secs(5), stop.closed()).await;
     Ok(())
-}
-
-fn raise_file_limit() -> Result<()> {
-    use rustix::process::{Resource, getrlimit, setrlimit};
-    let mut limit = getrlimit(Resource::Nofile);
-    limit.current = limit.maximum;
-    setrlimit(Resource::Nofile, limit).context("raise the limit on open files")
 }
 
 async fn accept(proxy: Arc<Proxy>, listener: TcpListener, mut stopping: watch::Receiver<bool>) {
@@ -224,6 +223,13 @@ impl Proxy {
         let asked = request.headers().clone();
         if vm.is_some() {
             strip_credentials(request.headers_mut());
+        } else {
+            let whole = tokio::time::timeout(BODY_DEADLINE, read_whole(request));
+            request = match whole.await.unwrap_or(Err(StatusCode::REQUEST_TIMEOUT)) {
+                Ok(request) => request,
+                // The rest of the body may still come, so this is the end.
+                Err(status) => return (status, [(header::CONNECTION, "close")]).into_response(),
+            };
         }
         clean(request.headers_mut(), upgrade.as_ref());
         let path = request.uri().path_and_query().map_or("/", |path| path.as_str());
@@ -271,6 +277,31 @@ impl Proxy {
             }
         }
     }
+}
+
+/// Reads all of a request for the control plane, before a connection to it is
+/// used. It has few file descriptors, and a body that never comes would hold
+/// one. Here it holds only the proxy's. A VM's requests stay streamed: people
+/// upload large files to their sites.
+async fn read_whole(request: Request<Body>) -> Result<Request<Body>, StatusCode> {
+    let (mut head, mut body) = request.into_parts();
+    let too_large = StatusCode::PAYLOAD_TOO_LARGE;
+    if body.size_hint().lower() > BODY_LIMIT as u64 {
+        return Err(too_large);
+    }
+    // Copied as it comes. A piece that is kept holds its whole read buffer, so
+    // a body sent a byte at a time would take thousands of times its size.
+    let mut whole = Vec::new();
+    while let Some(frame) = body.frame().await {
+        let Ok(data) = frame.map_err(|_| StatusCode::BAD_REQUEST)?.into_data() else { continue };
+        if whole.len() + data.len() > BODY_LIMIT {
+            return Err(too_large);
+        }
+        whole.extend_from_slice(&data);
+    }
+    // The client writes the true length, also for a body that came in chunks.
+    head.headers.remove(header::CONTENT_LENGTH);
+    Ok(Request::from_parts(head, Body::from(whole)))
 }
 
 fn hidden() -> Response<Body> {
