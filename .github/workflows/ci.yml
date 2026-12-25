@@ -8,237 +8,105 @@ on:
   pull_request:
   workflow_dispatch:
 
-# A new push to a branch cancels the run still going for the old one.
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 env:
   CARGO_TERM_COLOR: always
-  # A backtrace turns a bare panic in the end-to-end suite into something
-  # a reader can act on.
   RUST_BACKTRACE: 1
 
 jobs:
   test:
-    name: test (${{ matrix.arch }})
+    name: test and build (${{ matrix.arch }})
     runs-on: ${{ matrix.runner }}
     strategy:
-      # One architecture failing must not hide the result of the other.
       fail-fast: false
       matrix:
         include:
-          - arch: x86_64
-            runner: ubuntu-24.04
-          - arch: arm64
-            runner: ubuntu-24.04-arm
-
+          - { arch: x86_64, runner: ubuntu-24.04 }
+          - { arch: aarch64, runner: ubuntu-24.04-arm }
     steps:
       - uses: actions/checkout@v5
 
-      # rust-toolchain.toml pins the channel and the components, and
-      # rustup honours it. Nothing here may name a toolchain: that would
-      # let CI drift away from a local build.
-      - name: Install the pinned toolchain
-        run: |
-          rustup show active-toolchain || rustup toolchain install
-          rustc --version
-          cargo --version
-
+      # rust-toolchain.toml pins the version; nothing here may name one.
+      - run: rustup show active-toolchain || rustup toolchain install
       - uses: Swatinem/rust-cache@v2
         with:
           key: ${{ matrix.arch }}
-
-      # The end-to-end suite runs the real overlay and seed-ISO steps, so
-      # it needs the real binaries.
-      - name: Install the host binaries the tests shell out to
-        run: |
-          sudo apt-get update
-          sudo apt-get install --no-install-recommends --yes qemu-utils xorriso
-          qemu-img --version | head -1
-          xorriso --version 2>&1 | head -1
-
-      # `bentod serve` refuses to start when /dev/kvm is absent. The x86_64 runners have the device. The arm64 runners
-      # offer no nested virtualization at all, so they get a stub node:
-      # the end-to-end tier drives a fake libvirtd and never opens the
-      # device, it only checks that the host claims one. A tier that
-      # boots real guests cannot run here at all — see TESTING.md.
-      - name: Provide /dev/kvm for the host requirement check
-        run: |
-          if [ ! -e /dev/kvm ]; then
-            echo "no KVM on this runner; creating a stub device node"
-            sudo mknod /dev/kvm c 10 232
-            sudo chmod 666 /dev/kvm
-          fi
-          ls -l /dev/kvm
-
-      # bentod embeds the dashboard app, which Node builds.
       - uses: actions/setup-node@v5
         with:
-          node-version-file: crates/dashboard/web/package.json
+          node-version-file: web/package.json
           cache: npm
-          cache-dependency-path: crates/dashboard/web/package-lock.json
+          cache-dependency-path: web/package-lock.json
+      - run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends --yes musl-tools qemu-utils nftables iputils-ping
 
-      - name: Build, type-check, and test the dashboard
-        run: make dashboard dashboard-check dashboard-test
+      - run: make dashboard dashboard-check dashboard-test
+      - run: make lint
+      - run: make test
 
-      - name: Check formatting
-        run: cargo fmt --all --check
-
-      - name: Lint
-        run: cargo clippy --workspace --all-targets -- -D warnings
-
-      - name: Unit tests
-        run: cargo test --workspace --lib --bins
-
+      # The suite simulates libvirt and never opens the device; `serve` only
+      # checks that it is there. Ubuntu limits user namespaces.
       - name: End-to-end tests
-        run: cargo test --package bentod --test e2e -- --nocapture
-
-  # One static binary per architecture, so a deployment does not compile on
-  # its own machines. Each builds on a runner of its own architecture, which
-  # needs no cross toolchain.
-  build:
-    name: build (${{ matrix.arch }})
-    runs-on: ${{ matrix.runner }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - arch: x86_64
-            runner: ubuntu-24.04
-          - arch: aarch64
-            runner: ubuntu-24.04-arm
-    env:
-      TARGET: ${{ matrix.arch }}-unknown-linux-musl
-
-    steps:
-      - uses: actions/checkout@v5
-
-      - name: Install the pinned toolchain and the musl target
         run: |
-          rustup show active-toolchain || rustup toolchain install
-          rustup target add "$TARGET"
-          rustc --version
+          [ -e /dev/kvm ] || sudo mknod /dev/kvm c 10 232
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          make e2e
 
-      # musl-gcc compiles the C that is built in: SQLite and ring. The
-      # end-to-end suite needs the other two.
-      - name: Install the musl C compiler and the test tools
-        run: |
-          sudo apt-get update
-          sudo apt-get install --no-install-recommends --yes musl-tools qemu-utils xorriso
-          echo "CC_${TARGET//-/_}=musl-gcc" >> "$GITHUB_ENV"
-
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: musl-${{ matrix.arch }}
-
-      - uses: actions/setup-node@v5
-        with:
-          node-version-file: crates/dashboard/web/package.json
-          cache: npm
-          cache-dependency-path: crates/dashboard/web/package-lock.json
-
-      - name: Build the dashboard
-        run: make dashboard
-
-      - name: Build the static binaries
-        run: cargo build --release --locked --target "$TARGET" --package bentod --package bento-monitor
-
-      # What install.sh takes: the two binaries and BUILD in one directory.
-      # A pull request builds a merge commit that no branch holds, so BUILD
-      # names the commit under review and the pull request.
-      - name: Pack the release directory
+      # musl has its own allocator and resolver, so the suite also runs the
+      # file that ships.
+      - run: make static
+      - name: End-to-end tests of the static binary
         env:
-          PR_HEAD: ${{ github.event.pull_request.head.sha }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
+          BENTO_E2E_BIN: ${{ github.workspace }}/dist/bentod-${{ matrix.arch }}
+        run: make e2e
+      - name: Run it on several distributions
+        run: |
+          for image in debian:12 rockylinux:9 fedora:44 alpine:3; do
+            docker run --rm -v "$PWD/dist:/dist:ro" "$image" "/dist/bentod-${{ matrix.arch }}" --version
+          done
+
+      - name: Pack
         run: |
           name=bento-${{ matrix.arch }}-linux
-          mkdir -p "dist/$name"
-          cp "target/$TARGET/release/bentod" "target/$TARGET/release/bento-monitor" "dist/$name/"
-          commit=$(git rev-parse --short=7 HEAD)
-          [ -z "$PR_HEAD" ] || commit=${PR_HEAD:0:7}-pr$PR_NUMBER
-          BENTO_COMMIT=$commit scripts/build-info.sh "$PWD/dist/$name"
-          cp scripts/install.sh scripts/install-runners.sh bento.example.toml DEPLOYING.md LICENSE "dist/$name/"
-          tar -C dist -czf "dist/$name.tar.gz" "$name"
-          (cd dist && sha256sum "$name.tar.gz" > "$name.tar.gz.sha256")
-          ls -lh "dist/$name" "dist/$name.tar.gz"
-
-      # `bentod` with no known command prints its usage and exits 2, which
-      # proves that it loads and runs. A library it needs, or a libc newer
-      # than the distribution's, would stop it first with 126 or 127.
-      - name: Run the binaries on several distributions
-        run: |
-          for binary in bentod bento-monitor; do
-            file "dist/bento-${{ matrix.arch }}-linux/$binary"
-            if readelf -d "dist/bento-${{ matrix.arch }}-linux/$binary" | grep NEEDED; then
-              echo "$binary is not static"; exit 1
-            fi
-          done
-          for image in debian:12 rockylinux:9 fedora:44 alpine:3; do
-            status=0
-            docker run --rm -v "$PWD/dist/bento-${{ matrix.arch }}-linux:/bento:ro" "$image" \
-              /bento/bentod --help || status=$?
-            echo "$image: exit $status"
-            [ "$status" -eq 0 ] || [ "$status" -eq 2 ] || exit 1
-          done
-
-      # musl has its own resolver and allocator, so the suite drives the
-      # packed file itself and not a glibc build of the same source.
-      - name: End-to-end tests against the packed binary
-        env:
-          BENTO_E2E_BIN: ${{ github.workspace }}/dist/bento-${{ matrix.arch }}-linux/bentod
-        run: |
-          if [ ! -e /dev/kvm ]; then
-            sudo mknod /dev/kvm c 10 232
-            sudo chmod 666 /dev/kvm
-          fi
-          cargo test --release --locked --target "$TARGET" --package bentod --test e2e -- --nocapture
-
+          mkdir "$name"
+          cp "dist/bentod-${{ matrix.arch }}" "$name/bentod"
+          cp scripts/install.sh deploy/*.service bento.example.toml DEPLOYING.md LICENSE "$name/"
+          mkdir pack
+          tar -czf "pack/$name.tar.gz" "$name"
+          (cd pack && sha256sum "$name.tar.gz" > "$name.tar.gz.sha256")
       - uses: actions/upload-artifact@v4
         with:
           name: bento-${{ matrix.arch }}-linux
-          path: |
-            dist/*.tar.gz
-            dist/*.tar.gz.sha256
+          path: pack/*
           if-no-files-found: error
           retention-days: 14
 
-  # Publishes what `build` packed. It compiles nothing, so the files that
-  # were tested are the files that ship.
+  # Publishes the files that were tested. It compiles nothing.
   release:
-    name: release
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [test, build]
+    needs: test
     runs-on: ubuntu-24.04
     permissions:
       contents: write
       id-token: write
       attestations: write
-
     steps:
       - uses: actions/checkout@v5
-
-      - name: Check that the tag is the workspace version
+      - name: Check that the tag is the version
         run: |
-          version=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"$/\1/p' Cargo.toml)
-          [ "$GITHUB_REF_NAME" = "v$version" ] || {
-            echo "tag $GITHUB_REF_NAME does not match version $version in Cargo.toml"; exit 1; }
-
+          version=$(sed -n '0,/^version = "\(.*\)"$/s//\1/p' Cargo.toml)
+          [ "$GITHUB_REF_NAME" = "v$version" ]
       - uses: actions/download-artifact@v4
         with:
           path: dist
           merge-multiple: true
-
-      - name: Check the archives
-        run: cd dist && sha256sum --check ./*.sha256
-
-      # The checksum shows that a file is whole. The attestation shows that
-      # this workflow built it: `gh attestation verify` checks it.
+      - run: cd dist && sha256sum --check ./*.sha256
       - uses: actions/attest-build-provenance@v3
         with:
           subject-path: dist/*.tar.gz
-
-      - name: Publish the release
-        env:
+      - env:
           GH_TOKEN: ${{ github.token }}
         run: gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --generate-notes

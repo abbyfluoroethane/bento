@@ -62,6 +62,14 @@ base_domain = "bento.example.org"
 # Resolvers written into every instance's network configuration. Empty selects the built-in defaults (1.1.1.1, 9.9.9.9).
 #dns = ["1.1.1.1", "9.9.9.9"]
 
+# Private networks that VMs may reach, for example ["192.168.1.0/24"]. By default
+# a VM reaches the internet, its owner's other VMs, and port 53 of a resolver in
+# `dns`, but no private or special-use range: not your LAN, Tailscale, or cloud
+# metadata. The machines of the fleet stay closed whatever this lists. Only the
+# controller needs it. A bentod older than this key refuses to start with it in
+# the file, so remove it before rolling back.
+#vm_private_access = []
+
 # User names with access to the operator-only dashboard controls, such
 # as the database download, the users page, and the configuration page. It does not grant root.
 operators = []
@@ -72,7 +80,7 @@ operators = []
 # every port of that range.
 #http = "127.0.0.1:10080"
 # HTTP proxy main listener. It speaks plain HTTP: a TLS terminator such
-# as Caddy goes in front and forwards here (DEPLOYING.md section 5). Bind it to a private address.
+# as Caddy goes in front and forwards here (DEPLOYING.md section 3). Bind it to a private address.
 #https = "127.0.0.1:10443"
 # SSH frontend.
 #ssh = ":22"
@@ -81,26 +89,22 @@ operators = []
 #proxy_port_max = 9999
 
 [runner]
-# Runner management listener. Set this to this
-# machine's protected LAN or routed VPN address. Never use a wildcard.
-#listen = "192.168.50.10:10443"
-# Durable controller epoch and request outcomes.
+# Where `bentod runner` listens for the controller: this machine's address on a
+# protected LAN or VPN. Never a wildcard, and never a public address: the port
+# has no authentication.
+#listen = "127.0.0.1:10443"
+# The newest controller this machine obeyed is remembered beside this path.
 #fence_db = "/var/lib/bento/runner.db"
-# Stop when the controller and runner clocks differ by more than this.
-#max_clock_skew = "60s"
 
-# Runner endpoints that the controller may call. `underlay` is the
-# next hop other machines use for this machine's guests; it defaults to the
-# host of `endpoint` and must lie outside private_range. To make the controller
-# machine install routes, list it here under any name; the controller adopts the entry into its own
-# row on the first poll.
+# On the controller, and only in a fleet: every machine, this one too. The entry
+# whose endpoint is `runner.listen` above is this machine. `underlay` is where
+# the others send packets for its VMs; the default is the host of `endpoint`.
 #[[runners]]
-#name = "runner-a.example.org"
+#name = "controller"
 #endpoint = "http://192.168.50.10:10443"
-
-# Add one table for each other runner.
+#
 #[[runners]]
-#name = "runner-b.example.org"
+#name = "two"
 #endpoint = "http://192.168.50.11:10443"
 
 # The shape of a `new` without flags. An empty image selects
@@ -135,7 +139,7 @@ enabled = false
 
 # Operator image allowlist. One source for each architecture the
 # image is offered for. Each machine fetches the source for its own
-# architecture with `bentod fetch-images`, verifies it, and stores it by
+# architecture, verifies it, and stores it by
 # checksum. Omit checksum to trust on first use.
 [[images]]
 name = "debian-13"

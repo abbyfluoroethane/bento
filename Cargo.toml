@@ -1,103 +1,58 @@
-[workspace]
-resolver = "3"
-members = [
-    "crates/types",
-    "crates/config",
-    "crates/hostinfo",
-    "crates/store",
-    "crates/hypervisor",
-    "crates/preflight",
-    "crates/images",
-    "crates/cloudinit",
-    "crates/network",
-    "crates/lifecycle",
-    "crates/runner",
-    "crates/proxy",
-    "crates/auth",
-    "crates/api",
-    "crates/dashboard",
-    "crates/sshfront",
-    "crates/cli",
-    "crates/mcp",
-    "bentod",
-    "bento-monitor",
-]
-
-[workspace.package]
-version = "0.9.0"
+[package]
+name = "bentod"
+version = "0.10.0"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/abbyfluoroethane/bento"
 
-# Workspace crates, in dependency order. Nothing here depends on anything below it.
-[workspace.dependencies]
-bento-types = { path = "crates/types" }
-bento-config = { path = "crates/config" }
-bento-hostinfo = { path = "crates/hostinfo" }
-bento-store = { path = "crates/store" }
-bento-hypervisor = { path = "crates/hypervisor" }
-bento-preflight = { path = "crates/preflight" }
-bento-images = { path = "crates/images" }
-bento-cloudinit = { path = "crates/cloudinit" }
-bento-network = { path = "crates/network" }
-bento-lifecycle = { path = "crates/lifecycle" }
-bento-runner = { path = "crates/runner" }
-bento-proxy = { path = "crates/proxy" }
-bento-auth = { path = "crates/auth" }
-bento-api = { path = "crates/api" }
-bento-dashboard = { path = "crates/dashboard" }
-bento-sshfront = { path = "crates/sshfront" }
-bento-cli = { path = "crates/cli" }
-bento-mcp = { path = "crates/mcp" }
-
-# Every TLS user is pinned to the `ring` crypto provider. The host has no
-# cmake and no clang, which aws-lc-rs needs to build; ring builds with cc
-# alone. A dependency that quietly pulls aws-lc-rs back in breaks the
-# build on this host, so keep default-features off wherever the choice
-# is a feature.
+# TLS uses the `ring` provider everywhere: it builds with cc alone, while
+# aws-lc-rs needs cmake and clang. Keep default features off where they
+# would pull aws-lc-rs back in.
+[dependencies]
 anyhow = "1.0.104"
-async-trait = "0.1.92"
-# `ws` is the web terminal. Its tungstenite has no TLS of its
-# own, so it adds no second crypto provider.
 axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "query", "tokio", "form", "ws"] }
 base64 = "0.23.1"
 bytes = "1.12.1"
-futures = "0.3.34"
-hex = "0.4.3"
+futures-util = "0.3.34"
 http = "1.5.0"
 http-body-util = "0.1.5"
+humantime-serde = "1.1.1"
 hyper = { version = "1.11.0", features = ["http1", "client", "server"] }
 hyper-util = { version = "0.1.20", features = ["tokio", "client", "client-legacy", "server", "http1"] }
 jsonwebtoken = { version = "11.0.0", default-features = false, features = ["use_pem", "rust_crypto"] }
-libc = "0.2.189"
 mime_guess = "2.0.5"
 percent-encoding = "2.3.2"
 rand = "0.10.2"
-ratatui = "0.30.2"
-# `rustls-no-provider`, not `rustls`: the latter pulls aws-lc-rs in. With
-# rustls itself built with exactly the `ring` provider feature and no
-# other, rustls installs ring as the process default on first use.
 reqwest = { version = "0.13.4", default-features = false, features = ["rustls-no-provider", "json", "stream", "charset", "http2"] }
-rusqlite = { version = "0.40.2", features = ["bundled", "backup"] }
-russh = { version = "0.62.6", default-features = false, features = ["ring", "flate2", "rsa"] }
-rust-embed = { version = "8.12.0", features = ["mime-guess"] }
+rmcp = { version = "3.15.0", default-features = false, features = ["server", "macros", "transport-streamable-http-server"] }
+rusqlite = { version = "0.40.2", features = ["bundled", "backup", "fallible_uint"] }
+russh = { version = "0.67.1", default-features = false, features = ["ring", "flate2", "cipher-aes-gcm", "cipher-aes-ctr", "kex-mlkem", "key-rsa", "key-ecdsa"] }
+rust-embed = "8.12.0"
+rustix = { version = "1", features = ["fs", "process"] }
 rustls = { version = "0.23.43", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+schemars = "1.0"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.151"
 sha2 = "0.11.0"
 thiserror = "2.0.20"
-time = { version = "0.3.55", features = ["formatting", "parsing", "macros", "serde"] }
+time = { version = "0.3.55", features = ["formatting", "parsing", "macros"] }
 tokio = { version = "1.53.1", features = ["full"] }
-tokio-util = { version = "0.7.19", features = ["io"] }
 toml = "1.1.4"
-tower = "0.5.3"
+tower = { version = "0.5.3", features = ["util"] }
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter", "fmt"] }
-url = "2.5.8"
-uuid = { version = "1.24.1", features = ["v4"] }
+url = { version = "2.5.8", features = ["serde"] }
+uuid = { version = "1.24.1", features = ["v4", "serde"] }
 
-# Test-only.
+[dev-dependencies]
 tempfile = "3.27.0"
+
+# Full debug info is over half of a debug build.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
 
 [profile.release]
 lto = "thin"
