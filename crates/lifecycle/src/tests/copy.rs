@@ -119,10 +119,10 @@ async fn a_remote_copy_can_grow_its_disk_but_not_shrink_it() {
 
     assert_eq!(clone.disk_gib, 30);
     assert_nothing_here(&f, clone.uuid);
+    assert_eq!(f.store.instance(source.uuid).await.unwrap(), source);
     let sent = f.images.copied.lock().unwrap();
     assert_eq!(sent[0].provision.instance.disk_gib, 30);
     assert_eq!(sent[0].source.disk_gib, 20);
-    assert_eq!(f.store.instance(source.uuid).await.unwrap(), source);
 }
 
 #[tokio::test]
@@ -141,7 +141,7 @@ async fn a_failed_remote_copy_leaves_nothing_and_keeps_the_source() {
         bento_types::error_chain(&error).contains("no space left"),
         "{error:?}"
     );
-    assert_eq!(f.store.data().instances, [source.clone()]);
+    assert_eq!(f.store.data().instances, std::slice::from_ref(&source));
     assert!(f.fake.domain("clone").is_none());
     assert!(f.fake.domain("web").is_some());
     assert_eq!(
