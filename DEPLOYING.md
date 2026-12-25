@@ -132,6 +132,30 @@ An entry that still uses `url` and `checksum` directly is read as the source for
 the architecture of the machine that reads the file, with a warning. Move it
 under `[[images.sources]]`.
 
+### Getting the binaries
+
+Each release on GitHub has one archive per architecture,
+`bento-x86_64-linux.tar.gz` and `bento-aarch64-linux.tar.gz`. The binaries
+are static, so they run on any distribution and need no Rust or Node.
+Download them, check that this repository's workflow built them, and
+install:
+
+```
+gh release download --repo abbyfluoroethane/bento --pattern 'bento-*'
+sha256sum --check bento-*.sha256
+gh attestation verify bento-x86_64-linux.tar.gz --repo abbyfluoroethane/bento
+tar -xzf bento-x86_64-linux.tar.gz
+sudo bento-x86_64-linux/install.sh
+```
+
+The archive also holds `bento.example.toml` for section 4. The Install tab
+of `bento-monitor` builds from a source tree, so with an archive do the
+binary and configuration steps by hand; the other steps work.
+
+A push to `main` or a pull request makes the same archives as workflow
+artifacts, for tests only. They expire after 14 days. To publish a release,
+set `version` in `Cargo.toml`, and push the tag `v<version>`.
+
 ### Building the binary
 
 Rust stable, from `rust-toolchain.toml`. The channel is pinned to the
@@ -736,7 +760,21 @@ migration. The install compares it with the build it replaces:
 * A new protocol version means the machines cannot talk across the
   change. Install every machine, then restart them all together.
 
-**`make install-runners` builds on every other runner.** It reads the
+**From release archives**, no machine compiles. Put the archives of every
+architecture you have, with their `.sha256` files, in one directory. Install
+this machine with `sudo bento-<arch>-linux/install.sh`, and then run:
+
+```
+make install-runners BUNDLES=<dir>
+bento-x86_64-linux/install-runners.sh --bundles <dir>    # the same, with no source tree
+```
+
+Each runner gets the archive for its `uname -m`, over SSH. The command checks
+every archive and runner first, and changes nothing if one is missing, does
+not match its checksum, or comes from another build. The runner needs the same
+`Host` entry as below, and no compiler.
+
+**Without archives, `make install-runners` builds on every other runner.** It reads the
 `[[runners]]` of `/etc/bento/bento.toml`, skips the entry at this
 machine's own `[runner] listen` address, and connects to each other
 runner **by its name**. Each runner therefore needs a `Host` entry in

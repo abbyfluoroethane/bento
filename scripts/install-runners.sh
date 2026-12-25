@@ -24,7 +24,12 @@
 # configuration refuses an unknown key, so a new key there would stop an
 # older binary, and that is the binary a rollback needs to start.
 #
-# Usage: install-runners.sh
+# With --bundles it builds nothing. The directory holds the release
+# archives, bento-<arch>-linux.tar.gz with a .sha256 beside each, and
+# every runner gets the one for its own architecture. A runner then needs
+# no compiler, and this machine needs no source tree.
+#
+# Usage: install-runners.sh [--bundles <dir>]
 set -euo pipefail
 
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -42,11 +47,18 @@ die() {
     exit 1
 }
 
+bundles=
+case ${1:-} in
+"") ;;
+--bundles)
+    [ $# -eq 2 ] || die "--bundles needs one directory"
+    bundles=$(cd "$2" 2> /dev/null && pwd) || die "no directory $2"
+    ;;
+*) die "unknown argument $1; usage: install-runners.sh [--bundles <dir>]" ;;
+esac
+
 [ -r "$config" ] || die "cannot read $config"
 [ "$(id -u)" -ne 0 ] || die "run it as yourself, not with sudo; it uses your SSH keys"
-
-channel=$(sed -n 's/^channel[ \t]*=[ \t]*"\([^"]*\)".*/\1/p' "$root/rust-toolchain.toml")
-[ -n "$channel" ] || die "no channel in $root/rust-toolchain.toml"
 
 # Prints "name endpoint" for each [[runners]] entry, then "listen
 # address" for this machine's [runner] section.
@@ -76,6 +88,100 @@ if [ ${#targets[@]} -eq 0 ]; then
     echo "install-runners: $config names no other runner; nothing to do"
     exit 0
 fi
+
+tty=()
+[ -t 0 ] && tty=(-t)
+restarts=()
+
+# Runs install.sh on the target and keeps its restart line. Both paths
+# are relative to the operator's home there.
+remote_install() { # remote_install <target> <script> <release-dir>
+    local target=$1 script=$2 release=$3 output line
+    # tee keeps the output on the screen and gives the restart line to
+    # the summary below. It appends: a plain open of /dev/stderr
+    # truncates a log file that stderr is redirected to. sudo does not
+    # keep a relative path's base, so the path is made absolute there.
+    if ! output=$("$ssh" "${tty[@]}" "$target" "cd && sudo \"\$PWD/$script\" \"\$PWD/$release\"" | tee -a /dev/stderr); then
+        die "the install on $target failed; the runners after it were not touched"
+    fi
+    line=$(sed -n 's/^  restart   \(sudo .*\)$/\1/p' <<< "${output//$'\r'/}")
+    [ -z "$line" ] || restarts+=("ssh -t $target '$line'")
+}
+
+print_restarts() {
+    [ ${#restarts[@]} -gt 0 ] || return 0
+    echo
+    echo "restart each runner after serve on this machine:"
+    printf '  %s\n' "${restarts[@]}"
+}
+
+install_bundles() {
+    local target arch name archive builds='' unready=0 sums
+    local -A arches=()
+    work=$(mktemp -d)
+    trap 'rm -rf "$work"' EXIT
+
+    # Every runner and every archive is checked before any runner changes.
+    for target in "${targets[@]}"; do
+        if ! arch=$("$ssh" -o BatchMode=yes "$target" uname -m); then
+            echo "install-runners: cannot reach $target over SSH; add a Host $target entry to ~/.ssh/config" >&2
+            unready=1
+            continue
+        fi
+        arch=${arch//$'\r'/}
+        arches[$target]=$arch
+        name=bento-$arch-linux
+        archive=$bundles/$name.tar.gz
+        [ -d "$work/$name" ] && continue
+        if ! [ -f "$archive" ] || ! [ -f "$archive.sha256" ]; then
+            echo "install-runners: $target is $arch, and $bundles has no $name.tar.gz with its .sha256" >&2
+            unready=1
+            continue
+        fi
+        if [ "$(cut -d' ' -f1 "$archive.sha256")" != "$(sha256sum < "$archive" | cut -d' ' -f1)" ]; then
+            echo "install-runners: $archive does not match its .sha256" >&2
+            unready=1
+            continue
+        fi
+        tar -C "$work" -xzf "$archive" || die "cannot unpack $archive"
+        for file in "${binaries[@]}" BUILD install.sh; do
+            [ -f "$work/$name/$file" ] || die "$archive has no $name/$file"
+        done
+        # One release for the whole fleet: the machines must agree on the
+        # protocol, and BUILD is the same for every architecture.
+        if [ -z "$builds" ]; then
+            builds=$(cat "$work/$name/BUILD")
+        elif [ "$builds" != "$(cat "$work/$name/BUILD")" ]; then
+            die "the archives in $bundles are from different builds; nothing was sent or installed"
+        fi
+    done
+    [ "$unready" -eq 0 ] || die "nothing was sent or installed"
+
+    for target in "${targets[@]}"; do
+        arch=${arches[$target]}
+        name=bento-$arch-linux
+        echo "== $target"
+        "$ssh" "$target" "set -e; mkdir -p $build_dir; cd $build_dir; rm -rf bundle; mkdir bundle;
+            tar -xzf - -C bundle" < "$bundles/$name.tar.gz" ||
+            die "cannot unpack $name.tar.gz on $target"
+        remote_install "$target" "$build_dir/bundle/$name/install.sh" "$build_dir/bundle/$name"
+        for file in "${binaries[@]}"; do
+            sums=$("$ssh" "$target" "sha256sum $bin_dir/$file" | cut -d' ' -f1)
+            [ "$sums" = "$(sha256sum < "$work/$name/$file" | cut -d' ' -f1)" ] ||
+                die "$target has a different $file in $bin_dir than the release"
+        done
+        echo "  checked   $bin_dir holds the $arch build of $(sed -n 's/^commit=//p' <<< "$builds")"
+    done
+    print_restarts
+}
+
+if [ -n "$bundles" ]; then
+    install_bundles
+    exit 0
+fi
+
+channel=$(sed -n 's/^channel[ \t]*=[ \t]*"\([^"]*\)".*/\1/p' "$root/rust-toolchain.toml")
+[ -n "$channel" ] || die "no channel in $root/rust-toolchain.toml"
 
 # The BUILD of the tree that goes out, written now, so a change to the
 # tree after `make build` here cannot pass unseen.
@@ -134,9 +240,6 @@ for target in "${targets[@]}"; do
 done
 [ "$unready" -eq 0 ] || die "nothing was sent or installed"
 
-tty=()
-[ -t 0 ] && tty=(-t)
-restarts=()
 for target in "${targets[@]}"; do
     echo "== $target"
     # Swap the tree in and carry target/ over, so files deleted here go
@@ -164,13 +267,7 @@ not:
 $(cat "$work/BUILD")"
 
     release=$build_dir/src/target/release
-    # tee keeps the output on the screen and gives the restart line to
-    # the summary below. It appends: a plain open of /dev/stderr
-    # truncates a log file that stderr is redirected to. sudo does not
-    # keep a relative path's base, so the path is made absolute there.
-    if ! output=$("$ssh" "${tty[@]}" "$target" "cd && sudo \"\$PWD/$build_dir/src/scripts/install.sh\" \"\$PWD/$release\"" | tee -a /dev/stderr); then
-        die "the install on $target failed; the runners after it were not touched"
-    fi
+    remote_install "$target" "$build_dir/src/scripts/install.sh" "$release"
 
     # The installed binaries must be the ones this run built there.
     for name in "${binaries[@]}"; do
@@ -178,13 +275,6 @@ $(cat "$work/BUILD")"
         [ "$sums" -eq 1 ] || die "$target has a different $name in $bin_dir than the one it built"
     done
     echo "  checked   $bin_dir holds the $arch build of $commit"
-
-    line=$(sed -n 's/^  restart   \(sudo .*\)$/\1/p' <<< "${output//$'\r'/}")
-    [ -n "$line" ] && restarts+=("ssh -t $target '$line'")
 done
 
-if [ ${#restarts[@]} -gt 0 ]; then
-    echo
-    echo "restart each runner after serve on this machine:"
-    printf '  %s\n' "${restarts[@]}"
-fi
+print_restarts
