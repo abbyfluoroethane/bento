@@ -1,6 +1,6 @@
 # Rust build output.
 /target/
-/bentod-bin
+/dist/
 .worktrees
 .claude
 

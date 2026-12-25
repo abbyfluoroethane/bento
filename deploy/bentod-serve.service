@@ -1,0 +1,12 @@
+[Unit]
+Description=Bento control plane
+Wants=network-online.target
+After=network-online.target virtqemud.socket virtnetworkd.socket libvirtd.service
+
+[Service]
+ExecStart=/usr/local/bin/bentod serve
+Restart=on-failure
+RestartSec=5s
+
+[Install]
+WantedBy=multi-user.target
