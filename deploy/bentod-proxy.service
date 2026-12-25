@@ -1,0 +1,12 @@
+[Unit]
+Description=Bento proxy: websites of VMs
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+ExecStart=/usr/local/bin/bentod proxy
+Restart=on-failure
+RestartSec=5s
+
+[Install]
+WantedBy=multi-user.target

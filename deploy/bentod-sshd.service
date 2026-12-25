@@ -1,0 +1,12 @@
+[Unit]
+Description=Bento SSH frontend
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+ExecStart=/usr/local/bin/bentod sshd
+Restart=on-failure
+RestartSec=5s
+
+[Install]
+WantedBy=multi-user.target
