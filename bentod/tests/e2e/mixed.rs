@@ -209,6 +209,9 @@ async fn each_machine_fetches_its_own_architecture_and_hosts_its_own_instances()
         backing.display()
     );
 
+    // --- clone --------------------------------------------------------------
+    clone_on_the_runner(&bento, &far, &overlay).await;
+
     // An image only the runner can run goes to the runner.
     bento
         .post("/api/instances", create("only", RUNNER_ONLY_IMAGE, None))
@@ -232,4 +235,57 @@ async fn each_machine_fetches_its_own_architecture_and_hosts_its_own_instances()
         "the refusal does not say why: {}",
         refused.body
     );
+}
+
+/// Clones `far`, which runs on the runner and has its disk at `overlay`. The
+/// clone gets the disk of its source, not a fresh one from the image.
+async fn clone_on_the_runner(bento: &Bento, far: &Value, overlay: &std::path::Path) {
+    let runner = bento.runner.as_ref().expect("a mixed deployment");
+    let qemu_io = |path: &std::path::Path, command: &str| {
+        let output = std::process::Command::new("qemu-io")
+            .args(["-f", "qcow2", "-c", command])
+            .arg(path)
+            .output()
+            .expect("run qemu-io");
+        let text = String::from_utf8_lossy(&output.stdout).into_owned();
+        assert!(
+            output.status.success() && !text.contains("failed"),
+            "{command}: {text}{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    let uuid = far["uuid"].as_str().unwrap();
+    let copy = format!("/api/instances/{uuid}/copy");
+    bento
+        .post(&copy, json!({ "name": "early" }))
+        .await
+        .expect_status(409);
+    bento
+        .post_empty(&format!("/api/instances/{uuid}/stop"))
+        .await
+        .expect_status(202);
+    bento.wait_for_state("far", "stopped").await;
+    qemu_io(overlay, "write -P 0x5a 1M 64k");
+    let source_before = std::fs::read(overlay).unwrap();
+    let controller_files = bento.storage_files();
+
+    let clone = bento
+        .post(&copy, json!({ "name": "far-clone", "disk_gib": 2 }))
+        .await
+        .expect_status(201)
+        .json();
+
+    for same in ["arch", "base_checksum", "node"] {
+        assert_eq!(clone[same], far[same], "{same}");
+    }
+    for own in ["uuid", "mac", "address"] {
+        assert_ne!(clone[own], far[own], "{own}");
+    }
+    let clone_uuid = clone["uuid"].as_str().unwrap();
+    let copied = runner.storage_dir().join(format!("{clone_uuid}.qcow2"));
+    qemu_io(&copied, "read -P 0x5a 1M 64k");
+    assert_eq!(std::fs::read(overlay).unwrap(), source_before);
+    assert_eq!(bento.storage_files(), controller_files);
+    assert!(runner.libvirtd.domain("far-clone").is_some());
+    assert!(bento.libvirtd.domain("far-clone").is_none());
 }

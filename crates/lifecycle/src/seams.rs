@@ -123,6 +123,15 @@ pub trait Fleet: Send + Sync {
     /// implementation removes its own partial work before it returns an
     /// error: the caller cannot remove files on another machine.
     async fn provision(&self, spec: &ProvisionSpec) -> SeamResult<State>;
+    /// Builds an instance from the disk of a stopped one, on the machine
+    /// that holds both. As with [`Fleet::provision`], an implementation
+    /// removes its own partial work before it returns an error, and it never
+    /// changes the source. The controller copies its own disks itself.
+    async fn copy(&self, spec: &CopySpec) -> SeamResult<State>;
+    /// Removes whatever another machine has of an instance that failed to
+    /// build there. It waits for a build that still runs on that machine.
+    /// `Ok` means that the machine confirmed that nothing is left.
+    async fn discard(&self, instance: &Instance) -> SeamResult<()>;
     /// Removes the domain, the overlay, and the seed image.
     async fn deprovision(&self, host_id: HostId, instance: &Instance) -> SeamResult<()>;
     /// The hypervisor of one machine, or `None` when it cannot be reached.
@@ -167,6 +176,14 @@ pub struct ProvisionSpec {
     pub seed: Seed,
     /// Whether the domain starts once it is defined.
     pub start: bool,
+}
+
+/// What one machine needs to build one instance from another one's disk.
+#[derive(Debug, Clone)]
+pub struct CopySpec {
+    pub provision: ProvisionSpec,
+    /// The instance to copy, on the same machine.
+    pub source: Instance,
 }
 
 /// Builds the NoCloud seed ISO.

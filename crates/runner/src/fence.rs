@@ -262,10 +262,30 @@ impl Fence {
         self.locks.lock().unwrap().len()
     }
 
+    /// The time on this runner's clock, for [`Self::admit_arrived`].
+    pub(crate) fn now(&self) -> OffsetDateTime {
+        self.config.clock.now()
+    }
+
+    /// Decides whether `envelope`, which arrives now, may act.
+    pub fn admit(&self, envelope: &Envelope) -> Result<Admission, Error> {
+        self.admit_arrived(envelope, self.now())
+    }
+
     /// Decides whether `envelope` may act. A read never records the epoch,
     /// so a controller with a restored database can read fencing state
     /// before it may change anything.
-    pub fn admit(&self, envelope: &Envelope) -> Result<Admission, Error> {
+    ///
+    /// The clock and the lease are judged at `arrived`. A change can wait
+    /// for minutes behind a disk copy, and that wait is this runner's own:
+    /// it is no clock skew, and the lease was live when the request came.
+    /// The epoch and the generation are read now, so a controller that was
+    /// replaced during the wait is still refused.
+    pub(crate) fn admit_arrived(
+        &self,
+        envelope: &Envelope,
+        arrived: OffsetDateTime,
+    ) -> Result<Admission, Error> {
         let mutates = envelope.op.mutates();
         let ledger = Ledger {
             accepted_epoch: self.store.accepted_epoch()?,
@@ -283,7 +303,7 @@ impl Fence {
             envelope,
             mutates,
             &self.machine_id,
-            self.config.clock.now(),
+            arrived,
             self.config.max_skew,
             &ledger,
         )?;

@@ -28,6 +28,9 @@ use phases::{HostNet, RestoreState};
 pub(crate) const INTERVAL: Duration = Duration::from_secs(30);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 pub(crate) const IMAGE_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+/// A copy reads and writes a whole overlay, which can take minutes on a slow
+/// disk.
+const COPY_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 
 /// Why one runner call failed.
 #[derive(Debug, thiserror::Error)]
@@ -616,30 +619,56 @@ impl InstanceSync {
         if host.machine_id.is_none() {
             return Err(RunnerError::NoIdentity(host.name.clone()).into());
         }
-        let request = bento_runner::ProvisionRequest {
-            instance: bento_runner::InstanceRef {
-                uuid: spec.instance.uuid,
-                name: spec.instance.name.clone(),
-            },
-            base_checksum: spec.instance.base_checksum.clone(),
-            arch: spec.instance.arch,
-            disk_gib: spec.instance.disk_gib,
-            vcpu: spec.instance.vcpu,
-            memory_mib: spec.instance.memory_mib,
-            nested: spec.instance.nested,
-            ksm: spec.instance.ksm,
-            network: spec.network.clone(),
-            mac: spec.instance.mac,
-            seed: spec.seed.clone(),
-            start: spec.start,
-        };
         self.change(
             host,
             Operation::ProvisionInstance {
-                provision: Box::new(request),
+                provision: Box::new(provision_request(spec)),
             },
         )
         .await
+    }
+
+    /// Builds one instance from the disk of another one on the same machine
+    /// and returns what it observed.
+    pub(crate) async fn copy(
+        &self,
+        host: &Host,
+        spec: &bento_lifecycle::CopySpec,
+    ) -> Result<bento_types::State> {
+        if host.machine_id.is_none() {
+            return Err(RunnerError::NoIdentity(host.name.clone()).into());
+        }
+        let copy = bento_runner::CopyRequest {
+            provision: provision_request(&spec.provision),
+            source: instance_ref(&spec.source),
+            grow: spec.provision.instance.disk_gib > spec.source.disk_gib,
+        };
+        self.change_within(
+            host,
+            Operation::CopyInstance {
+                copy: Box::new(copy),
+            },
+            COPY_TIMEOUT,
+        )
+        .await
+    }
+
+    /// Removes what one machine has of an instance, by UUID. The request
+    /// goes out whether or not the machine lists a domain, because it may
+    /// still be building one: the runner then answers after that build.
+    pub(crate) async fn discard(
+        &self,
+        host: &Host,
+        instance: &bento_types::Instance,
+    ) -> Result<()> {
+        self.change(
+            host,
+            Operation::RemoveInstance {
+                instance: instance_ref(instance),
+            },
+        )
+        .await?;
+        Ok(())
     }
 
     /// Defines an existing instance again on its own machine and keeps its
@@ -703,6 +732,15 @@ impl InstanceSync {
     /// Sends a change to one instance and returns the state the machine
     /// observed after it.
     pub(crate) async fn change(&self, host: &Host, op: Operation) -> Result<bento_types::State> {
+        self.change_within(host, op, self.request_timeout).await
+    }
+
+    async fn change_within(
+        &self,
+        host: &Host,
+        op: Operation,
+        timeout: Duration,
+    ) -> Result<bento_types::State> {
         let endpoint = endpoint_of(host)?;
         let uuid = match &op {
             Operation::StartInstance { instance }
@@ -711,6 +749,7 @@ impl InstanceSync {
             | Operation::RemoveInstance { instance }
             | Operation::ResizeDisk { instance, .. } => instance.uuid,
             Operation::ProvisionInstance { provision } => provision.instance.uuid,
+            Operation::CopyInstance { copy } => copy.provision.instance.uuid,
             Operation::RedefineInstance { redefine } | Operation::RemoveSeed { redefine } => {
                 redefine.instance.uuid
             }
@@ -735,13 +774,38 @@ impl InstanceSync {
             &current,
             op,
             Some(object),
-            self.request_timeout,
+            timeout,
         )
         .await?;
         match reply {
             Reply::Changed { state } | Reply::Provisioned { state } => Ok(state),
             other => Err(wrong_reply("instance change", other).into()),
         }
+    }
+}
+
+fn instance_ref(instance: &bento_types::Instance) -> bento_runner::InstanceRef {
+    bento_runner::InstanceRef {
+        uuid: instance.uuid,
+        name: instance.name.clone(),
+    }
+}
+
+fn provision_request(spec: &bento_lifecycle::ProvisionSpec) -> bento_runner::ProvisionRequest {
+    let instance = &spec.instance;
+    bento_runner::ProvisionRequest {
+        instance: instance_ref(instance),
+        base_checksum: instance.base_checksum.clone(),
+        arch: instance.arch,
+        disk_gib: instance.disk_gib,
+        vcpu: instance.vcpu,
+        memory_mib: instance.memory_mib,
+        nested: instance.nested,
+        ksm: instance.ksm,
+        network: spec.network.clone(),
+        mac: instance.mac,
+        seed: spec.seed.clone(),
+        start: spec.start,
     }
 }
 
@@ -1862,6 +1926,77 @@ mod tests {
             !text.contains("/var/lib") && !text.contains(".qcow2") && !text.contains(".iso"),
             "the request carries a path: {text}"
         );
+    }
+
+    #[tokio::test]
+    async fn a_copy_names_its_source_and_a_discard_asks_without_looking() {
+        let (_directory, store) = store().await;
+        let host = store
+            .register_runner("runner-a.example.org", ENDPOINT, UNDERLAY)
+            .await
+            .unwrap();
+        store
+            .observe_host(
+                host.id,
+                HostSeen {
+                    machine_id: MACHINE_ID.into(),
+                    ..HostSeen::default()
+                },
+            )
+            .await
+            .unwrap();
+        let host = store.host(host.id).await.unwrap();
+        let client = Arc::new(FakeClient::new(vec![
+            Ok(Reply::Provisioned {
+                state: bento_types::State::Running,
+            }),
+            Ok(Reply::Changed {
+                state: bento_types::State::Stopped,
+            }),
+        ]));
+        let sync = InstanceSync {
+            client: client.clone(),
+            lease: LeaseSource::Held(lease()),
+            store: store.clone(),
+            request_timeout: REQUEST_TIMEOUT,
+        };
+        let provision = provision_spec(host.id);
+        let clone = provision.instance.clone();
+        let source = bento_types::Instance {
+            uuid: crate::test_fixtures::test_uuid("source"),
+            name: "source".into(),
+            disk_gib: 10,
+            ..clone.clone()
+        };
+        let source_uuid = source.uuid;
+
+        let spec = bento_lifecycle::CopySpec { provision, source };
+        sync.copy(&host, &spec).await.unwrap();
+        // No inventory is read first: a build that still runs lists nothing.
+        sync.discard(&host, &clone).await.unwrap();
+
+        let calls = client.calls.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        let Operation::CopyInstance { copy } = &calls[0].1.op else {
+            panic!("wrong operation: {:?}", calls[0].1.op);
+        };
+        assert_eq!(copy.source.uuid, source_uuid);
+        assert_eq!(copy.provision.instance.uuid, clone.uuid);
+        assert!(copy.grow, "20 GiB from 10 GiB");
+        let text = serde_json::to_string(copy).unwrap();
+        assert!(!text.contains(".qcow2") && !text.contains(".iso"), "{text}");
+        assert!(matches!(
+            &calls[1].1.op,
+            Operation::RemoveInstance { instance } if instance.uuid == clone.uuid
+        ));
+        // Both are fenced on the new instance, and the remove is the newer.
+        let objects = calls
+            .iter()
+            .map(|(_, call)| call.object.clone().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(objects[0].object_id, clone.uuid.to_string());
+        assert_eq!(objects[1].object_id, clone.uuid.to_string());
+        assert!(objects[0].generation < objects[1].generation);
     }
 
     #[tokio::test]

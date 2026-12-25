@@ -22,13 +22,14 @@ mod state;
 
 pub use actions::{Apply, ResizeRequest, ResizeResult};
 pub use error::{Error, Result, SeamError};
+pub use fs::copy_file;
 pub use manager::{Config, Manager};
 pub use new::{GUEST_USER, NewRequest};
 pub use qemu::{CommandRunner, QemuImgResizer, ResizeError, RunError};
 pub use reconcile::ReconcileReport;
 pub use seams::{
-    FixedNested, Fleet, HostNested, IsoBuilder, NestedProbe, OverlayResizer, Placed, ProvisionSpec,
-    RedefineSpec, Store,
+    CopySpec, FixedNested, Fleet, HostNested, IsoBuilder, NestedProbe, OverlayResizer, Placed,
+    ProvisionSpec, RedefineSpec, Store,
 };
 pub use state::{TransitionRefused, poll_observation};
 

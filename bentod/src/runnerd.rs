@@ -8,9 +8,9 @@ use anyhow::{Context, Result};
 use bento_hypervisor::{Client, Definer, DomainSampler, Hypervisor};
 use bento_network::InterfaceFlag;
 use bento_runner::{
-    Capabilities, CpuTimeSample, Domain, DomainUsage, Fence, FenceConfig, Health, Host, HostError,
-    HostSample, ImageRequest, InstanceRef, Inventory, PROTOCOL_VERSION, RedefineRequest, Reply,
-    Samples, SqliteFence,
+    Capabilities, CopyRequest, CpuTimeSample, Domain, DomainUsage, Fence, FenceConfig, Health,
+    Host, HostError, HostSample, ImageRequest, InstanceRef, Inventory, PROTOCOL_VERSION,
+    RedefineRequest, Reply, Samples, SqliteFence,
 };
 use bento_types::{Arch, Checksum, ImageSource, InstanceId, State};
 
@@ -56,7 +56,7 @@ impl LocalHost {
     }
 
     fn overlay_path(&self, uuid: InstanceId) -> PathBuf {
-        self.storage_dir.join(format!("{uuid}.qcow2"))
+        overlay_path(&self.storage_dir, uuid)
     }
 
     /// The seed image exists only until the first boot settles.
@@ -105,6 +105,64 @@ impl LocalHost {
         }
     }
 
+    /// Builds the seed and defines the domain of an instance whose overlay is
+    /// in place. A failure removes both files.
+    async fn finish_build(
+        &self,
+        request: &bento_runner::ProvisionRequest,
+    ) -> Result<Reply, HostError> {
+        let uuid = request.instance.uuid;
+        let overlay = self.overlay_path(uuid);
+        let seed_iso = self.seed_iso_path(uuid);
+        if let Err(error) = self.seeds.build(&request.seed, &seed_iso).await {
+            self.unwind_provision(&overlay, None).await;
+            return Err(HostError::failed(
+                format!("build the seed of {uuid}"),
+                error,
+            ));
+        }
+
+        let facts = DomainFacts {
+            instance: &request.instance,
+            vcpu: request.vcpu,
+            memory_mib: request.memory_mib,
+            nested: request.nested,
+            ksm: request.ksm,
+            network: &request.network,
+            mac: request.mac,
+            arch: request.arch,
+            with_seed_iso: true,
+        };
+        let xml = match self.render(&facts) {
+            Ok(xml) => xml,
+            Err(error) => {
+                self.unwind_provision(&overlay, Some(&seed_iso)).await;
+                return Err(error);
+            }
+        };
+
+        // `create` defines and starts; `define` leaves the domain stopped,
+        // as a restore of a desired-stopped instance needs.
+        let defined = if request.start {
+            Hypervisor::create(self.hypervisor.as_ref(), &xml).await
+        } else {
+            Definer::define(self.hypervisor.as_ref(), &xml).await
+        };
+        if let Err(error) = defined {
+            self.unwind_provision(&overlay, Some(&seed_iso)).await;
+            return Err(HostError::failed(format!("define {uuid}"), error));
+        }
+
+        let state = self.observed(&request.instance).await;
+        tracing::info!(
+            instance = %request.instance.name,
+            uuid = %uuid,
+            state = state.as_str(),
+            "instance provisioned"
+        );
+        Ok(Reply::Provisioned { state })
+    }
+
     /// Removes what a half-built instance left. A failure is logged, not
     /// returned: the caller reports why the build failed, and a second error
     /// would replace the cause with a consequence.
@@ -119,6 +177,10 @@ impl LocalHost {
             }
         }
     }
+}
+
+fn overlay_path(storage_dir: &Path, uuid: InstanceId) -> PathBuf {
+    storage_dir.join(format!("{uuid}.qcow2"))
 }
 
 fn check_arch(host: Arch, requested: Arch) -> Result<(), HostError> {
@@ -374,7 +436,6 @@ impl Host for LocalHost {
         self.check_arch(request.arch)?;
         let uuid = request.instance.uuid;
         let overlay = self.overlay_path(uuid);
-        let seed_iso = self.seed_iso_path(uuid);
 
         // Same order and unwinding as a local create: each step
         // undoes the ones before it.
@@ -383,53 +444,24 @@ impl Host for LocalHost {
             .await
             .map_err(failed(format!("create the overlay of {uuid}")))?;
 
-        if let Err(error) = self.seeds.build(&request.seed, &seed_iso).await {
-            self.unwind_provision(&overlay, None).await;
-            return Err(HostError::failed(
-                format!("build the seed of {uuid}"),
-                error,
-            ));
-        }
+        self.finish_build(request).await
+    }
 
-        let facts = DomainFacts {
-            instance: &request.instance,
-            vcpu: request.vcpu,
-            memory_mib: request.memory_mib,
-            nested: request.nested,
-            ksm: request.ksm,
-            network: &request.network,
-            mac: request.mac,
-            arch: request.arch,
-            with_seed_iso: true,
-        };
-        let xml = match self.render(&facts) {
-            Ok(xml) => xml,
-            Err(error) => {
-                self.unwind_provision(&overlay, Some(&seed_iso)).await;
-                return Err(error);
-            }
-        };
-
-        // `create` defines and starts; `define` leaves the domain stopped,
-        // as a restore of a desired-stopped instance needs.
-        let defined = if request.start {
-            Hypervisor::create(self.hypervisor.as_ref(), &xml).await
-        } else {
-            Definer::define(self.hypervisor.as_ref(), &xml).await
-        };
-        if let Err(error) = defined {
-            self.unwind_provision(&overlay, Some(&seed_iso)).await;
-            return Err(HostError::failed(format!("define {uuid}"), error));
-        }
-
-        let state = self.observed(&request.instance).await;
-        tracing::info!(
-            instance = %request.instance.name,
-            uuid = %uuid,
-            state = state.as_str(),
-            "instance provisioned"
-        );
-        Ok(Reply::Provisioned { state })
+    async fn copy(&self, request: &CopyRequest) -> Result<Reply, HostError> {
+        let new = &request.provision;
+        self.check_arch(new.arch)?;
+        let uuid = new.instance.uuid;
+        copy_overlay(
+            self.hypervisor.as_ref(),
+            self.resizer.as_ref(),
+            &request.source,
+            uuid,
+            &self.storage_dir,
+            request.grow.then_some(new.disk_gib),
+        )
+        .await
+        .map_err(failed(format!("copy {} to {uuid}", request.source.uuid)))?;
+        self.finish_build(new).await
     }
 
     async fn start(&self, instance: &InstanceRef) -> Result<State, HostError> {
@@ -540,6 +572,60 @@ fn overlay_bytes(path: &Path) -> u64 {
 }
 
 #[derive(Debug, thiserror::Error)]
+enum CopyError {
+    #[error("an instance cannot be a copy of itself")]
+    SameInstance,
+    #[error("read the state of the source")]
+    State(#[source] bento_hypervisor::Error),
+    #[error("the copy source must be stopped: {name} is {state}")]
+    SourceRunning { name: String, state: State },
+    #[error("copy the overlay")]
+    Copy(#[source] std::io::Error),
+    #[error("grow the copied overlay")]
+    Grow(#[source] bento_lifecycle::SeamError),
+}
+
+/// Copies the overlay of a stopped instance to a new UUID, and grows the copy
+/// to `grow_to` GiB when asked. The caller holds the lock of the source, so
+/// nothing starts it meanwhile. A failure leaves no file of the copy.
+async fn copy_overlay(
+    hypervisor: &dyn Hypervisor,
+    resizer: &dyn bento_lifecycle::OverlayResizer,
+    source: &InstanceRef,
+    uuid: InstanceId,
+    storage_dir: &Path,
+    grow_to: Option<u64>,
+) -> Result<(), CopyError> {
+    // The clean-up after a failure removes the files of `uuid`.
+    if source.uuid == uuid {
+        return Err(CopyError::SameInstance);
+    }
+    // By UUID: a rename can have changed the name since the request.
+    let domains = hypervisor.list().await.map_err(CopyError::State)?;
+    if let Some(domain) = domains.into_iter().find(|one| one.uuid == source.uuid)
+        && domain.state != State::Stopped
+    {
+        return Err(CopyError::SourceRunning {
+            name: domain.name,
+            state: domain.state,
+        });
+    }
+    let overlay = overlay_path(storage_dir, uuid);
+    bento_lifecycle::copy_file(&overlay_path(storage_dir, source.uuid), &overlay)
+        .await
+        .map_err(CopyError::Copy)?;
+    if let Some(disk_gib) = grow_to
+        && let Err(error) = resizer.resize_overlay(&overlay, disk_gib).await
+    {
+        if let Err(error) = tokio::fs::remove_file(&overlay).await {
+            tracing::warn!(path = %overlay.display(), %error, "could not remove a failed copy");
+        }
+        return Err(CopyError::Grow(error));
+    }
+    Ok(())
+}
+
+#[derive(Debug, thiserror::Error)]
 enum RemoveError {
     #[error("remove the domain")]
     Domain(#[source] bento_hypervisor::Error),
@@ -559,6 +645,9 @@ fn paths(failures: &[(PathBuf, std::io::Error)]) -> String {
 /// failed: a domain or file that is already gone is not an error, and the
 /// controller keeps the row until this succeeds. The files go
 /// only after the domain is undefined, so nothing still writes to them.
+///
+/// The UUID picks the domain. The name can belong to another instance by the
+/// time a failed build is removed.
 async fn remove_instance(
     hypervisor: &dyn Hypervisor,
     instance: &InstanceRef,
@@ -822,6 +911,114 @@ mod tests {
             uuid: "00000000-0000-0000-0000-0000000000a1".parse().unwrap(),
             name: "web".into(),
         }
+    }
+
+    /// Records each growth, or refuses it.
+    #[derive(Default)]
+    struct FakeResizer {
+        refuse: bool,
+        calls: std::sync::Mutex<Vec<(PathBuf, u64)>>,
+    }
+
+    #[async_trait::async_trait]
+    impl bento_lifecycle::OverlayResizer for FakeResizer {
+        async fn resize_overlay(
+            &self,
+            path: &Path,
+            disk_gib: u64,
+        ) -> Result<(), bento_lifecycle::SeamError> {
+            if self.refuse {
+                return Err("no space left".into());
+            }
+            self.calls.lock().unwrap().push((path.to_owned(), disk_gib));
+            Ok(())
+        }
+    }
+
+    /// A storage directory with the disk of [`web`], and the UUID of a clone.
+    fn storage_with_web() -> (tempfile::TempDir, PathBuf, InstanceId) {
+        let storage = tempfile::tempdir().unwrap();
+        let disk = overlay_path(storage.path(), web().uuid);
+        std::fs::write(&disk, b"guest data").unwrap();
+        (storage, disk, InstanceId::from_u128(0xb2))
+    }
+
+    #[tokio::test]
+    async fn a_copy_has_the_disk_of_its_source_and_only_the_copy_grows() {
+        let (storage, disk, clone) = storage_with_web();
+        let fake = bento_hypervisor::Fake::default();
+        fake.set_domain(domain("web", State::Stopped));
+        let resizer = FakeResizer::default();
+
+        copy_overlay(&fake, &resizer, &web(), clone, storage.path(), Some(30))
+            .await
+            .unwrap();
+
+        let copied = overlay_path(storage.path(), clone);
+        assert_eq!(std::fs::read(&copied).unwrap(), b"guest data");
+        assert_eq!(std::fs::read(&disk).unwrap(), b"guest data");
+        assert_eq!(*resizer.calls.lock().unwrap(), [(copied, 30)]);
+    }
+
+    #[tokio::test]
+    async fn a_copy_of_a_running_source_is_refused_even_under_a_new_name() {
+        // The source was renamed and started after the controller looked.
+        let (storage, _, clone) = storage_with_web();
+        let fake = bento_hypervisor::Fake::default();
+        fake.set_domain(domain("renamed", State::Running));
+
+        let error = copy_overlay(
+            &fake,
+            &FakeResizer::default(),
+            &web(),
+            clone,
+            storage.path(),
+            None,
+        )
+        .await
+        .unwrap_err();
+
+        assert!(matches!(error, CopyError::SourceRunning { .. }), "{error}");
+        assert!(!overlay_path(storage.path(), clone).exists());
+    }
+
+    #[tokio::test]
+    async fn a_failed_copy_leaves_no_file_and_keeps_the_source() {
+        let (storage, disk, clone) = storage_with_web();
+        let fake = bento_hypervisor::Fake::default();
+        let resizer = FakeResizer {
+            refuse: true,
+            ..FakeResizer::default()
+        };
+
+        let grow = copy_overlay(&fake, &resizer, &web(), clone, storage.path(), Some(30)).await;
+        assert!(matches!(grow, Err(CopyError::Grow(_))), "{grow:?}");
+        assert!(!overlay_path(storage.path(), clone).exists());
+
+        // A copy onto itself would end in the clean-up of its own source.
+        let same = copy_overlay(&fake, &resizer, &web(), web().uuid, storage.path(), None).await;
+        assert!(matches!(same, Err(CopyError::SameInstance)), "{same:?}");
+        assert_eq!(std::fs::read(&disk).unwrap(), b"guest data");
+    }
+
+    #[tokio::test]
+    async fn a_remove_leaves_another_instance_that_has_the_name() {
+        let storage = tempfile::tempdir().unwrap();
+        let fake = bento_hypervisor::Fake::default();
+        fake.set_domain(domain("web", State::Running));
+        let other = InstanceRef {
+            uuid: InstanceId::from_u128(0xb2),
+            name: "web".into(),
+        };
+        let overlay = overlay_path(storage.path(), other.uuid);
+        std::fs::write(&overlay, b"half a copy").unwrap();
+
+        remove_instance(&fake, &other, std::slice::from_ref(&overlay))
+            .await
+            .unwrap();
+
+        assert!(fake.domain("web").is_some());
+        assert!(!overlay.exists());
     }
 
     fn domain(name: &str, state: State) -> bento_hypervisor::FakeDomain {

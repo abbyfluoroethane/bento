@@ -16,9 +16,9 @@ use bento_types::{Checksum, State};
 pub use client::{ClientError, RunnerClient};
 pub use fence::{Admission, Clock, Fence, FenceConfig, FenceStore, ObjectGuard, SystemClock};
 pub use protocol::{
-    Capabilities, CpuTimeSample, Domain, DomainUsage, Envelope, Health, HostSample, ImageRequest,
-    InstanceRef, Inventory, ObjectFence, Operation, PROTOCOL_VERSION, ProvisionRequest,
-    RedefineRequest, Refusal, Reply, Samples,
+    Capabilities, CopyRequest, CpuTimeSample, Domain, DomainUsage, Envelope, Health, HostSample,
+    ImageRequest, InstanceRef, Inventory, ObjectFence, Operation, PROTOCOL_VERSION,
+    ProvisionRequest, RedefineRequest, Refusal, Reply, Samples,
 };
 pub use store::SqliteFence;
 
@@ -40,6 +40,9 @@ pub trait Host: Send + Sync {
     ) -> Result<Reply, HostError>;
     /// Builds overlay, seed image, and domain.
     async fn provision(&self, request: &ProvisionRequest) -> Result<Reply, HostError>;
+    /// Builds an instance from a copy of another one's overlay. It refuses a
+    /// source that is not stopped, and leaves the source as it was.
+    async fn copy(&self, request: &CopyRequest) -> Result<Reply, HostError>;
     /// The power actions answer with the state the machine observed after.
     async fn start(&self, instance: &InstanceRef) -> Result<State, HostError>;
     async fn stop(&self, instance: &InstanceRef) -> Result<State, HostError>;
@@ -95,13 +98,21 @@ pub async fn serve_one(
     host: &dyn Host,
     envelope: Envelope,
 ) -> Result<Outcome, HostError> {
+    let arrived = fence.now();
     // One change at a time for each object, from admission to the record
-    // of its outcome. A read has no object to wait for.
-    let _guard = match (&envelope.object, envelope.op.mutates()) {
-        (Some(object), true) => Some(fence.lock_object(&object.object_id).await),
-        _ => None,
-    };
-    match fence.admit(&envelope)? {
+    // of its outcome. A read has no object to wait for. A change that needs
+    // two takes them in one order, so two such changes cannot deadlock.
+    let mut guards = Vec::new();
+    if let (Some(object), true) = (&envelope.object, envelope.op.mutates()) {
+        let mut ids = vec![object.object_id.clone()];
+        ids.extend(envelope.op.also_locks());
+        ids.sort_unstable();
+        ids.dedup();
+        for id in &ids {
+            guards.push(fence.lock_object(id).await);
+        }
+    }
+    match fence.admit_arrived(&envelope, arrived)? {
         Admission::Refused(refusal) => Ok(Outcome::Refused(refusal)),
         Admission::AlreadyDone(recorded) => Ok(Outcome::Replayed(recorded)),
         Admission::Allowed => {
@@ -131,6 +142,7 @@ async fn execute(host: &dyn Host, op: &Operation) -> Result<Reply, HostError> {
         },
         Operation::ApplyNetwork { network } => host.apply_network(network).await?,
         Operation::ProvisionInstance { provision } => host.provision(provision).await?,
+        Operation::CopyInstance { copy } => host.copy(copy).await?,
         Operation::StartInstance { instance } => changed(host.start(instance).await?),
         Operation::StopInstance { instance } => changed(host.stop(instance).await?),
         Operation::RebootInstance { instance } => changed(host.reboot(instance).await?),

@@ -5,12 +5,13 @@ use bento_types::{Instance, InstanceId, State};
 use crate::fs::copy_file;
 use crate::manager::allocate_in_owned_slot;
 use crate::new::{Backing, seed};
-use crate::{Error, Manager, NewRequest, Result};
+use crate::{CopySpec, Error, Manager, NewRequest, ProvisionSpec, Result};
 
 impl Manager {
-    /// Clones a stopped instance. The clone keeps the exact
-    /// backing image version and the machine, and gets its own UUID, name,
-    /// network identity, and seed. Its disk may grow but never shrink.
+    /// Clones a stopped instance on the machine that holds it. The clone
+    /// keeps the exact backing image version and the machine, and gets its
+    /// own UUID, name, network identity, and seed. Its disk may grow but
+    /// never shrink. `request.host_id` is ignored: a copy never moves.
     pub async fn copy(&self, source_uuid: InstanceId, request: NewRequest) -> Result<Instance> {
         // The lock covers the stopped check and the whole file copy, so a
         // start of the source cannot tear the copy.
@@ -28,21 +29,19 @@ impl Manager {
                 requested_gib: request.disk_gib,
             });
         }
-        if request.nested {
+        let host_id = source.host_id;
+        let here = host_id == self.host_id;
+        // The probe reads this machine. A nested source shows that its own
+        // machine can do it.
+        if request.nested && (here || !source.nested) {
             self.check_nested()?;
         }
-        // Copying an overlay is a file copy on the machine that holds it,
-        // and the runner has no operation for it. A source on a runner is
-        // refused, and so is a placement elsewhere. This check comes first,
-        // because every later step asks this machine's libvirt and disk.
-        if source.host_id != self.host_id || request.host_id != source.host_id {
-            return Err(Error::CopyAcrossMachines {
-                name: source.name,
-                source_host: source.host_id,
-                target_host: request.host_id,
-            });
-        }
-        match self.hyp.state(&source.name, source.uuid).await {
+        match self
+            .hyp_for(&source)
+            .await?
+            .state(&source.name, source.uuid)
+            .await
+        {
             Ok(State::Stopped) | Err(HypervisorError::DomainNotFound(_)) => {}
             Ok(state) => {
                 return Err(Error::CopySourceRunning {
@@ -53,10 +52,10 @@ impl Manager {
             Err(error) => return Err(Error::hypervisor("state", &source.name, error)),
         }
         let subnet = request.owner.subnet;
-        let (address, slot) = allocate_in_owned_slot(&self.store, request.host_id, subnet).await?;
+        let (address, slot) = allocate_in_owned_slot(&self.store, host_id, subnet).await?;
         let capacity = self
             .store
-            .host_capacity(request.host_id)
+            .host_capacity(host_id)
             .await
             .map_err(Error::Store)?;
         let uuid = InstanceId::random();
@@ -64,7 +63,7 @@ impl Manager {
         // address came from, which can differ from the source's.
         let mut instance = request.provisioning_row(
             uuid,
-            request.host_id,
+            host_id,
             Backing {
                 image_name: source.image_name.clone(),
                 base_checksum: source.base_checksum.clone(),
@@ -80,6 +79,9 @@ impl Manager {
             .create_instance(instance.clone(), self.cooldown, capacity)
             .await
             .map_err(Error::Store)?;
+        if !here {
+            return self.copy_elsewhere(instance, source, &request).await;
+        }
         if let Err(error) =
             copy_file(&self.overlay_path(source_uuid), &self.overlay_path(uuid)).await
         {
@@ -114,6 +116,42 @@ impl Manager {
                 .await);
         }
         instance.state = self.end_provisioning(&instance, State::Running).await;
+        Ok(instance)
+    }
+
+    /// Has the machine of `source` build `instance`, whose row exists. That
+    /// machine holds the disk, so nothing is written here.
+    async fn copy_elsewhere(
+        &self,
+        mut instance: Instance,
+        source: Instance,
+        request: &NewRequest,
+    ) -> Result<Instance> {
+        let guest = match GuestNetwork::new(request.owner.subnet, instance.address, Some(&self.dns))
+        {
+            Ok(guest) => guest,
+            Err(error) => return Err(self.unwind_new(&instance, error.into(), false).await),
+        };
+        let network = match self.user_network_name(&request.owner) {
+            Ok(name) => name,
+            Err(error) => return Err(self.unwind_new(&instance, error, false).await),
+        };
+        let spec = CopySpec {
+            provision: ProvisionSpec {
+                host_id: instance.host_id,
+                seed: seed(&instance, request, &guest),
+                instance: instance.clone(),
+                network,
+                start: true,
+            },
+            source,
+        };
+        let observed = match self.fleet.copy(&spec).await {
+            Ok(state) => state,
+            Err(error) => return Err(self.unwind_new(&instance, Error::Fleet(error), true).await),
+        };
+        instance.state = self.end_provisioning(&instance, observed).await;
+        tracing::info!(instance = %instance.name, source = %spec.source.name, "copied");
         Ok(instance)
     }
 }

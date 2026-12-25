@@ -63,16 +63,6 @@ pub enum Error {
     /// Copying a live overlay could tear the disk image.
     #[error("the copy source must be stopped: {name} is {state}")]
     CopySourceRunning { name: String, state: State },
-    /// A copy stays on the machine of its source.
-    #[error(
-        "a copy cannot move between machines: {name} runs on machine {source_host}, \
-         and the copy is for machine {target_host}"
-    )]
-    CopyAcrossMachines {
-        name: String,
-        source_host: HostId,
-        target_host: HostId,
-    },
     /// A domain name changes only while the domain is stopped.
     #[error("stop the instance before renaming it: {name} is {state}")]
     RenameNeedsStop { name: String, state: State },
@@ -84,7 +74,7 @@ pub enum Error {
     /// The machine that runs the instance cannot be reached.
     #[error("machine {host_id} cannot be reached")]
     HostUnreachable { host_id: HostId },
-    /// A create failed on another machine and that machine did not confirm
+    /// A create or a copy failed on another machine and that machine did not confirm
     /// the domain gone. The row stays, stopped, for the user to remove.
     #[error(
         "{name} failed to build and its row is kept: the machine did not confirm the domain gone ({unconfirmed})"

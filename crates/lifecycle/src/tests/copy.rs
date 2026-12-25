@@ -1,57 +1,75 @@
 use super::*;
 
-/// Asserts that a refused copy touched nothing: no row, no file, no
-/// resize on this machine, no work sent to a runner.
-fn assert_copy_left_nothing(f: &Fixture, mutations_before: usize) {
-    assert_eq!(f.store.data().mutations.len(), mutations_before);
-    assert_eq!(f.store.data().instances.len(), 1);
-    assert!(f.resizer.calls.lock().unwrap().is_empty());
-    // `setup` placed the source once; a copy adds nothing.
-    assert_eq!(f.images.placed_on.lock().unwrap().len(), 1);
-    assert!(f.images.disk_resized.lock().unwrap().is_empty());
-    assert!(f.iso.seeds.lock().unwrap().len() <= 1);
-}
-
-#[tokio::test]
-async fn a_copy_of_an_instance_on_another_machine_is_refused() {
-    // A copy is a file copy of the source's overlay on the source's
-    // machine. The runner has no operation for that yet, so the
-    // controller must refuse and never copy or resize its own paths.
-    let f = fixture(false, false);
-    let source = setup(&f).await;
+/// A stopped `web` on machine 2, which owns the second slot, and its owner.
+/// This machine owns the first slot.
+async fn source_on_runner(f: &Fixture) -> (Instance, User) {
+    let source = setup(f).await;
     f.manager.stop(source.uuid).await.unwrap();
-    f.store
-        .data()
-        .instances
-        .iter_mut()
-        .for_each(|instance| instance.host_id = HostId(2));
-    let before = f.store.data().mutations.len();
+    move_to_runner(f);
+    {
+        let mut data = f.store.data();
+        data.runner_prefix = 25;
+        data.slots.push(Slot::new(SlotNumber(1), HostId(2)));
+    }
+    tokio::fs::write(f.manager.overlay_path(source.uuid), b"guest data")
+        .await
+        .unwrap();
+    let source = f.store.instance(source.uuid).await.unwrap();
     let owner = f.store.user_by_id(UserId(1)).await.unwrap();
-    let mut request = copy_request(owner, "clone");
-    request.disk_gib = 30;
+    (source, owner)
+}
 
-    let error = f.manager.copy(source.uuid, request).await.unwrap_err();
+fn runner_disk(f: &Fixture, uuid: InstanceId) -> PathBuf {
+    f.images.runner_dir().join(format!("{uuid}.qcow2"))
+}
 
-    assert!(
-        matches!(error, Error::CopyAcrossMachines { .. }),
-        "{error:?}"
-    );
-    assert_copy_left_nothing(&f, before);
+/// Asserts that this machine made no file for a copy that ran elsewhere.
+fn assert_nothing_here(f: &Fixture, uuid: InstanceId) {
+    assert!(!f.manager.overlay_path(uuid).exists());
+    assert!(!f.manager.seed_iso_path(uuid).exists());
+    assert!(f.resizer.calls.lock().unwrap().is_empty());
 }
 
 #[tokio::test]
-async fn a_remote_source_is_not_judged_by_a_local_domain_of_the_same_name() {
-    // The domain state of a remote instance lives on its runner. A local
-    // domain with the same label says nothing about it.
+async fn a_copy_of_an_instance_on_another_machine_is_built_there() {
     let f = fixture(false, false);
-    let source = setup(&f).await; // still running here
-    f.store
-        .data()
-        .instances
-        .iter_mut()
-        .for_each(|instance| instance.host_id = HostId(2));
-    let before = f.store.data().mutations.len();
-    let owner = f.store.user_by_id(UserId(1)).await.unwrap();
+    let (source, owner) = source_on_runner(&f).await;
+
+    // The request names this machine, as every request does.
+    let request = copy_request(owner, "clone");
+    assert_eq!(request.host_id, HostId(1));
+    let clone = f.manager.copy(source.uuid, request).await.unwrap();
+
+    assert_eq!(clone.host_id, HostId(2));
+    assert_eq!(clone.arch, source.arch);
+    assert_eq!(clone.base_checksum, source.base_checksum);
+    assert_ne!(clone.uuid, source.uuid);
+    assert_ne!(clone.mac, source.mac);
+    assert_ne!(clone.address, source.address);
+    // The upper half of the /24 is the slot of machine 2.
+    assert_eq!(clone.slot, Some(SlotNumber(1)));
+    assert!(clone.address.octets()[3] >= 128, "{}", clone.address);
+    assert_eq!(f.store.instance(clone.uuid).await.unwrap(), clone);
+    assert_eq!(clone.state, State::Running);
+
+    assert_eq!(
+        std::fs::read(runner_disk(&f, clone.uuid)).unwrap(),
+        b"guest data"
+    );
+    assert_nothing_here(&f, clone.uuid);
+    let sent = f.images.copied.lock().unwrap();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].source.uuid, source.uuid);
+    assert_eq!(sent[0].provision.host_id, HostId(2));
+    assert_eq!(sent[0].provision.seed.hostname, "clone");
+    assert_eq!(sent[0].provision.seed.instance_id, clone.uuid);
+}
+
+#[tokio::test]
+async fn a_running_source_on_another_machine_is_refused() {
+    let f = fixture(false, false);
+    let (source, owner) = source_on_runner(&f).await;
+    f.fake.start("web", source.uuid).await.unwrap();
 
     let error = f
         .manager
@@ -60,32 +78,120 @@ async fn a_remote_source_is_not_judged_by_a_local_domain_of_the_same_name() {
         .unwrap_err();
 
     assert!(
-        matches!(error, Error::CopyAcrossMachines { .. }),
+        matches!(error, Error::CopySourceRunning { .. }),
         "{error:?}"
     );
-    assert_copy_left_nothing(&f, before);
+    // The state came from the machine that has the domain.
+    assert!(f.images.acted_on.lock().unwrap().contains(&HostId(2)));
+    assert!(f.images.copied.lock().unwrap().is_empty());
+    assert_eq!(f.store.data().instances.len(), 1);
 }
 
 #[tokio::test]
-async fn a_copy_placed_on_another_machine_than_its_source_is_refused() {
-    // The row would say host 2 while the overlay copy and resize ran on
-    // this machine.
+async fn a_copy_stays_with_its_source_whatever_machine_the_request_names() {
     let f = fixture(false, false);
     let source = setup(&f).await;
     f.manager.stop(source.uuid).await.unwrap();
-    let before = f.store.data().mutations.len();
     let owner = f.store.user_by_id(UserId(1)).await.unwrap();
     let mut request = copy_request(owner, "clone");
     request.host_id = HostId(2);
-    request.disk_gib = 30;
 
-    let error = f.manager.copy(source.uuid, request).await.unwrap_err();
+    let clone = f.manager.copy(source.uuid, request).await.unwrap();
+
+    assert_eq!(clone.host_id, HostId(1));
+    assert!(f.manager.overlay_path(clone.uuid).exists());
+    assert!(f.images.copied.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_remote_copy_can_grow_its_disk_but_not_shrink_it() {
+    let f = fixture(false, false);
+    let (source, owner) = source_on_runner(&f).await;
+    let mut request = copy_request(owner, "clone");
+    request.disk_gib = 10;
+    assert!(matches!(
+        f.manager.copy(source.uuid, request.clone()).await,
+        Err(Error::DiskShrink { .. })
+    ));
+
+    request.disk_gib = 30;
+    let clone = f.manager.copy(source.uuid, request).await.unwrap();
+
+    assert_eq!(clone.disk_gib, 30);
+    assert_nothing_here(&f, clone.uuid);
+    assert_eq!(f.store.instance(source.uuid).await.unwrap(), source);
+    let sent = f.images.copied.lock().unwrap();
+    assert_eq!(sent[0].provision.instance.disk_gib, 30);
+    assert_eq!(sent[0].source.disk_gib, 20);
+}
+
+#[tokio::test]
+async fn a_failed_remote_copy_leaves_nothing_and_keeps_the_source() {
+    let f = fixture(false, false);
+    let (source, owner) = source_on_runner(&f).await;
+    *f.images.error.lock().unwrap() = Some("no space left".into());
+
+    let error = f
+        .manager
+        .copy(source.uuid, copy_request(owner, "clone"))
+        .await
+        .unwrap_err();
 
     assert!(
-        matches!(error, Error::CopyAcrossMachines { .. }),
+        bento_types::error_chain(&error).contains("no space left"),
         "{error:?}"
     );
-    assert_copy_left_nothing(&f, before);
+    assert_eq!(f.store.data().instances, std::slice::from_ref(&source));
+    assert!(f.fake.domain("clone").is_none());
+    assert!(f.fake.domain("web").is_some());
+    assert_eq!(
+        std::fs::read(f.manager.overlay_path(source.uuid)).unwrap(),
+        b"guest data"
+    );
+}
+
+#[tokio::test]
+async fn a_copy_that_ends_after_the_timeout_leaves_no_domain_without_a_row() {
+    // The machine lists no domain when the controller gives up, and has one
+    // a moment later.
+    let f = fixture(false, false);
+    let (source, owner) = source_on_runner(&f).await;
+    *f.images.copy_times_out.lock().unwrap() = true;
+
+    f.manager
+        .copy(source.uuid, copy_request(owner, "clone"))
+        .await
+        .unwrap_err();
+
+    assert!(f.fake.domain("clone").is_none(), "a domain has no row");
+    assert_eq!(f.store.data().instances.len(), 1);
+}
+
+#[tokio::test]
+async fn a_late_copy_that_cannot_be_removed_keeps_its_row() {
+    let f = fixture(false, false);
+    let (source, owner) = source_on_runner(&f).await;
+    *f.images.copy_times_out.lock().unwrap() = true;
+    // The state check still answers; only the clean-up fails.
+    f.images
+        .discard_fails
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+
+    let error = f
+        .manager
+        .copy(source.uuid, copy_request(owner, "clone"))
+        .await
+        .unwrap_err();
+
+    assert!(matches!(error, Error::RowKept { .. }), "{error:?}");
+    assert!(f.fake.domain("clone").is_some());
+    let data = f.store.data();
+    let row = data
+        .instances
+        .iter()
+        .find(|row| row.name == "clone")
+        .unwrap();
+    assert_eq!(row.desired_state, DesiredState::Stopped);
 }
 
 #[tokio::test]
