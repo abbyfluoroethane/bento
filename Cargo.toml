@@ -26,7 +26,7 @@ rand = "0.10.2"
 reqwest = { version = "0.13.4", default-features = false, features = ["rustls-no-provider", "json", "stream", "charset", "http2"] }
 rmcp = { version = "3.15.0", default-features = false, features = ["server", "macros", "transport-streamable-http-server"] }
 rusqlite = { version = "0.40.2", features = ["bundled", "backup", "fallible_uint"] }
-russh = { version = "0.62.6", default-features = false, features = ["ring", "flate2", "rsa"] }
+russh = { version = "0.67.1", default-features = false, features = ["ring", "flate2", "cipher-aes-gcm", "cipher-aes-ctr", "kex-mlkem", "key-rsa", "key-ecdsa"] }
 rust-embed = "8.12.0"
 rustix = { version = "1", features = ["fs", "process"] }
 rustls = { version = "0.23.43", default-features = false, features = ["ring", "std", "tls12", "logging"] }

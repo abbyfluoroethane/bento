@@ -28,6 +28,9 @@ pub struct Config {
     pub restore_batch_size: usize,
     pub private_range: Prefix,
     pub dns: Vec<IpAddr>,
+    /// Private networks that VMs may reach. Without it they reach only the
+    /// internet, their owner's VMs, and the resolvers in `dns`.
+    pub vm_private_access: Vec<Prefix>,
     pub operators: Vec<String>,
     pub listen: Listen,
     pub defaults: Defaults,
@@ -140,6 +143,7 @@ impl Default for Config {
             restore_batch_size: 4,
             private_range: Prefix::new(Ipv4Addr::new(10, 100, 0, 0), 16),
             dns: vec![Ipv4Addr::new(1, 1, 1, 1).into(), Ipv4Addr::new(9, 9, 9, 9).into()],
+            vm_private_access: Vec::new(),
             operators: Vec::new(),
             listen: Listen::default(),
             defaults: Defaults::default(),
@@ -208,9 +212,14 @@ impl RunnerEntry {
         rest.split('/').next().unwrap_or(rest)
     }
 
+    /// The host of the endpoint, without the port.
+    pub fn host(&self) -> &str {
+        self.authority().rsplit_once(':').map_or(self.authority(), |(host, _)| host)
+    }
+
     /// Where other machines send packets for this machine's VMs.
     pub fn underlay(&self) -> Result<Ipv4Addr> {
-        let host = self.authority().rsplit_once(':').map_or(self.authority(), |(host, _)| host);
+        let host = self.host();
         match self.underlay {
             Some(address) => Ok(address),
             None => host.parse().with_context(|| {
@@ -266,6 +275,13 @@ impl Config {
         require(self.overcommit_ratio >= 1.0, "overcommit_ratio must be at least 1.0");
         require(self.restore_batch_size > 0, "restore_batch_size must be at least 1");
         require(self.private_range.bits <= 24, "private_range must be /24 or wider");
+        for open in &self.vm_private_access {
+            // It would open the VMs of other people.
+            require(
+                !open.contains(self.private_range.addr) && !self.private_range.contains(open.addr),
+                &format!("vm_private_access: {open} overlaps private_range"),
+            );
+        }
         let defaults = &self.defaults;
         require(
             (1..=self.max_vcpu).contains(&defaults.vcpu),
@@ -463,6 +479,8 @@ mod tests {
                 "private_range",
             ),
             ("base_domain = 'b.example'\n[defaults]\nimage = 'nope'", "defaults.image"),
+            ("base_domain = 'b.example'\nvm_private_access = ['10.0.0.0/8']", "private_range"),
+            ("base_domain = 'b.example'\nvm_private_access = ['10.100.7.0/24']", "private_range"),
         ] {
             let error = format!("{:#}", Config::parse(text).unwrap_err());
             assert!(error.contains(problem), "{error}");

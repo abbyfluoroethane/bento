@@ -14,6 +14,13 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{Context, Result, bail};
 
+/// The IPv4 ranges that are not the internet: this host, private networks,
+/// carrier NAT and Tailscale, link-local with its cloud metadata, benchmarks,
+/// multicast, and reserved addresses.
+const NOT_INTERNET: &str = "0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, \
+    169.254.0.0/16, 172.16.0.0/12, 192.0.0.0/24, 192.168.0.0/16, 198.18.0.0/15, \
+    224.0.0.0/4, 240.0.0.0/4";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Prefix {
     pub addr: Ipv4Addr,
@@ -104,6 +111,10 @@ pub struct MachineNetwork {
     pub frontends: Vec<Ipv4Addr>,
     /// Addresses that no VM may reach.
     pub management: Vec<Ipv4Addr>,
+    /// Networks outside the internet that VMs may reach.
+    pub vm_private_access: Vec<Prefix>,
+    /// The resolvers of the VMs, open on port 53 even on a private network.
+    pub resolvers: Vec<Ipv4Addr>,
 }
 
 impl MachineNetwork {
@@ -182,20 +193,26 @@ impl MachineNetwork {
         line("    # A VM uses only an address this machine gave out.");
         rule(&mut line, "iifname \"bento*\" iifname . ip saddr !=", &near, "drop");
         line("    # No VM reaches a runner.");
-        let management: Vec<String> = self.management.iter().map(ToString::to_string).collect();
-        rule(&mut line, "iifname \"bento*\" ip daddr", &management, "drop");
+        rule(&mut line, "iifname \"bento*\" ip daddr", &texts(&self.management), "drop");
         line("    # A user's own VMs reach each other, here and on other machines.");
         rule(&mut line, "iifname . ip daddr", &own, "accept");
         rule(&mut line, "iifname != \"bento*\" ip saddr . oifname", &far, "accept");
-        let frontends: Vec<String> = self.frontends.iter().map(ToString::to_string).collect();
+        let frontends = texts(&self.frontends);
         if !frontends.is_empty() {
             line("    # The controller's SSH frontend and proxy.");
             let from = format!("ip saddr {{ {} }} oifname \"bento*\"", frontends.join(", "));
             line(&format!("    {from} tcp dport 22 accept"));
             rule(&mut line, &format!("{from} ip daddr . tcp dport"), &open, "accept");
         }
+        line("    # Nobody else's VMs.");
+        line(&format!("    iifname \"bento*\" ip daddr {} drop", self.private_range));
+        line("    # The private networks the operator opened, and DNS at the VMs' resolvers.");
+        let access = texts(&self.vm_private_access);
+        rule(&mut line, "iifname \"bento*\" ip daddr", &access, "accept");
+        let dns = "meta l4proto { tcp, udp } th dport 53 accept";
+        rule(&mut line, "iifname \"bento*\" ip daddr", &texts(&self.resolvers), dns);
         line("    # Everything else a VM may reach is the internet.");
-        line(&format!("    iifname \"bento*\" ip daddr != {} accept\n  }}", self.private_range));
+        line(&format!("    iifname \"bento*\" ip daddr != {{ {NOT_INTERNET} }} accept\n  }}"));
 
         line(
             "  chain postrouting {\n    type nat hook postrouting priority srcnat; policy accept;",
@@ -203,6 +220,10 @@ impl MachineNetwork {
         line(&format!("    ip saddr {0} ip daddr != {0} masquerade\n  }}\n}}", self.private_range));
         text
     }
+}
+
+fn texts(items: &[impl ToString]) -> Vec<String> {
+    items.iter().map(ToString::to_string).collect()
 }
 
 /// Writes a rule that matches a set. nftables has no empty set, and a rule
@@ -230,7 +251,21 @@ pub mod tests {
             remote_slots: vec![(1, "192.168.1.2".parse().unwrap())],
             frontends: vec!["192.168.1.9".parse().unwrap()],
             management: vec!["192.168.1.2".parse().unwrap(), "192.168.1.9".parse().unwrap()],
+            vm_private_access: vec!["192.168.0.0/16".parse().unwrap()],
+            resolvers: vec!["10.0.0.53".parse().unwrap()],
         }
+    }
+
+    /// The first rule that matches wins, so what the operator opens comes after
+    /// what must stay closed.
+    #[test]
+    fn private_access_opens_neither_machines_nor_other_users() {
+        let text = two_machines().ruleset();
+        let at = |rule: &str| text.find(rule).expect(rule);
+        let opened = at("ip daddr { 192.168.0.0/16 } accept");
+        assert!(at("ip daddr { 192.168.1.2, 192.168.1.9 } drop") < opened);
+        assert!(at("ip daddr 10.100.0.0/16 drop") < opened);
+        assert!(at("10.100.0.0/16 drop") < at("ip daddr { 10.0.0.53 } meta l4proto"));
     }
 
     #[test]
@@ -285,6 +320,8 @@ pub mod tests {
         network.subnets.clear();
         network.published.clear();
         network.management.clear();
+        network.vm_private_access.clear();
+        network.resolvers.clear();
         assert!(!network.ruleset().contains("{  }"));
     }
 }

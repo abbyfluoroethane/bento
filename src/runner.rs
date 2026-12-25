@@ -23,7 +23,7 @@ use crate::error::{Context, Refusal, Result, bail, refuse};
 use crate::node::{Agent, Op, machine_id};
 
 /// Both sides must agree on it. Raise it when [`Op`] changes shape.
-pub const PROTOCOL: u32 = 5;
+pub const PROTOCOL: u32 = 6;
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Envelope {
