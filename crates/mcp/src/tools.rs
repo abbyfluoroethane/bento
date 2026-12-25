@@ -376,10 +376,16 @@ impl Tools {
                     None,
                 )
                 .await;
-            if let (Ok(_), Err(error)) = (&outcome, started) {
-                return Err(format!(
-                    "the change was made, but the VM did not start again: {error}"
-                ));
+            if let Err(error) = started {
+                return Err(match outcome {
+                    Ok(_) => {
+                        format!("the change was made, but the VM did not start again: {error}")
+                    }
+                    Err(refusal) => format!(
+                        "{refusal}. The VM is down: it was stopped for this change and did not \
+                         start again: {error}"
+                    ),
+                });
             }
         }
         outcome

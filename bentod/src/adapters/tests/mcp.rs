@@ -585,3 +585,32 @@ async fn shell_says_how_to_connect_and_changes_nothing() {
         client.call("get_vm", hidden).await.unwrap_err()
     );
 }
+
+#[tokio::test]
+async fn a_clone_that_fails_says_so_when_its_source_stays_down() {
+    let (env, client) = connected().await;
+    client
+        .call("create_vm", json!({ "name": "web" }))
+        .await
+        .unwrap();
+    env.hypervisor
+        .set_hook(|operation, name| match (operation, name) {
+            ("create", "copy") => Err(bento_hypervisor::Error::Remote("no room".into())),
+            ("start", "web") => Err(bento_hypervisor::Error::Remote("no memory".into())),
+            _ => Ok(()),
+        });
+
+    let refusal = client
+        .call("clone_vm", json!({ "name": "web", "new_name": "copy" }))
+        .await
+        .unwrap_err();
+
+    assert!(refusal.contains("no room"), "{refusal}");
+    assert!(refusal.contains("The VM is down"), "{refusal}");
+    assert!(refusal.contains("no memory"), "{refusal}");
+    let vm = client
+        .call("get_vm", json!({ "name": "web" }))
+        .await
+        .unwrap();
+    assert_eq!(vm["state"], "stopped");
+}
