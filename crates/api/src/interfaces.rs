@@ -97,6 +97,9 @@ pub trait Store: Send + Sync + 'static {
     async fn users(&self) -> Result<Vec<User>, BackendError>;
     async fn usage_for(&self, user_id: UserId) -> Result<Usage, BackendError>;
 
+    /// The name of one machine. It is known before the first metrics reading.
+    async fn host_name(&self, id: HostId) -> Result<String, BackendError>;
+
     async fn instance(&self, uuid: InstanceId) -> Result<Instance, BackendError>;
     async fn instances_by_owner(&self, owner_id: UserId) -> Result<Vec<Instance>, BackendError>;
     async fn instances_shared_with(&self, user_id: UserId) -> Result<Vec<Instance>, BackendError>;

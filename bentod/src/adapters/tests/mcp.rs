@@ -80,6 +80,14 @@ fn location(headers: &HeaderMap) -> String {
 impl Client {
     /// Registers, has the user allow it, and gets a token.
     async fn connect(env: &Env, user: &bento_types::User) -> Self {
+        Self::connect_with(env, user, Arc::new(bento_api::PlaceholderMetrics)).await
+    }
+
+    async fn connect_with(
+        env: &Env,
+        user: &bento_types::User,
+        metrics: Arc<dyn bento_api::Metrics>,
+    ) -> Self {
         let api = bento_api::router(Arc::new(bento_api::Config {
             store: Arc::new(ApiStore(env.store.clone())),
             lifecycle: Arc::new(ApiBackend(env.backend("").0)),
@@ -88,7 +96,7 @@ impl Client {
             }),
             operators: Default::default(),
             db_path: String::new(),
-            metrics: Arc::new(bento_api::PlaceholderMetrics),
+            metrics,
             console: Arc::new(NoConsole),
             base_domain: HOST.into(),
             instance_domain: "vm.example.org".into(),
@@ -365,5 +373,215 @@ async fn a_refused_update_says_what_changed_and_does_not_stop_the_vm_for_nothing
     assert_eq!(
         (&vm["state"], &vm["memory_mib"]),
         (&json!("running"), &json!(1024))
+    );
+}
+
+/// A reading of every machine in the `hosts` table, or none before the first
+/// reading.
+struct NodeReadings {
+    store: Store,
+    read: bool,
+}
+
+#[async_trait]
+impl bento_api::Metrics for NodeReadings {
+    async fn hosts(
+        &self,
+        window: Duration,
+    ) -> Result<Vec<bento_api::HostMetrics>, bento_api::BackendError> {
+        if !self.read {
+            return Ok(Vec::new());
+        }
+        let sample = bento_api::PlaceholderMetrics.hosts(window).await?.remove(0);
+        Ok(self
+            .store
+            .hosts()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|host| bento_api::HostMetrics {
+                host_id: host.id,
+                host_name: host.name,
+                ..sample.clone()
+            })
+            .collect())
+    }
+    async fn instance(
+        &self,
+        uuid: InstanceId,
+        window: Duration,
+    ) -> Result<bento_api::InstanceMetrics, bento_api::BackendError> {
+        bento_api::PlaceholderMetrics.instance(uuid, window).await
+    }
+    async fn user(&self, id: UserId) -> Result<bento_api::UserMetrics, bento_api::BackendError> {
+        bento_api::PlaceholderMetrics.user(id).await
+    }
+}
+
+/// Amber has `web` on the controller and `far` on a second node. Bob has
+/// `secret` on the controller, which amber cannot see.
+async fn two_nodes(read: bool) -> (Env, Client) {
+    let env = Env::new().await;
+    let amber = env.add_user("amber").await;
+    env.add_image().await;
+    let backend = env.backend("");
+    let web = env.create(&backend, &amber, "web").await;
+    let bob = env
+        .store
+        .register_user(
+            "bob",
+            "bob@example.org",
+            Some("oidc-bob".into()),
+            env.plan.range(),
+        )
+        .await
+        .unwrap();
+    env.create(&backend, &bob, "secret").await;
+    let other = env
+        .store
+        .ensure_host(
+            "00000000000000000000000000000002",
+            "runner-b.example.org",
+            "qemu:///system",
+        )
+        .await
+        .unwrap();
+    let uuid = crate::test_fixtures::test_uuid("far");
+    let far = bento_types::Instance {
+        uuid,
+        name: "far".into(),
+        host_id: other.id,
+        address: std::net::Ipv4Addr::from(u32::from(web.address) + 100),
+        mac: bento_network::mac(uuid),
+        slot: None,
+        ..web
+    };
+    env.store
+        .create_instance(far, Duration::ZERO, bento_types::Capacity::unbounded())
+        .await
+        .unwrap();
+    let metrics = NodeReadings {
+        store: env.store.clone(),
+        read,
+    };
+    let client = Client::connect_with(&env, &amber, Arc::new(metrics)).await;
+    (env, client)
+}
+
+fn named<'a>(all: &'a Value, name: &str) -> &'a Value {
+    all.as_array()
+        .unwrap()
+        .iter()
+        .find(|one| one["name"] == name)
+        .unwrap_or_else(|| panic!("no {name} in {all}"))
+}
+
+#[tokio::test]
+async fn every_vm_names_its_node_as_list_nodes_does() {
+    let (_env, client) = two_nodes(true).await;
+    let listed = client.call("list_vms", json!({})).await.unwrap();
+    let nodes = client.call("list_nodes", json!({})).await.unwrap();
+    for (vm, node) in [("web", "testhost"), ("far", "runner-b.example.org")] {
+        assert_eq!(named(&listed["vms"], vm)["node"], node);
+        let shown = client.call("get_vm", json!({ "name": vm })).await.unwrap();
+        assert_eq!(shown["node"], node);
+        named(&nodes, node);
+    }
+}
+
+#[tokio::test]
+async fn a_vm_names_its_node_before_the_first_metrics_reading() {
+    let (_env, client) = two_nodes(false).await;
+    let nodes = client.call("list_nodes", json!({})).await.unwrap();
+    assert_eq!(nodes, json!([]));
+    let vm = client
+        .call("get_vm", json!({ "name": "far" }))
+        .await
+        .unwrap();
+    assert_eq!(vm["node"], "runner-b.example.org");
+}
+
+#[tokio::test]
+async fn a_node_counts_every_vm_and_the_ones_the_caller_sees_apart() {
+    let (_env, client) = two_nodes(true).await;
+    let nodes = client.call("list_nodes", json!({})).await.unwrap();
+    let here = named(&nodes, "testhost");
+    assert_eq!(here["provisioned"]["instances"], 2);
+    assert_eq!(here["visible_to_you"], 1);
+    let there = named(&nodes, "runner-b.example.org");
+    assert_eq!(there["provisioned"]["instances"], 1);
+    assert_eq!(there["visible_to_you"], 1);
+    let text = nodes.to_string();
+    assert!(!text.contains("bob") && !text.contains("secret"), "{text}");
+}
+
+#[tokio::test]
+async fn a_list_is_shorter_than_one_vm_and_still_shows_a_pending_restart() {
+    let (env, client) = two_nodes(true).await;
+    env.store
+        .set_hardware_state(
+            crate::test_fixtures::test_uuid("far"),
+            bento_types::HardwareState::RestartPending,
+        )
+        .await
+        .unwrap();
+    let listed = client.call("list_vms", json!({})).await.unwrap();
+    for name in ["web", "far"] {
+        let brief = named(&listed["vms"], name);
+        let full = client
+            .call("get_vm", json!({ "name": name }))
+            .await
+            .unwrap();
+        for field in ["mac", "uuid", "base_checksum"] {
+            assert!(brief.get(field).is_none(), "{field} in {brief}");
+            assert!(full[field].is_string(), "no {field} in {full}");
+        }
+    }
+    assert!(named(&listed["vms"], "web").get("hardware").is_none());
+    assert_eq!(named(&listed["vms"], "far")["hardware"], "restart-pending");
+}
+
+#[tokio::test]
+async fn shell_says_how_to_connect_and_changes_nothing() {
+    let (env, client) = two_nodes(true).await;
+    client
+        .call("power_vm", json!({ "name": "web", "action": "stop" }))
+        .await
+        .unwrap();
+    let calls = env.hypervisor.calls().len();
+
+    let shell = client
+        .call("shell", json!({ "name": "web" }))
+        .await
+        .unwrap();
+
+    let vm = client
+        .call("get_vm", json!({ "name": "web" }))
+        .await
+        .unwrap();
+    assert_eq!(shell["ssh"], vm["ssh"]);
+    assert_eq!(shell["note"], "you have sudo, glhf");
+    assert_eq!(
+        shell["check"],
+        "ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new bento.example.org whoami"
+    );
+    assert!(
+        shell["setup"]
+            .as_str()
+            .unwrap()
+            .contains("ssh-keygen -t ed25519")
+    );
+    assert_eq!(shell["state"], "stopped");
+    assert_eq!(vm["state"], "stopped");
+    assert_eq!(
+        env.hypervisor.calls().len(),
+        calls,
+        "the hypervisor was used"
+    );
+
+    let hidden = json!({ "name": "secret" });
+    assert_eq!(
+        client.call("shell", hidden.clone()).await.unwrap_err(),
+        client.call("get_vm", hidden).await.unwrap_err()
     );
 }

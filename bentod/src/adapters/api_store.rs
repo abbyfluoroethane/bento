@@ -5,7 +5,7 @@ use std::path::Path;
 use async_trait::async_trait;
 use bento_api::{BackendError as ApiError, StoreError as ApiStoreError};
 use bento_store::{Error as StoreError, Store};
-use bento_types::{Image, Instance, InstanceId, Share, SshKey, User, UserId};
+use bento_types::{HostId, Image, Instance, InstanceId, Share, SshKey, User, UserId};
 
 /// The store as the HTTP API sees it.
 pub(crate) struct ApiStore(pub(crate) Store);
@@ -71,6 +71,9 @@ impl bento_api::Store for ApiStore {
     }
     async fn usage_for(&self, user_id: UserId) -> Result<bento_store::Usage, ApiError> {
         self.0.usage_for(user_id).await.api()
+    }
+    async fn host_name(&self, id: HostId) -> Result<String, ApiError> {
+        self.0.host(id).await.map(|host| host.name).api()
     }
     async fn instance(&self, uuid: InstanceId) -> Result<Instance, ApiError> {
         self.0.instance(uuid).await.api()

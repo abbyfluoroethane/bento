@@ -1700,6 +1700,91 @@ mod tests {
         task.abort();
     }
 
+    /// The command that the MCP `shell` tool returns as `check`, run by the
+    /// OpenSSH client with no terminal. An unknown key gets a link to pass
+    /// on, and a machine with no key fails at once instead of prompting.
+    #[tokio::test]
+    async fn end_to_end_the_openssh_client_offers_a_link_or_fails_without_a_prompt() {
+        use std::process::Stdio;
+        use tokio::io::AsyncReadExt as _;
+
+        let mut frontend = frontend(
+            &private_key(),
+            private_key(),
+            private_key(),
+            Arc::new(FakeInstances::default()),
+            Arc::new(FakeCli::default()),
+        );
+        frontend.linker = Some(Arc::new(CountingLinker {
+            begins: std::sync::atomic::AtomicUsize::new(0),
+        }));
+        let (address, task) = start_frontend(frontend).await;
+        let (host, port) = address.rsplit_once(':').unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let key = dir.path().join("key");
+        let made = tokio::process::Command::new("ssh-keygen")
+            .args(["-q", "-t", "ed25519", "-N", "", "-f"])
+            .arg(&key)
+            .status()
+            .await
+            .unwrap();
+        assert!(made.success());
+
+        let check = |identity: std::path::PathBuf| {
+            let known_hosts = dir.path().join("known_hosts");
+            let mut command = tokio::process::Command::new("ssh");
+            command
+                .args(["-F", "none", "-p", port])
+                .args(["-o", "IdentityAgent=none", "-o", "IdentitiesOnly=yes"])
+                .arg("-o")
+                .arg(format!("UserKnownHostsFile={}", known_hosts.display()))
+                .arg("-i")
+                .arg(identity)
+                .args(["-o", "BatchMode=yes"])
+                .args(["-o", "StrictHostKeyChecking=accept-new"])
+                .args([host, "whoami"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true);
+            command
+        };
+
+        // The link arrives while the command still waits for the person.
+        let mut offered = check(key).spawn().unwrap();
+        let mut stdout = offered.stdout.take().unwrap();
+        let mut seen = String::new();
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while !seen.contains("waiting...") {
+                let mut chunk = [0_u8; 1024];
+                let count = stdout.read(&mut chunk).await.unwrap();
+                assert_ne!(count, 0, "ssh ended early: {seen}");
+                seen.push_str(&String::from_utf8_lossy(&chunk[..count]));
+            }
+        })
+        .await
+        .expect("no link was offered");
+        assert!(
+            seen.contains("https://bento.example.org/link/tok"),
+            "{seen}"
+        );
+        assert!(seen.contains("SHA256:"), "{seen}");
+        assert!(offered.try_wait().unwrap().is_none(), "ssh did not wait");
+        drop(offered);
+
+        let refused = tokio::time::timeout(
+            Duration::from_secs(20),
+            check(dir.path().join("absent")).output(),
+        )
+        .await
+        .expect("ssh waited with no key")
+        .unwrap();
+        let error = String::from_utf8_lossy(&refused.stderr);
+        assert!(!refused.status.success());
+        assert!(error.contains("Permission denied (publickey)"), "{error}");
+        task.abort();
+    }
+
     /// A known user may multiplex, but not without limit.
     #[tokio::test]
     async fn end_to_end_session_channels_are_capped_per_connection() {

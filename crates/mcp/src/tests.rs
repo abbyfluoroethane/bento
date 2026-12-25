@@ -88,7 +88,7 @@ fn fake_api(calls: Arc<Mutex<Vec<String>>>) -> Router {
             let user = record(&calls, &Method::GET, "/api/instances", &headers);
             async move {
                 let instances = if user == "1" {
-                    json!([{ "uuid": "u-blog", "name": "blog", "state": "running", "access": "owner", "visibility": "private" }])
+                    json!([{ "uuid": "u-blog", "name": "blog", "state": "running", "access": "owner", "visibility": "private", "node": "runner.example.org" }])
                 } else {
                     json!([])
                 };
@@ -601,6 +601,7 @@ async fn an_approved_client_gets_a_token_that_acts_as_that_person() {
     for tool in [
         "list_vms",
         "get_vm",
+        "shell",
         "list_images",
         "list_nodes",
         "list_users",
@@ -617,7 +618,7 @@ async fn an_approved_client_gets_a_token_that_acts_as_that_person() {
             "{tool} is missing from {names:?}"
         );
     }
-    assert_eq!(names.len(), 12);
+    assert_eq!(names.len(), 13);
 
     let vms = fx.call(access, "list_vms", json!({})).await;
     assert_ne!(vms["isError"], json!(true));

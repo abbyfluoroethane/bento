@@ -400,7 +400,9 @@ fn audit(caller: &Caller, tool: &str, vm: Option<&str>) {
 #[tool_router(router = tool_router)]
 impl Tools {
     /// Lists the VMs you own and the VMs shared with you, with each one's
-    /// state, size, address and your access level.
+    /// state, size, address, your access level, and the node it runs on.
+    /// `hardware` appears only when it is `restart-pending`: a new size waits
+    /// for a full stop and start. get_vm shows the rest of one VM.
     #[tool(annotations(title = "List VMs", read_only_hint = true))]
     async fn list_vms(
         &self,
@@ -420,13 +422,14 @@ impl Tools {
                             _ => None,
                         })
                         .unwrap_or_default();
-                    json!({ "vms": vms.into_iter().map(|vm| self.describe(vm)).collect::<Vec<_>>() })
+                    json!({ "vms": vms.into_iter().map(|vm| brief(self.describe(vm))).collect::<Vec<_>>() })
                 }),
         )
     }
 
-    /// Shows one VM: state, size, image, address, website settings, how to
-    /// reach it over SSH, and its current processor, memory and disk use.
+    /// Shows one VM in full: state, size, image, the node it runs on,
+    /// address, MAC address, UUID, website settings, how to reach it over
+    /// SSH, and its current processor, memory and disk use.
     #[tool(annotations(title = "Show a VM", read_only_hint = true))]
     async fn get_vm(
         &self,
@@ -459,6 +462,34 @@ impl Tools {
         )
     }
 
+    /// Tells you how to open a shell in a VM over SSH. It runs nothing and
+    /// changes nothing: you run the returned command yourself, so you need
+    /// an SSH client and outbound SSH. Without them this tool cannot help.
+    /// Run `check` first, and follow `setup` if this machine's key is not
+    /// linked to the person's account yet. Connecting starts a stopped VM.
+    #[tool(annotations(title = "Get a shell in a VM", read_only_hint = true))]
+    async fn shell(
+        &self,
+        Extension(parts): Extension<Parts>,
+        Parameters(input): Parameters<VmName>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let caller = caller(&parts)?;
+        audit(caller, "shell", Some(&input.name));
+        done(self.find(caller, &input.name).await.map(|vm| {
+            let vm = self.describe(vm);
+            json!({
+                "ssh": vm["ssh"],
+                "state": vm["state"],
+                "note": "you have sudo, glhf",
+                "check": format!(
+                    "ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new {} whoami",
+                    self.base_domain
+                ),
+                "setup": SHELL_SETUP,
+            })
+        }))
+    }
+
     /// Lists the images a new VM can be made from, the architectures this
     /// Bento has nodes for, the default image and sizes, and the names that
     /// are reserved.
@@ -476,7 +507,9 @@ impl Tools {
     }
 
     /// Lists the nodes VMs run on: each one's size, what is in use now and
-    /// what has been provisioned to VMs.
+    /// what has been provisioned to VMs. `provisioned` counts the VMs of
+    /// every account on this Bento. `visible_to_you` counts only the VMs
+    /// that list_vms shows you, so it can be lower.
     #[tool(annotations(title = "List nodes", read_only_hint = true))]
     async fn list_nodes(
         &self,
@@ -485,22 +518,35 @@ impl Tools {
         let caller = caller(&parts)?;
         audit(caller, "list_nodes", None);
         done(
-            self.api(caller, Method::GET, "/api/machines?window=300", None)
-                .await
-                .map(|mut listed| {
-                    // A chart's worth of samples is noise here. Keep the last.
-                    if let Some(nodes) = listed.as_array_mut() {
-                        for node in nodes {
-                            let now = latest(node);
-                            if let Some(fields) = node.as_object_mut() {
-                                fields.remove("cpu_pct");
-                                fields.remove("memory_used_mib");
-                                fields.insert("usage".to_owned(), now);
-                            }
+            async {
+                let mut listed = self
+                    .api(caller, Method::GET, "/api/machines?window=300", None)
+                    .await?;
+                let mine = self
+                    .api(caller, Method::GET, "/api/instances", None)
+                    .await?;
+                let mine = mine.get("instances").and_then(Value::as_array);
+                if let Some(nodes) = listed.as_array_mut() {
+                    for node in nodes {
+                        let now = latest(node);
+                        let visible = mine.map_or(0, |vms| {
+                            vms.iter()
+                                .filter(|vm| vm.get("node") == node.get("name"))
+                                .count()
+                        });
+                        if let Some(fields) = node.as_object_mut() {
+                            // A chart's worth of samples is noise here. Keep
+                            // the last.
+                            fields.remove("cpu_pct");
+                            fields.remove("memory_used_mib");
+                            fields.insert("usage".to_owned(), now);
+                            fields.insert("visible_to_you".to_owned(), json!(visible));
                         }
                     }
-                    listed
-                }),
+                }
+                Ok(listed)
+            }
+            .await,
         )
     }
 
@@ -824,6 +870,29 @@ impl Tools {
     }
 }
 
+/// How an agent links the key of the machine it runs on. The SSH frontend
+/// does the linking; this only says how to follow it.
+const SHELL_SETUP: &str = "Run `check` in the background and read its output as it arrives: it \
+    can wait up to 3 minutes. If it shows the person's name, email and subnet, the key is linked \
+    and `ssh` works. If it prints a link, give the person the link and the fingerprint at once, \
+    and let them confirm in their own browser. Then run `check` again. If it says `Permission \
+    denied (publickey)`, this machine offered no usable key: ask the person before you make one \
+    with `ssh-keygen -t ed25519`.";
+
+/// A VM as a list shows it. The fields that go are the ones nobody picks a
+/// VM by. A pending restart stays, because it needs an action.
+fn brief(mut vm: Value) -> Value {
+    if let Some(fields) = vm.as_object_mut() {
+        for field in ["mac", "uuid", "base_checksum"] {
+            fields.remove(field);
+        }
+        if fields.get("hardware").and_then(Value::as_str) == Some("current") {
+            fields.remove("hardware");
+        }
+    }
+    vm
+}
+
 /// The newest sample of each series in a metrics answer, with the totals
 /// beside it. A series is `{at: [...], value: [...]}`, oldest first.
 fn latest(metrics: &Value) -> Value {
@@ -878,7 +947,7 @@ mod tests {
     #[test]
     fn every_tool_has_a_description_and_a_schema_without_references() {
         let tools = Tools::tool_router().list_all();
-        assert_eq!(tools.len(), 12);
+        assert_eq!(tools.len(), 13);
         for tool in tools {
             assert!(
                 tool.description.as_deref().is_some_and(|d| d.len() > 20),

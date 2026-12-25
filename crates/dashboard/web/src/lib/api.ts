@@ -28,6 +28,8 @@ export interface Instance {
 	uuid: string;
 	name: string;
 	owner: string;
+	/** The name of the machine that holds it. */
+	node: string;
 	state: State;
 	desired_state: 'running' | 'stopped';
 	/** `restart-pending`: it runs with an old size until a restart. */
