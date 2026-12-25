@@ -6,9 +6,32 @@
 //! controller's machine `serve` does the same work through the same
 //! description, so no `[[runners]]` entry is needed for it.
 
-use bento_network::InterfaceFlag;
+use bento_network::{Firewalld, FirewalldOutcome, InterfaceFlag, Ipv4Prefix};
 
 use super::NetworkSync;
+
+/// Lets guest traffic of another machine through firewalld, when this
+/// machine runs it. Returns whether firewalld is known not to be in the way.
+/// A failure is logged and stops nothing: guests of this machine still work.
+pub(crate) async fn admit_guest_range(firewalld: &Firewalld, range: Ipv4Prefix) -> bool {
+    match firewalld.ensure(range).await {
+        Ok(FirewalldOutcome::Changed) => {
+            tracing::info!(%range, "firewalld now passes forwarded guest traffic");
+            true
+        }
+        Ok(FirewalldOutcome::Unchanged) => true,
+        Ok(FirewalldOutcome::NotRunning | FirewalldOutcome::GaveUp) => false,
+        Err(error) => {
+            tracing::warn!(
+                %range,
+                error = %format!("{:#}", anyhow::Error::from(error)),
+                "firewalld not configured; it can reject guests of another machine \
+                 (DEPLOYING.md, \"the host firewall\")"
+            );
+            false
+        }
+    }
+}
 
 impl NetworkSync {
     /// Converges the routes and proxy ARP of the controller's machine to the
@@ -61,6 +84,10 @@ impl NetworkSync {
                 unchanged = converged.unchanged,
                 "routes of the controller machine changed"
             );
+        }
+
+        if !network.remote_slots.is_empty() {
+            admit_guest_range(&self.firewalld, network.private_range).await;
         }
 
         // User bridges only, never host-wide.

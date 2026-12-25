@@ -32,6 +32,7 @@ struct LocalHost {
     firewall: Arc<dyn bento_network::Applier>,
     /// Applies guest routes and the proxy ARP flag.
     routes: Arc<dyn bento_network::RouteApplier>,
+    firewalld: bento_network::Firewalld,
     /// Fetches image versions and makes overlays. It has no allowlist: a
     /// runner fetches what the controller names.
     images: Arc<bento_images::Store>,
@@ -332,10 +333,15 @@ impl Host for LocalHost {
         // Only guest traffic across machines can be hidden by another
         // table's forward policy.
         if !network.remote_slots.is_empty() {
+            let admitted =
+                crate::runners::admit_guest_range(&self.firewalld, network.private_range).await;
             match bento_network::NftApplier::default()
                 .foreign_forward_filters()
                 .await
-            {
+                .map(|mut tables| {
+                    tables.retain(|table| !(admitted && table.starts_with("inet firewalld ")));
+                    tables
+                }) {
                 Ok(tables) if !tables.is_empty() => tracing::warn!(
                     tables = tables.join(", "),
                     "another nftables table filters the forward hook; a guest of another machine \
@@ -682,6 +688,7 @@ async fn runner_inner(app: &App) -> Result<()> {
         // Bounded to the private range, so convergence never deletes an
         // operator's static route.
         routes: Arc::new(bento_network::IpRouteApplier::new(app.plan.range())),
+        firewalld: bento_network::Firewalld::default(),
     });
     let router = bento_runner::server::router(fence, local_host);
 
