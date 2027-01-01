@@ -18,7 +18,7 @@
 	const alone = $derived(page.url.pathname.replace(/\/$/, '') === '/authorize-app');
 
 	$effect(() => {
-		if (!alone) session.start();
+		if (!alone) return session.start();
 	});
 </script>
 

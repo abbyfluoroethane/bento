@@ -1,11 +1,19 @@
 //! The OpenID Connect client: discovery, the code exchange, and the ID token.
 
-use jsonwebtoken::jwk::JwkSet;
-use jsonwebtoken::{DecodingKey, Validation, decode, decode_header};
+use std::time::{Duration, Instant};
+
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use ring::{hmac, signature};
 use serde::Deserialize;
+use tokio::sync::RwLock;
 use url::Url;
 
 use crate::error::{Context, Result, bail};
+use crate::types::Time;
+
+const JWKS_TTL: Duration = Duration::from_secs(3600);
+const CLOCK_LEEWAY: i64 = 60;
 
 pub struct Provider {
     http: reqwest::Client,
@@ -14,6 +22,7 @@ pub struct Provider {
     client_secret: String,
     redirect_uri: String,
     endpoints: Discovery,
+    jwks: RwLock<Option<(JwkSet, Instant)>>,
 }
 
 #[derive(Deserialize)]
@@ -22,6 +31,46 @@ struct Discovery {
     authorization_endpoint: Url,
     token_endpoint: Url,
     jwks_uri: Url,
+}
+
+#[derive(Clone, Deserialize)]
+struct JwkSet {
+    keys: Vec<Jwk>,
+}
+
+#[derive(Clone, Deserialize)]
+struct Jwk {
+    kty: String,
+    kid: Option<String>,
+    crv: Option<String>,
+    n: Option<String>,
+    e: Option<String>,
+    x: Option<String>,
+    y: Option<String>,
+    k: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct JwtHeader {
+    alg: String,
+    kid: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum Audience {
+    One(String),
+    Many(Vec<String>),
+}
+
+impl Audience {
+    fn contains(&self, want: &str) -> bool {
+        let all = match self {
+            Self::One(one) => std::slice::from_ref(one),
+            Self::Many(many) => many,
+        };
+        all.iter().any(|item| item == want)
+    }
 }
 
 /// Who signed in.
@@ -33,6 +82,10 @@ pub struct Claims {
     preferred_username: String,
     name: String,
     nonce: String,
+    iss: Option<String>,
+    aud: Option<Audience>,
+    exp: Option<i64>,
+    nbf: Option<i64>,
 }
 
 #[derive(Deserialize)]
@@ -47,8 +100,7 @@ impl Provider {
         client_secret: &str,
         redirect_uri: String,
     ) -> Result<Self> {
-        let http =
-            reqwest::Client::builder().timeout(std::time::Duration::from_secs(10)).build()?;
+        let http = reqwest::Client::builder().timeout(Duration::from_secs(10)).build()?;
         let url = format!("{}/.well-known/openid-configuration", issuer.trim_end_matches('/'));
         let endpoints: Discovery = http.get(url).send().await?.error_for_status()?.json().await?;
         if endpoints.issuer != issuer {
@@ -61,6 +113,7 @@ impl Provider {
             client_secret: client_secret.to_owned(),
             redirect_uri,
             endpoints,
+            jwks: RwLock::new(None),
         })
     }
 
@@ -106,35 +159,99 @@ impl Provider {
         }
         let tokens: Tokens = response.error_for_status()?.json().await?;
         let token = tokens.id_token.context("the provider sent no id_token")?;
-        let keys = self.http.get(self.endpoints.jwks_uri.clone()).send().await?;
-        let claims = self.verify(&token, &keys.error_for_status()?.json().await?)?;
+        // The cached keys may be old, so a token they refuse gets fresh ones.
+        let cached = self.cached_jwks().await.and_then(|keys| self.verify(&token, &keys).ok());
+        let claims = match cached {
+            Some(claims) => claims,
+            None => self.verify(&token, &self.fetch_jwks().await?)?,
+        };
         if nonce.is_empty() || claims.nonce != nonce {
             bail!("the ID token belongs to another login");
         }
         Ok(claims)
     }
 
-    fn verify(&self, token: &str, keys: &JwkSet) -> Result<Claims> {
-        let header = decode_header(token)?;
-        let mut validation = Validation::new(header.alg);
-        validation.set_issuer(&[&self.issuer]);
-        validation.set_audience(&[&self.client_id]);
-        validation.set_required_spec_claims(&["exp", "iss", "aud"]);
-        let mut failure = None;
-        for key in &keys.keys {
-            if header.kid.is_some() && header.kid != key.common.key_id {
-                continue;
-            }
-            match DecodingKey::from_jwk(key).and_then(|key| decode(token, &key, &validation)) {
-                Ok(token) => return Ok(token.claims),
-                Err(error) => failure = Some(error),
-            }
-        }
-        match failure {
-            Some(error) => Err(error).context("the ID token did not verify"),
-            None => bail!("no key of the provider signed the ID token"),
-        }
+    async fn cached_jwks(&self) -> Option<JwkSet> {
+        let guard = self.jwks.read().await;
+        guard.as_ref().filter(|(_, at)| at.elapsed() < JWKS_TTL).map(|(keys, _)| keys.clone())
     }
+
+    async fn fetch_jwks(&self) -> Result<JwkSet> {
+        let response = self.http.get(self.endpoints.jwks_uri.clone()).send().await?;
+        let keys: JwkSet = response.error_for_status()?.json().await?;
+        *self.jwks.write().await = Some((keys.clone(), Instant::now()));
+        Ok(keys)
+    }
+
+    fn verify(&self, token: &str, keys: &JwkSet) -> Result<Claims> {
+        let (signing_input, sig_b64) = token.rsplit_once('.').context("malformed ID token")?;
+        let (hdr_b64, payload_b64) = signing_input.split_once('.').context("malformed ID token")?;
+        let header: JwtHeader = serde_json::from_slice(&URL_SAFE_NO_PAD.decode(hdr_b64)?)?;
+        let sig = URL_SAFE_NO_PAD.decode(sig_b64)?;
+
+        let named = |key: &&Jwk| header.kid.is_none() || header.kid == key.kid;
+        let mut candidates = keys.keys.iter().filter(named).peekable();
+        if candidates.peek().is_none() {
+            bail!("no key of the provider signed the ID token");
+        }
+        if !candidates.any(|key| verify_jws(&header.alg, key, signing_input.as_bytes(), &sig)) {
+            bail!("the ID token did not verify");
+        }
+
+        let claims: Claims = serde_json::from_slice(&URL_SAFE_NO_PAD.decode(payload_b64)?)?;
+        let now = Time::now().0.unix_timestamp();
+        let exp = claims.exp.context("the ID token has no exp claim")?;
+        if now > exp.saturating_add(CLOCK_LEEWAY) {
+            bail!("the ID token has expired");
+        }
+        if let Some(nbf) = claims.nbf
+            && now < nbf.saturating_sub(CLOCK_LEEWAY)
+        {
+            bail!("the ID token is not valid yet");
+        }
+        if claims.iss.as_deref() != Some(self.issuer.as_str()) {
+            bail!("the ID token issuer does not match");
+        }
+        if !claims.aud.as_ref().is_some_and(|aud| aud.contains(&self.client_id)) {
+            bail!("the ID token audience does not match");
+        }
+        Ok(claims)
+    }
+}
+
+fn verify_jws(alg: &str, key: &Jwk, message: &[u8], sig: &[u8]) -> bool {
+    use signature::{RsaParameters, RsaPublicKeyComponents, UnparsedPublicKey};
+    let b64 = |part: &Option<String>| URL_SAFE_NO_PAD.decode(part.as_deref()?).ok();
+    let rsa = |params: &RsaParameters| {
+        let key = RsaPublicKeyComponents { n: b64(&key.n)?, e: b64(&key.e)? };
+        Some(key.verify(params, message, sig).is_ok())
+    };
+    let ec = |params: &'static signature::EcdsaVerificationAlgorithm, length: usize| {
+        let (x, y) = (b64(&key.x)?, b64(&key.y)?);
+        let point = UnparsedPublicKey::new(params, [&[4][..], &x, &y].concat());
+        Some(x.len() == length && y.len() == length && point.verify(message, sig).is_ok())
+    };
+    let mac = |algorithm: hmac::Algorithm| {
+        let secret = hmac::Key::new(algorithm, &b64(&key.k)?);
+        Some(hmac::verify(&secret, message, sig).is_ok())
+    };
+    let verified = match (alg, key.kty.as_str(), key.crv.as_deref()) {
+        ("RS256", "RSA", _) => rsa(&signature::RSA_PKCS1_2048_8192_SHA256),
+        ("RS384", "RSA", _) => rsa(&signature::RSA_PKCS1_2048_8192_SHA384),
+        ("RS512", "RSA", _) => rsa(&signature::RSA_PKCS1_2048_8192_SHA512),
+        ("PS256", "RSA", _) => rsa(&signature::RSA_PSS_2048_8192_SHA256),
+        ("PS384", "RSA", _) => rsa(&signature::RSA_PSS_2048_8192_SHA384),
+        ("PS512", "RSA", _) => rsa(&signature::RSA_PSS_2048_8192_SHA512),
+        ("ES256", "EC", Some("P-256")) => ec(&signature::ECDSA_P256_SHA256_FIXED, 32),
+        ("ES384", "EC", Some("P-384")) => ec(&signature::ECDSA_P384_SHA384_FIXED, 48),
+        ("EdDSA", "OKP", Some("Ed25519")) => b64(&key.x)
+            .map(|x| UnparsedPublicKey::new(&signature::ED25519, x).verify(message, sig).is_ok()),
+        ("HS256", "oct", _) => mac(hmac::HMAC_SHA256),
+        ("HS384", "oct", _) => mac(hmac::HMAC_SHA384),
+        ("HS512", "oct", _) => mac(hmac::HMAC_SHA512),
+        _ => None,
+    };
+    verified == Some(true)
 }
 
 impl Claims {

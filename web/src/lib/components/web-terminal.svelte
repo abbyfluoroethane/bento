@@ -1,3 +1,25 @@
+<script module lang="ts">
+	type Ghostty = typeof import('ghostty-web');
+	let ghostty: Promise<Ghostty> | null = null;
+
+	// Load the module and its WebAssembly parser once for the page, on this tab only,
+	// and wait for the mono font: the terminal measures its cells when it opens.
+	function load(): Promise<Ghostty> {
+		ghostty ??= (async () => {
+			const module = await import('ghostty-web');
+			await Promise.all([
+				module.init(),
+				document.fonts?.load(`14px "IBM Plex Mono"`).catch(() => {})
+			]);
+			return module;
+		})().catch((error) => {
+			ghostty = null;
+			throw error;
+		});
+		return ghostty;
+	}
+</script>
+
 <script lang="ts">
 	// The web terminal: ghostty-web joined to a guest SSH session
 	// through a WebSocket. It is the same as `ssh`, not a serial console.
@@ -18,29 +40,10 @@
 	const shown = $derived(view(phase, vm));
 	let screen: HTMLDivElement;
 
-	type Ghostty = typeof import('ghostty-web');
-	let ghostty: Promise<Ghostty> | null = null;
 	let socket: WebSocket | null = null;
 	let term: InstanceType<Ghostty['Terminal']> | null = null;
 	let generation = 0;
 	const encoder = new TextEncoder();
-
-	// Load the module and its WebAssembly parser once, on this tab only, and wait for the mono font: the terminal measures its
-	// cells when it opens.
-	function load(): Promise<Ghostty> {
-		ghostty ??= (async () => {
-			const module = await import('ghostty-web');
-			await Promise.all([
-				module.init(),
-				document.fonts?.load(`14px "IBM Plex Mono"`).catch(() => {})
-			]);
-			return module;
-		})().catch((error) => {
-			ghostty = null;
-			throw error;
-		});
-		return ghostty;
-	}
 
 	// ghostty-web reads #rrggbb. The theme tokens are oklch or hsl, so let
 	// the browser resolve each and a canvas write it as hex.

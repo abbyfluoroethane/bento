@@ -1,9 +1,4 @@
 //! `bentod sshd`: the SSH frontend.
-//!
-//! `ssh NAME@bento` opens a shell on a VM, and any other user name reaches the
-//! command line. A key nobody registered gets a link to claim it in a browser,
-//! and nothing else. This process reads the database but changes VMs only
-//! through the API of `bentod serve`.
 
 pub mod cli;
 pub mod guest;
@@ -27,11 +22,8 @@ use crate::error::{Context, Result};
 use crate::store::Store;
 use crate::types::{Access, Time, User, random_token, secret_hash};
 
-/// Sessions one connection may have open.
 const MAX_SESSIONS: usize = 10;
 const LINK_TTL: Duration = Duration::from_secs(180);
-/// How long a connection has to sign in. One that waits for a link has this
-/// much longer than the link lives.
 const LOGIN_TIMEOUT: Duration = Duration::from_secs(30);
 
 struct Frontend {
@@ -51,7 +43,6 @@ pub async fn serve(config: Arc<Config>) -> Result<()> {
         store,
         config: Arc::clone(&config),
     });
-    // Each connection and each VM session holds one. The default limit is 1024.
     crate::raise_file_limit()?;
     let listener = TcpListener::bind(config.listen.ssh)
         .await
@@ -60,8 +51,6 @@ pub async fn serve(config: Arc<Config>) -> Result<()> {
     let mut settings = server::Config::default();
     settings.keys = vec![PrivateKey::clone(&host_key)];
     settings.keepalive_interval = Some(Duration::from_secs(30));
-    // OpenSSH first asks which methods there are, as a login that fails.
-    // Answering that late would add a second to every command.
     settings.auth_rejection_time_initial = Some(Duration::ZERO);
     tokio::select! {
         () = accept(frontend, Arc::new(settings), listener) => {}
@@ -70,30 +59,26 @@ pub async fn serve(config: Arc<Config>) -> Result<()> {
     Ok(())
 }
 
-/// Accepts connections for as long as the process runs.
 async fn accept(frontend: Arc<Frontend>, settings: Arc<server::Config>, listener: TcpListener) {
     let lobby = Arc::new(Lobby::default());
     loop {
         let (stream, peer) = match listener.accept().await {
-            Ok(accepted) => accepted,
+            Ok(pair) => pair,
             Err(error) => {
-                // Out of file descriptors, for example. Others may close.
                 tracing::warn!("accept: {error}");
                 tokio::time::sleep(Duration::from_millis(100)).await;
                 continue;
             }
         };
-        // Without a place the stream is dropped, which closes it.
         let Some(place) = lobby.enter(peer.ip()) else {
             tracing::debug!(%peer, "too many connections have not signed in");
             continue;
         };
+        let _ = stream.set_nodelay(true);
         tokio::spawn(connection(Arc::clone(&frontend), Arc::clone(&settings), stream, place));
     }
 }
 
-/// Serves one connection. Until a registered key signs in, it keeps its place
-/// in the lobby and has a deadline.
 async fn connection(
     frontend: Arc<Frontend>,
     settings: Arc<server::Config>,
@@ -108,45 +93,34 @@ async fn connection(
         sign_in: Some(sign_in),
         sessions: Arc::new(Semaphore::new(MAX_SESSIONS)),
     };
-    // Dropping this closes the connection, whatever it waits for. A russh
-    // handle cannot do that while a key exchange is under way.
     let session = async { server::start_stream(settings, stream, visitor).await?.1.await };
     tokio::select! {
-        result = session => if let Err(error) = result {
-            tracing::debug!("SSH connection: {error:#}");
-        },
+        res = session => if let Err(err) = res { tracing::debug!("SSH connection: {err:#}"); },
         () = deadline(signed_in, place) => {}
     }
 }
 
-/// Resolves when a connection has had its time, which for a registered user is
-/// never. `signed_in` says whether the key that signed in is registered.
 async fn deadline(signed_in: oneshot::Receiver<bool>, place: Place) {
     match tokio::time::timeout(LOGIN_TIMEOUT, signed_in).await {
         Ok(Ok(true)) => {
             drop(place);
             std::future::pending().await
         }
-        // A stranger waits for someone to use the link.
         Ok(Ok(false)) => tokio::time::sleep(LINK_TTL + LOGIN_TIMEOUT).await,
         _ => {}
     }
 }
 
-/// Who holds the key of a connection.
 #[derive(Clone)]
 enum Who {
     User(User),
     Stranger(Box<PublicKey>),
 }
 
-/// One SSH connection.
 struct Visitor {
     frontend: Arc<Frontend>,
-    /// The user name in `ssh NAME@bento`.
     login: String,
     who: Option<Who>,
-    /// Tells `deadline` who signed in.
     sign_in: Option<oneshot::Sender<bool>>,
     sessions: Arc<Semaphore>,
 }
@@ -156,14 +130,14 @@ impl server::Handler for Visitor {
 
     async fn auth_publickey(&mut self, login: &str, key: VerifiedPublicKey<'_>) -> Result<Auth> {
         let key = key.public_key;
-        let fingerprint = key.fingerprint(HashAlg::Sha256).to_string();
+        let fp = key.fingerprint(HashAlg::Sha256).to_string();
         self.login = login.to_owned();
-        self.who = Some(match self.frontend.store.user_with_key(&fingerprint)? {
+        self.who = Some(match self.frontend.store.user_with_key(&fp)? {
             Some(user) => Who::User(user),
             None => Who::Stranger(Box::new(key.clone())),
         });
-        if let Some(sign_in) = self.sign_in.take() {
-            let _ = sign_in.send(matches!(self.who, Some(Who::User(_))));
+        if let Some(tx) = self.sign_in.take() {
+            let _ = tx.send(matches!(self.who, Some(Who::User(_))));
         }
         Ok(Auth::Accept)
     }
@@ -174,8 +148,10 @@ impl server::Handler for Visitor {
         reply: server::ChannelOpenHandle,
         connection: &mut Connection,
     ) -> Result<()> {
-        let Some(who) = self.who.clone() else { return Ok(()) };
-        // A stranger gets one link for each connection.
+        let Some(who) = self.who.clone() else {
+            reply.reject(ChannelOpenFailure::AdministrativelyProhibited).await;
+            return Ok(());
+        };
         let cost = if matches!(who, Who::Stranger(_)) { MAX_SESSIONS as u32 } else { 1 };
         let Ok(permit) = Arc::clone(&self.sessions).try_acquire_many_owned(cost) else {
             reply.reject(ChannelOpenFailure::ResourceShortage).await;
@@ -191,43 +167,32 @@ impl server::Handler for Visitor {
         Ok(())
     }
 
-    // russh answers no request by itself. The session task reads the requests
-    // from the channel; these only say yes.
     async fn pty_request(
         &mut self,
-        channel: ChannelId,
+        ch: ChannelId,
         _: &str,
         _: u32,
         _: u32,
         _: u32,
         _: u32,
         _: &[(russh::Pty, u32)],
-        connection: &mut Connection,
+        conn: &mut Connection,
     ) -> Result<()> {
-        Ok(connection.channel_success(channel)?)
+        Ok(conn.channel_success(ch)?)
     }
-    async fn shell_request(
-        &mut self,
-        channel: ChannelId,
-        connection: &mut Connection,
-    ) -> Result<()> {
-        Ok(connection.channel_success(channel)?)
+    async fn shell_request(&mut self, ch: ChannelId, conn: &mut Connection) -> Result<()> {
+        Ok(conn.channel_success(ch)?)
     }
-    async fn exec_request(
-        &mut self,
-        channel: ChannelId,
-        _: &[u8],
-        connection: &mut Connection,
-    ) -> Result<()> {
-        Ok(connection.channel_success(channel)?)
+    async fn exec_request(&mut self, ch: ChannelId, _: &[u8], conn: &mut Connection) -> Result<()> {
+        Ok(conn.channel_success(ch)?)
     }
     async fn subsystem_request(
         &mut self,
-        channel: ChannelId,
+        ch: ChannelId,
         _: &str,
-        connection: &mut Connection,
+        conn: &mut Connection,
     ) -> Result<()> {
-        Ok(connection.channel_success(channel)?)
+        Ok(conn.channel_success(ch)?)
     }
 }
 
@@ -243,20 +208,20 @@ impl Frontend {
         let writer = {
             let handle = handle.clone();
             tokio::spawn(async move {
-                while let Some(output) = from_session.recv().await {
-                    let sent = match output {
-                        Output::Out(data) => handle.data(id, data).await.is_ok(),
-                        Output::Err(data) => handle.extended_data(id, 1, data).await.is_ok(),
+                while let Some(out) = from_session.recv().await {
+                    let ok = match out {
+                        Output::Out(d) => handle.data(id, d).await.is_ok(),
+                        Output::Err(d) => handle.extended_data(id, 1, d).await.is_ok(),
                     };
-                    if !sent {
+                    if !ok {
                         return;
                     }
                 }
             })
         };
         let reader = tokio::spawn(async move {
-            while let Some(message) = channel.wait().await {
-                let input = match message {
+            while let Some(msg) = channel.wait().await {
+                let input = match msg {
                     ChannelMsg::Data { data } => Input::Data(data),
                     ChannelMsg::WindowChange { col_width, row_height, .. } => {
                         Input::Resize { cols: col_width, rows: row_height }
@@ -272,7 +237,6 @@ impl Frontend {
         });
 
         let code = self.run(login, who, Session { pty, start, input, output }).await;
-        // Everything written must arrive before the exit status.
         let _ = writer.await;
         reader.abort();
         let _ = handle.exit_status_request(id, code).await;
@@ -285,16 +249,19 @@ impl Frontend {
             Who::User(user) => user,
             Who::Stranger(key) => return self.offer_link(&key, Console::new(session)).await,
         };
-        let vm = self.store.vm_named(login).ok().flatten();
-        let vm = vm.filter(|vm| {
-            matches!(self.store.access(user.id, vm), Ok(Some(level)) if level >= Access::Connect)
-        });
+        let vm = self
+            .store
+            .visible_vm_named(user.id, login)
+            .ok()
+            .flatten()
+            .and_then(|(vm, level)| (level >= Access::Connect).then_some(vm));
         let Some(vm) = vm else {
             let command = match &session.start {
-                Start::Exec(command) => String::from_utf8_lossy(command).into_owned(),
+                Start::Exec(cmd) => String::from_utf8_lossy(cmd).into_owned(),
                 _ => String::new(),
             };
-            return cli::run(&self.client, &user, &command, Console::new(session)).await;
+            return cli::run(&self.config, &self.client, &user, &command, Console::new(session))
+                .await;
         };
         let output = session.output.clone();
         let wake = async {
@@ -305,37 +272,38 @@ impl Frontend {
             Ok(End::Exited(code)) => code,
             Ok(End::Interrupted) => 130,
             Ok(End::Left) => 1,
-            Err(error) => {
-                let _ = output.send(Output::Err(format!("bento: {error:#}\r\n").into())).await;
+            Err(err) => {
+                let _ = output.send(Output::Err(format!("bento: {err:#}\r\n").into())).await;
                 1
             }
         }
     }
 
-    /// Prints a link that claims this key, and waits for someone to use it.
     async fn offer_link(&self, key: &PublicKey, mut console: Console) -> u32 {
-        let fingerprint = key.fingerprint(HashAlg::Sha256).to_string();
+        let fp = key.fingerprint(HashAlg::Sha256).to_string();
         let token = random_token();
         let created = key.to_openssh().map_err(anyhow::Error::from).and_then(|line| {
-            let (line, comment) = (line.trim(), key.comment().to_string());
-            let expires = Time::now().after(LINK_TTL);
-            self.store.create_pairing(&secret_hash(&token), line, &fingerprint, &comment, expires)
+            self.store.create_pairing(
+                &secret_hash(&token),
+                line.trim(),
+                &fp,
+                key.comment().as_ref(),
+                Time::now().after(LINK_TTL),
+            )
         });
         let id = match created {
             Ok(id) => id,
-            Err(error) => {
-                tracing::error!("offering a link failed: {error:#}");
+            Err(err) => {
+                tracing::error!("offering a link failed: {err:#}");
                 console.err("bento: could not start a link").await;
                 return 1;
             }
         };
         console
             .out(&format!(
-                "bento: this key is not linked to an account\n\
-                 bento:   {fingerprint}\n\
-                 bento: open this within {} minutes, sign in, and confirm that fingerprint:\n\
-                 bento:   https://{}/link/{token}\n\
-                 bento: waiting...",
+                "bento: this key is not linked to an account\nbento:   {fp}\n\
+             bento: open this within {} minutes, sign in, and confirm that fingerprint:\n\
+             bento:   https://{}/link/{token}\nbento: waiting...",
                 LINK_TTL.as_secs() / 60,
                 self.config.base_domain
             ))
@@ -351,13 +319,10 @@ impl Frontend {
         tokio::select! {
             user = linked => {
                 let host = &self.config.base_domain;
-                console
-                    .out(&format!(
-                        "bento: linked to {} ({}), subnet {}\n\
-                         bento: run `ssh {host} help` for the command list",
-                        user.name, user.email, user.subnet
-                    ))
-                    .await;
+                console.out(&format!(
+                    "bento: linked to {} ({}), subnet {}\nbento: run `ssh {host} help` for the command list",
+                    user.name, user.email, user.subnet
+                )).await;
                 0
             }
             () = tokio::time::sleep(LINK_TTL) => {
@@ -369,7 +334,6 @@ impl Frontend {
     }
 }
 
-/// Reads a channel up to the request that starts it.
 async fn setup(
     channel: &mut Channel<Msg>,
     input: &mpsc::Sender<Input>,
@@ -385,7 +349,6 @@ async fn setup(
             ChannelMsg::RequestSubsystem { name, .. } => {
                 return Some((pty, Start::Subsystem(name)));
             }
-            // Data before the start is kept, up to what the queue holds.
             ChannelMsg::Data { data } => input.try_send(Input::Data(data)).ok()?,
             ChannelMsg::Eof | ChannelMsg::Close => return None,
             _ => {}

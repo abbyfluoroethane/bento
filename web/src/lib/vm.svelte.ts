@@ -4,12 +4,15 @@
 import { getContext, setContext } from 'svelte';
 import { api, ApiError, message, type Instance } from './api.js';
 import { Latest } from './latest.js';
-import { session } from './session.svelte.js';
+import { every } from './poll.svelte.js';
+import { same, session } from './session.svelte.js';
 
 const KEY = Symbol('vm');
 
 export class VmPage {
-	vm = $state<Instance | null>(null);
+	vm = $state.raw<Instance | null>(null);
+	/** When the state last arrived, so relative times move on between changes. */
+	polledAt = $state(Date.now());
 	error = $state<string | null>(null);
 	missing = $state(false);
 
@@ -29,9 +32,10 @@ export class VmPage {
 	async refresh() {
 		const current = this.#loads.begin();
 		try {
-			const vm = await api.instance(this.uuid);
+			const vm = await api.instance(this.uuid, current.signal);
 			if (!current()) return;
-			this.vm = vm;
+			if (!same(vm, this.vm)) this.vm = vm;
+			this.polledAt = Date.now();
 			session.put(vm);
 			this.error = null;
 		} catch (error) {
@@ -51,10 +55,11 @@ export class VmPage {
 
 	start = () => {
 		void this.refresh();
-		const timer = setInterval(() => {
-			if (document.visibilityState === 'visible') void this.refresh();
-		}, 10_000);
-		return () => clearInterval(timer);
+		const stop = every(10_000, () => void this.refresh());
+		return () => {
+			stop();
+			this.#loads.cancel();
+		};
 	};
 }
 

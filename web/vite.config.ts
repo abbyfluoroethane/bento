@@ -24,7 +24,23 @@ export default defineConfig({
 	build: {
 		// ghostty-web inlines its WebAssembly parser. Its chunk is
 		// large and loads only on the Terminal tab.
-		chunkSizeWarningLimit: 700
+		chunkSizeWarningLimit: 900,
+		rolldownOptions: {
+			output: {
+				// Every page shares most of the code, so ship it as one chunk rather
+				// than dozens of small requests. ghostty-web stays out so it loads
+				// lazily, and SvelteKit's entry shim must stay its own module so it
+				// can find the client runtime.
+				codeSplitting: {
+					groups: [
+						{
+							name: 'app',
+							test: (id) => !/ghostty-web|[\\/]runtime[\\/]client[\\/]entry\.js/.test(id)
+						}
+					]
+				}
+			}
+		}
 	},
 	server: {
 		proxy: {

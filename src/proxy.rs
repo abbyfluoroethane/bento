@@ -1,407 +1,592 @@
-//! `bentod proxy`: publishes the websites of VMs.
-//!
-//! It speaks plain HTTP behind a TLS terminator and routes on the host name.
-//! `NAME.<instance_domain>` goes to that VM: on the main port to the VM's own
-//! HTTP port, and on a high port to the same port. `<base_domain>` goes to the
-//! control plane.
+//! `bentod proxy`: publishes the websites of VMs behind a TLS terminator.
 
-use std::collections::HashSet;
-use std::net::{IpAddr, SocketAddr};
-use std::sync::Arc;
-use std::time::Duration;
+use std::collections::HashMap;
+use std::fmt::Write;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
+use std::sync::{Arc, LockResult, PoisonError, RwLock};
+use std::time::{Duration, Instant};
 
-use axum::body::Body;
-use axum::response::{Html, IntoResponse};
+use axum::{
+    body::Body,
+    response::{Html, IntoResponse},
+};
 use http::header::{self, HeaderMap, HeaderName, HeaderValue};
 use http::{Request, Response, StatusCode, Uri};
 use http_body_util::BodyExt;
-use hyper::body::{Body as _, Incoming};
-use hyper::service::service_fn;
-use hyper_util::client::legacy::Client;
-use hyper_util::client::legacy::connect::HttpConnector;
+use hyper::{
+    body::{Body as _, Incoming},
+    service::service_fn,
+};
+use hyper_util::client::legacy::{Client, connect::HttpConnector};
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
-use tokio::net::TcpListener;
-use tokio::sync::watch;
+use sha2::{Digest, Sha256};
+use tokio::{net::TcpListener, sync::Notify};
 
 use crate::config::Config;
 use crate::error::{Context, Result};
-use crate::pages;
-use crate::store::Store;
-use crate::types::{State, Time, Visibility, Vm, VmId};
+use crate::{
+    pages,
+    store::Store,
+    types::{State, Time, Visibility, VmId},
+};
 
-/// How often an open WebSocket is checked for access that ended.
-const RECHECK_EVERY: Duration = Duration::from_secs(30);
-/// How stale `last_seen_at` may get. Writing it for every request would make
-/// every request a database write.
-const SEEN_EVERY: Duration = Duration::from_secs(60);
-/// The largest body the control plane is sent. Its routes take small JSON and
-/// forms, and an SSH key is the longest thing a person pastes into one.
+const VERDICT_TTL: Duration = Duration::from_secs(2);
 const BODY_LIMIT: usize = 64 << 10;
-/// How long a visitor has to send all of it.
 const BODY_DEADLINE: Duration = Duration::from_secs(10);
+const HOP_BY_HOP: [HeaderName; 9] = [
+    header::CONNECTION,
+    HeaderName::from_static("proxy-connection"),
+    HeaderName::from_static("keep-alive"),
+    header::PROXY_AUTHENTICATE,
+    header::PROXY_AUTHORIZATION,
+    header::TE,
+    header::TRAILER,
+    header::TRANSFER_ENCODING,
+    header::UPGRADE,
+];
+
+struct Route {
+    id: VmId,
+    name: String,
+    address: Ipv4Addr,
+    port: u16,
+    state: State,
+    visibility: Visibility,
+    touched: AtomicI64,
+}
+
+#[derive(Clone, Copy)]
+enum Verdict {
+    Open,
+    Hidden,
+    SignIn,
+    NotRunning,
+    BadGateway,
+}
+
+#[derive(Default)]
+struct ProxyCache {
+    version: u64,
+    routes: HashMap<String, Option<Arc<Route>>>,
+    verdicts: HashMap<(VmId, [u8; 32]), (Verdict, Instant)>,
+}
 
 struct Proxy {
     config: Config,
     store: Store,
     client: Client<HttpConnector, Body>,
     control: SocketAddr,
+    cache: RwLock<ProxyCache>,
+    stop: Notify,
+    stopped: AtomicBool,
+    active: AtomicUsize,
+    drained: Notify,
+}
+
+struct Active(Arc<Proxy>);
+impl Drop for Active {
+    fn drop(&mut self) {
+        if self.0.active.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.0.drained.notify_waiters();
+        }
+    }
+}
+
+fn unpoison<T>(r: LockResult<T>) -> T {
+    r.unwrap_or_else(PoisonError::into_inner)
 }
 
 pub async fn serve(config: Config) -> Result<()> {
-    let mut control = config.listen.http;
-    if control.ip().is_unspecified() {
-        control.set_ip(std::net::Ipv4Addr::LOCALHOST.into());
-    }
+    let control = config.control_address();
     let mut connector = HttpConnector::new();
     connector.set_connect_timeout(Some(Duration::from_secs(3)));
     connector.set_nodelay(true);
-    let store = Store::open(&config.db_path)?;
-    let client = Client::builder(TokioExecutor::new()).build(connector);
-    let proxy = Arc::new(Proxy { config, store, client, control });
-
-    // One listener for each port, about 7000. The default limit is 1024.
+    let client = Client::builder(TokioExecutor::new())
+        .pool_timer(TokioTimer::new())
+        .pool_max_idle_per_host(64)
+        .build(connector);
+    let proxy = Arc::new(Proxy {
+        store: Store::open(&config.db_path)?,
+        config,
+        client,
+        control,
+        cache: RwLock::default(),
+        stop: Notify::new(),
+        stopped: AtomicBool::new(false),
+        active: AtomicUsize::new(0),
+        drained: Notify::new(),
+    });
     crate::raise_file_limit()?;
     let listen = &proxy.config.listen;
     if !listen.https.ip().is_loopback() {
         tracing::warn!(address = %listen.https, "the proxy speaks plain HTTP; keep it behind a TLS terminator");
     }
-    let main = TcpListener::bind(listen.https).await;
-    let mut listeners = vec![main.with_context(|| format!("listen on {}", listen.https))?];
+    let main = TcpListener::bind(listen.https)
+        .await
+        .with_context(|| format!("listen on {}", listen.https))?;
+    let mut listeners = vec![main];
     for port in listen.proxy_port_min..=listen.proxy_port_max {
         match TcpListener::bind((listen.https.ip(), port)).await {
-            Ok(listener) => listeners.push(listener),
-            // One port that something else holds must not close the others.
+            Ok(l) => listeners.push(l),
             Err(error) => tracing::warn!(port, "this port is not published: {error}"),
         }
     }
     tracing::info!(main = %listen.https, ports = listeners.len(), "proxy listening");
-
-    let (stop, stopping) = watch::channel(false);
     for listener in listeners {
-        tokio::spawn(accept(Arc::clone(&proxy), listener, stopping.clone()));
+        tokio::spawn(accept(Arc::clone(&proxy), listener));
     }
-    drop(stopping);
     crate::shutdown().await;
-    let _ = stop.send(true);
-    // Every connection holds a receiver until it is done.
-    let _ = tokio::time::timeout(Duration::from_secs(5), stop.closed()).await;
+    proxy.stopped.store(true, Ordering::Release);
+    proxy.stop.notify_waiters();
+    let _ = tokio::time::timeout(Duration::from_secs(5), async {
+        while proxy.active.load(Ordering::Acquire) > 0 {
+            let n = proxy.drained.notified();
+            tokio::pin!(n);
+            n.as_mut().enable();
+            if proxy.active.load(Ordering::Acquire) == 0 {
+                break;
+            }
+            n.await;
+        }
+    })
+    .await;
     Ok(())
 }
 
-async fn accept(proxy: Arc<Proxy>, listener: TcpListener, mut stopping: watch::Receiver<bool>) {
-    let Ok(port) = listener.local_addr().map(|address| address.port()) else { return };
+async fn accept(proxy: Arc<Proxy>, listener: TcpListener) {
+    let Ok(port) = listener.local_addr().map(|a| a.port()) else { return };
     loop {
-        let accepted = tokio::select! {
-            accepted = listener.accept() => accepted,
-            _ = stopping.changed() => return,
-        };
+        let accepted =
+            tokio::select! { biased; () = proxy.stopped() => return, r = listener.accept() => r };
         let (stream, peer) = match accepted {
-            Ok(accepted) => accepted,
+            Ok(pair) => pair,
             Err(error) => {
-                // Out of file descriptors, for example. Others may close.
                 tracing::warn!(port, "accept: {error}");
                 tokio::time::sleep(Duration::from_millis(100)).await;
                 continue;
             }
         };
-        let proxy = Arc::clone(&proxy);
-        let service = service_fn(move |request: Request<Incoming>| {
-            let proxy = Arc::clone(&proxy);
+        let _ = stream.set_nodelay(true);
+        let svc_proxy = Arc::clone(&proxy);
+        let service = service_fn(move |req: Request<Incoming>| {
+            let proxy = Arc::clone(&svc_proxy);
             async move {
                 Ok::<_, std::convert::Infallible>(
-                    proxy.handle(request.map(Body::new), port, peer.ip()).await,
+                    proxy.handle(req.map(Body::new), port, peer.ip()).await,
                 )
             }
         });
-        let connection = hyper::server::conn::http1::Builder::new()
+        let conn = hyper::server::conn::http1::Builder::new()
             .timer(TokioTimer::new())
             .header_read_timeout(Duration::from_secs(10))
             .serve_connection(TokioIo::new(stream), service)
             .with_upgrades();
-        let mut stopping = stopping.clone();
+        proxy.active.fetch_add(1, Ordering::AcqRel);
+        let guard = Active(Arc::clone(&proxy));
         tokio::spawn(async move {
-            tokio::pin!(connection);
+            let _guard = guard;
+            tokio::pin!(conn);
             tokio::select! {
-                _ = &mut connection => return,
-                _ = stopping.changed() => connection.as_mut().graceful_shutdown(),
+                biased;
+                () = _guard.0.stopped() => { conn.as_mut().graceful_shutdown(); let _ = conn.await; }
+                _ = &mut conn => {}
             }
-            let _ = connection.await;
         });
     }
 }
 
-enum Verdict {
-    Open,
-    Hidden,
-    SignIn,
-    NotRunning,
-}
-
 impl Proxy {
+    async fn stopped(&self) {
+        let n = self.stop.notified();
+        tokio::pin!(n);
+        n.as_mut().enable();
+        if !self.stopped.load(Ordering::Acquire) {
+            n.await;
+        }
+    }
+
+    fn vm_named(&self, label: &str) -> Result<(Option<Arc<Route>>, u64)> {
+        let ver = self.store.version();
+        {
+            let cache = unpoison(self.cache.read());
+            if cache.version == ver
+                && let Some(found) = cache.routes.get(label)
+            {
+                return Ok((found.clone(), ver));
+            }
+        }
+        let route = self.store.vm_named(label)?.map(|vm| {
+            Arc::new(Route {
+                id: vm.uuid,
+                name: vm.name,
+                address: vm.address,
+                port: vm.http_port,
+                state: vm.state,
+                visibility: vm.visibility,
+                touched: AtomicI64::new(vm.last_seen_at.map_or(0, |t| t.0.unix_timestamp())),
+            })
+        });
+        if self.store.version() == ver {
+            let mut cache = unpoison(self.cache.write());
+            if cache.version != ver {
+                cache.routes.clear();
+                cache.verdicts.clear();
+                cache.version = ver;
+            }
+            if cache.routes.len() >= 4096 && !cache.routes.contains_key(label) {
+                cache.routes.clear();
+            }
+            cache.routes.insert(label.to_owned(), route.clone());
+        }
+        Ok((route, ver))
+    }
+
+    fn maybe_touch(self: &Arc<Self>, route: &Route) {
+        let now = Time::now().0.unix_timestamp();
+        let last = route.touched.load(Ordering::Relaxed);
+        if now.saturating_sub(last) < 60 {
+            return;
+        }
+        if route.touched.compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+            let (proxy, id) = (Arc::clone(self), route.id);
+            tokio::spawn(async move {
+                let _ = proxy.store.touch(id);
+            });
+        }
+    }
+
     async fn handle(
         self: Arc<Self>,
-        request: Request<Body>,
+        req: Request<Body>,
         port: u16,
         peer: IpAddr,
     ) -> Response<Body> {
-        let host = host_of(&request);
-        let name = host.rsplit_once(':').map_or(&*host, |(name, _)| name);
-        let name = name.trim_end_matches('.').to_ascii_lowercase();
+        let host = req
+            .headers()
+            .get(header::HOST)
+            .and_then(|h| h.to_str().ok())
+            .map(str::to_owned)
+            .or_else(|| Some(req.uri().authority()?.to_string()))
+            .unwrap_or_default();
+        let bare = host.split_once(':').map_or(&*host, |(h, _)| h).trim_end_matches('.');
         let main = port == self.config.listen.https.port();
-        if name == self.config.base_domain {
+        if bare.eq_ignore_ascii_case(&self.config.base_domain) {
             let control = self.control;
-            return if main { self.send(request, control, None).await } else { hidden() };
+            return if main { self.send(req, control, None, None).await } else { hidden() };
         }
-        let label = name.strip_suffix(&format!(".{}", self.config.instance_domain));
-        let Some(label) = label.filter(|label| !label.contains('.')) else { return hidden() };
-        let vm = match self.store.vm_named(label) {
-            Ok(Some(vm)) => vm,
-            Ok(None) => return hidden(),
+        let Some(label) = self.config.vm_label(&host) else { return hidden() };
+        let (route, ver) = match self.vm_named(&label) {
+            Ok((Some(route), ver)) => (route, ver),
+            Ok((None, _)) => return hidden(),
             Err(error) => {
                 tracing::error!("proxy: {error:#}");
                 return (StatusCode::INTERNAL_SERVER_ERROR, "internal error\n").into_response();
             }
         };
-        match self.verdict(&vm, main, request.headers()).await {
+        let needs_cookie = !(route.visibility == Visibility::Public && main)
+            || upgrade_of(req.headers()).is_some();
+        let cookie = needs_cookie.then(|| extract_cookie(req.headers())).flatten();
+        match self.verdict(&route, main, cookie.as_ref(), ver).await {
             Verdict::Open => {}
             Verdict::Hidden => return hidden(),
-            Verdict::NotRunning => return unavailable(&vm),
-            Verdict::SignIn => return self.sign_in(&request, &host),
+            Verdict::NotRunning => return self.unavailable(&route),
+            Verdict::SignIn => {
+                let path = req.uri().path_and_query().map_or("/", |p| p.as_str());
+                let next: String = url::form_urlencoded::byte_serialize(
+                    format!("https://{host}{path}").as_bytes(),
+                )
+                .collect();
+                return (
+                    StatusCode::FOUND,
+                    [(
+                        header::LOCATION,
+                        format!("https://{}/login?next={next}", self.config.base_domain),
+                    )],
+                )
+                    .into_response();
+            }
+            Verdict::BadGateway => return control_unavailable(),
         }
-        let now = Time::now();
-        if vm.last_seen_at.is_none_or(|seen| seen.after(SEEN_EVERY) < now) {
-            let _ = self.store.touch(vm.uuid);
-        }
-        let target = SocketAddr::new(vm.address.into(), if main { vm.http_port } else { port });
-        let request = forwarded(request, &host, peer);
-        self.send(request, target, Some((vm, main))).await
+        self.maybe_touch(&route);
+        let target = SocketAddr::new(route.address.into(), if main { route.port } else { port });
+        self.send(forwarded(req, &host, peer), target, Some((route, main)), cookie).await
     }
 
-    /// Whether a visitor may open a VM's website now.
-    async fn verdict(&self, vm: &Vm, main: bool, headers: &HeaderMap) -> Verdict {
-        match vm.visibility {
+    async fn verdict(
+        &self,
+        route: &Route,
+        main: bool,
+        cookie: Option<&HeaderValue>,
+        ver: u64,
+    ) -> Verdict {
+        match route.visibility {
             Visibility::Off => return Verdict::Hidden,
-            // The high ports are for the people who may see the VM.
             Visibility::Public if main => {}
-            _ => match self.may_visit(vm.uuid, headers).await {
-                Some(StatusCode::NO_CONTENT) => {}
-                Some(StatusCode::FORBIDDEN) => return Verdict::Hidden,
-                _ => return Verdict::SignIn,
-            },
+            _ => {
+                let key: (VmId, [u8; 32]) = (
+                    route.id,
+                    Sha256::digest(cookie.map_or(&b""[..], HeaderValue::as_bytes)).into(),
+                );
+                let cached = {
+                    let c = unpoison(self.cache.read());
+                    (c.version == ver)
+                        .then(|| {
+                            c.verdicts
+                                .get(&key)
+                                .filter(|(_, t)| t.elapsed() < VERDICT_TTL)
+                                .map(|&(v, _)| v)
+                        })
+                        .flatten()
+                };
+                let access = if let Some(v) = cached {
+                    v
+                } else {
+                    let mut req =
+                        Request::get(format!("http://{}/access/{}", self.control, route.id));
+                    if let Some(cookie) = cookie {
+                        req = req.header(header::COOKIE, cookie);
+                    }
+                    let status = if let Ok(b) = req.body(Body::empty()) {
+                        tokio::time::timeout(Duration::from_secs(5), self.client.request(b))
+                            .await
+                            .ok()
+                            .and_then(Result::ok)
+                            .map(|r| r.status())
+                    } else {
+                        None
+                    };
+                    let v = match status {
+                        Some(StatusCode::NO_CONTENT | StatusCode::OK) => Verdict::Open,
+                        Some(StatusCode::UNAUTHORIZED) => Verdict::SignIn,
+                        Some(StatusCode::FORBIDDEN) => Verdict::Hidden,
+                        other => {
+                            tracing::warn!(vm = %route.name, status = ?other, "access check to control plane failed");
+                            return Verdict::BadGateway;
+                        }
+                    };
+                    if self.store.version() == ver {
+                        let mut c = unpoison(self.cache.write());
+                        if c.version == ver {
+                            if c.verdicts.len() >= 8192 && !c.verdicts.contains_key(&key) {
+                                c.verdicts.retain(|_, (_, t)| t.elapsed() < VERDICT_TTL);
+                                if c.verdicts.len() >= 8192 {
+                                    c.verdicts.clear();
+                                }
+                            }
+                            c.verdicts.insert(key, (v, Instant::now()));
+                        }
+                    }
+                    v
+                };
+                if !matches!(access, Verdict::Open) {
+                    return access;
+                }
+            }
         }
-        if vm.state == State::Running { Verdict::Open } else { Verdict::NotRunning }
+        if route.state == State::Running { Verdict::Open } else { Verdict::NotRunning }
     }
 
-    /// Asks the control plane, which has the sessions.
-    async fn may_visit(&self, vm: VmId, headers: &HeaderMap) -> Option<StatusCode> {
-        let mut request = Request::get(format!("http://{}/access/{vm}", self.control));
-        for cookie in headers.get_all(header::COOKIE) {
-            request = request.header(header::COOKIE, cookie);
-        }
-        let response = self.client.request(request.body(Body::empty()).ok()?);
-        Some(tokio::time::timeout(Duration::from_secs(5), response).await.ok()?.ok()?.status())
+    fn unavailable(&self, route: &Route) -> Response<Body> {
+        let Ok(vm) = self.store.vm(route.id) else { return hidden() };
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            [(header::CACHE_CONTROL, "no-store"), (header::RETRY_AFTER, "5")],
+            Html(pages::unavailable(&vm)),
+        )
+            .into_response()
     }
 
-    fn sign_in(&self, request: &Request<Body>, host: &str) -> Response<Body> {
-        let path = request.uri().path_and_query().map_or("/", |path| path.as_str());
-        let next = format!("https://{host}{path}");
-        let next: String = url::form_urlencoded::byte_serialize(next.as_bytes()).collect();
-        let login = format!("https://{}/login?next={next}", self.config.base_domain);
-        (StatusCode::FOUND, [(header::LOCATION, login)]).into_response()
-    }
-
-    /// Forwards a request. `vm` is `None` for the control plane.
     async fn send(
         self: Arc<Self>,
-        mut request: Request<Body>,
+        mut req: Request<Body>,
         target: SocketAddr,
-        vm: Option<(Vm, bool)>,
+        route: Option<(Arc<Route>, bool)>,
+        cookie: Option<HeaderValue>,
     ) -> Response<Body> {
-        let upgrade = upgrade_of(request.headers());
-        let visitor = upgrade.is_some().then(|| hyper::upgrade::on(&mut request));
-        // Kept to ask again while a WebSocket is open.
-        let asked = request.headers().clone();
-        if vm.is_some() {
-            strip_credentials(request.headers_mut());
+        let upgrade = upgrade_of(req.headers());
+        let visitor = upgrade.is_some().then(|| hyper::upgrade::on(&mut req));
+        if route.is_some() {
+            strip_credentials(req.headers_mut());
         } else {
-            let whole = tokio::time::timeout(BODY_DEADLINE, read_whole(request));
-            request = match whole.await.unwrap_or(Err(StatusCode::REQUEST_TIMEOUT)) {
-                Ok(request) => request,
-                // The rest of the body may still come, so this is the end.
+            req = match tokio::time::timeout(BODY_DEADLINE, read_whole(req))
+                .await
+                .unwrap_or(Err(StatusCode::REQUEST_TIMEOUT))
+            {
+                Ok(req) => req,
                 Err(status) => return (status, [(header::CONNECTION, "close")]).into_response(),
             };
         }
-        clean(request.headers_mut(), upgrade.as_ref());
-        let path = request.uri().path_and_query().map_or("/", |path| path.as_str());
-        match format!("http://{target}{path}").parse::<Uri>() {
-            Ok(uri) => *request.uri_mut() = uri,
-            Err(_) => return StatusCode::BAD_REQUEST.into_response(),
-        }
-        let mut response = match (self.client.request(request).await, &vm) {
-            (Ok(response), _) => response,
-            (Err(_), Some((vm, _))) => return unavailable(vm),
+        clean(req.headers_mut(), upgrade.as_ref());
+        let path = req.uri().path_and_query().map_or("/", |p| p.as_str());
+        let Ok(uri) = format!("http://{target}{path}").parse::<Uri>() else {
+            return StatusCode::BAD_REQUEST.into_response();
+        };
+        *req.uri_mut() = uri;
+        let mut resp = match (self.client.request(req).await, &route) {
+            (Ok(resp), _) => resp,
+            (Err(_), Some((route, _))) => return self.unavailable(route),
             (Err(error), None) => {
                 tracing::warn!("the control plane does not answer: {error}");
-                return (StatusCode::BAD_GATEWAY, "Bento is starting. Try again soon.\n")
-                    .into_response();
+                return control_unavailable();
             }
         };
-        let switched = response.status() == StatusCode::SWITCHING_PROTOCOLS
-            && upgrade_of(response.headers()) == upgrade;
+        let switched = resp.status() == StatusCode::SWITCHING_PROTOCOLS
+            && upgrade_of(resp.headers()) == upgrade;
         if let Some(visitor) = visitor.filter(|_| switched) {
-            let server = hyper::upgrade::on(&mut response);
+            let server = hyper::upgrade::on(&mut resp);
             tokio::spawn(async move {
                 if let (Ok(visitor), Ok(server)) = tokio::join!(visitor, server) {
-                    let (mut visitor, mut server) = (TokioIo::new(visitor), TokioIo::new(server));
+                    let (mut v, mut s) = (TokioIo::new(visitor), TokioIo::new(server));
                     tokio::select! {
-                        _ = tokio::io::copy_bidirectional(&mut visitor, &mut server) => {}
-                        () = self.access_ends(vm, &asked) => {}
+                        _ = tokio::io::copy_bidirectional(&mut v, &mut s) => {}
+                        () = self.access_ends(route, cookie.as_ref()) => {}
                     }
                 }
             });
         }
-        clean(response.headers_mut(), upgrade.as_ref().filter(|_| switched));
-        response.map(Body::new)
+        clean(resp.headers_mut(), upgrade.as_ref().filter(|_| switched));
+        resp.map(Body::new)
     }
 
-    /// Returns when an open connection to a VM is no longer allowed.
-    async fn access_ends(&self, vm: Option<(Vm, bool)>, headers: &HeaderMap) {
-        let Some((vm, main)) = vm else { return std::future::pending().await };
+    async fn access_ends(&self, route: Option<(Arc<Route>, bool)>, cookie: Option<&HeaderValue>) {
+        let Some((route, main)) = route else { return std::future::pending().await };
         loop {
-            tokio::time::sleep(RECHECK_EVERY).await;
-            // A database error is not a reason to cut someone off.
-            let Ok(now) = self.store.vm_named(&vm.name) else { continue };
-            let Some(now) = now.filter(|now| now.uuid == vm.uuid) else { return };
-            if !matches!(self.verdict(&now, main, headers).await, Verdict::Open) {
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            let Ok((now, ver)) = self.vm_named(&route.name) else { continue };
+            let Some(now) = now.filter(|n| n.id == route.id) else { return };
+            if !matches!(
+                self.verdict(&now, main, cookie, ver).await,
+                Verdict::Open | Verdict::BadGateway
+            ) {
                 return;
             }
         }
     }
 }
 
-/// Reads all of a request for the control plane, before a connection to it is
-/// used. It has few file descriptors, and a body that never comes would hold
-/// one. Here it holds only the proxy's. A VM's requests stay streamed: people
-/// upload large files to their sites.
-async fn read_whole(request: Request<Body>) -> Result<Request<Body>, StatusCode> {
-    let (mut head, mut body) = request.into_parts();
-    let too_large = StatusCode::PAYLOAD_TOO_LARGE;
+async fn read_whole(req: Request<Body>) -> Result<Request<Body>, StatusCode> {
+    let (mut head, mut body) = req.into_parts();
     if body.size_hint().lower() > BODY_LIMIT as u64 {
-        return Err(too_large);
+        return Err(StatusCode::PAYLOAD_TOO_LARGE);
     }
-    // Copied as it comes. A piece that is kept holds its whole read buffer, so
-    // a body sent a byte at a time would take thousands of times its size.
     let mut whole = Vec::new();
     while let Some(frame) = body.frame().await {
         let Ok(data) = frame.map_err(|_| StatusCode::BAD_REQUEST)?.into_data() else { continue };
         if whole.len() + data.len() > BODY_LIMIT {
-            return Err(too_large);
+            return Err(StatusCode::PAYLOAD_TOO_LARGE);
         }
         whole.extend_from_slice(&data);
     }
-    // The client writes the true length, also for a body that came in chunks.
     head.headers.remove(header::CONTENT_LENGTH);
     Ok(Request::from_parts(head, Body::from(whole)))
 }
 
 fn hidden() -> Response<Body> {
-    let headers = [(header::CACHE_CONTROL, "no-store")];
-    (StatusCode::NOT_FOUND, headers, Html(pages::nothing_here())).into_response()
+    (StatusCode::NOT_FOUND, [(header::CACHE_CONTROL, "no-store")], Html(pages::nothing_here()))
+        .into_response()
+}
+fn control_unavailable() -> Response<Body> {
+    (StatusCode::BAD_GATEWAY, "Bento is starting. Try again soon.\n").into_response()
 }
 
-fn unavailable(vm: &Vm) -> Response<Body> {
-    let headers = [(header::CACHE_CONTROL, "no-store"), (header::RETRY_AFTER, "5")];
-    (StatusCode::SERVICE_UNAVAILABLE, headers, Html(pages::unavailable(vm))).into_response()
+fn extract_cookie(headers: &HeaderMap) -> Option<HeaderValue> {
+    let mut it = headers.get_all(header::COOKIE).iter();
+    let first = it.next()?;
+    let Some(second) = it.next() else { return Some(first.clone()) };
+    let joined: Vec<_> =
+        [first, second].into_iter().chain(it).filter_map(|v| v.to_str().ok()).collect();
+    (!joined.is_empty()).then(|| HeaderValue::from_str(&joined.join("; ")).ok()).flatten()
 }
 
-fn host_of(request: &Request<Body>) -> String {
-    let header = request.headers().get(header::HOST).and_then(|host| host.to_str().ok());
-    header
-        .map(str::to_owned)
-        .or_else(|| Some(request.uri().authority()?.to_string()))
-        .unwrap_or_default()
-}
-
-/// Tells the VM who asked and how. Only the TLS terminator, which is on this
-/// machine, is believed about what came before it.
-fn forwarded(mut request: Request<Body>, host: &str, peer: IpAddr) -> Request<Body> {
-    let headers = request.headers_mut();
-    let text = |headers: &HeaderMap, name: &str| -> Option<String> {
-        let values: Vec<&str> =
-            headers.get_all(name).iter().filter_map(|value| value.to_str().ok()).collect();
-        (peer.to_canonical().is_loopback() && !values.is_empty()).then(|| values.join(", "))
+fn forwarded(mut req: Request<Body>, host: &str, peer: IpAddr) -> Request<Body> {
+    let h = req.headers_mut();
+    let (scheme, chain) = if peer.to_canonical().is_loopback() {
+        let mut p = h.get_all("x-forwarded-proto").iter().filter_map(|v| v.to_str().ok());
+        let s = match (p.next(), p.next()) {
+            (Some(v), None) if v.eq_ignore_ascii_case("https") => "https",
+            _ => "http",
+        };
+        let mut chain = String::new();
+        for v in h.get_all("x-forwarded-for").iter().filter_map(|v| v.to_str().ok()) {
+            if !chain.is_empty() {
+                chain.push_str(", ");
+            }
+            chain.push_str(v);
+        }
+        if !chain.is_empty() {
+            chain.push_str(", ");
+        }
+        let _ = write!(chain, "{peer}");
+        (s, chain)
+    } else {
+        ("http", peer.to_string())
     };
-    let scheme = match text(headers, "x-forwarded-proto") {
-        Some(scheme) if scheme.eq_ignore_ascii_case("https") => "https",
-        _ => "http",
-    };
-    let chain = match text(headers, "x-forwarded-for") {
-        Some(chain) => format!("{chain}, {peer}"),
-        None => peer.to_string(),
-    };
-    headers.remove("forwarded");
-    for (name, value) in
+    h.remove("forwarded");
+    for (k, v) in
         [("x-forwarded-proto", scheme), ("x-forwarded-for", &chain), ("x-forwarded-host", host)]
     {
-        match HeaderValue::from_str(value) {
-            Ok(value) => headers.insert(HeaderName::from_static(name), value),
-            Err(_) => headers.remove(name),
+        match HeaderValue::from_str(v) {
+            Ok(v) => h.insert(HeaderName::from_static(k), v),
+            Err(_) => h.remove(k),
         };
     }
-    request
+    req
 }
 
-/// Removes Bento's own cookies: a VM must not learn a visitor's session.
 fn strip_credentials(headers: &mut HeaderMap) {
-    let kept: Vec<HeaderValue> = headers
+    let dirty = headers
         .get_all(header::COOKIE)
         .iter()
-        .filter_map(|value| {
-            let Ok(text) = value.to_str() else {
-                // Not text, so it cannot hold one of ours... unless it hides
-                // one, and then losing it is the right answer too.
-                return None;
-            };
-            let kept: Vec<&str> =
-                text.split(';').map(str::trim).filter(|pair| !pair.starts_with("bento_")).collect();
-            HeaderValue::from_str(&kept.join("; ")).ok().filter(|value| !value.is_empty())
+        .any(|v| v.to_str().is_err() || v.as_bytes().windows(6).any(|w| w == b"bento_"));
+    if !dirty {
+        return;
+    }
+    let kept: Vec<_> = headers
+        .get_all(header::COOKIE)
+        .iter()
+        .filter_map(|v| {
+            let kept: Vec<_> = v
+                .to_str()
+                .ok()?
+                .split(';')
+                .map(str::trim)
+                .filter(|p| !p.starts_with("bento_"))
+                .collect();
+            HeaderValue::from_str(&kept.join("; ")).ok().filter(|v| !v.is_empty())
         })
         .collect();
     headers.remove(header::COOKIE);
-    for value in kept {
-        headers.append(header::COOKIE, value);
+    for v in kept {
+        headers.append(header::COOKIE, v);
     }
 }
 
 fn upgrade_of(headers: &HeaderMap) -> Option<HeaderValue> {
-    tokens(headers).contains("upgrade").then(|| headers.get(header::UPGRADE).cloned()).flatten()
+    headers
+        .get_all(header::CONNECTION)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .any(|t| t.trim().eq_ignore_ascii_case("upgrade"))
+        .then(|| headers.get(header::UPGRADE).cloned())
+        .flatten()
 }
 
-/// The names in the `Connection` header.
-fn tokens(headers: &HeaderMap) -> HashSet<String> {
-    let values = headers.get_all(header::CONNECTION).iter().filter_map(|value| value.to_str().ok());
-    values
-        .flat_map(|value| value.split(','))
-        .map(|token| token.trim().to_ascii_lowercase())
-        .collect()
-}
-
-/// Removes the headers that describe one connection, not the message. An
-/// upgrade is put back.
 fn clean(headers: &mut HeaderMap, upgrade: Option<&HeaderValue>) {
-    let named = tokens(headers);
-    let fixed = [
-        "connection",
-        "proxy-connection",
-        "keep-alive",
-        "proxy-authenticate",
-        "proxy-authorization",
-        "te",
-        "trailer",
-        "transfer-encoding",
-        "upgrade",
-    ];
-    for name in named.iter().map(String::as_str).chain(fixed) {
+    let extra: Vec<_> = headers
+        .get_all(header::CONNECTION)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|t| t.split(','))
+        .map(str::trim)
+        .filter(|t| !t.is_empty() && !HOP_BY_HOP.iter().any(|h| h.as_str().eq_ignore_ascii_case(t)))
+        .filter_map(|t| HeaderName::from_bytes(t.as_bytes()).ok())
+        .collect();
+    for name in extra {
+        headers.remove(name);
+    }
+    for name in &HOP_BY_HOP {
         headers.remove(name);
     }
     if let Some(protocol) = upgrade {
@@ -415,11 +600,11 @@ mod tests {
     use super::*;
 
     fn headers(pairs: &[(&'static str, &'static str)]) -> HeaderMap {
-        let mut headers = HeaderMap::new();
-        for (name, value) in pairs {
-            headers.append(*name, HeaderValue::from_static(value));
+        let mut h = HeaderMap::new();
+        for &(k, v) in pairs {
+            h.append(k, HeaderValue::from_static(v));
         }
-        headers
+        h
     }
 
     #[test]
@@ -427,8 +612,10 @@ mod tests {
         let mut sent =
             headers(&[("cookie", "a=1; bento_session=secret; b=2"), ("cookie", "bento_login=x")]);
         strip_credentials(&mut sent);
-        let cookies: Vec<_> = sent.get_all("cookie").iter().collect();
-        assert_eq!(cookies, ["a=1; b=2"]);
+        assert_eq!(sent.get_all("cookie").iter().collect::<Vec<_>>(), ["a=1; b=2"]);
+        let mut clean_cookies = headers(&[("cookie", "a=1; b=2")]);
+        strip_credentials(&mut clean_cookies);
+        assert_eq!(clean_cookies.get_all("cookie").iter().collect::<Vec<_>>(), ["a=1; b=2"]);
     }
 
     #[test]
@@ -444,19 +631,19 @@ mod tests {
 
     #[test]
     fn only_the_local_terminator_is_believed() {
-        let request = || {
-            let mut request = Request::new(Body::empty());
-            *request.headers_mut() = headers(&[
+        let req = || {
+            let mut r = Request::new(Body::empty());
+            *r.headers_mut() = headers(&[
                 ("x-forwarded-for", "9.9.9.9"),
                 ("x-forwarded-proto", "https"),
                 ("forwarded", "x"),
             ]);
-            request
+            r
         };
-        let near = forwarded(request(), "a.example", "127.0.0.1".parse().unwrap());
+        let near = forwarded(req(), "a.example", "127.0.0.1".parse().unwrap());
         assert_eq!(near.headers()["x-forwarded-for"], "9.9.9.9, 127.0.0.1");
         assert_eq!(near.headers()["x-forwarded-proto"], "https");
-        let far = forwarded(request(), "a.example", "192.168.1.5".parse().unwrap());
+        let far = forwarded(req(), "a.example", "192.168.1.5".parse().unwrap());
         assert_eq!(far.headers()["x-forwarded-for"], "192.168.1.5");
         assert_eq!(far.headers()["x-forwarded-proto"], "http");
         assert_eq!(far.headers()["x-forwarded-host"], "a.example");

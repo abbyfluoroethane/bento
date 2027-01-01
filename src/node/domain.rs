@@ -72,7 +72,7 @@ impl Domain {
   <on_crash>destroy</on_crash>
   <devices>
     <disk type='file' device='disk'>
-      <driver name='qemu' type='qcow2'/>
+      <driver name='qemu' type='qcow2' discard='unmap'/>
       <source file='{disk}'/>
       <target dev='vda' bus='virtio'/>
     </disk>
@@ -138,7 +138,11 @@ mod tests {
         assert!(
             x86.contains("machine='q35'") && x86.contains("<apic/>") && x86.contains("bus='sata'")
         );
-        assert!(x86.contains("host-model") && x86.contains("<nosharepages/>"));
+        assert!(
+            x86.contains("host-model")
+                && x86.contains("<nosharepages/>")
+                && x86.contains("discard='unmap'")
+        );
         let arm = domain(Arch::Aarch64).xml("n", Path::new("/d.qcow2"), seed);
         assert!(
             arm.contains("machine='virt'") && arm.contains("gic") && arm.contains("virtio-scsi")

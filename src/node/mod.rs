@@ -12,9 +12,12 @@ pub mod libvirt;
 mod network;
 pub mod seed;
 
+use std::collections::HashMap;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::time::Duration;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -28,12 +31,14 @@ use crate::error::{Context, Result, bail, refuse};
 use crate::locks::VmLocks;
 use crate::net::MachineNetwork;
 use crate::store::HostReport;
-use crate::types::{Arch, Checksum, StopResult, VmId};
+use crate::types::{Arch, Checksum, StopResult, VmId, lock_unpoison};
 
 pub use domain::{Domain, escape};
 
 /// How long a guest gets to shut down before it is turned off.
 const STOP_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long to wait before retrying a failed image download.
+const IMAGE_FAILURE_BACKOFF: Duration = Duration::from_secs(5 * 60);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
@@ -129,22 +134,38 @@ pub struct VmUsage {
     pub storage_used_gib: f64,
 }
 
+/// Why each download failed lately, and when, keyed by `(url, pinned)`.
+type ImageFailures = Mutex<HashMap<(String, Option<Checksum>), (Instant, String)>>;
+
 pub struct Agent {
     socket: PathBuf,
     storage: PathBuf,
     images: Images,
     http: reqwest::Client,
     locks: VmLocks,
+    /// Serializes image syncs so a concurrent refresh cannot sweep a newly
+    /// downloaded image before the controller records it.
+    image_sync: tokio::sync::Mutex<()>,
+    image_failures: ImageFailures,
+    /// Hash and timestamp of the last successfully applied [`MachineNetwork`].
+    network_applied: Mutex<Option<(u64, Instant)>>,
 }
 
 impl Agent {
     pub fn new(config: &Config) -> Result<Self> {
+        let http = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(15))
+            .read_timeout(Duration::from_secs(60))
+            .build()?;
         Ok(Self {
             socket: config.libvirt_socket(),
             storage: config.storage_dir.clone(),
             images: Images::new(&config.image_dir, &config.storage_dir)?,
-            http: reqwest::Client::new(),
+            http,
             locks: VmLocks::default(),
+            image_sync: tokio::sync::Mutex::new(()),
+            image_failures: Mutex::default(),
+            network_applied: Mutex::default(),
         })
     }
 
@@ -164,7 +185,9 @@ impl Agent {
         let done = |()| Value::Null;
         match op {
             Op::Status => Ok(serde_json::to_value(self.status().await?)?),
-            Op::Network { network } => network::apply(&self.socket, &network).await.map(done),
+            Op::Network { network } => {
+                network::apply(&self.socket, &network, &self.network_applied).await.map(done)
+            }
             Op::Images { wanted, keep } => {
                 Ok(serde_json::to_value(self.sync_images(&wanted, keep).await)?)
             }
@@ -185,10 +208,9 @@ impl Agent {
                 self.images.grow_disk(domain.id, disk_gib).await?;
                 self.define(&domain).await.map(done)
             }
+            // It may run already.
             Op::Start { id } => {
-                let started = self.libvirt().await?.start(id).await;
-                // It may run already.
-                started.ignore(OPERATION_INVALID).map(done)
+                self.libvirt().await?.start(id).await.ignore(OPERATION_INVALID).map(done)
             }
             Op::Stop { id } => Ok(serde_json::to_value(self.stop(id).await?)?),
             Op::Reboot { id } => self.libvirt().await?.reboot(id).await.map(done),
@@ -220,11 +242,13 @@ impl Agent {
             .filter_map(|field| field.parse().ok())
             .collect();
         let used = |id| {
-            use std::os::unix::fs::MetadataExt;
             let blocks = std::fs::metadata(self.images.disk(id)).map_or(0, |file| file.blocks());
             (blocks * 512) as f64 / (1_u64 << 30) as f64
         };
-        let domains = self.libvirt().await?.stats().await?;
+        let mut vms = self.libvirt().await?.stats().await?;
+        for vm in &mut vms {
+            vm.storage_used_gib = used(vm.id);
+        }
         Ok(Status {
             report: HostReport {
                 machine_id: machine_id()?,
@@ -241,17 +265,7 @@ impl Agent {
                 memory_used_mib: memory("MemTotal") - memory("MemAvailable"),
                 storage_used_gib: gib(disk.f_blocks - disk.f_bavail),
             },
-            vms: domains
-                .into_iter()
-                .map(|domain| VmUsage {
-                    id: domain.id,
-                    running: domain.running,
-                    cpu_ns: domain.cpu_ns,
-                    vcpus: domain.vcpus,
-                    memory_used_mib: domain.rss_kib as f64 / 1024.0,
-                    storage_used_gib: used(domain.id),
-                })
-                .collect(),
+            vms,
         })
     }
 
@@ -260,18 +274,44 @@ impl Agent {
         wanted: &[WantedImage],
         mut keep: Vec<Checksum>,
     ) -> Vec<Result<HeldImage, String>> {
+        let _sync = self.image_sync.lock().await;
+        lock_unpoison(&self.image_failures)
+            .retain(|_, (at, _)| at.elapsed() < IMAGE_FAILURE_BACKOFF);
         let mut held = Vec::with_capacity(wanted.len());
         for image in wanted {
-            let result = self.images.ensure(&self.http, image).await;
+            let key = (image.source.url.clone(), image.source.pinned.clone());
+            let result = if let Some(found) = self.images.cached(image) {
+                Ok(found)
+            } else if let Some(recent) = self.recent_image_failure(&key) {
+                Err(recent)
+            } else {
+                let fetched = self.images.ensure(&self.http, image).await;
+                fetched.map_err(|error| {
+                    let message = format!("{error:#}");
+                    let failure = (Instant::now(), message.clone());
+                    lock_unpoison(&self.image_failures).insert(key.clone(), failure);
+                    message
+                })
+            };
+            if result.is_ok() {
+                lock_unpoison(&self.image_failures).remove(&key);
+            }
             // A failed refresh must not lose the version it has.
             keep.extend(image.have.clone());
             keep.extend(result.iter().map(|image| image.checksum.clone()));
-            held.push(result.map_err(|error| format!("{error:#}")));
+            held.push(result);
         }
         if let Err(error) = self.images.sweep(&keep).await {
             tracing::warn!("unused images stay: {error:#}");
         }
         held
+    }
+
+    fn recent_image_failure(&self, key: &(String, Option<Checksum>)) -> Option<String> {
+        let failures = lock_unpoison(&self.image_failures);
+        let (at, message) = failures.get(key)?;
+        (at.elapsed() < IMAGE_FAILURE_BACKOFF)
+            .then(|| format!("backing off retry after recent failure: {message}"))
     }
 
     async fn create(&self, domain: &Domain, disk: Disk, disk_gib: u64, seed: &Seed) -> Result<()> {
@@ -356,10 +396,6 @@ pub fn nested_virtualization() -> bool {
         std::fs::read_to_string(format!("/sys/module/{module}/parameters/nested"))
             .is_ok_and(|value| matches!(value.trim(), "1" | "Y" | "y"))
     })
-}
-
-async fn command(program: &str, args: &[&str]) -> Result<()> {
-    command_output(program, args, "").await.map(drop)
 }
 
 async fn command_output(program: &str, args: &[&str], input: &str) -> Result<String> {

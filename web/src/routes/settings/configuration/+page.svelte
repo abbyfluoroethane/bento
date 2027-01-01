@@ -35,8 +35,9 @@
 			error = message(e);
 		}
 	}
+	const isOperator = $derived(Boolean(session.me?.operator));
 	$effect(() => {
-		if (session.me?.operator) void load();
+		if (isOperator) void load();
 	});
 
 	const sections = $derived.by(() => {

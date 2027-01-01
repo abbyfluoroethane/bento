@@ -1,7 +1,8 @@
 //! The vocabulary every module shares.
 
-use std::fmt;
+use std::fmt::{self, Write as _};
 use std::str::FromStr;
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use rusqlite::types::{FromSql, FromSqlError, FromSqlResult, ToSql, ToSqlOutput, ValueRef};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -9,7 +10,7 @@ use sha2::{Digest, Sha256};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
-use crate::error::{Result, anyhow, bail};
+use crate::error::{Result, anyhow, bail, refuse};
 pub use crate::net::Prefix;
 
 /// Gives a type with `Display` and `FromStr` one text form everywhere: in
@@ -308,19 +309,27 @@ pub fn check_name(name: &str, reserved: &[String]) -> Result<()> {
         || name.starts_with('-')
         || name.ends_with('-')
     {
-        return Err(crate::error::refuse(
-            400,
-            "instance name must be a DNS label: lower-case letters, digits, and hyphens, up to 63 characters",
-        ));
+        let rule = "instance name must be a DNS label: lower-case letters, digits, and hyphens, up to 63 characters";
+        return Err(refuse(400, rule));
     }
     if reserved.iter().any(|entry| entry == name) {
-        return Err(crate::error::refuse(400, format!("the name {name:?} is reserved")));
+        return Err(refuse(400, format!("the name {name:?} is reserved")));
     }
     Ok(())
 }
 
 pub fn hex(bytes: impl AsRef<[u8]>) -> String {
-    bytes.as_ref().iter().map(|byte| format!("{byte:02x}")).collect()
+    let bytes = bytes.as_ref();
+    let mut text = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        let _ = write!(text, "{byte:02x}");
+    }
+    text
+}
+
+/// The guard, also after a holder panicked.
+pub fn lock_unpoison<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// The digest a secret is stored under.
@@ -371,6 +380,11 @@ mod tests {
         assert_eq!(id.mac(), id.mac());
         let first = u8::from_str_radix(&id.mac()[..2], 16).unwrap();
         assert_eq!(first & 0b11, 0b10);
+    }
+
+    #[test]
+    fn hex_writes_two_digits_a_byte() {
+        assert_eq!(hex([0x00, 0x0f, 0xa0, 0xff]), "000fa0ff");
     }
 
     #[test]

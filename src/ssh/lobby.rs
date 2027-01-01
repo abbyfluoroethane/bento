@@ -1,19 +1,23 @@
-//! Counts the connections on which no registered user has signed in. Anyone
-//! can open those without a key, so there are only so many places for them.
+//! Counts unauthenticated SSH connections so anonymous peers cannot exhaust slots.
 
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv6Addr};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex};
+
+use crate::types::lock_unpoison;
 
 const PLACES: usize = 512;
-/// So that one address cannot take them all.
 const PLACES_PER_ADDRESS: usize = 16;
 
-/// The places that are taken, by address.
 #[derive(Default)]
-pub struct Lobby(Mutex<HashMap<IpAddr, usize>>);
+struct Places {
+    by_address: HashMap<IpAddr, usize>,
+    total: usize,
+}
 
-/// One connection's place, given back when dropped.
+#[derive(Default)]
+pub struct Lobby(Mutex<Places>);
+
 pub struct Place {
     lobby: Arc<Lobby>,
     address: IpAddr,
@@ -22,36 +26,38 @@ pub struct Place {
 impl Lobby {
     pub fn enter(self: &Arc<Self>, peer: IpAddr) -> Option<Place> {
         let address = client(peer);
-        let mut taken = self.lock();
-        let here = taken.get(&address).copied().unwrap_or(0);
-        if here >= PLACES_PER_ADDRESS || taken.values().sum::<usize>() >= PLACES {
+        let mut places = lock_unpoison(&self.0);
+        let here = places.by_address.get(&address).copied().unwrap_or(0);
+        if here >= PLACES_PER_ADDRESS || places.total >= PLACES {
             return None;
         }
-        taken.insert(address, here + 1);
+        places.by_address.insert(address, here + 1);
+        places.total += 1;
         Some(Place { lobby: Arc::clone(self), address })
-    }
-
-    fn lock(&self) -> MutexGuard<'_, HashMap<IpAddr, usize>> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
 impl Drop for Place {
     fn drop(&mut self) {
-        let mut taken = self.lobby.lock();
-        match taken.get_mut(&self.address) {
-            Some(count) if *count > 1 => *count -= 1,
-            _ => drop(taken.remove(&self.address)),
+        let places = &mut *lock_unpoison(&self.lobby.0);
+        match places.by_address.get_mut(&self.address) {
+            Some(c) if *c > 1 => {
+                *c -= 1;
+                places.total -= 1;
+            }
+            Some(_) => {
+                places.by_address.remove(&self.address);
+                places.total -= 1;
+            }
+            None => {}
         }
     }
 }
 
-/// What one client holds: an IPv4 address, or an IPv6 /64.
 fn client(address: IpAddr) -> IpAddr {
-    // A socket on `[::]` sees IPv4 peers as IPv6 addresses.
     match address.to_canonical() {
-        IpAddr::V6(address) => Ipv6Addr::from_bits(address.to_bits() & (!0 << 64)).into(),
-        address => address,
+        IpAddr::V6(v6) => Ipv6Addr::from_bits(v6.to_bits() & (!0 << 64)).into(),
+        addr => addr,
     }
 }
 
@@ -59,8 +65,8 @@ fn client(address: IpAddr) -> IpAddr {
 mod tests {
     use super::*;
 
-    fn enter(lobby: &Arc<Lobby>, address: &str) -> Option<Place> {
-        lobby.enter(address.parse().unwrap())
+    fn enter(lobby: &Arc<Lobby>, addr: &str) -> Option<Place> {
+        lobby.enter(addr.parse().unwrap())
     }
 
     #[test]
@@ -77,16 +83,17 @@ mod tests {
             taken.pop();
             assert!(enter(&lobby, same).is_some(), "a place given back is free");
         }
-        assert!(lobby.lock().is_empty());
+        let places = lock_unpoison(&lobby.0);
+        assert!(places.by_address.is_empty() && places.total == 0);
     }
 
     #[test]
     fn all_addresses_share_the_places() {
         let lobby = Arc::new(Lobby::default());
-        let address = |n: usize| IpAddr::from((n as u32).to_be_bytes());
-        let mut taken: Vec<_> = (0..PLACES).map(|n| lobby.enter(address(n)).unwrap()).collect();
-        assert!(lobby.enter(address(PLACES)).is_none());
+        let addr = |n: usize| IpAddr::from((n as u32).to_be_bytes());
+        let mut taken: Vec<_> = (0..PLACES).map(|n| lobby.enter(addr(n)).unwrap()).collect();
+        assert!(lobby.enter(addr(PLACES)).is_none());
         taken.pop();
-        assert!(lobby.enter(address(PLACES)).is_some());
+        assert!(lobby.enter(addr(PLACES)).is_some());
     }
 }

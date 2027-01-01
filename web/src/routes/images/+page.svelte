@@ -9,7 +9,7 @@
 	import { setCrumbs } from '#lib/crumbs.svelte.js';
 
 	setCrumbs({ label: 'Images' });
-	const images = new Poll(() => api.images(), 60_000);
+	const images = new Poll((signal) => api.images(signal), 60_000);
 	$effect(images.start);
 	const retired = $derived((images.value ?? []).filter((image) => image.retired).length);
 	const available = $derived((images.value ?? []).length - retired);

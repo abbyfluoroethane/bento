@@ -16,13 +16,13 @@
 	import { Poll } from '#lib/poll.svelte.js';
 	import { useVm } from '#lib/vm.svelte.js';
 	import { session } from '#lib/session.svelte.js';
-	import { ago, date, gib, gibTick, latest, mib, pct } from '#lib/format.js';
+	import { ago, date, gib, latest, mib, pct } from '#lib/format.js';
 
 	const vmPage = useVm();
 	const vm = $derived(vmPage.vm!);
 
 	let windowSeconds = $state(3600);
-	const metrics = new Poll(() => api.metrics(vmPage.uuid, windowSeconds));
+	const metrics = new Poll((signal) => api.metrics(vmPage.uuid, windowSeconds, signal));
 	$effect(metrics.start);
 
 	// A VM that is not running has no reading now, whatever the chart still
@@ -59,7 +59,7 @@
 		{ label: 'Image version', value: vm.base_checksum, mono: true, copy: true },
 		{ label: 'Owner', value: vm.owner, mono: true },
 		{ label: 'Created', value: date(vm.created_at) },
-		{ label: 'Last used', value: ago(vm.last_seen_at) },
+		{ label: 'Last used', value: ago(vm.last_seen_at, vmPage.polledAt) },
 		{ label: 'UUID', value: vm.uuid, mono: true, copy: true }
 	]);
 </script>
@@ -81,7 +81,7 @@
 				</Metric>
 				<Metric label="Memory" value={memoryNow === null ? null : sameUnit(memoryNow)} of="of {mib(vm.memory_mib)}">
 					{#if memoryGib >= 1}
-						<UsageChart series={m.memory_used_mib} label="Memory" format={gibTick} max={memoryGib} scale={1024} />
+						<UsageChart series={m.memory_used_mib} label="Memory" format={gib} max={memoryGib} scale={1024} />
 					{:else}
 						<UsageChart series={m.memory_used_mib} label="Memory" format={mib} max={vm.memory_mib} />
 					{/if}

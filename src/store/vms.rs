@@ -5,7 +5,7 @@ use std::time::Duration;
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
 use serde::{Deserialize, Serialize};
 
-use super::fleet::HOST;
+use super::fleet::{HOST_BY_ID, HOSTS};
 use super::{Store, all, first, fleet, one};
 use crate::error::{Refusal, Result, not_found, refuse};
 use crate::net;
@@ -14,35 +14,72 @@ use crate::types::{
     Vm, VmId,
 };
 
-const VM: &str = "SELECT i.*, u.name AS owner, h.name AS node FROM instances i \
-                  JOIN users u ON u.id = i.owner_id JOIN hosts h ON h.id = i.host_id";
+/// A VM with the names of its owner and machine: more columns, then the rest
+/// of the query.
+macro_rules! select_vm {
+    ($columns:literal, $rest:literal) => {
+        concat!(
+            "SELECT i.*, u.name AS owner, h.name AS node",
+            $columns,
+            " FROM instances i JOIN users u ON u.id = i.owner_id JOIN hosts h ON h.id = i.host_id ",
+            $rest
+        )
+    };
+}
+
+/// The VMs that `?1` owns or can connect to, with what the shares grant.
+macro_rules! select_visible {
+    ($rest:literal) => {
+        concat!(
+            select_vm!(
+                ", s.level AS shared, e.level AS everyone",
+                "LEFT JOIN shares s ON s.instance_uuid = i.uuid AND s.user_id = ?1 \
+                 LEFT JOIN everyone_shares e ON e.instance_uuid = i.uuid \
+                 WHERE (i.owner_id = ?1 OR s.level IN ('connect', 'manage') \
+                 OR e.level IN ('connect', 'manage')) "
+            ),
+            $rest
+        )
+    };
+}
+
+const VM_BY_ID: &str = select_vm!("", "WHERE i.uuid = ?");
+
+/// Sets state `?1` of VM `?2`, unless `?3` is a state it no longer has.
+const SET_STATE: &str = "UPDATE instances SET state = ?1, \
+    hardware = CASE ?1 WHEN 'stopped' THEN 'current' ELSE hardware END \
+    WHERE uuid = ?2 AND (?3 IS NULL OR state = ?3)";
 
 fn read_vm(row: &Row<'_>) -> rusqlite::Result<Vm> {
     let port: u16 = row.get("http_port")?;
-    Ok(Vm {
-        uuid: row.get("uuid")?,
-        name: row.get("name")?,
-        owner: row.get("owner")?,
-        node: row.get("node")?,
-        state: row.get("state")?,
-        desired_state: row.get("desired_state")?,
-        hardware: row.get("hardware")?,
+    Ok(from_row!(row => Vm {
+        uuid, name, owner, node, state, desired_state, hardware, mac, arch, base_checksum, vcpu,
+        nested, ksm, visibility, created_at, last_seen_at, owner_id, host_id;
         address: fleet::address(row, "address")?,
-        mac: row.get("mac")?,
         image: row.get("image_name")?,
-        arch: row.get("arch")?,
-        base_checksum: row.get("base_checksum")?,
-        vcpu: row.get("vcpu")?,
         memory_mib: row.get("memory")?,
         disk_gib: row.get("disk")?,
-        nested: row.get("nested")?,
-        ksm: row.get("ksm")?,
-        http_port: if port == 0 { 80 } else { port },
-        visibility: row.get("visibility")?,
-        created_at: row.get("created_at")?,
-        last_seen_at: row.get("last_seen_at")?,
-        owner_id: row.get("owner_id")?,
-        host_id: row.get("host_id")?,
+        http_port: if port == 0 { 80 } else { port }
+    }))
+}
+
+/// A VM and the best level its shares grant.
+fn read_shared(row: &Row<'_>) -> rusqlite::Result<(Vm, Option<Access>)> {
+    let shared: Option<Access> = row.get("shared")?;
+    Ok((read_vm(row)?, shared.max(row.get("everyone")?)))
+}
+
+fn access_of(user: UserId, (vm, shared): (Vm, Option<Access>)) -> Option<(Vm, Access)> {
+    let access = if vm.owner_id == user { Some(Access::Owner) } else { shared };
+    access.map(|access| (vm, access))
+}
+
+fn read_usage(row: &Row<'_>) -> rusqlite::Result<Usage> {
+    Ok(Usage {
+        instances: row.get(0)?,
+        vcpu: row.get(1)?,
+        memory_mib: row.get(2)?,
+        disk_gib: row.get(3)?,
     })
 }
 
@@ -106,41 +143,39 @@ struct Place {
 
 impl Store {
     pub fn vm(&self, id: VmId) -> Result<Vm> {
-        self.one(&format!("{VM} WHERE i.uuid = ?"), [id], read_vm)?.ok_or_else(not_found)
+        self.one(VM_BY_ID, [id], read_vm)?.ok_or_else(not_found)
     }
 
     pub fn vm_named(&self, name: &str) -> Result<Option<Vm>> {
-        self.one(&format!("{VM} WHERE i.name = ?"), [name], read_vm)
+        self.one(select_vm!("", "WHERE i.name = ?"), [name], read_vm)
     }
 
     pub fn vms(&self) -> Result<Vec<Vm>> {
-        self.all(&format!("{VM} ORDER BY i.name"), [], read_vm)
+        self.all(select_vm!("", "ORDER BY i.name"), [], read_vm)
     }
 
     pub fn vms_on(&self, host: HostId) -> Result<Vec<Vm>> {
-        self.all(&format!("{VM} WHERE i.host_id = ? ORDER BY i.name"), [host], read_vm)
+        self.all(select_vm!("", "WHERE i.host_id = ? ORDER BY i.name"), [host], read_vm)
     }
 
     /// The VMs a user owns or can connect to, with what they may do.
     pub fn visible_vms(&self, user: UserId) -> Result<Vec<(Vm, Access)>> {
-        let vms = self.all(
-            &format!(
-                "{VM} WHERE i.owner_id = ?1 \
-                 OR i.uuid IN (SELECT instance_uuid FROM shares WHERE user_id = ?1) \
-                 OR i.uuid IN (SELECT instance_uuid FROM everyone_shares) ORDER BY i.name"
-            ),
-            [user],
-            read_vm,
-        )?;
-        let mut visible = Vec::with_capacity(vms.len());
-        for vm in vms {
-            if let Some(access) =
-                self.access(user, &vm)?.filter(|access| *access >= Access::Connect)
-            {
-                visible.push((vm, access));
-            }
-        }
-        Ok(visible)
+        let vms = self.all(select_visible!("ORDER BY i.name"), [user], read_shared)?;
+        Ok(vms.into_iter().filter_map(|vm| access_of(user, vm)).collect())
+    }
+
+    /// One of [`Store::visible_vms`], by name.
+    pub fn visible_vm_named(&self, user: UserId, name: &str) -> Result<Option<(Vm, Access)>> {
+        let sql = select_visible!("AND i.name = ?2");
+        let vm = self.one(sql, params![user, name], read_shared)?;
+        Ok(vm.and_then(|vm| access_of(user, vm)))
+    }
+
+    /// The [`Usage`] of the VMs a user owns.
+    pub fn owned_usage(&self, user: UserId) -> Result<Usage> {
+        let sql = "SELECT COUNT(*), COALESCE(SUM(vcpu), 0), COALESCE(SUM(memory), 0), \
+                   COALESCE(SUM(disk), 0) FROM instances WHERE owner_id = ?";
+        Ok(self.one(sql, [user], read_usage)?.unwrap_or_default())
     }
 
     pub fn access(&self, user: UserId, vm: &Vm) -> Result<Option<Access>> {
@@ -207,7 +242,7 @@ impl Store {
                     place.arch,
                 ],
             )?;
-            Ok(tx.query_row(&format!("{VM} WHERE i.uuid = ?"), [id], read_vm)?)
+            Ok(tx.query_row(VM_BY_ID, [id], read_vm)?)
         })
     }
 
@@ -220,7 +255,7 @@ impl Store {
 
     /// Removes a VM that was never built. Its name is free at once.
     pub fn discard_vm(&self, id: VmId) -> Result<()> {
-        self.run("DELETE FROM instances WHERE uuid = ?", [id]).map(drop)
+        self.exec("DELETE FROM instances WHERE uuid = ?", [id])
     }
 
     pub fn rename_vm(&self, vm: &Vm, name: &str, cooldown: Duration) -> Result<()> {
@@ -237,19 +272,18 @@ impl Store {
     /// Records the size in `vm`, if its machine has the room.
     pub fn resize_vm(&self, vm: &Vm, overcommit_ratio: f64) -> Result<()> {
         self.tx(|tx| {
-            let host =
-                tx.query_row(&format!("{HOST} WHERE h.id = ?"), [vm.host_id], fleet::read_host)?;
+            let host = tx.query_row(HOST_BY_ID, [vm.host_id], fleet::read_host)?;
             let used = provisioned(tx, vm.host_id, Some(vm.uuid))?;
             let old: (u64, u64) = tx.query_row(
                 "SELECT memory, disk FROM instances WHERE uuid = ?",
                 [vm.uuid],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )?;
-            // A machine that shrank must not refuse a VM that shrinks too.
-            let grows = vm.memory_mib > old.0 || vm.disk_gib > old.1;
-            if let Some(reason) = room(&host, used, vm.memory_mib, vm.disk_gib, overcommit_ratio)
-                && grows
-            {
+            // Only what grows needs room: a machine that shrank must not refuse a
+            // VM that shrinks, or a resize that is taken back.
+            let memory = (vm.memory_mib > old.0).then_some(vm.memory_mib);
+            let disk = (vm.disk_gib > old.1).then_some(vm.disk_gib);
+            if let Some(reason) = room(&host, used, memory, disk, overcommit_ratio) {
                 return Err(refuse(409, format!("{} {reason}", host.name)));
             }
             tx.execute(
@@ -262,45 +296,37 @@ impl Store {
 
     /// Records what a VM does now. A stopped VM starts with its current size.
     pub fn set_state(&self, id: VmId, state: State) -> Result<()> {
-        self.run(
-            "UPDATE instances SET state = ?1, \
-             hardware = CASE ?1 WHEN 'stopped' THEN 'current' ELSE hardware END WHERE uuid = ?2",
-            params![state, id],
-        )
-        .map(drop)
+        self.exec(SET_STATE, params![state, id, None::<State>])
     }
 
     /// Records an observation, unless an action changed the VM since `before`
     /// was read.
     pub fn observe_state(&self, before: &Vm, state: State) -> Result<()> {
-        self.run(
-            "UPDATE instances SET state = ?1, \
-             hardware = CASE ?1 WHEN 'stopped' THEN 'current' ELSE hardware END \
-             WHERE uuid = ?2 AND state = ?3 AND state <> ?1",
-            params![state, before.uuid, before.state],
-        )
-        .map(drop)
+        // Most polls find nothing new, and need no write.
+        if before.state == state {
+            return Ok(());
+        }
+        self.exec(SET_STATE, params![state, before.uuid, before.state])
     }
 
     pub fn set_desired(&self, id: VmId, desired: Desired) -> Result<()> {
-        self.set(id, "desired_state", desired)
+        self.set("UPDATE instances SET desired_state = ? WHERE uuid = ?", id, desired)
     }
     pub fn set_hardware(&self, id: VmId, hardware: Hardware) -> Result<()> {
-        self.set(id, "hardware", hardware)
+        self.set("UPDATE instances SET hardware = ? WHERE uuid = ?", id, hardware)
     }
     pub fn set_visibility(&self, id: VmId, visibility: Visibility) -> Result<()> {
-        self.set(id, "visibility", visibility)
+        self.set("UPDATE instances SET visibility = ? WHERE uuid = ?", id, visibility)
     }
     pub fn set_port(&self, id: VmId, port: u16) -> Result<()> {
-        self.set(id, "http_port", port)
+        self.set("UPDATE instances SET http_port = ? WHERE uuid = ?", id, port)
     }
     pub fn touch(&self, id: VmId) -> Result<()> {
-        self.set(id, "last_seen_at", Time::now())
+        self.set("UPDATE instances SET last_seen_at = ? WHERE uuid = ?", id, Time::now())
     }
 
-    fn set(&self, id: VmId, column: &'static str, value: impl rusqlite::ToSql) -> Result<()> {
-        self.run(&format!("UPDATE instances SET {column} = ? WHERE uuid = ?"), params![value, id])
-            .map(drop)
+    fn set(&self, sql: &'static str, id: VmId, value: impl rusqlite::ToSql) -> Result<()> {
+        self.exec(sql, params![value, id])
     }
 
     pub fn shares(&self, id: VmId) -> Result<Vec<Share>> {
@@ -313,12 +339,9 @@ impl Store {
     }
 
     pub fn share(&self, id: VmId, user: UserId, level: Access) -> Result<()> {
-        self.run(
-            "INSERT INTO shares (instance_uuid, user_id, level, created_at) VALUES (?, ?, ?, ?) \
-             ON CONFLICT DO UPDATE SET level = excluded.level",
-            params![id, user, level, Time::now()],
-        )
-        .map(drop)
+        let sql = "INSERT INTO shares (instance_uuid, user_id, level, created_at) VALUES (?, ?, ?, ?) \
+                   ON CONFLICT DO UPDATE SET level = excluded.level";
+        self.exec(sql, params![id, user, level, Time::now()])
     }
 
     pub fn unshare(&self, id: VmId, user: UserId) -> Result<()> {
@@ -334,15 +357,12 @@ impl Store {
     }
 
     pub fn share_with_everyone(&self, id: VmId, level: Option<Access>) -> Result<()> {
-        match level {
-            Some(level) => self.run(
-                "INSERT INTO everyone_shares (instance_uuid, level, created_at) VALUES (?, ?, ?) \
-                 ON CONFLICT DO UPDATE SET level = excluded.level",
-                params![id, level, Time::now()],
-            ),
-            None => self.run("DELETE FROM everyone_shares WHERE instance_uuid = ?", [id]),
-        }
-        .map(drop)
+        let Some(level) = level else {
+            return self.exec("DELETE FROM everyone_shares WHERE instance_uuid = ?", [id]);
+        };
+        let sql = "INSERT INTO everyone_shares (instance_uuid, level, created_at) VALUES (?, ?, ?) \
+                   ON CONFLICT DO UPDATE SET level = excluded.level";
+        self.exec(sql, params![id, level, Time::now()])
     }
 }
 
@@ -391,26 +411,32 @@ fn release_name(tx: &Transaction<'_>, name: &str, owner: UserId) -> Result<()> {
 
 /// The memory, disk, and vCPUs promised to a machine's VMs.
 fn provisioned(tx: &Connection, host: HostId, except: Option<VmId>) -> Result<(u64, u64, u64)> {
-    Ok(tx.query_row(
-        "SELECT COALESCE(SUM(memory), 0), COALESCE(SUM(disk), 0), COALESCE(SUM(vcpu), 0) \
-         FROM instances WHERE host_id = ?1 AND (?2 IS NULL OR uuid <> ?2)",
-        params![host, except],
-        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-    )?)
+    let sql = "SELECT COALESCE(SUM(memory), 0), COALESCE(SUM(disk), 0), COALESCE(SUM(vcpu), 0) \
+               FROM instances WHERE host_id = ?1 AND (?2 IS NULL OR uuid <> ?2)";
+    Ok(tx
+        .prepare_cached(sql)?
+        .query_row(params![host, except], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?)
 }
 
 fn memory_limit(host: &Host, overcommit_ratio: f64) -> u64 {
     (host.memory_mib as f64 * overcommit_ratio) as u64
 }
 
-/// Why a machine has no room, or `None` when it has.
-fn room(host: &Host, used: (u64, u64, u64), memory: u64, disk: u64, ratio: f64) -> Option<String> {
+/// Why a machine has no room, or `None` when it has. A `None` amount is not
+/// checked.
+fn room(
+    host: &Host,
+    used: (u64, u64, u64),
+    memory: Option<u64>,
+    disk: Option<u64>,
+    ratio: f64,
+) -> Option<String> {
     let limit = memory_limit(host, ratio);
-    if used.0 + memory > limit {
+    if let Some(memory) = memory.filter(|memory| used.0 + memory > limit) {
         let left = limit.saturating_sub(used.0);
         return Some(format!("has {left} MiB of memory left of {limit}, the VM wants {memory}"));
     }
-    if used.1 + disk > host.storage_gib {
+    if let Some(disk) = disk.filter(|disk| used.1 + disk > host.storage_gib) {
         let (left, limit) = (host.storage_gib.saturating_sub(used.1), host.storage_gib);
         return Some(format!("has {left} GiB of disk left of {limit}, the VM wants {disk}"));
     }
@@ -427,7 +453,7 @@ fn choose_place(tx: &Transaction<'_>, new: &NewVm<'_>, ratio: f64) -> Result<Pla
     }
     let mut reasons = Vec::new();
     let mut best: Option<Place> = None;
-    for host in all(tx, &format!("{HOST} ORDER BY h.id"), [], fleet::read_host)? {
+    for host in all(tx, HOSTS, [], fleet::read_host)? {
         if new.copy_of.is_some_and(|source| source.host_id != host.id) {
             continue;
         }
@@ -479,7 +505,8 @@ fn consider(
         return Err(refuse(400, message));
     }
     let used = provisioned(tx, host.id, None)?;
-    if let Some(reason) = room(host, used, new.memory_mib, new.disk_gib, ratio) {
+    let (memory, disk) = (Some(new.memory_mib), Some(new.disk_gib));
+    if let Some(reason) = room(host, used, memory, disk, ratio) {
         return Ok(Err(reason));
     }
     if new.copy_of.is_none() && new.disk_gib > host.storage_free_gib {
@@ -503,7 +530,7 @@ fn free_address(
     host: HostId,
     owner: &User,
 ) -> Result<Option<(u32, std::net::Ipv4Addr)>> {
-    let prefix: u8 = tx.query_row("SELECT runner_prefix FROM deployment", [], first)?;
+    let prefix = fleet::prefix_of(tx)?;
     let slots: Vec<u32> = all(
         tx,
         "SELECT slot FROM runner_slots WHERE owner_host_id = ? AND state = 'active' ORDER BY slot",

@@ -7,7 +7,7 @@
 //! people in again without asking.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::Duration;
 
 use axum::Router;
@@ -19,13 +19,14 @@ use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
 use percent_encoding::{NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 
 use crate::config::Config;
-use crate::error::{Refusal, Result, refuse};
+use crate::error::{Refusal, Result, refuse, status_of};
 use crate::oidc::Provider;
 use crate::pages;
 use crate::store::Store;
-use crate::types::{Access, Time, User, UserId, VmId, random_token, secret_hash};
+use crate::types::{Access, Time, User, UserId, VmId, lock_unpoison, random_token, secret_hash};
 
 const SESSION: &str = "bento_session";
 const SESSION_TTL: Duration = Duration::from_secs(7 * 24 * 3600);
@@ -43,9 +44,10 @@ pub struct Auth {
     store: Arc<Store>,
     provider: OnceLock<Provider>,
     sessions: Mutex<HashMap<String, (UserId, Time)>>,
-    /// The hash of the internal key. Comparing hashes takes the same time for
-    /// every wrong guess.
-    internal: String,
+    /// The digest of the internal key. How long a comparison of digests takes
+    /// says nothing about the key.
+    internal_key_hash: [u8; 32],
+    users: RwLock<(u64, HashMap<UserId, User>)>,
 }
 
 impl Auth {
@@ -55,7 +57,8 @@ impl Auth {
             store,
             provider: OnceLock::new(),
             sessions: Mutex::default(),
-            internal: secret_hash(internal_key),
+            internal_key_hash: Sha256::digest(internal_key).into(),
+            users: RwLock::default(),
         });
         match auth.config.oidc.issuer.clone() {
             Some(issuer) => drop(tokio::spawn(Arc::clone(&auth).discover(issuer))),
@@ -67,21 +70,17 @@ impl Auth {
     /// Finds the provider, however long it takes to come up.
     async fn discover(self: Arc<Self>, issuer: String) {
         let oidc = &self.config.oidc;
-        loop {
+        let provider = loop {
             let redirect = format!("https://{}/callback", self.config.base_domain);
             match Provider::discover(&issuer, &oidc.client_id, &oidc.client_secret, redirect).await
             {
-                Ok(provider) => {
-                    tracing::info!(issuer, "sign-in is ready");
-                    let _ = self.provider.set(provider);
-                    return;
-                }
-                Err(error) => {
-                    tracing::warn!(issuer, "OIDC discovery failed, trying again: {error:#}")
-                }
+                Ok(provider) => break provider,
+                Err(e) => tracing::warn!(issuer, "OIDC discovery failed, trying again: {e:#}"),
             }
             tokio::time::sleep(Duration::from_secs(15)).await;
-        }
+        };
+        tracing::info!(issuer, "sign-in is ready");
+        let _ = self.provider.set(provider);
     }
 
     pub fn is_operator(&self, user: &User) -> bool {
@@ -93,7 +92,7 @@ impl Auth {
         headers
             .get(INTERNAL_KEY)
             .and_then(|key| key.to_str().ok())
-            .is_some_and(|key| secret_hash(key) == self.internal)
+            .is_some_and(|key| self.internal_key_hash == Sha256::digest(key))
     }
 
     pub fn user(&self, headers: &HeaderMap) -> Result<User> {
@@ -103,12 +102,32 @@ impl Auth {
         } else {
             self.session(headers)
         };
-        id.and_then(|id| self.store.user(id).ok()).ok_or_else(|| refuse(401, "unauthorized"))
+        id.and_then(|id| self.lookup_user(id)).ok_or_else(|| refuse(401, "unauthorized"))
+    }
+
+    fn lookup_user(&self, id: UserId) -> Option<User> {
+        let ver = self.store.version();
+        {
+            let cache = self.users.read().unwrap_or_else(|e| e.into_inner());
+            if cache.0 == ver
+                && let Some(user) = cache.1.get(&id)
+            {
+                return Some(user.clone());
+            }
+        }
+        let user = self.store.user(id).ok()?;
+        let mut cache = self.users.write().unwrap_or_else(|e| e.into_inner());
+        if cache.0 != ver || cache.1.len() >= 256 {
+            cache.0 = ver;
+            cache.1.clear();
+        }
+        cache.1.insert(id, user.clone());
+        Some(user)
     }
 
     fn session(&self, headers: &HeaderMap) -> Option<UserId> {
         let token = cookie(headers, SESSION)?;
-        let sessions = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
+        let sessions = lock_unpoison(&self.sessions);
         let (user, expires) = sessions.get(&token)?;
         (*expires > Time::now()).then_some(*user)
     }
@@ -137,7 +156,7 @@ impl Auth {
     fn sign_in(&self, user: UserId) -> HeaderValue {
         let token = random_token();
         let now = Time::now();
-        let mut sessions = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut sessions = lock_unpoison(&self.sessions);
         sessions.retain(|_, (_, expires)| *expires > now);
         sessions.insert(token.clone(), (user, now.after(SESSION_TTL)));
         self.session_cookie(&token)
@@ -146,14 +165,18 @@ impl Auth {
     /// `next`, if it is a page of the dashboard or of a VM that exists.
     /// Anything else could send a person who just signed in to a stranger.
     fn safe_next(&self, next: &str) -> Option<String> {
+        // Browsers drop tabs and line breaks from a URL, so `/<tab>/host`
+        // would become `//host`.
+        if next.bytes().any(|byte| byte.is_ascii_control()) {
+            return None;
+        }
         if next.starts_with('/') && !next.starts_with("//") && !next.contains('\\') {
             return Some(next.to_owned());
         }
         let url = url::Url::parse(next).ok().filter(|url| url.scheme() == "https")?;
         let host = url.host_str()?;
-        let label = host.strip_suffix(&format!(".{}", self.config.instance_domain));
-        let ours = host == self.config.base_domain
-            || label.is_some_and(|name| self.store.vm_named(name).is_ok_and(|vm| vm.is_some()));
+        let is_vm = |name: String| self.store.vm_named(&name).is_ok_and(|vm| vm.is_some());
+        let ours = host == self.config.base_domain || self.config.vm_label(host).is_some_and(is_vm);
         ours.then(|| next.to_owned())
     }
 
@@ -161,8 +184,7 @@ impl Auth {
         let (state, nonce) = (random_token(), random_token());
         let url = provider.login_url(&state, &nonce, silent);
         let login = format!("{state} {nonce} {silent} {next}");
-        ([(header::SET_COOKIE, set_cookie(LOGIN, &login, LOGIN_TTL, None))], redirect(&url))
-            .into_response()
+        with_cookies(redirect(&url), [set_cookie(LOGIN, &login, LOGIN_TTL, None)])
     }
 
     fn sign_in_page(&self) -> Html<String> {
@@ -224,6 +246,16 @@ fn set_cookie(name: &str, value: &str, ttl: Duration, domain: Option<&str>) -> H
     HeaderValue::from_str(&text).expect("an encoded cookie is a valid header")
 }
 
+fn with_cookies(
+    mut response: Response,
+    cookies: impl IntoIterator<Item = HeaderValue>,
+) -> Response {
+    for cookie in cookies {
+        response.headers_mut().append(header::SET_COOKIE, cookie);
+    }
+    response
+}
+
 /// A 302. The target can hold text a client chose, so it is checked.
 fn redirect(to: &str) -> Response {
     match HeaderValue::from_str(to) {
@@ -279,45 +311,31 @@ async fn callback(
     let silent = parts.next() == Some("true");
     let next = parts.next().and_then(|next| auth.safe_next(next)).unwrap_or_else(|| "/".into());
     let probe_failed = silent && answer.error.is_some();
-    let forget = set_cookie(LOGIN, "", LOGIN_TTL, None);
-
-    let mut response = match auth.finish_login(&headers, answer).await {
-        Ok(user) => {
-            let mut response = redirect(&next);
-            response.headers_mut().append(header::SET_COOKIE, auth.sign_in(user));
-            response
-        }
+    let (response, set) = match auth.finish_login(&headers, answer).await {
+        Ok(user) => (redirect(&next), Some(auth.sign_in(user))),
         Err(_) if probe_failed => {
-            let mut response = auth.sign_in_page().into_response();
             let probed = set_cookie(PROBED, "1", LOGIN_TTL, None);
-            response.headers_mut().append(header::SET_COOKIE, probed);
-            response
+            (auth.sign_in_page().into_response(), Some(probed))
         }
         Err(error) => {
             let refusal = error.downcast_ref::<Refusal>();
             if refusal.is_none() {
                 tracing::error!("login failed: {error:#}");
             }
-            let status = refusal.and_then(|refusal| StatusCode::from_u16(refusal.status).ok());
             let text = refusal.map_or("login failed", |refusal| &refusal.message);
-            (status.unwrap_or(StatusCode::INTERNAL_SERVER_ERROR), format!("{text}\n"))
-                .into_response()
+            ((status_of(&error), format!("{text}\n")).into_response(), None)
         }
     };
-    response.headers_mut().append(header::SET_COOKIE, forget);
-    response
+    with_cookies(response, set.into_iter().chain([set_cookie(LOGIN, "", LOGIN_TTL, None)]))
 }
 
 async fn logout(State(auth): Shared, headers: HeaderMap) -> Response {
     if let Some(token) = cookie(&headers, SESSION) {
-        auth.sessions.lock().unwrap_or_else(PoisonError::into_inner).remove(&token);
+        lock_unpoison(&auth.sessions).remove(&token);
     }
-    let mut response = redirect("/");
     // Without this mark the next page would sign the person in again.
-    for cookie in [auth.session_cookie(""), set_cookie(PROBED, "1", LOGIN_TTL, None)] {
-        response.headers_mut().append(header::SET_COOKIE, cookie);
-    }
-    response
+    let probed = set_cookie(PROBED, "1", LOGIN_TTL, None);
+    with_cookies(redirect("/"), [auth.session_cookie(""), probed])
 }
 
 /// Lets a signed-in browser see the dashboard and offers everyone else the
@@ -442,6 +460,10 @@ mod tests {
         for bad in [
             "",
             "//evil.org",
+            "/\t/evil.org",
+            "/\n/evil.org",
+            "/\r/evil.org",
+            "/\u{7f}",
             "/\\evil.org",
             "https://evil.org",
             "http://bento.example.org/",

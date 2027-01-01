@@ -6,19 +6,20 @@
 //! that should run. Images sync beside that, because a download is slow.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use serde::de::DeserializeOwned;
 
 use crate::config::Config;
 use crate::error::{Context, Refusal, Result, refuse};
+use crate::locks::Locks;
 use crate::metrics::Metrics;
 use crate::node::images::{HeldImage, WantedImage};
 use crate::node::{Agent, Disk, Op, Status, hostname, machine_id};
 use crate::runner::{self, Envelope, PROTOCOL};
 use crate::store::Store;
-use crate::types::{Host, HostId};
+use crate::types::{Host, HostId, lock_unpoison};
 use crate::vms::Vms;
 
 pub const POLL: Duration = Duration::from_secs(30);
@@ -34,7 +35,9 @@ pub struct Fleet {
     agent: Agent,
     /// One network change at a time for each machine, so that an older
     /// description cannot arrive after a newer one.
-    network_locks: Mutex<HashMap<HostId, Arc<tokio::sync::Mutex<()>>>>,
+    network_locks: Locks<HostId>,
+    /// When the last network change of each machine began, if it succeeded.
+    synced: Mutex<HashMap<HostId, Instant>>,
 }
 
 impl Fleet {
@@ -59,8 +62,10 @@ impl Fleet {
         store.sync_images(config.image_sources())?;
         Ok(Self {
             agent: Agent::new(&config)?,
-            http: reqwest::Client::new(),
-            network_locks: Mutex::default(),
+            // A machine that is off fails fast, not after a whole timeout.
+            http: reqwest::Client::builder().connect_timeout(Duration::from_secs(5)).build()?,
+            network_locks: Locks::default(),
+            synced: Mutex::default(),
             config,
             store,
             metrics,
@@ -99,17 +104,24 @@ impl Fleet {
         Ok(serde_json::from_value(answer)?)
     }
 
-    /// Brings a machine's bridges, routes, and firewall up to date.
+    /// Brings a machine's bridges, routes, and firewall up to date. Calls that
+    /// wait while another one works share the next change.
     pub async fn sync_network(&self, host: HostId) -> Result<()> {
-        let lock = {
-            let mut locks = self.network_locks.lock().unwrap_or_else(PoisonError::into_inner);
-            Arc::clone(locks.entry(host).or_default())
-        };
-        let _one_at_a_time = lock.lock().await;
+        let requested = Instant::now();
+        let _one_at_a_time = self.network_locks.hold(host).await;
+        // A change that began since this call has read what the call is for.
+        if lock_unpoison(&self.synced).get(&host).is_some_and(|began| *began > requested) {
+            return Ok(());
+        }
+        let began = Instant::now();
+        lock_unpoison(&self.synced).remove(&host);
         let network = self.store.machine_network(host, self.local, &self.config)?;
         let applied = self.call::<()>(host, Op::Network { network }).await;
         let error = applied.as_ref().err().map(|error| format!("network: {error:#}"));
         self.store.record_network(host, error.as_deref())?;
+        if applied.is_ok() {
+            lock_unpoison(&self.synced).insert(host, began);
+        }
         applied.context("apply the network")
     }
 

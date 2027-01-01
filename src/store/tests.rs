@@ -361,3 +361,202 @@ async fn a_dump_is_a_whole_database() {
     assert!(store.dump(&copy).is_err());
     assert_eq!(Store::open(&copy).unwrap().users().unwrap().len(), 1);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn visible_vms_and_usage_are_single_queries_with_the_best_access() {
+    let fleet = fleet(&[("one", 32)]);
+    let bob = fleet.user("bob");
+    let both = fleet.place_for(&bob, "a", 1, None).unwrap();
+    let visit = fleet.place_for(&bob, "b", 1, None).unwrap();
+    let hidden = fleet.place_for(&bob, "c", 1, None).unwrap();
+    let own = fleet.place("d", 2).unwrap();
+    fleet.store.share(both.uuid, fleet.ada.id, Access::Manage).unwrap();
+    fleet.store.share_with_everyone(both.uuid, Some(Access::Connect)).unwrap();
+    fleet.store.share(visit.uuid, fleet.ada.id, Access::Visit).unwrap();
+    // Her own VM, shared with everyone, is still hers.
+    fleet.store.share_with_everyone(own.uuid, Some(Access::Connect)).unwrap();
+
+    let seen: Vec<_> = fleet
+        .store
+        .visible_vms(fleet.ada.id)
+        .unwrap()
+        .into_iter()
+        .map(|(vm, access)| (vm.name, vm.owner, vm.node, access))
+        .collect();
+    let row = |name: &str, owner: &str, access: Access| {
+        (name.to_owned(), owner.to_owned(), "one".to_owned(), access)
+    };
+    assert_eq!(seen, [row("a", "bob", Access::Manage), row("d", "ada", Access::Owner)]);
+    let named = |name| {
+        let vm = fleet.store.visible_vm_named(fleet.ada.id, name).unwrap();
+        vm.map(|(vm, access)| (vm.uuid, access))
+    };
+    assert_eq!(named("a"), Some((both.uuid, Access::Manage)));
+    assert_eq!(named("d"), Some((own.uuid, Access::Owner)));
+    assert_eq!((named("b"), named(&hidden.name), named("none")), (None, None, None));
+
+    let usage = |user: &User| {
+        let usage = fleet.store.owned_usage(user.id).unwrap();
+        (usage.instances, usage.vcpu, usage.memory_mib, usage.disk_gib)
+    };
+    assert_eq!(usage(&fleet.ada), (1, 1, 2048, 20));
+    assert_eq!(usage(&bob), (3, 3, 3072, 60));
+    assert_eq!(usage(&fleet.user("eve")), (0, 0, 0, 0));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn writes_change_the_version_and_reads_do_not() {
+    let store = store();
+    let mut last = store.version();
+    let mut changed = || {
+        let now = store.version();
+        std::mem::replace(&mut last, now) != now
+    };
+    // Not the fallback: the index of the log is mapped.
+    let stamp = || store.shm.as_ref().unwrap().stamp().unwrap();
+    store.users().unwrap();
+    assert!(!changed());
+    store.register_user("ada", "", "s", range()).unwrap();
+    assert!(changed() && !changed());
+    // Another process writes: the generation stays, and only SQLite can tell.
+    let (generation, before) = (store.generation.load(Ordering::Acquire), stamp());
+    let other = Connection::open(store.path.as_deref().unwrap()).unwrap();
+    other.execute("UPDATE users SET email = 'a@e.org'", []).unwrap();
+    assert!(changed() && !changed());
+    assert_ne!(stamp(), before);
+    assert_eq!(store.generation.load(Ordering::Acquire), generation);
+    // A checkpoint restarts the log, and the writes after it still show.
+    other.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(())).unwrap();
+    changed();
+    for email in ["b@e.org", "c@e.org"] {
+        other.execute("UPDATE users SET email = ?", [email]).unwrap();
+        assert!(changed() && !changed());
+    }
+    // Closing the other connection leaves the mapping and the locks in place.
+    drop(other);
+    assert!(!changed());
+    store.register_user("bob", "", "t", range()).unwrap();
+    assert!(changed());
+    assert_eq!(store.users().unwrap().len(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn what_changes_nothing_writes_nothing() {
+    let fleet = fleet(&[("one", 8)]);
+    let vm = fleet.place("a", 1).unwrap();
+    let before = fleet.store.version();
+    fleet.store.observe_state(&vm, vm.state).unwrap();
+    let host = fleet.hosts[0];
+    fleet.store.record_image(host, "debian", Arch::X86_64, &checksum("a"), 1, 3 << 30).unwrap();
+    assert_eq!(fleet.store.version(), before);
+    // Another version becomes current, and then the first one again.
+    for digit in ["b", "a"] {
+        let new = checksum(digit);
+        fleet.store.record_image(host, "debian", Arch::X86_64, &new, 1, 3 << 30).unwrap();
+        assert_eq!(fleet.store.wanted_images(host, Arch::X86_64).unwrap()[0].2, Some(new));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn image_status_groups_holders_and_old_bases_by_image_and_arch() {
+    let fleet = fleet(&[("two", 8), ("one", 64)]);
+    let source = |arch| ImageSource { arch, url: "https://e.org/i".into(), pinned: None };
+    let both = || vec![source(Arch::X86_64), source(Arch::Aarch64)];
+    fleet.store.sync_images([("debian", both()), ("old", both())].into_iter()).unwrap();
+    fleet.store.sync_images([("debian", both()), ("arch", vec![])].into_iter()).unwrap();
+    // The VM goes to "one", which then moves to a newer version.
+    let vm = fleet.place("a", 1).unwrap();
+    assert_eq!(vm.node, "one");
+    let newer = checksum("b");
+    fleet.store.record_image(vm.host_id, "debian", Arch::X86_64, &newer, 1, 3 << 30).unwrap();
+
+    let status: Vec<_> = fleet
+        .store
+        .image_status()
+        .unwrap()
+        .into_iter()
+        .map(|image| {
+            let arches: Vec<_> = image
+                .arches
+                .into_iter()
+                .map(|arch| {
+                    let holders: Vec<_> =
+                        arch.holders.into_iter().map(|h| (h.host, h.checksum)).collect();
+                    (arch.source.arch, holders, arch.older_instances)
+                })
+                .collect();
+            (image.name, image.retired, arches)
+        })
+        .collect();
+    let holders = vec![("one".to_owned(), newer), ("two".to_owned(), checksum("a"))];
+    let debian = vec![(Arch::Aarch64, vec![], 0), (Arch::X86_64, holders, 1)];
+    assert_eq!(
+        status,
+        [
+            ("arch".to_owned(), true, vec![]),
+            ("debian".to_owned(), false, debian),
+            ("old".to_owned(), true, vec![]),
+        ]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_resize_can_be_taken_back_on_a_machine_that_shrank() {
+    let fleet = fleet(&[("one", 8)]);
+    let old = fleet.place("a", 4).unwrap();
+    let report = HostReport {
+        machine_id: "m0".into(),
+        arch: Arch::X86_64,
+        cpu_count: 8,
+        memory_mib: 8 * 1024,
+        storage_gib: 10,
+        storage_free_gib: 0,
+    };
+    fleet.store.record_report(fleet.hosts[0], &report).unwrap();
+    fleet.store.resize_vm(&Vm { memory_mib: 1024, ..old.clone() }, 1.0).unwrap();
+    fleet.store.resize_vm(&old, f64::INFINITY).unwrap();
+    assert_eq!(fleet.store.vm(old.uuid).unwrap().memory_mib, 4096);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_oauth_transaction_takes_effect_whole_or_not_at_all() {
+    let store = store();
+    let record = OauthRecord { key: "k".into(), body: "{}".into(), ..OauthRecord::default() };
+    store.put_oauth("code", &record).unwrap();
+    let failed: Result<()> = store.tx_oauth(|tx| {
+        assert!(tx.take_oauth("code", "k")?.is_some());
+        tx.put_oauth("used-code", &record)?;
+        Err(refuse(500, "no"))
+    });
+    assert!(failed.is_err());
+    assert!(store.oauth("code", "k").unwrap().is_some());
+    assert!(store.oauth("used-code", "k").unwrap().is_none());
+    assert!(store.tx_oauth(|tx| tx.take_oauth("code", "k")).unwrap().is_some());
+    assert!(store.tx_oauth(|tx| tx.take_oauth("code", "k")).unwrap().is_none());
+}
+
+#[test]
+fn a_database_in_memory_reads_what_it_wrote() {
+    let store = Store::open_in_memory().unwrap();
+    let before = store.version();
+    store.register_user("ada", "", "s", range()).unwrap();
+    assert_ne!(store.version(), before);
+    assert_eq!(store.users().unwrap().len(), 1);
+    let copy = tempfile::tempdir().unwrap().keep().join("copy.db");
+    store.dump(&copy).unwrap();
+    assert_eq!(Store::open(&copy).unwrap().users().unwrap().len(), 1);
+}
+
+/// Restoring renames the database file, so all of it must be there.
+#[tokio::test]
+async fn closing_folds_the_log_into_the_database_and_a_copy_is_whole() {
+    let store = store();
+    let path = store.path.clone().unwrap();
+    store.register_user("ada", "", "s", range()).unwrap();
+    store.users().unwrap();
+    let copy = path.with_extension("copy");
+    store.dump(&copy).unwrap();
+    drop(store);
+    assert!(!path.with_extension("db-wal").exists());
+    assert_eq!(Store::open(&copy).unwrap().users().unwrap().len(), 1);
+}

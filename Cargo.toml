@@ -13,21 +13,20 @@ anyhow = "1.0.104"
 axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "query", "tokio", "form", "ws"] }
 base64 = "0.23.1"
 bytes = "1.12.1"
-futures-util = "0.3.34"
+flate2 = { version = "1.1.9", default-features = false, features = ["rust_backend"] }
+futures-util = { version = "0.3.34", default-features = false, features = ["alloc", "sink"] }
 http = "1.5.0"
 http-body-util = "0.1.5"
 humantime-serde = "1.1.1"
 hyper = { version = "1.11.0", features = ["http1", "client", "server"] }
-hyper-util = { version = "0.1.20", features = ["tokio", "client", "client-legacy", "server", "http1"] }
-jsonwebtoken = { version = "11.0.0", default-features = false, features = ["use_pem", "rust_crypto"] }
-mime_guess = "2.0.5"
+hyper-util = { version = "0.1.20", features = ["tokio", "client", "client-legacy", "http1"] }
 percent-encoding = "2.3.2"
 rand = "0.10.2"
-reqwest = { version = "0.13.4", default-features = false, features = ["rustls-no-provider", "json", "stream", "charset", "http2"] }
+reqwest = { version = "0.13.4", default-features = false, features = ["rustls-no-provider", "json", "stream"] }
+ring = "0.17.14"
 rmcp = { version = "3.15.0", default-features = false, features = ["server", "macros", "transport-streamable-http-server"] }
 rusqlite = { version = "0.40.2", features = ["bundled", "backup", "fallible_uint"] }
 russh = { version = "0.67.1", default-features = false, features = ["ring", "flate2", "cipher-aes-gcm", "cipher-aes-ctr", "kex-mlkem", "key-rsa", "key-ecdsa"] }
-rust-embed = "8.12.0"
 rustix = { version = "1", features = ["fs", "process"] }
 rustls = { version = "0.23.43", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 schemars = "1.0"
@@ -35,14 +34,17 @@ serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.151"
 sha2 = "0.11.0"
 thiserror = "2.0.20"
-time = { version = "0.3.55", features = ["formatting", "parsing", "macros"] }
-tokio = { version = "1.53.1", features = ["full"] }
+time = { version = "0.3.55", features = ["formatting", "parsing"] }
+tokio = { version = "1.53.1", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "sync", "signal", "process", "fs"] }
 toml = "1.1.4"
 tower = { version = "0.5.3", features = ["util"] }
 tracing = "0.1.44"
-tracing-subscriber = { version = "0.3.23", features = ["env-filter", "fmt"] }
+tracing-subscriber = { version = "0.3.23", default-features = false, features = ["fmt", "ansi", "std", "smallvec", "tracing-log"] }
 url = { version = "2.5.8", features = ["serde"] }
 uuid = { version = "1.24.1", features = ["v4", "serde"] }
+
+[build-dependencies]
+flate2 = { version = "1.1.9", default-features = false, features = ["rust_backend"] }
 
 [dev-dependencies]
 tempfile = "3.27.0"
@@ -55,5 +57,7 @@ debug = "line-tables-only"
 debug = false
 
 [profile.release]
-lto = "thin"
+lto = true
+codegen-units = 1
+panic = "abort"
 strip = "symbols"

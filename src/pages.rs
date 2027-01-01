@@ -44,41 +44,52 @@ try {
 } catch (e) {}
 </script>"#;
 
-/// One bordered panel in the middle. It has no script, because the linking
-/// page shows values a client chose.
-fn page(title: &str, body: &str) -> String {
+/// The frame of every page. `head` goes between the viewport and the styles.
+fn shell(head: &str, style: &str, body: &str) -> String {
     format!(
         r#"<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="robots" content="noindex">
-<title>{title} &middot; bento</title>
-<link rel="icon" type="image/svg+xml" href="/assets/branding/favicon.svg">
-<style>{THEME_CSS}
-body {{ min-height: 100vh; display: flex; align-items: center; justify-content: center; padding: 1.5rem; background: var(--panel); }}
-main {{ width: 100%; max-width: 30rem; background: var(--card); border: 1px solid var(--border); padding: 1.5rem; }}
-h1 {{ font-size: 1.125rem; font-weight: 600; margin: 0 0 0.75rem; }}
-p {{ margin: 0 0 1rem; }}
-dl {{ margin: 0 0 1.5rem; }}
-dt {{ font-size: 0.75rem; color: var(--muted); margin-top: 0.875rem; }}
-dd {{ margin: 0.125rem 0 0; font-family: "IBM Plex Mono", ui-monospace, monospace; font-size: 0.8125rem; overflow-wrap: anywhere; }}
-.muted {{ color: var(--muted); font-size: 0.8125rem; }}
-button, .button {{ display: inline-flex; align-items: center; height: 2.25rem; padding: 0 1rem; border: 0; font: inherit; font-weight: 500;
-          text-decoration: none; background: var(--primary); color: var(--primary-foreground); cursor: pointer; }}
-.actions {{ display: flex; align-items: center; gap: 1rem; }}
-a {{ color: inherit; }}
-a.button {{ color: var(--primary-foreground); }}
-code {{ font-size: 0.9em; }}
-</style>
+{head}<style>{style}</style>
 </head>
-<body><main>
+<body>
 {body}
-</main></body>
+</body>
 </html>
 "#
     )
+}
+
+/// What the pages on the dashboard's domain add to the head.
+const DASHBOARD_ICON: &str =
+    r#"<link rel="icon" type="image/svg+xml" href="/assets/branding/favicon.svg">"#;
+
+/// One bordered panel in the middle. It has no script, because the linking
+/// page shows values a client chose.
+fn page(title: &str, body: &str) -> String {
+    let head = format!(
+        r#"<meta name="robots" content="noindex">
+<title>{title} &middot; bento</title>
+{DASHBOARD_ICON}
+"#
+    );
+    let style = format!(
+        r#"{THEME_CSS}
+body {{ min-height: 100vh; display: flex; align-items: center; justify-content: center; padding: 1.5rem; background: var(--panel); }}
+main {{ width: 100%; max-width: 30rem; background: var(--card); border: 1px solid var(--border); padding: 1.5rem; }}
+h1 {{ font-size: 1.125rem; font-weight: 600; margin: 0 0 0.75rem; }}
+p {{ margin: 0 0 1rem; }} dl {{ margin: 0 0 1.5rem; }}
+dt {{ font-size: 0.75rem; color: var(--muted); margin-top: 0.875rem; }}
+dd {{ margin: 0.125rem 0 0; font-family: "IBM Plex Mono", ui-monospace, monospace; font-size: 0.8125rem; overflow-wrap: anywhere; }}
+.muted {{ color: var(--muted); font-size: 0.8125rem; }}
+button, .button {{ display: inline-flex; align-items: center; height: 2.25rem; padding: 0 1rem; border: 0; font: inherit; font-weight: 500; text-decoration: none; background: var(--primary); color: var(--primary-foreground); cursor: pointer; }}
+.actions {{ display: flex; align-items: center; gap: 1rem; }}
+a {{ color: inherit; }} a.button {{ color: var(--primary-foreground); }} code {{ font-size: 0.9em; }}
+"#
+    );
+    shell(&head, &style, &format!("<main>\n{body}\n</main>"))
 }
 
 /// The wordmark and one button.
@@ -88,38 +99,32 @@ pub fn sign_in(provider: &str) -> String {
         name => format!("Sign in with {}", escape(name)),
     };
     let version = env!("CARGO_PKG_VERSION");
-    format!(
-        r#"<!doctype html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="robots" content="noindex">
+    let head = format!(
+        r#"<meta name="robots" content="noindex">
 <title>Sign in &middot; bento</title>
-<link rel="icon" type="image/svg+xml" href="/assets/branding/favicon.svg">
+{DASHBOARD_ICON}
 <link rel="alternate icon" type="image/png" href="/assets/branding/favicon.png">
 {THEME_SCRIPT}
-<style>{THEME_CSS}
+"#
+    );
+    let style = format!(
+        r#"{THEME_CSS}
 body {{ min-height: 100vh; display: grid; grid-template-rows: 1fr auto; }}
 main {{ display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 2rem; padding: 1.5rem; }}
-.wordmark {{ display: block; width: 12rem; aspect-ratio: 722 / 136; background: var(--foreground);
-            -webkit-mask: url("/assets/branding/wordmark.png") no-repeat center / contain; mask: url("/assets/branding/wordmark.png") no-repeat center / contain; }}
+.wordmark {{ display: block; width: 12rem; aspect-ratio: 722 / 136; background: var(--foreground); -webkit-mask: url("/assets/branding/wordmark.png") no-repeat center / contain; mask: url("/assets/branding/wordmark.png") no-repeat center / contain; }}
 main .btn {{ width: min(100%, 20rem); height: 2.5rem; }}
 footer {{ padding: 1rem 1.5rem; text-align: center; font-size: 0.75rem; color: var(--muted); }}
-footer a {{ color: inherit; }}
-footer a:hover {{ color: var(--foreground); }}
-</style>
-</head>
-<body>
-<main>
+footer a {{ color: inherit; }} footer a:hover {{ color: var(--foreground); }}
+"#
+    );
+    let body = format!(
+        r#"<main>
 <span class="wordmark" role="img" aria-label="bento"></span>
 <a class="btn" href="/login">{button_label}</a>
 </main>
-<footer>v{version} &ldquo;{CODENAME}&rdquo; &middot; Made with love by the bento team &lt;3 &middot; <a href="https://github.com/abbyfluoroethane/bento/blob/main/LICENSE">MIT License</a></footer>
-</body>
-</html>
-"#
-    )
+<footer>v{version} &ldquo;{CODENAME}&rdquo; &middot; Made with love by the bento team &lt;3 &middot; <a href="https://github.com/abbyfluoroethane/bento/blob/main/LICENSE">MIT License</a></footer>"#
+    );
+    shell(&head, &style, &body)
 }
 
 pub fn confirm_link(token: &str, pairing: &Pairing, user: &User) -> String {
@@ -174,111 +179,28 @@ pub fn dead_link(reason: &str) -> String {
 }
 
 /// The proxy's styles. They match the dashboard's Catppuccin theme.
-const PROXY_CSS: &str = r#":root {
---base: #eff1f5;
---mantle: #e6e9ef;
---surface: #ccd0da;
---text: #4c4f69;
---subtext: #6c6f85;
---mauve: #8839ef;
---green: #40a02b;
---yellow: #df8e1d;
---red: #d20f39;
---overlay1: #8c8fa1;
-}
+const PROXY_CSS: &str = r#":root { --base: #eff1f5; --mantle: #e6e9ef; --surface: #ccd0da; --text: #4c4f69; --subtext: #6c6f85; --mauve: #8839ef; --green: #40a02b; --yellow: #df8e1d; --red: #d20f39; --overlay1: #8c8fa1; }
 @media (prefers-color-scheme: dark) {
-:root {
- --base: #1e1e2e;
- --mantle: #181825;
- --surface: #313244;
- --text: #cdd6f4;
- --subtext: #a6adc8;
- --mauve: #cba6f7;
- --green: #a6e3a1;
- --yellow: #f9e2af;
- --red: #f38ba8;
- --overlay1: #7f849c;
-}
+  :root { --base: #1e1e2e; --mantle: #181825; --surface: #313244; --text: #cdd6f4; --subtext: #a6adc8; --mauve: #cba6f7; --green: #a6e3a1; --yellow: #f9e2af; --red: #f38ba8; --overlay1: #7f849c; }
 }
 * { margin: 0; padding: 0; box-sizing: border-box; }
-body {
-background: var(--base);
-color: var(--text);
-font-family: "IBM Plex Sans", ui-sans-serif, system-ui, sans-serif;
-min-height: 100vh;
-display: flex;
-align-items: center;
-justify-content: center;
-padding: 2rem;
-}
-main {
-background: var(--mantle);
-border: 1px solid var(--surface);
-border-radius: 8px;
-padding: 2.5rem 3rem;
-max-width: 34rem;
-}
-.code {
-font-family: "IBM Plex Mono", ui-monospace, monospace;
-color: var(--mauve);
-font-size: 0.9rem;
-letter-spacing: 0.1em;
-}
-h1 {
-font-family: "IBM Plex Mono", ui-monospace, monospace;
-font-size: 1.4rem;
-font-weight: 600;
-margin: 0.4rem 0 1rem;
-}
+body { background: var(--base); color: var(--text); font-family: "IBM Plex Sans", ui-sans-serif, system-ui, sans-serif; min-height: 100vh; display: flex; align-items: center; justify-content: center; padding: 2rem; }
+main { background: var(--mantle); border: 1px solid var(--surface); border-radius: 8px; padding: 2.5rem 3rem; max-width: 34rem; }
+.code { font-family: "IBM Plex Mono", ui-monospace, monospace; color: var(--mauve); font-size: 0.9rem; letter-spacing: 0.1em; }
+h1 { font-family: "IBM Plex Mono", ui-monospace, monospace; font-size: 1.4rem; font-weight: 600; margin: 0.4rem 0 1rem; }
 p { margin: 0.5rem 0; line-height: 1.5; }
-code, .state {
-font-family: "IBM Plex Mono", ui-monospace, monospace;
-}
-.state {
-display: inline-flex;
-align-items: center;
-gap: 0.5em;
-margin-top: 0.75rem;
-padding: 0.3em 0.8em;
-border: 1px solid var(--overlay1);
-border-left: 4px solid var(--overlay1);
-border-radius: 4px;
-}
-.state .dot {
-width: 0.6em;
-height: 0.6em;
-border-radius: 50%;
-background: var(--overlay1);
-}
-.state.running { border-color: var(--green); }
-.state.running .dot { background: var(--green); }
-.state.starting { border-color: var(--yellow); }
-.state.starting .dot { background: var(--yellow); }
-.state.stopped { border-color: var(--overlay1); }
-.state.stopped .dot { background: var(--overlay1); }
-.state.error { border-color: var(--red); }
-.state.error .dot { background: var(--red); }
+code, .state { font-family: "IBM Plex Mono", ui-monospace, monospace; }
+.state { display: inline-flex; align-items: center; gap: 0.5em; margin-top: 0.75rem; padding: 0.3em 0.8em; border: 1px solid var(--overlay1); border-left: 4px solid var(--overlay1); border-radius: 4px; }
+.state .dot { width: 0.6em; height: 0.6em; border-radius: 50%; background: var(--overlay1); }
+.state.running { border-color: var(--green); } .state.running .dot { background: var(--green); }
+.state.starting { border-color: var(--yellow); } .state.starting .dot { background: var(--yellow); }
+.state.stopped { border-color: var(--overlay1); } .state.stopped .dot { background: var(--overlay1); }
+.state.error { border-color: var(--red); } .state.error .dot { background: var(--red); }
 .hint { color: var(--subtext); font-size: 0.85rem; margin-top: 1.25rem; }"#;
 
 fn proxy_page(code: u16, head: &str, body: &str) -> String {
-    format!(
-        r#"<!doctype html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-{head}<title>{code} · bento</title>
-<style>{PROXY_CSS}</style>
-</head>
-<body>
-<main>
-<p class="code">{code}</p>
-{body}
-</main>
-</body>
-</html>
-"#
-    )
+    let head = format!("{head}<title>{code} · bento</title>\n");
+    shell(&head, PROXY_CSS, &format!("<main>\n<p class=\"code\">{code}</p>\n{body}\n</main>"))
 }
 
 /// The same for a name that is free, one that is private to someone else, and
