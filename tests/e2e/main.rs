@@ -645,9 +645,18 @@ async fn sign_in_provider() -> &'static str {
             "iss": ISSUER, "aud": "bento", "exp": 4_000_000_000_u64,
             "sub": "sub-ada", "nonce": nonce,
         });
-        let header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::HS256);
-        let key = jsonwebtoken::EncodingKey::from_secret(&secret);
-        let id_token = jsonwebtoken::encode(&header, &claims, &key).unwrap();
+        let b64 =
+            |b: &[u8]| base64::Engine::encode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, b);
+        let input = format!(
+            "{}.{}",
+            b64(br#"{"alg":"HS256","typ":"JWT"}"#),
+            b64(claims.to_string().as_bytes())
+        );
+        let sig = ring::hmac::sign(
+            &ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &secret),
+            input.as_bytes(),
+        );
+        let id_token = format!("{input}.{}", b64(sig.as_ref()));
         axum::Json(json!({ "id_token": id_token }))
     };
     let provider = axum::Router::new()

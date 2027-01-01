@@ -6,8 +6,9 @@
 //! controller: it remembers the highest epoch it accepted and refuses a lower
 //! one, so a controller that was replaced cannot act on a VM any more.
 
-use std::path::PathBuf;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::extract::State;
@@ -21,6 +22,7 @@ use serde_json::{Value, json};
 use crate::config::Config;
 use crate::error::{Context, Refusal, Result, bail, refuse};
 use crate::node::{Agent, Op, machine_id};
+use crate::types::lock_unpoison;
 
 /// Both sides must agree on it. Raise it when [`Op`] changes shape.
 pub const PROTOCOL: u32 = 6;
@@ -42,18 +44,12 @@ pub async fn call(
     timeout: Duration,
 ) -> Result<Value> {
     let url = format!("{}/rpc", endpoint.trim_end_matches('/'));
-    let response =
-        http.post(url).json(envelope).timeout(timeout).send().await.map_err(|error| {
-            tracing::debug!(endpoint, "calling a runner: {error:#}");
-            refuse(
-                503,
-                if error.is_timeout() {
-                    "it did not answer in time"
-                } else {
-                    "it cannot be reached"
-                },
-            )
-        })?;
+    let sent = http.post(url).json(envelope).timeout(timeout).send().await;
+    let response = sent.map_err(|error| {
+        tracing::debug!(endpoint, "calling a runner: {error:#}");
+        let late = error.is_timeout();
+        refuse(503, if late { "it did not answer in time" } else { "it cannot be reached" })
+    })?;
     let status = response.status();
     let body: Value = response.json().await.with_context(|| {
         format!("the runner answered {status}; does it run the same version of bentod?")
@@ -94,25 +90,49 @@ impl Runner {
 
     /// Refuses a controller that was replaced, and remembers a newer one.
     fn obey(&self, epoch: i64) -> Result<()> {
-        let mut accepted = self.epoch.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut accepted = lock_unpoison(&self.epoch);
         if epoch < *accepted {
             bail!("a newer controller has taken over (epoch {accepted}, this one has {epoch})");
         }
         if epoch > *accepted {
-            std::fs::write(&self.epoch_file, epoch.to_string())
-                .with_context(|| format!("write {}", self.epoch_file.display()))?;
+            write_epoch(&self.epoch_file, epoch)?;
             *accepted = epoch;
         }
         Ok(())
     }
 }
 
+fn read_epoch(path: &Path) -> Result<i64> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => text.trim().parse().with_context(|| format!("parse {}", path.display())),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(0),
+        Err(error) => Err(error).with_context(|| format!("read {}", path.display())),
+    }
+}
+
+fn write_epoch(path: &Path, epoch: i64) -> Result<()> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
+    }
+    let tmp = path.with_extension(format!("epoch.tmp.{}", std::process::id()));
+    let write = || -> std::io::Result<()> {
+        let mut file = std::fs::File::create(&tmp)?;
+        file.write_all(epoch.to_string().as_bytes())?;
+        file.sync_all()?;
+        std::fs::rename(&tmp, path)
+    };
+    if let Err(error) = write() {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(error).with_context(|| format!("write {}", path.display()));
+    }
+    Ok(())
+}
+
 pub async fn serve(config: &Config) -> Result<()> {
     let epoch_file = config.runner.fence_db.with_extension("epoch");
-    let epoch = match std::fs::read_to_string(&epoch_file) {
-        Ok(text) => text.trim().parse().with_context(|| epoch_file.display().to_string())?,
-        Err(_) => 0,
-    };
+    let epoch = read_epoch(&epoch_file)?;
     let runner = Arc::new(Runner {
         agent: Agent::new(config)?,
         machine_id: machine_id()?,
@@ -142,21 +162,43 @@ async fn rpc(State(runner): State<Arc<Runner>>, Json(envelope): Json<Envelope>) 
     let done =
         tokio::spawn(
             async move { runner.agent.run(envelope.op, || runner.obey(envelope.epoch)).await },
-        )
-        .await;
-    match done.map_err(anyhow::Error::from).flatten() {
+        );
+    match done.await.map_err(anyhow::Error::from).flatten() {
         Ok(value) => answer(StatusCode::OK, value),
         Err(error) => {
-            let refusal = error.downcast_ref::<Refusal>().map(|refusal| refusal.status);
-            let status = refusal.and_then(|status| StatusCode::from_u16(status).ok());
-            answer(
-                status.unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
-                json!({ "error": format!("{error:#}") }),
-            )
+            let refusal = error.downcast_ref::<Refusal>();
+            let status = refusal.and_then(|refusal| StatusCode::from_u16(refusal.status).ok());
+            let status = status.unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+            answer(status, json!({ "error": format!("{error:#}") }))
         }
     }
 }
 
 fn answer(status: StatusCode, body: Value) -> Response {
     (status, Json(body)).into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn epoch_round_trips_atomically_and_does_not_fail_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("runner.epoch");
+        assert_eq!(read_epoch(&path).unwrap(), 0);
+
+        write_epoch(&path, 42).unwrap();
+        assert_eq!(read_epoch(&path).unwrap(), 42);
+        let entries: Vec<_> = std::fs::read_dir(dir.path()).unwrap().collect();
+        assert_eq!(entries.len(), 1);
+
+        std::fs::write(&path, "corrupt").unwrap();
+        assert!(read_epoch(&path).is_err());
+
+        // Non-NotFound I/O error (path is a directory) must not fall back to 0.
+        let subdir = dir.path().join("is-a-dir");
+        std::fs::create_dir(&subdir).unwrap();
+        assert!(read_epoch(&subdir).is_err());
+    }
 }

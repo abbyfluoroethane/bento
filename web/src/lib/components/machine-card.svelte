@@ -7,7 +7,7 @@
 	import MeterRow, { meterGrid } from './meter-row.svelte';
 	import SampleBadge from './sample-badge.svelte';
 	import type { Machine } from '#lib/api.js';
-	import { gib, gibTick, latest, mib, pct } from '#lib/format.js';
+	import { gib, latest, mib, pct } from '#lib/format.js';
 
 	let { machine }: { machine: Machine } = $props();
 
@@ -47,7 +47,7 @@
 						<UsageChart
 							series={machine.memory_used_mib}
 							label="Memory"
-							format={gibTick}
+							format={gib}
 							max={machine.memory_total_mib / 1024}
 							scale={1024}
 						/>

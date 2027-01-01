@@ -94,7 +94,7 @@ pub fn slot_hosts(runner_prefix: u8, slot: u32) -> RangeInclusive<u32> {
 
 /// Everything a machine needs to know to build its network. These are facts,
 /// not commands, so applying them twice changes nothing.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct MachineNetwork {
     pub private_range: Prefix,
     pub runner_prefix: u8,

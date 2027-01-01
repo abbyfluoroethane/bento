@@ -1,12 +1,11 @@
-//! The MCP connector: lets an AI app act as a user who approved it. The app
-//! signs in through [`oauth`] and then calls [`tools`], which are clients of
-//! the same API as the dashboard.
+//! The MCP connector: lets an AI app act as a user who approved it.
 
 mod oauth;
 mod tools;
 
-use std::sync::Arc;
-use std::time::Duration;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant};
 
 use axum::extract::{Path, Request, State};
 use axum::http::{HeaderMap, StatusCode, header};
@@ -18,19 +17,21 @@ use rmcp::transport::streamable_http_server::session::local::LocalSessionManager
 use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use url::Url;
 
 use self::oauth::Consents;
 use self::tools::{Caller, Tools};
 use crate::api::{App, Error};
 use crate::error::refuse;
-use crate::types::User;
+
+type TokenCache = RwLock<(u64, HashMap<[u8; 32], (Caller, Instant)>)>;
 
 pub struct Mcp {
     app: Arc<App>,
-    /// `https://<base_domain>`, which is also the OAuth issuer.
     origin: String,
     consents: Consents,
+    tokens: TokenCache,
 }
 
 type Shared = State<Arc<Mcp>>;
@@ -41,23 +42,25 @@ impl Mcp {
     }
 }
 
-/// The routes for the dashboard, and the routes for apps. Apps are not
-/// browsers on our own pages, so theirs must not go behind the origin check.
 pub fn routers(app: &Arc<App>, api: Router, internal_key: String) -> (Router, Router) {
     if !app.config.mcp.enabled {
         let off = async || Json(json!({ "enabled": false, "url": null }));
         return (Router::new().route("/api/mcp/status", get(off)), Router::new());
     }
     let domain = app.config.base_domain.clone();
-    let origin = format!("https://{domain}");
-    let mcp = Arc::new(Mcp { app: Arc::clone(app), origin, consents: Consents::default() });
+    let mcp = Arc::new(Mcp {
+        app: Arc::clone(app),
+        origin: format!("https://{domain}"),
+        consents: Consents::default(),
+        tokens: RwLock::default(),
+    });
     tracing::info!(url = mcp.url(), "the MCP connector is on");
 
     let store = Arc::clone(&app.store);
     tokio::spawn(async move {
         loop {
-            if let Err(error) = store.sweep_oauth() {
-                tracing::warn!("sweeping OAuth records: {error:#}");
+            if let Err(err) = store.sweep_oauth() {
+                tracing::warn!("sweeping OAuth records: {err:#}");
             }
             tokio::time::sleep(Duration::from_secs(10 * 60)).await;
         }
@@ -70,7 +73,7 @@ pub fn routers(app: &Arc<App>, api: Router, internal_key: String) -> (Router, Ro
         .route("/api/mcp/apps/{client}", delete(disconnect))
         .with_state(Arc::clone(&mcp));
 
-    let tools = Tools::new(api, internal_key, &app.config);
+    let tools = Tools::new(Arc::clone(app), api, internal_key);
     let transport = StreamableHttpService::new(
         move || Ok(tools.clone()),
         Arc::new(LocalSessionManager::default()),
@@ -95,31 +98,52 @@ pub fn routers(app: &Arc<App>, api: Router, internal_key: String) -> (Router, Ro
     (dashboard, protocol)
 }
 
-/// Lets a request with a valid access token through, as its user.
-async fn authenticate(State(mcp): Shared, mut request: Request, next: Next) -> Response {
-    let token = request.headers().get(header::AUTHORIZATION).and_then(|value| {
-        let (scheme, token) = value.to_str().ok()?.split_once(' ')?;
-        scheme.eq_ignore_ascii_case("bearer").then(|| token.trim().to_owned())
+async fn authenticate(State(mcp): Shared, mut req: Request, next: Next) -> Response {
+    let token = req.headers().get(header::AUTHORIZATION).and_then(|v| {
+        let (scheme, tok) = v.to_str().ok()?.split_once(' ')?;
+        scheme.eq_ignore_ascii_case("bearer").then(|| tok.trim().to_owned())
     });
     let store = &mcp.app.store;
-    let caller = token
-        .and_then(|token| oauth::authenticate(store, &token).ok().flatten())
-        .and_then(|(user, client)| Some(Caller { user: store.user(user).ok()?, client }));
+    let ver = store.version();
+    let caller = token.and_then(|t| {
+        let hash: [u8; 32] = Sha256::digest(t.as_bytes()).into();
+        let now = Instant::now();
+        {
+            let cache = mcp.tokens.read().unwrap_or_else(|e| e.into_inner());
+            if cache.0 == ver
+                && let Some((caller, at)) = cache.1.get(&hash)
+                && now.duration_since(*at) < Duration::from_secs(30)
+            {
+                return Some(caller.clone());
+            }
+        }
+        let (user, client) = oauth::authenticate(store, &t).ok().flatten()?;
+        let caller = Caller { user: store.user(user).ok()?, client };
+        let mut cache = mcp.tokens.write().unwrap_or_else(|e| e.into_inner());
+        if cache.0 != ver || cache.1.len() >= 256 {
+            cache.0 = ver;
+            cache.1.clear();
+        }
+        cache.1.insert(hash, (caller.clone(), now));
+        Some(caller)
+    });
     let Some(caller) = caller else {
-        let metadata = format!("{}/.well-known/oauth-protected-resource/mcp", mcp.origin);
-        let challenge =
-            [(header::WWW_AUTHENTICATE, format!("Bearer resource_metadata=\"{metadata}\""))];
-        let body = Json(json!({ "error": "sign in to use this MCP server" }));
-        return (StatusCode::UNAUTHORIZED, challenge, body).into_response();
+        let challenge = [(
+            header::WWW_AUTHENTICATE,
+            format!(
+                "Bearer resource_metadata=\"{}/.well-known/oauth-protected-resource/mcp\"",
+                mcp.origin
+            ),
+        )];
+        return (
+            StatusCode::UNAUTHORIZED,
+            challenge,
+            Json(json!({ "error": "sign in to use this MCP server" })),
+        )
+            .into_response();
     };
-    request.extensions_mut().insert(caller);
-    next.run(request).await
-}
-
-// ---------------------------------------------------- dashboard routes
-
-fn signed_in(mcp: &Mcp, headers: &HeaderMap) -> Result<User, Error> {
-    Ok(mcp.app.auth.user(headers)?)
+    req.extensions_mut().insert(caller);
+    next.run(req).await
 }
 
 fn expired() -> Error {
@@ -127,7 +151,7 @@ fn expired() -> Error {
 }
 
 fn host_of(uri: &str) -> String {
-    Url::parse(uri).ok().map_or_else(|| uri.to_owned(), |url| url.authority().to_owned())
+    Url::parse(uri).ok().map_or_else(|| uri.to_owned(), |u| u.authority().to_owned())
 }
 
 async fn status(State(mcp): Shared) -> Json<Value> {
@@ -139,11 +163,11 @@ async fn show_request(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, Error> {
-    let user = signed_in(&mcp, &headers)?;
+    let user = mcp.app.auth.user(&headers)?;
     let consent = mcp.consents.get(&id, user.id).ok_or_else(expired)?;
     let app = oauth::App::load(&mcp.app.store, &consent.client)?;
     Ok(Json(json!({
-        "client_name": app.and_then(|app| app.name),
+        "client_name": app.and_then(|a| a.name),
         "client_id": consent.client,
         "redirect_host": host_of(&consent.redirect_uri),
         "user": user.name,
@@ -162,31 +186,28 @@ async fn answer_request(
     Path(id): Path<String>,
     Json(reply): Json<Reply>,
 ) -> Result<Json<Value>, Error> {
-    let user = signed_in(&mcp, &headers)?;
-    let store = &mcp.app.store;
-    let redirect = oauth::answer(store, &mcp.consents, &mcp.origin, &id, user.id, reply.approve)?;
+    let user = mcp.app.auth.user(&headers)?;
+    let redirect =
+        oauth::answer(&mcp.app.store, &mcp.consents, &mcp.origin, &id, user.id, reply.approve)?;
     tracing::info!(user = %user.name, approve = reply.approve, "an MCP app was answered");
     Ok(Json(json!({ "redirect": redirect.ok_or_else(expired)? })))
 }
 
 async fn apps(State(mcp): Shared, headers: HeaderMap) -> Result<Json<Value>, Error> {
-    let user = signed_in(&mcp, &headers)?;
+    let user = mcp.app.auth.user(&headers)?;
     let store = &mcp.app.store;
-    // When each app was first connected.
-    let mut since = std::collections::BTreeMap::<String, i64>::new();
-    for record in store.oauth_of("refresh", &user.id.to_string())? {
-        let body: Value = serde_json::from_str(&record.body)?;
-        let at = body["grant_established_at"]["secs_since_epoch"].as_i64().unwrap_or_default();
-        let first = since.entry(record.client.unwrap_or_default()).or_insert(at);
-        *first = at.min(*first);
+    let mut since = BTreeMap::<String, i64>::new();
+    for rec in store.oauth_of("refresh", &user.id.to_string())? {
+        let at = oauth::established_at(&rec.body)?;
+        since.entry(rec.client.unwrap_or_default()).and_modify(|f| *f = at.min(*f)).or_insert(at);
     }
-    let mut apps = Vec::new();
+    let mut apps = Vec::with_capacity(since.len());
     for (client, connected_at) in since {
         let app = oauth::App::load(store, &client)?;
         apps.push(json!({
             "client_id": client,
-            "redirect_host": app.as_ref().and_then(|app| app.redirect_uris.first()).map(|uri| host_of(uri)),
-            "name": app.and_then(|app| app.name),
+            "redirect_host": app.as_ref().and_then(|a| a.redirect_uris.first()).map(|u| host_of(u)),
+            "name": app.and_then(|a| a.name),
             "connected_at": connected_at,
         }));
     }
@@ -198,7 +219,7 @@ async fn disconnect(
     headers: HeaderMap,
     Path(client): Path<String>,
 ) -> Result<StatusCode, Error> {
-    let user = signed_in(&mcp, &headers)?;
+    let user = mcp.app.auth.user(&headers)?;
     if mcp.app.store.revoke_app(&user.id.to_string(), &client)? == 0 {
         return Err(refuse(404, "That app is not connected.").into());
     }

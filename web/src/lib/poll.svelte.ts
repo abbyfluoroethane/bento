@@ -4,22 +4,36 @@
 import { message } from './api.js';
 import { Latest } from './latest.js';
 
+/** Calls `tick` every `ms` while the page is visible, and at once when it
+ *  comes back to the foreground. Returns the stop function. */
+export function every(ms: number, tick: () => void) {
+	const visible = () => {
+		if (document.visibilityState === 'visible') tick();
+	};
+	const timer = setInterval(visible, ms);
+	document.addEventListener('visibilitychange', visible);
+	return () => {
+		clearInterval(timer);
+		document.removeEventListener('visibilitychange', visible);
+	};
+}
+
 export class Poll<T> {
-	value = $state<T | null>(null);
+	value = $state.raw<T | null>(null);
 	error = $state<string | null>(null);
 	loading = $state(true);
 
 	#loads = new Latest();
 
 	constructor(
-		private load: () => Promise<T>,
+		private load: (signal: AbortSignal) => Promise<T>,
 		private everyMs = 30_000
 	) {}
 
 	async refresh() {
 		const current = this.#loads.begin();
 		try {
-			const value = await this.load();
+			const value = await this.load(current.signal);
 			if (!current()) return;
 			this.value = value;
 			this.error = null;
@@ -35,9 +49,10 @@ export class Poll<T> {
 	 *  changes a parameter needs no second effect to reload. */
 	start = () => {
 		void this.refresh();
-		const timer = setInterval(() => {
-			if (document.visibilityState === 'visible') void this.refresh();
-		}, this.everyMs);
-		return () => clearInterval(timer);
+		const stop = every(this.everyMs, () => void this.refresh());
+		return () => {
+			stop();
+			this.#loads.cancel();
+		};
 	};
 }

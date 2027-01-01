@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use reqwest::Method;
 use serde_json::Value;
 
+use crate::api::MachineStatus;
 use crate::config::Config;
 use crate::error::{Context, Result, bail};
 use crate::ssh::cli::{self, Client, table};
@@ -19,38 +20,30 @@ fn client(config: &Config) -> Result<Client> {
 
 /// `status`: every machine, asked now.
 pub async fn status(config: &Config) -> Result<()> {
-    let machines: Vec<Value> = client(config)?.get(UserId(0), "/api/internal/status").await?;
-    let text = |value: &Value| value.as_str().map_or_else(|| value.to_string(), str::to_owned);
-    let list = |value: &Value| {
-        value
-            .as_array()
-            .map(|items| items.iter().map(text).collect::<Vec<_>>().join(","))
-            .unwrap_or_default()
-    };
+    let machines: Vec<MachineStatus> =
+        client(config)?.get(UserId(0), "/api/internal/status").await?;
     let rows = machines.iter().map(|machine| {
-        let error = machine["error"].as_str();
-        let state = match (error, machine["active"].as_bool()) {
-            (Some(error), _) => error.to_owned(),
-            (None, Some(false)) => "ready, draining".to_owned(),
-            (None, _) => "ready".to_owned(),
+        let state = match (&machine.error, machine.active) {
+            (Some(error), _) => error.clone(),
+            (None, false) => "ready, draining".to_owned(),
+            (None, true) => "ready".to_owned(),
         };
         [
-            text(&machine["name"]),
-            machine["arch"].as_str().unwrap_or("-").to_owned(),
-            list(&machine["slots"]),
-            text(&machine["vms"]),
-            format!("{} of {} MiB", machine["memory_provisioned_mib"], machine["memory_mib"]),
+            machine.name.clone(),
+            machine.arch.map_or_else(|| "-".to_owned(), |arch| arch.to_string()),
+            machine.slots.iter().map(u32::to_string).collect::<Vec<_>>().join(","),
+            machine.vms.to_string(),
+            format!("{} of {} MiB", machine.memory_provisioned_mib, machine.memory_mib),
             state,
         ]
     });
     print!("{}", table(["MACHINE", "ARCH", "SLOTS", "VMS", "MEMORY PROMISED", "STATE"], rows));
-    for machine in &machines {
-        let name = text(&machine["name"]);
-        for vm in machine["missing"].as_array().into_iter().flatten() {
-            println!("{name}: {} has no libvirt domain", text(vm));
+    for MachineStatus { name, missing, unknown, .. } in &machines {
+        for vm in missing {
+            println!("{name}: {vm} has no libvirt domain");
         }
-        for id in machine["unknown"].as_array().into_iter().flatten() {
-            println!("{name}: the libvirt domain {} is not Bento's", text(id));
+        for id in unknown {
+            println!("{name}: the libvirt domain {id} is not Bento's");
         }
     }
     Ok(())

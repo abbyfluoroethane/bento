@@ -42,7 +42,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::signal::unix::{SignalKind, signal};
-use tracing_subscriber::EnvFilter;
+use tracing::level_filters::LevelFilter;
+use tracing_subscriber::filter::Targets;
+use tracing_subscriber::layer::SubscriberExt;
+use tracing_subscriber::util::SubscriberInitExt;
 
 use crate::config::Config;
 use crate::error::{Context, Result, bail};
@@ -78,12 +81,18 @@ The configuration is /etc/bento/bento.toml unless --config names another file.";
 #[tokio::main]
 async fn main() -> std::process::ExitCode {
     let _ = rustls::crypto::ring::default_provider().install_default();
-    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into());
-    tracing_subscriber::fmt()
-        .with_env_filter(filter)
-        .with_writer(std::io::stderr)
-        .with_ansi(std::io::stderr().is_terminal())
-        .with_target(false)
+    let filter = std::env::var("RUST_LOG")
+        .ok()
+        .and_then(|s| s.parse::<Targets>().ok())
+        .unwrap_or_else(|| Targets::new().with_default(LevelFilter::INFO));
+    tracing_subscriber::registry()
+        .with(
+            tracing_subscriber::fmt::layer()
+                .with_writer(std::io::stderr)
+                .with_ansi(std::io::stderr().is_terminal())
+                .with_target(false),
+        )
+        .with(filter)
         .init();
     match run().await {
         Ok(()) => std::process::ExitCode::SUCCESS,
@@ -97,8 +106,9 @@ async fn main() -> std::process::ExitCode {
 async fn run() -> Result<()> {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     let mut path = "/etc/bento/bento.toml".to_owned();
-    if let Some(at) = args.iter().position(|arg| arg.trim_start_matches('-').starts_with("config"))
-    {
+    let is_config =
+        |arg: &String| matches!(&**arg, "--config" | "-c") || arg.starts_with("--config=");
+    if let Some(at) = args.iter().position(is_config) {
         let flag = args.remove(at);
         path = match flag.split_once('=') {
             Some((_, path)) => path.to_owned(),

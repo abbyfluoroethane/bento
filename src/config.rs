@@ -219,13 +219,13 @@ impl RunnerEntry {
 
     /// Where other machines send packets for this machine's VMs.
     pub fn underlay(&self) -> Result<Ipv4Addr> {
-        let host = self.host();
-        match self.underlay {
-            Some(address) => Ok(address),
-            None => host.parse().with_context(|| {
-                format!("runner {:?}: {host:?} is not an IPv4 address; set `underlay`", self.name)
-            }),
-        }
+        let parse = || {
+            let (host, name) = (self.host(), &self.name);
+            host.parse().with_context(|| {
+                format!("runner {name:?}: {host:?} is not an IPv4 address; set `underlay`")
+            })
+        };
+        self.underlay.map_or_else(parse, Ok)
     }
 }
 
@@ -283,10 +283,8 @@ impl Config {
             );
         }
         let defaults = &self.defaults;
-        require(
-            (1..=self.max_vcpu).contains(&defaults.vcpu),
-            "defaults.vcpu must be from 1 to max_vcpu",
-        );
+        let vcpus = 1..=self.max_vcpu;
+        require(vcpus.contains(&defaults.vcpu), "defaults.vcpu must be from 1 to max_vcpu");
         require(
             defaults.memory_mib > 0 && defaults.disk_gib > 0,
             "defaults.memory_mib and defaults.disk_gib must be positive",
@@ -325,12 +323,8 @@ impl Config {
                 &format!("images: {:?} needs one entry, with one source for each arch", image.name),
             );
         }
-        if let Some(image) = &defaults.image {
-            require(
-                names.contains(&image),
-                "defaults.image is not the name of an [[images]] entry",
-            );
-        }
+        let known = defaults.image.as_ref().is_none_or(|image| names.contains(&image));
+        require(known, "defaults.image is not the name of an [[images]] entry");
         for runner in &self.runners {
             require(
                 !self.private_range.contains(runner.underlay()?),
@@ -365,6 +359,25 @@ impl Config {
             };
             (&*image.name, image.sources.iter().map(source).collect())
         })
+    }
+
+    /// Where the other processes of this machine reach `serve`.
+    pub fn control_address(&self) -> SocketAddr {
+        let mut address = self.listen.http;
+        if address.ip().is_unspecified() {
+            address.set_ip(Ipv4Addr::LOCALHOST.into());
+        }
+        address
+    }
+
+    /// The name in `<name>.<instance_domain>`, for a host with or without a
+    /// port. It is in lower case.
+    pub fn vm_label(&self, host: &str) -> Option<String> {
+        let host = host.split_once(':').map_or(host, |(host, _)| host);
+        let host = host.trim_end_matches('.').to_ascii_lowercase();
+        let domain = self.instance_domain.to_ascii_lowercase();
+        let label = host.strip_suffix(&domain)?.strip_suffix('.')?;
+        (!label.is_empty() && !label.contains('.')).then(|| label.to_owned())
     }
 
     /// The libvirt socket. `libvirt_uri` may name one; otherwise the first of
@@ -484,6 +497,27 @@ mod tests {
         ] {
             let error = format!("{:#}", Config::parse(text).unwrap_err());
             assert!(error.contains(problem), "{error}");
+        }
+    }
+
+    #[test]
+    fn local_processes_reach_a_wildcard_listener_on_loopback() {
+        for (http, want) in [(":80", "127.0.0.1:80"), ("192.168.1.2:80", "192.168.1.2:80")] {
+            let text = format!("base_domain = 'b.example'\n[listen]\nhttp = '{http}'");
+            assert_eq!(Config::parse(&text).unwrap().control_address().to_string(), want);
+        }
+    }
+
+    #[test]
+    fn a_vm_label_is_one_label_before_the_instance_domain() {
+        let config =
+            Config::parse("base_domain = 'b.example'\ninstance_domain = 'vm.example'").unwrap();
+        for host in ["web.vm.example", "Web.VM.Example.", "web.vm.example:8443"] {
+            assert_eq!(config.vm_label(host).as_deref(), Some("web"), "{host}");
+        }
+        for host in ["vm.example", ".vm.example", "a.web.vm.example", "webvm.example", "b.example"]
+        {
+            assert_eq!(config.vm_label(host), None, "{host}");
         }
     }
 

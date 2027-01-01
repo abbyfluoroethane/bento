@@ -11,30 +11,24 @@
 	import PlusIcon from 'phosphor-svelte/lib/Plus';
 	import SearchIcon from 'phosphor-svelte/lib/MagnifyingGlass';
 	import ServerIcon from 'phosphor-svelte/lib/HardDrives';
-	import {
-		FlexRender,
-		createColumnHelper,
-		createTable,
-		renderComponent
-	} from '@tanstack/svelte-table';
+	import GlobeIcon from 'phosphor-svelte/lib/Globe';
+	import LockIcon from 'phosphor-svelte/lib/Lock';
+	import EyeOffIcon from 'phosphor-svelte/lib/EyeSlash';
 	import * as DropdownMenu from '#lib/components/ui/dropdown-menu/index.js';
 	import * as Select from '#lib/components/ui/select/index.js';
 	import * as Table from '#lib/components/ui/table/index.js';
 	import * as Tabs from '#lib/components/ui/tabs/index.js';
 	import * as Empty from '#lib/components/ui/empty/index.js';
 	import * as InputGroup from '#lib/components/ui/input-group/index.js';
+	import { Badge } from '#lib/components/ui/badge/index.js';
 	import { Button } from '#lib/components/ui/button/index.js';
 	import { Label } from '#lib/components/ui/label/index.js';
 	import { Skeleton } from '#lib/components/ui/skeleton/index.js';
 	import StateBadge from './state-badge.svelte';
 	import InstanceMenu from './instance-menu.svelte';
-	import NameCell from './cells/name-cell.svelte';
-	import MonoCell from './cells/mono-cell.svelte';
-	import TextCell from './cells/text-cell.svelte';
-	import VisibilityCell from './cells/visibility-cell.svelte';
-	import { features, type InstanceTableFeatures } from './data-table-features.js';
 	import type { Instance } from '#lib/api.js';
 	import { ago, date } from '#lib/format.js';
+	import { session } from '#lib/session.svelte.js';
 
 	let { instances, loading }: { instances: Instance[]; loading: boolean } = $props();
 
@@ -47,73 +41,52 @@
 	let view = $state('all');
 	let search = $state('');
 
-	const rows = $derived(
-		(views.find((v) => v.id === view)?.rows ?? instances)
-			.filter((vm) => {
-				const q = search.trim().toLowerCase();
-				return (
+	const rows = $derived.by(() => {
+		const q = search.trim().toLowerCase();
+		return (views.find((v) => v.id === view)?.rows ?? instances)
+			.filter(
+				(vm) =>
 					!q ||
 					vm.name.includes(q) ||
 					vm.address.includes(q) ||
 					vm.image.toLowerCase().includes(q) ||
 					vm.owner.toLowerCase().includes(q)
-				);
-			})
-			.toSorted((a, b) => a.name.localeCompare(b.name))
-	);
-
-	const columnHelper = createColumnHelper<InstanceTableFeatures, Instance>();
-	const columns = columnHelper.columns([
-		columnHelper.accessor('name', {
-			header: 'Name',
-			cell: ({ row }) => renderComponent(NameCell, { vm: row.original }),
-			enableHiding: false
-		}),
-		columnHelper.accessor('state', {
-			header: 'State',
-			cell: ({ row }) => renderComponent(StateBadge, { state: row.original.state })
-		}),
-		columnHelper.accessor('address', {
-			header: 'Address',
-			cell: ({ row }) => renderComponent(MonoCell, { value: row.original.address })
-		}),
-		columnHelper.accessor('image', {
-			header: 'Image',
-			cell: ({ row }) => renderComponent(MonoCell, { value: row.original.image })
-		}),
-		columnHelper.accessor('arch', {
-			header: 'Arch',
-			cell: ({ row }) => renderComponent(MonoCell, { value: row.original.arch })
-		}),
-		columnHelper.accessor('visibility', {
-			header: 'Visibility',
-			cell: ({ row }) => renderComponent(VisibilityCell, { visibility: row.original.visibility })
-		}),
-		columnHelper.accessor('last_seen_at', {
-			id: 'last used',
-			header: 'Last used',
-			cell: ({ row }) =>
-				renderComponent(TextCell, {
-					value: ago(row.original.last_seen_at),
-					title: date(row.original.last_seen_at)
-				})
-		}),
-		columnHelper.display({
-			id: 'actions',
-			cell: ({ row }) => renderComponent(InstanceMenu, { vm: row.original })
-		})
-	]);
-
-	const table = createTable({
-		features,
-		get data() {
-			return rows;
-		},
-		columns,
-		getRowId: (row) => row.uuid
+			)
+			.toSorted((a, b) => a.name.localeCompare(b.name));
 	});
 
-	const pagination = $derived(table.atoms.pagination.get());
+	// `name` and `actions` cannot be hidden.
+	const columns = [
+		{ id: 'name', header: 'Name' },
+		{ id: 'state', header: 'State' },
+		{ id: 'address', header: 'Address' },
+		{ id: 'image', header: 'Image' },
+		{ id: 'arch', header: 'Arch' },
+		{ id: 'visibility', header: 'Visibility' },
+		{ id: 'last used', header: 'Last used' },
+		{ id: 'actions', header: '' }
+	] as const;
+	const hideable = columns.slice(1, -1);
+	let hidden = $state<Partial<Record<(typeof columns)[number]['id'], boolean>>>({});
+	const shown = $derived(columns.filter((column) => !hidden[column.id]));
+
+	let pageSize = $state(10);
+	// A new view or filter starts again at the first page.
+	let pageIndex = $derived.by(() => {
+		void view;
+		void search;
+		return 0;
+	});
+	const pageCount = $derived(Math.ceil(rows.length / pageSize));
+	// Rows can disappear under a page, so keep the page in range.
+	const page = $derived(Math.max(0, Math.min(pageIndex, pageCount - 1)));
+	const pageRows = $derived(rows.slice(page * pageSize, (page + 1) * pageSize));
+
+	function setPageSize(size: number) {
+		// Keep the first row on the page in view.
+		pageIndex = Math.floor((page * pageSize) / size);
+		pageSize = size;
+	}
 </script>
 
 <Tabs.Root bind:value={view} class="w-full flex-col justify-start gap-4">
@@ -154,15 +127,13 @@
 					{/snippet}
 				</DropdownMenu.Trigger>
 				<DropdownMenu.Content align="end" class="w-48">
-					{#each table
-						.getAllColumns()
-						.filter((col) => typeof col.accessorFn !== 'undefined' && col.getCanHide()) as column (column.id)}
+					{#each hideable as column (column.id)}
 						<DropdownMenu.CheckboxItem
 							class="capitalize"
-							checked={column.getIsVisible()}
-							onCheckedChange={(value) => column.toggleVisibility(!!value)}
+							checked={!hidden[column.id]}
+							onCheckedChange={(value) => (hidden[column.id] = !value)}
 						>
-							{column.id.replace('_', ' ')}
+							{column.id}
 						</DropdownMenu.CheckboxItem>
 					{/each}
 				</DropdownMenu.Content>
@@ -193,32 +164,26 @@
 			<div class="overflow-hidden rounded-lg border">
 				<Table.Root>
 					<Table.Header class="sticky top-0 z-10 bg-muted">
-						{#each table.getHeaderGroups() as headerGroup (headerGroup.id)}
-							<Table.Row>
-								{#each headerGroup.headers as header (header.id)}
-									<Table.Head colspan={header.colSpan}>
-										{#if !header.isPlaceholder}<FlexRender {header} />{/if}
-									</Table.Head>
-								{/each}
-							</Table.Row>
-						{/each}
+						<Table.Row>
+							{#each shown as column (column.id)}
+								<Table.Head>{column.header}</Table.Head>
+							{/each}
+						</Table.Row>
 					</Table.Header>
 					<Table.Body>
-						{#if table.getRowModel().rows?.length}
-							{#each table.getRowModel().rows as row (row.id)}
-								<Table.Row>
-									{#each row.getVisibleCells() as cell (cell.id)}
-										<Table.Cell><FlexRender {cell} /></Table.Cell>
-									{/each}
-								</Table.Row>
-							{/each}
+						{#each pageRows as vm (vm.uuid)}
+							<Table.Row>
+								{#each shown as column (column.id)}
+									<Table.Cell>{@render cell(column.id, vm)}</Table.Cell>
+								{/each}
+							</Table.Row>
 						{:else}
 							<Table.Row>
 								<Table.Cell colspan={columns.length} class="h-24 text-center text-muted-foreground">
 									No VMs match your filter.
 								</Table.Cell>
 							</Table.Row>
-						{/if}
+						{/each}
 					</Table.Body>
 				</Table.Root>
 			</div>
@@ -231,27 +196,27 @@
 						<Label for="rows-per-page" class="text-sm font-medium">Rows per page</Label>
 						<Select.Root
 							type="single"
-							bind:value={() => `${pagination.pageSize}`, (v) => table.setPageSize(Number(v))}
+							bind:value={() => `${pageSize}`, (v) => setPageSize(Number(v))}
 						>
 							<Select.Trigger size="sm" class="w-20" id="rows-per-page">
-								{pagination.pageSize}
+								{pageSize}
 							</Select.Trigger>
 							<Select.Content side="top">
-								{#each [10, 20, 30, 40, 50] as pageSize (pageSize)}
-									<Select.Item value={pageSize.toString()}>{pageSize}</Select.Item>
+								{#each [10, 20, 30, 40, 50] as size (size)}
+									<Select.Item value={size.toString()}>{size}</Select.Item>
 								{/each}
 							</Select.Content>
 						</Select.Root>
 					</div>
 					<div class="flex w-fit items-center justify-center text-sm font-medium">
-						Page {pagination.pageIndex + 1} of {Math.max(table.getPageCount(), 1)}
+						Page {page + 1} of {Math.max(pageCount, 1)}
 					</div>
 					<div class="ms-auto flex items-center gap-2 lg:ms-0">
 						<Button
 							variant="outline"
 							class="hidden h-8 w-8 p-0 lg:flex"
-							onclick={() => table.setPageIndex(0)}
-							disabled={!table.getCanPreviousPage()}
+							onclick={() => (pageIndex = 0)}
+							disabled={page === 0}
 						>
 							<span class="sr-only">Go to first page</span>
 							<ChevronsLeftIcon />
@@ -260,8 +225,8 @@
 							variant="outline"
 							class="size-8"
 							size="icon"
-							onclick={() => table.previousPage()}
-							disabled={!table.getCanPreviousPage()}
+							onclick={() => (pageIndex = page - 1)}
+							disabled={page === 0}
 						>
 							<span class="sr-only">Go to previous page</span>
 							<ChevronLeftIcon />
@@ -270,8 +235,8 @@
 							variant="outline"
 							class="size-8"
 							size="icon"
-							onclick={() => table.nextPage()}
-							disabled={!table.getCanNextPage()}
+							onclick={() => (pageIndex = page + 1)}
+							disabled={page >= pageCount - 1}
 						>
 							<span class="sr-only">Go to next page</span>
 							<ChevronRightIcon />
@@ -280,8 +245,8 @@
 							variant="outline"
 							class="hidden size-8 lg:flex"
 							size="icon"
-							onclick={() => table.setPageIndex(table.getPageCount() - 1)}
-							disabled={!table.getCanNextPage()}
+							onclick={() => (pageIndex = pageCount - 1)}
+							disabled={page >= pageCount - 1}
 						>
 							<span class="sr-only">Go to last page</span>
 							<ChevronsRightIcon />
@@ -292,3 +257,27 @@
 		{/if}
 	</div>
 </Tabs.Root>
+
+{#snippet cell(column: (typeof columns)[number]['id'], vm: Instance)}
+	{#if column === 'name'}
+		<div class="flex flex-col">
+			<a href="/vm/{vm.uuid}" class="font-mono font-medium hover:underline">{vm.name}</a>
+			{#if vm.shared_with_me}
+				<span class="text-xs text-muted-foreground">shared by {vm.owner}</span>
+			{/if}
+		</div>
+	{:else if column === 'state'}
+		<StateBadge state={vm.state} />
+	{:else if column === 'address' || column === 'image' || column === 'arch'}
+		<span class="font-mono text-sm">{vm[column]}</span>
+	{:else if column === 'visibility'}
+		<Badge variant="outline" class="px-1.5 text-muted-foreground">
+			{#if vm.visibility === 'public'}<GlobeIcon />{:else if vm.visibility === 'private'}<LockIcon />{:else}<EyeOffIcon />{/if}
+			{vm.visibility}
+		</Badge>
+	{:else if column === 'last used'}
+		<span class="text-sm text-muted-foreground" title={date(vm.last_seen_at)}>{ago(vm.last_seen_at, session.polledAt)}</span>
+	{:else}
+		<InstanceMenu {vm} />
+	{/if}
+{/snippet}

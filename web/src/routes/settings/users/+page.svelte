@@ -20,16 +20,17 @@
 
 	setCrumbs({ label: 'Settings', href: '/settings' }, { label: 'Users' });
 
-	const users = new Poll(() => api.users(), 30_000);
-	$effect(() => (session.me?.operator ? users.start() : undefined));
+	const users = new Poll((signal) => api.users(signal), 30_000);
+	const isOperator = $derived(Boolean(session.me?.operator));
+	$effect(() => (isOperator ? users.start() : undefined));
 	let search = $state('');
 
-	const rows = $derived(
-		(users.value ?? []).filter((u) => {
-			const q = search.trim().toLowerCase();
-			return !q || u.name.includes(q) || u.email.toLowerCase().includes(q);
-		})
-	);
+	const rows = $derived.by(() => {
+		const q = search.trim().toLowerCase();
+		return (users.value ?? []).filter(
+			(u) => !q || u.name.includes(q) || u.email.toLowerCase().includes(q)
+		);
+	});
 	const placeholder = $derived((users.value ?? []).some((u) => u.placeholder));
 </script>
 

@@ -185,8 +185,8 @@ export class ApiError extends Error {
 	}
 }
 
-async function call<T>(method: string, path: string, body?: unknown): Promise<T> {
-	const init: RequestInit = { method, credentials: 'same-origin', headers: {} };
+async function call<T>(method: string, path: string, body?: unknown, signal?: AbortSignal): Promise<T> {
+	const init: RequestInit = { method, credentials: 'same-origin', headers: {}, signal };
 	if (body !== undefined) {
 		init.body = JSON.stringify(body);
 		(init.headers as Record<string, string>)['Content-Type'] = 'application/json';
@@ -221,10 +221,12 @@ async function call<T>(method: string, path: string, body?: unknown): Promise<T>
 const enc = encodeURIComponent;
 
 export const api = {
-	whoami: () => call<Whoami>('GET', '/api/whoami'),
+	whoami: (signal?: AbortSignal) => call<Whoami>('GET', '/api/whoami', undefined, signal),
 
-	instances: () => call<{ instances: Instance[]; usage: Usage }>('GET', '/api/instances'),
-	instance: (uuid: string) => call<Instance>('GET', `/api/instances/${enc(uuid)}`),
+	instances: (signal?: AbortSignal) =>
+		call<{ instances: Instance[]; usage: Usage }>('GET', '/api/instances', undefined, signal),
+	instance: (uuid: string, signal?: AbortSignal) =>
+		call<Instance>('GET', `/api/instances/${enc(uuid)}`, undefined, signal),
 	create: (spec: {
 		name: string;
 		image: string;
@@ -252,10 +254,12 @@ export const api = {
 		call<Instance>('POST', `/api/instances/${enc(uuid)}/port`, { port }),
 	setVisibility: (uuid: string, visibility: Visibility) =>
 		call<Instance>('POST', `/api/instances/${enc(uuid)}/visibility`, { visibility }),
-	metrics: (uuid: string, windowSeconds: number) =>
+	metrics: (uuid: string, windowSeconds: number, signal?: AbortSignal) =>
 		call<InstanceMetrics>(
 			'GET',
-			`/api/instances/${enc(uuid)}/metrics?window=${windowSeconds}`
+			`/api/instances/${enc(uuid)}/metrics?window=${windowSeconds}`,
+			undefined,
+			signal
 		),
 
 	shares: (uuid: string) => call<Shares>('GET', `/api/instances/${enc(uuid)}/shares`),
@@ -268,10 +272,10 @@ export const api = {
 	removeShare: (uuid: string, user: string) =>
 		call<void>('DELETE', `/api/instances/${enc(uuid)}/shares/${enc(user)}`),
 
-	images: () => call<ImageStatus[]>('GET', '/api/images'),
+	images: (signal?: AbortSignal) => call<ImageStatus[]>('GET', '/api/images', undefined, signal),
 	createOptions: () => call<CreateOptions>('GET', '/api/create-options'),
-	machines: (windowSeconds: number) =>
-		call<Machine[]>('GET', `/api/machines?window=${windowSeconds}`),
+	machines: (windowSeconds: number, signal?: AbortSignal) =>
+		call<Machine[]>('GET', `/api/machines?window=${windowSeconds}`, undefined, signal),
 
 	sshKeys: () => call<SshKey[]>('GET', '/api/ssh-keys'),
 	addSshKey: (publicKey: string, comment: string) =>
@@ -285,7 +289,7 @@ export const api = {
 	mcpApps: () => call<{ apps: McpApp[] }>('GET', '/api/mcp/apps'),
 	disconnectMcpApp: (clientId: string) => call<void>('DELETE', `/api/mcp/apps/${enc(clientId)}`),
 
-	users: () => call<UserRow[]>('GET', '/api/users'),
+	users: (signal?: AbortSignal) => call<UserRow[]>('GET', '/api/users', undefined, signal),
 	config: () => call<Config>('GET', '/api/config')
 };
 

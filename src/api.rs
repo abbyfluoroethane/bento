@@ -2,27 +2,35 @@
 //! dashboard, the SSH command line, and the MCP connector are its clients, so
 //! a rule here holds for all of them.
 
-use std::sync::Arc;
-use std::time::Duration;
+use std::collections::HashMap;
+use std::hash::Hash;
+use std::io::ErrorKind;
+use std::path::PathBuf;
+use std::sync::{Arc, PoisonError, RwLock};
+use std::time::{Duration, Instant};
 
 use axum::extract::{FromRequest, FromRequestParts, Path, Query, Request, State};
 use axum::http::request::Parts;
-use axum::http::{StatusCode, header};
+use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, delete, get, post, put};
-use axum::{Json, Router};
+use axum::{Extension, Json, Router};
+use bytes::Bytes;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::auth::Auth;
 use crate::config::Config;
-use crate::error::{Refusal, Result, not_found, refuse};
+use crate::error::{Refusal, Result, not_found, refuse, status_of};
 use crate::fleet::Fleet;
 use crate::metrics::{Metrics, Series};
+use crate::node;
 use crate::ssh::guest::Guests;
 use crate::store::{Store, Usage};
-use crate::types::{Access, Arch, StopResult, Time, User, Visibility, Vm, VmId, random_token};
+use crate::types::{
+    Access, Arch, Host, StopResult, Time, User, UserId, Visibility, Vm, VmId, random_token,
+};
 use crate::vms::{Resize, Spec, Vms};
 
 pub struct App {
@@ -37,6 +45,7 @@ pub struct App {
 
 type Shared = State<Arc<App>>;
 type Answer<T = Response> = std::result::Result<T, Error>;
+type Cache = Extension<Arc<JsonCache>>;
 
 pub fn router(app: Arc<App>) -> Router {
     Router::new()
@@ -69,7 +78,51 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/internal/sync-images", post(refresh_images))
         .route("/vm/{vm}/terminal/ws", get(crate::terminal::open))
         .route("/api/{*path}", any(async || Error(not_found())))
+        .layer(Extension(Arc::<JsonCache>::default()))
         .with_state(app)
+}
+
+// ------------------------------------------------------- response cache
+
+/// JSON answers, serialized once and served until the store or the metrics
+/// change. The versions are read before the data, so a write that happens
+/// during a rebuild only causes one more.
+#[derive(Default)]
+struct JsonCache {
+    whoami: Slots<UserId>,
+    instances: Slots<UserId>,
+    images: Slots<()>,
+    machines: Slots<u64>,
+}
+
+type Slots<K> = RwLock<HashMap<K, ((u64, u64), Instant, Bytes)>>;
+
+const CACHE_TTL: Duration = Duration::from_secs(30);
+
+/// The answer for `key` at `versions`, out of `slots` or else from `build`.
+fn cached<K: Eq + Hash, T: Serialize>(
+    slots: &Slots<K>,
+    key: K,
+    versions: (u64, u64),
+    capacity: usize,
+    build: impl FnOnce() -> Result<T>,
+) -> Answer {
+    let now = Instant::now();
+    let held = slots.read().unwrap_or_else(PoisonError::into_inner).get(&key).cloned();
+    let body = match held {
+        Some((at, since, body)) if at == versions && now.duration_since(since) < CACHE_TTL => body,
+        _ => {
+            let body = Bytes::from(serde_json::to_vec(&build()?)?);
+            let mut slots = slots.write().unwrap_or_else(PoisonError::into_inner);
+            if slots.len() >= capacity && !slots.contains_key(&key) {
+                slots.clear();
+            }
+            slots.insert(key, (versions, now, body.clone()));
+            body
+        }
+    };
+    let json = HeaderValue::from_static("application/json");
+    Ok(([(header::CONTENT_TYPE, json)], body).into_response())
 }
 
 // ------------------------------------------------------------ plumbing
@@ -87,11 +140,9 @@ impl<E: Into<anyhow::Error>> From<E> for Error {
 
 impl IntoResponse for Error {
     fn into_response(self) -> Response {
-        let (status, cooldown) = match self.0.downcast_ref::<Refusal>() {
-            Some(refusal) => (StatusCode::from_u16(refusal.status), refusal.cooldown_seconds),
-            None => (Ok(StatusCode::INTERNAL_SERVER_ERROR), None),
-        };
-        let status = status.unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+        let status = status_of(&self.0);
+        let cooldown =
+            self.0.downcast_ref::<Refusal>().and_then(|refusal| refusal.cooldown_seconds);
         let message = format!("{:#}", self.0);
         if status.is_server_error() {
             tracing::error!("request failed: {message}");
@@ -172,6 +223,22 @@ where
     tokio::spawn(action).await?
 }
 
+/// Runs `action` on a VM to its end, for a user with at least `need` on it.
+async fn act<T, F>(
+    app: &App,
+    user: &User,
+    vm: VmId,
+    need: Access,
+    action: impl FnOnce(Arc<Vms>) -> F,
+) -> Answer<T>
+where
+    T: Send + 'static,
+    F: Future<Output = Result<T>> + Send + 'static,
+{
+    app.store.authorize(user.id, vm, need)?;
+    Ok(finish(action(Arc::clone(&app.vms))).await?)
+}
+
 #[derive(Serialize)]
 struct VmJson {
     #[serde(flatten)]
@@ -193,12 +260,30 @@ fn vm_json(app: &App, user: &User, id: VmId) -> Answer<Json<VmJson>> {
 
 // ------------------------------------------------------------------ VMs
 
-async fn list(State(app): Shared, user: User) -> Answer<Json<Value>> {
-    let vms = app.store.visible_vms(user.id)?;
-    let own = vms.iter().filter(|(_, access)| *access == Access::Owner).map(|(vm, _)| vm);
-    let usage = Usage::of(own);
-    let vms: Vec<VmJson> = vms.into_iter().map(|(vm, access)| VmJson::new(vm, access)).collect();
-    Ok(Json(json!({ "instances": vms, "usage": usage })))
+/// [`act`] by a manager, answered with the VM as it is afterwards.
+async fn manage<F>(
+    app: &App,
+    user: &User,
+    vm: VmId,
+    action: impl FnOnce(Arc<Vms>) -> F,
+) -> Answer<Json<VmJson>>
+where
+    F: Future<Output = Result<()>> + Send + 'static,
+{
+    act(app, user, vm, Access::Manage, action).await?;
+    vm_json(app, user, vm)
+}
+
+async fn list(State(app): Shared, Extension(cache): Cache, user: User) -> Answer {
+    let versions = (app.store.version(), app.metrics.generation());
+    cached(&cache.instances, user.id, versions, 64, || {
+        let vms = app.store.visible_vms(user.id)?;
+        let own = vms.iter().filter(|(_, access)| *access == Access::Owner);
+        let usage = Usage::of(own.map(|(vm, _)| vm));
+        let vms: Vec<VmJson> =
+            vms.into_iter().map(|(vm, access)| VmJson::new(vm, access)).collect();
+        Ok(json!({ "instances": vms, "usage": usage }))
+    })
 }
 
 async fn show(State(app): Shared, user: User, vm: VmId) -> Answer<Json<VmJson>> {
@@ -212,9 +297,7 @@ async fn create(State(app): Shared, user: User, Body(spec): Body<Spec>) -> Answe
 }
 
 async fn remove(State(app): Shared, user: User, vm: VmId) -> Answer<StatusCode> {
-    app.store.authorize(user.id, vm, Access::Owner)?;
-    let vms = Arc::clone(&app.vms);
-    finish(async move { vms.delete(vm).await }).await?;
+    act(&app, &user, vm, Access::Owner, |vms| async move { vms.delete(vm).await }).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -224,31 +307,24 @@ fn accepted(action: &str, vm: VmId, result: Option<StopResult>) -> Response {
 }
 
 async fn start(State(app): Shared, user: User, vm: VmId) -> Answer {
-    app.store.authorize(user.id, vm, Access::Manage)?;
-    let vms = Arc::clone(&app.vms);
-    finish(async move { vms.start(vm).await }).await?;
+    act(&app, &user, vm, Access::Manage, |vms| async move { vms.start(vm).await }).await?;
     Ok(accepted("start", vm, None))
 }
 
 async fn stop(State(app): Shared, user: User, vm: VmId) -> Answer {
-    app.store.authorize(user.id, vm, Access::Manage)?;
-    let vms = Arc::clone(&app.vms);
-    let result = finish(async move { vms.stop(vm).await }).await?;
+    let result =
+        act(&app, &user, vm, Access::Manage, |vms| async move { vms.stop(vm).await }).await?;
     Ok(accepted("stop", vm, Some(result)))
 }
 
 async fn restart(State(app): Shared, user: User, vm: VmId) -> Answer {
-    app.store.authorize(user.id, vm, Access::Manage)?;
-    let vms = Arc::clone(&app.vms);
-    finish(async move { vms.restart(vm).await }).await?;
+    act(&app, &user, vm, Access::Manage, |vms| async move { vms.restart(vm).await }).await?;
     Ok(accepted("restart", vm, None))
 }
 
 /// Starts a VM for someone who may only connect to it.
 async fn wake(State(app): Shared, user: User, vm: VmId) -> Answer {
-    app.store.authorize(user.id, vm, Access::Connect)?;
-    let vms = Arc::clone(&app.vms);
-    finish(async move { vms.wake(vm).await }).await?;
+    act(&app, &user, vm, Access::Connect, |vms| async move { vms.wake(vm).await }).await?;
     Ok(accepted("wake", vm, None))
 }
 
@@ -278,9 +354,11 @@ struct Copy {
 }
 
 async fn copy(State(app): Shared, user: User, vm: VmId, Body(body): Body<Copy>) -> Answer {
-    app.store.authorize(user.id, vm, Access::Manage)?;
-    let (vms, owner) = (Arc::clone(&app.vms), user.clone());
-    let copy = finish(async move { vms.copy(&owner, vm, &body.name, body.disk_gib).await }).await?;
+    let owner = user.clone();
+    let copy = act(&app, &user, vm, Access::Manage, |vms| async move {
+        vms.copy(&owner, vm, &body.name, body.disk_gib).await
+    })
+    .await?;
     Ok((StatusCode::CREATED, vm_json(&app, &user, copy.uuid)?).into_response())
 }
 
@@ -290,10 +368,7 @@ async fn resize(
     vm: VmId,
     Body(size): Body<Resize>,
 ) -> Answer<Json<VmJson>> {
-    app.store.authorize(user.id, vm, Access::Manage)?;
-    let vms = Arc::clone(&app.vms);
-    finish(async move { vms.resize(vm, size).await }).await?;
-    vm_json(&app, &user, vm)
+    manage(&app, &user, vm, |vms| async move { vms.resize(vm, size).await }).await
 }
 
 #[derive(Deserialize)]
@@ -308,9 +383,8 @@ async fn set_port(
     vm: VmId,
     Body(body): Body<Port>,
 ) -> Answer<Json<VmJson>> {
-    app.store.authorize(user.id, vm, Access::Manage)?;
-    app.vms.set_port(vm, body.port.get()).await?;
-    vm_json(&app, &user, vm)
+    let port = body.port.get();
+    manage(&app, &user, vm, |vms| async move { vms.set_port(vm, port).await }).await
 }
 
 #[derive(Deserialize)]
@@ -325,9 +399,8 @@ async fn set_visibility(
     vm: VmId,
     Body(body): Body<SetVisibility>,
 ) -> Answer<Json<VmJson>> {
-    app.store.authorize(user.id, vm, Access::Manage)?;
-    app.vms.set_visibility(vm, body.visibility).await?;
-    vm_json(&app, &user, vm)
+    let visibility = body.visibility;
+    manage(&app, &user, vm, |vms| async move { vms.set_visibility(vm, visibility).await }).await
 }
 
 // --------------------------------------------------------------- shares
@@ -400,18 +473,19 @@ async fn user_names(State(app): Shared, _: User) -> Answer<Json<Vec<String>>> {
 
 // -------------------------------------------------------------- account
 
-async fn whoami(State(app): Shared, user: User) -> Answer<Json<Value>> {
-    let vms = app.store.visible_vms(user.id)?;
-    let own = vms.iter().filter(|(_, access)| *access == Access::Owner).map(|(vm, _)| vm);
-    let operator = app.auth.is_operator(&user);
-    Ok(Json(json!({
-        "usage": Usage::of(own),
-        "user": user,
-        "operator": operator,
-        "db_path": operator.then_some(&app.config.db_path),
-        "base_domain": app.config.base_domain,
-        "instance_domain": app.config.instance_domain,
-    })))
+async fn whoami(State(app): Shared, Extension(cache): Cache, user: User) -> Answer {
+    cached(&cache.whoami, user.id, (app.store.version(), 0), 64, || {
+        let usage = app.store.owned_usage(user.id)?;
+        let operator = app.auth.is_operator(&user);
+        Ok(json!({
+            "usage": usage,
+            "user": user,
+            "operator": operator,
+            "db_path": operator.then_some(&app.config.db_path),
+            "base_domain": app.config.base_domain,
+            "instance_domain": app.config.instance_domain,
+        }))
+    })
 }
 
 async fn ssh_keys(State(app): Shared, user: User) -> Answer {
@@ -494,30 +568,36 @@ struct Machine {
 
 async fn machines(
     State(app): Shared,
+    Extension(cache): Cache,
     _: User,
     Query(window): Query<Window>,
-) -> Answer<Json<Vec<Machine>>> {
-    let vms = app.store.vms()?;
-    let machine = |host: crate::types::Host| {
-        let usage = app.metrics.host(host.id, window.duration());
-        Machine {
-            host_id: host.id.0,
-            provisioned: Usage::of(vms.iter().filter(|vm| vm.host_id == host.id)),
-            name: host.name,
-            cpu_count: host.cpu_count,
-            memory_total_mib: host.memory_mib,
-            storage_total_gib: host.storage_gib,
-            storage_used_gib: usage.storage_used_gib,
-            cpu_pct: usage.cpu_pct,
-            memory_used_mib: usage.memory_used_mib,
-            placeholder: false,
-        }
-    };
-    Ok(Json(app.fleet.managed()?.into_iter().map(machine).collect()))
+) -> Answer {
+    let window = window.duration();
+    let versions = (app.store.version(), app.metrics.generation());
+    cached(&cache.machines, window.as_secs(), versions, 16, || {
+        let vms = app.store.vms()?;
+        let machine = |host: Host| {
+            let usage = app.metrics.host(host.id, window);
+            Machine {
+                host_id: host.id.0,
+                provisioned: Usage::of(vms.iter().filter(|vm| vm.host_id == host.id)),
+                name: host.name,
+                cpu_count: host.cpu_count,
+                memory_total_mib: host.memory_mib,
+                storage_total_gib: host.storage_gib,
+                storage_used_gib: usage.storage_used_gib,
+                cpu_pct: usage.cpu_pct,
+                memory_used_mib: usage.memory_used_mib,
+                placeholder: false,
+            }
+        };
+        Ok(app.fleet.managed()?.into_iter().map(machine).collect::<Vec<_>>())
+    })
 }
 
-async fn images(State(app): Shared, _: User) -> Answer {
-    Ok(Json(app.store.image_status()?).into_response())
+async fn images(State(app): Shared, Extension(cache): Cache, _: User) -> Answer {
+    let versions = (app.store.version(), 0);
+    cached(&cache.images, (), versions, 1, || app.store.image_status())
 }
 
 async fn create_options(State(app): Shared, _: User) -> Answer<Json<Value>> {
@@ -569,53 +649,84 @@ async fn show_config(State(app): Shared, _: Operator) -> Json<Value> {
     }))
 }
 
+/// A file that goes away with this value, also when the request is dropped.
+struct TempFile(PathBuf);
+
+impl Drop for TempFile {
+    fn drop(&mut self) {
+        match std::fs::remove_file(&self.0) {
+            Err(error) if error.kind() != ErrorKind::NotFound => {
+                tracing::warn!(path = %self.0.display(), "cannot remove the file: {error}");
+            }
+            _ => {}
+        }
+    }
+}
+
 async fn download_database(State(app): Shared, _: Operator) -> Answer {
     // Beside the database, so that its directory's permissions protect it.
-    let copy = app.config.db_path.with_extension(format!("download-{}", random_token()));
-    app.store.dump(&copy)?;
-    let bytes = tokio::fs::read(&copy).await;
-    tokio::fs::remove_file(&copy).await?;
+    let copy = TempFile(app.config.db_path.with_extension(format!("download-{}", random_token())));
+    app.store.dump(&copy.0)?;
+    let bytes = tokio::fs::read(&copy.0).await?;
     let name =
         format!("attachment; filename=\"bento-{}.db\"", Time::now().to_string().replace(':', ""));
     let headers = [
         (header::CONTENT_TYPE, "application/vnd.sqlite3".to_owned()),
         (header::CONTENT_DISPOSITION, name),
     ];
-    Ok((headers, bytes?).into_response())
+    Ok((headers, bytes).into_response())
+}
+
+/// One machine, as `/api/internal/status` answers and `bentod status` reads it.
+#[derive(Serialize, Deserialize)]
+pub struct MachineStatus {
+    pub name: String,
+    pub arch: Option<Arch>,
+    pub active: bool,
+    pub vms: usize,
+    pub memory_mib: u64,
+    pub memory_provisioned_mib: u64,
+    pub slots: Vec<u32>,
+    pub error: Option<String>,
+    /// VMs of the database that libvirt does not have.
+    pub missing: Vec<String>,
+    /// Domains of libvirt that the database does not have.
+    pub unknown: Vec<VmId>,
 }
 
 /// Every machine, and where the database and its libvirt disagree.
-async fn fleet_status(State(app): Shared, _: Internal) -> Answer<Json<Vec<Value>>> {
+async fn fleet_status(State(app): Shared, _: Internal) -> Answer<Json<Vec<MachineStatus>>> {
     let (all, slots) = (app.store.vms()?, app.store.slots()?);
-    let mut machines = Vec::new();
-    for host in app.store.hosts()? {
+    let hosts = app.store.hosts()?;
+    let asked = hosts.iter().map(|host| app.fleet.call::<node::Status>(host.id, node::Op::Status));
+    let answers = futures_util::future::join_all(asked).await;
+    let machine = |(host, status): (Host, Result<node::Status>)| {
         let vms: Vec<&Vm> = all.iter().filter(|vm| vm.host_id == host.id).collect();
-        let status = app.fleet.call::<crate::node::Status>(host.id, crate::node::Op::Status).await;
-        let (error, missing, unknown) = match &status {
+        let (error, missing, unknown) = match status {
             Err(error) => (Some(format!("{error:#}")), vec![], vec![]),
             Ok(status) => {
                 let has = |id: VmId| status.vms.iter().any(|seen| seen.id == id);
                 let missing =
                     vms.iter().filter(|vm| !has(vm.uuid)).map(|vm| vm.name.clone()).collect();
-                let unknown =
-                    status.vms.iter().filter(|seen| !vms.iter().any(|vm| vm.uuid == seen.id));
-                (host.error.clone(), missing, unknown.map(|seen| seen.id).collect())
+                let unknown = status.vms.iter().map(|seen| seen.id);
+                let unknown = unknown.filter(|id| !vms.iter().any(|vm| vm.uuid == *id)).collect();
+                (host.error, missing, unknown)
             }
         };
-        machines.push(json!({
-            "name": host.name,
-            "arch": host.arch,
-            "active": host.active,
-            "vms": vms.len(),
-            "memory_mib": host.memory_mib,
-            "memory_provisioned_mib": vms.iter().map(|vm| vm.memory_mib).sum::<u64>(),
-            "slots": slots.iter().filter(|slot| slot.1 == host.id).map(|slot| slot.0).collect::<Vec<_>>(),
-            "error": error,
-            "missing": missing,
-            "unknown": unknown,
-        }));
-    }
-    Ok(Json(machines))
+        MachineStatus {
+            vms: vms.len(),
+            memory_provisioned_mib: vms.iter().map(|vm| vm.memory_mib).sum(),
+            slots: slots.iter().filter(|slot| slot.1 == host.id).map(|slot| slot.0).collect(),
+            name: host.name,
+            arch: host.arch,
+            active: host.active,
+            memory_mib: host.memory_mib,
+            error,
+            missing,
+            unknown,
+        }
+    };
+    Ok(Json(hosts.into_iter().zip(answers).map(machine).collect()))
 }
 
 /// Downloads every image again on every machine.

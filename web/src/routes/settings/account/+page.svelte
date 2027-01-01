@@ -105,6 +105,7 @@
 <div class="flex max-w-2xl flex-col gap-4">
 {#if session.me}
 				{@const me = session.me}
+				{@const usage = session.usage ?? me.usage}
 				<dl class="grid gap-3 text-sm sm:grid-cols-2">
 					<div><dt class="text-muted-foreground">User name</dt><dd class="font-mono">{me.user.name}</dd></div>
 					<div><dt class="text-muted-foreground">Email</dt><dd>{me.user.email}</dd></div>
@@ -112,7 +113,7 @@
 					<div>
 						<dt class="text-muted-foreground">Provisioned</dt>
 						<dd>
-							{me.usage.instances} VMs · {me.usage.vcpu} vCPU · {mib(me.usage.memory_mib)} · {gib(me.usage.disk_gib)}
+							{usage.instances} VMs · {usage.vcpu} vCPU · {mib(usage.memory_mib)} · {gib(usage.disk_gib)}
 						</dd>
 					</div>
 				</dl>

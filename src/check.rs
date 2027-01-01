@@ -17,11 +17,10 @@ struct Check {
 }
 
 async fn checks(config: &Config) -> Vec<Check> {
-    let need = |name: &str, ok: bool, fix: &str| Check {
-        name: name.to_owned(),
-        problem: (!ok).then(|| fix.to_owned()),
-        fatal: true,
-    };
+    let fatal =
+        |name: &str, problem: Option<String>| Check { name: name.to_owned(), problem, fatal: true };
+    let need = |name: &str, ok: bool, fix: &str| fatal(name, (!ok).then(|| fix.to_owned()));
+    let note = |name: &str, ok: bool, fix: &str| Check { fatal: false, ..need(name, ok, fix) };
     let on_path = |program: &str| {
         let paths = std::env::var_os("PATH").unwrap_or_default();
         std::env::split_paths(&paths).any(|directory| directory.join(program).is_file())
@@ -44,55 +43,44 @@ async fn checks(config: &Config) -> Vec<Check> {
     {
         checks.push(need(program, on_path(program), &format!("install {package}")));
     }
-    let socket = config.libvirt_socket();
-    let libvirt = Libvirt::connect(&socket).await;
-    checks.push(Check {
-        name: "libvirt".into(),
-        problem: libvirt.err().map(|error| {
-            format!("{error:#}: install libvirt and run systemctl enable --now virtqemud.socket virtnetworkd.socket (or libvirtd)")
-        }),
-        fatal: true,
+    let libvirt = Libvirt::connect(&config.libvirt_socket()).await.err().map(|error| {
+        format!("{error:#}: install libvirt and run systemctl enable --now virtqemud.socket virtnetworkd.socket (or libvirtd)")
     });
+    checks.push(fatal("libvirt", libvirt));
     for directory in [&config.image_dir, &config.storage_dir] {
         let made = std::fs::create_dir_all(directory);
         // QEMU does not run as root, and it opens files in here.
         let closed = directory.ancestors().find(|directory| {
             std::fs::metadata(directory).is_ok_and(|found| found.permissions().mode() & 0o001 == 0)
         });
-        checks.push(Check {
-            name: directory.display().to_string(),
-            problem: match (made, closed) {
-                (Err(error), _) => Some(format!("cannot create it: {error}")),
-                (_, Some(closed)) => {
-                    Some(format!("QEMU's user cannot enter it: run chmod o+x {}", closed.display()))
-                }
-                _ => None,
-            },
-            fatal: true,
-        });
+        let problem = match (made, closed) {
+            (Err(error), _) => Some(format!("cannot create it: {error}")),
+            (_, Some(closed)) => {
+                Some(format!("QEMU's user cannot enter it: run chmod o+x {}", closed.display()))
+            }
+            _ => None,
+        };
+        checks.push(fatal(&directory.display().to_string(), problem));
     }
     let swap = std::fs::read_to_string("/proc/swaps").unwrap_or_default().lines().count() > 1;
-    checks.push(Check {
-        name: "swap".into(),
-        problem: (config.overcommit_ratio > 1.0 && !swap)
-            .then(|| "overcommit_ratio is above 1.0 and there is no swap: add swap or zram".into()),
-        fatal: false,
-    });
     let ksm = std::fs::read_to_string("/sys/kernel/mm/ksm/run").unwrap_or_default();
-    checks.push(Check {
-        name: "memory sharing".into(),
-        problem: (ksm.trim() != "1").then(|| {
-            "KSM is off, so VMs do not share equal memory: write 1 to /sys/kernel/mm/ksm/run".into()
-        }),
-        fatal: false,
-    });
-    checks.push(Check {
-        name: "nested virtualization".into(),
-        problem: (!nested_virtualization()).then(|| {
-            "VMs cannot run VMs: load kvm_intel or kvm_amd with nested=1 if you want that".into()
-        }),
-        fatal: false,
-    });
+    checks.extend([
+        note(
+            "swap",
+            config.overcommit_ratio <= 1.0 || swap,
+            "overcommit_ratio is above 1.0 and there is no swap: add swap or zram",
+        ),
+        note(
+            "memory sharing",
+            ksm.trim() == "1",
+            "KSM is off, so VMs do not share equal memory: write 1 to /sys/kernel/mm/ksm/run",
+        ),
+        note(
+            "nested virtualization",
+            nested_virtualization(),
+            "VMs cannot run VMs: load kvm_intel or kvm_amd with nested=1 if you want that",
+        ),
+    ]);
     checks
 }
 
@@ -100,15 +88,10 @@ async fn checks(config: &Config) -> Vec<Check> {
 pub async fn report(config: &Config) -> bool {
     let checks = checks(config).await;
     for check in &checks {
+        let level = if check.fatal { "FAIL" } else { "note" };
         match &check.problem {
             None => println!("ok    {}", check.name),
-            Some(problem) => {
-                println!(
-                    "{}  {}: {problem}",
-                    if check.fatal { "FAIL" } else { "note" },
-                    check.name
-                );
-            }
+            Some(problem) => println!("{level}  {}: {problem}", check.name),
         }
     }
     checks.iter().all(|check| check.problem.is_none() || !check.fatal)

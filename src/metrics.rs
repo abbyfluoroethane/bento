@@ -2,14 +2,15 @@
 //! for the dashboard's charts.
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use serde::Serialize;
 
 use crate::fleet::POLL;
 use crate::node::{HostUsage, VmUsage};
-use crate::types::{HostId, UserId, Vm, VmId};
+use crate::types::{HostId, UserId, Vm, VmId, lock_unpoison};
 
 const KEEP: usize = 24 * 60 * 60 / POLL.as_secs() as usize;
 /// A reading older than this no longer describes the present.
@@ -33,7 +34,7 @@ pub struct Usage {
 struct Track {
     points: VecDeque<Point>,
     /// The processor counter at the last reading: time, busy, total.
-    counter: Option<(i64, u64, u64)>,
+    counter: Option<(i64, u128, u128)>,
     storage_used_gib: f64,
 }
 
@@ -47,7 +48,7 @@ struct Point {
 impl Track {
     /// `busy` and `total` are counters. The share of `total` that was busy
     /// since the last reading is the processor use.
-    fn record(&mut self, at: i64, busy: u64, total: u64, memory_used_mib: f64, storage: f64) {
+    fn record(&mut self, at: i64, busy: u128, total: u128, memory_used_mib: f64, storage: f64) {
         let previous = self.counter.replace((at, busy, total));
         let cpu_pct = previous.and_then(|(then, was_busy, was_total)| {
             let (busy, total) = (busy.checked_sub(was_busy)?, total.checked_sub(was_total)?);
@@ -87,47 +88,63 @@ struct Tracks {
 }
 
 #[derive(Default)]
-pub struct Metrics(Mutex<Tracks>);
+pub struct Metrics {
+    tracks: Mutex<Tracks>,
+    generation: AtomicU64,
+}
 
 fn now() -> i64 {
     time::OffsetDateTime::now_utc().unix_timestamp()
 }
 
 impl Metrics {
-    fn lock(&self) -> MutexGuard<'_, Tracks> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    /// Moves after the readings changed.
+    pub fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
     }
 
     pub fn record(&self, host: HostId, usage: &HostUsage, vms: &[VmUsage]) {
         let at = now();
-        let mut tracks = self.lock();
-        let busy = usage.cpu_total - usage.cpu_idle.min(usage.cpu_total);
-        let (memory, storage) = (usage.memory_used_mib, usage.storage_used_gib);
-        tracks.hosts.entry(host).or_default().record(at, busy, usage.cpu_total, memory, storage);
+        let mut tracks = lock_unpoison(&self.tracks);
+        let total = u128::from(usage.cpu_total);
+        let busy = total.saturating_sub(u128::from(usage.cpu_idle));
+        let track = tracks.hosts.entry(host).or_default();
+        track.record(at, busy, total, usage.memory_used_mib, usage.storage_used_gib);
         for vm in vms.iter().filter(|vm| vm.running) {
             // All its processors for the whole time, in nanoseconds.
-            let total = at.unsigned_abs() * u64::from(vm.vcpus.max(1)) * 1_000_000_000;
+            let total = u128::from(at.unsigned_abs()) * u128::from(vm.vcpus.max(1)) * 1_000_000_000;
             let track = tracks.vms.entry(vm.id).or_default();
-            track.record(at, vm.cpu_ns, total, vm.memory_used_mib, vm.storage_used_gib);
+            track.record(at, u128::from(vm.cpu_ns), total, vm.memory_used_mib, vm.storage_used_gib);
         }
+        drop(tracks);
+        self.generation.fetch_add(1, Ordering::Release);
     }
 
     pub fn forget(&self, vm: VmId) {
-        self.lock().vms.remove(&vm);
+        lock_unpoison(&self.tracks).vms.remove(&vm);
+        self.generation.fetch_add(1, Ordering::Release);
     }
 
     pub fn host(&self, id: HostId, window: Duration) -> Usage {
-        self.lock().hosts.get(&id).map(|track| track.window(now(), window)).unwrap_or_default()
+        lock_unpoison(&self.tracks)
+            .hosts
+            .get(&id)
+            .map(|track| track.window(now(), window))
+            .unwrap_or_default()
     }
 
     pub fn vm(&self, id: VmId, window: Duration) -> Usage {
-        self.lock().vms.get(&id).map(|track| track.window(now(), window)).unwrap_or_default()
+        lock_unpoison(&self.tracks)
+            .vms
+            .get(&id)
+            .map(|track| track.window(now(), window))
+            .unwrap_or_default()
     }
 
     /// What a user's VMs use now: percent of their machines' processors, MiB
     /// of memory, GiB of storage.
     pub fn user(&self, user: UserId, vms: &[Vm], cores: impl Fn(HostId) -> u64) -> (f64, u64, f64) {
-        let (now, tracks) = (now(), self.lock());
+        let (now, tracks) = (now(), lock_unpoison(&self.tracks));
         let mut sum = (0.0, 0.0, 0.0);
         for vm in vms.iter().filter(|vm| vm.owner_id == user) {
             let Some(track) = tracks.vms.get(&vm.uuid) else { continue };
@@ -163,5 +180,20 @@ mod tests {
         track.record(1030, 10, 200, 1.0, 0.0); // The VM restarted.
         track.record(2000, 20, 300, 1.0, 0.0); // The machine was away.
         assert!(track.window(2000, Duration::from_secs(3600)).cpu_pct.value.is_empty());
+    }
+
+    #[test]
+    fn many_vcpus_do_not_overflow_total_time() {
+        let mut track = Track::default();
+        let vcpus = 32_u128;
+        let t1 = 1_800_000_000_i64;
+        let t2 = t1 + 30;
+        let total1 = u128::from(t1.unsigned_abs()) * vcpus * 1_000_000_000;
+        let total2 = u128::from(t2.unsigned_abs()) * vcpus * 1_000_000_000;
+        track.record(t1, 0, total1, 512.0, 1.0);
+        // Half of 32 vCPUs busy for 30s = 480s = 50%.
+        track.record(t2, 480 * 1_000_000_000, total2, 512.0, 1.0);
+        let usage = track.window(t2, Duration::from_secs(60));
+        assert_eq!(usage.cpu_pct.value, [50.0]);
     }
 }

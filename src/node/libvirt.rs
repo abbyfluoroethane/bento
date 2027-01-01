@@ -12,6 +12,7 @@ use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
 
+use super::VmUsage;
 use crate::error::{Context, Result, bail};
 use crate::types::VmId;
 
@@ -64,16 +65,6 @@ impl Ignore for Result<()> {
     fn ignore(self, code: u32) -> Result<()> {
         self.or_else(|error| if has_code(&error, code) { Ok(()) } else { Err(error) })
     }
-}
-
-/// A domain, and what it used so far.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DomainStats {
-    pub id: VmId,
-    pub running: bool,
-    pub cpu_ns: u64,
-    pub vcpus: u32,
-    pub rss_kib: u64,
 }
 
 pub struct Libvirt {
@@ -199,7 +190,7 @@ impl Libvirt {
     }
 
     /// Every domain, in one round trip.
-    pub async fn stats(&mut self) -> Result<Vec<DomainStats>> {
+    pub async fn stats(&mut self) -> Result<Vec<VmUsage>> {
         const STATE: u32 = 1;
         const CPU_TOTAL: u32 = 2;
         const BALLOON: u32 = 4;
@@ -213,18 +204,25 @@ impl Libvirt {
             reply.text()?;
             let id = reply.uuid()?;
             reply.u32()?;
-            let mut domain = DomainStats { id, running: false, cpu_ns: 0, vcpus: 0, rss_kib: 0 };
+            let mut vm = VmUsage {
+                id,
+                running: false,
+                cpu_ns: 0,
+                vcpus: 0,
+                memory_used_mib: 0.0,
+                storage_used_gib: 0.0,
+            };
             for _ in 0..reply.u32()? {
                 let (key, value) = (reply.text()?, reply.typed_value()?);
                 match &*key {
-                    "state.state" => domain.running = is_running(value as u32),
-                    "cpu.time" => domain.cpu_ns = value,
-                    "vcpu.current" => domain.vcpus = value as u32,
-                    "balloon.rss" => domain.rss_kib = value,
+                    "state.state" => vm.running = is_running(value as u32),
+                    "cpu.time" => vm.cpu_ns = value,
+                    "vcpu.current" => vm.vcpus = value as u32,
+                    "balloon.rss" => vm.memory_used_mib = value as f64 / 1024.0,
                     _ => {}
                 }
             }
-            domains.push(domain);
+            domains.push(vm);
         }
         Ok(domains)
     }
@@ -241,7 +239,8 @@ impl Libvirt {
         network.text()?;
         let id = network.uuid()?;
         let args = || Args::new().text(name).uuid(id);
-        self.call(procedure::NETWORK_SET_AUTOSTART, args().u32(1)).await?;
+        // Do not autostart bridges on host reboot before nftables is loaded.
+        self.call(procedure::NETWORK_SET_AUTOSTART, args().u32(0)).await?;
         if self.call(procedure::NETWORK_IS_ACTIVE, args()).await?.u32()? == 0 {
             self.call(procedure::NETWORK_CREATE, args()).await?;
         }

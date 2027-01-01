@@ -1,8 +1,9 @@
 //! Machines, slots, and the image versions each machine holds.
 
+use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr};
 
-use rusqlite::{OptionalExtension, Row, params};
+use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize};
 
 use super::{Store, all, first, one};
@@ -11,8 +12,21 @@ use crate::error::{Result, bail};
 use crate::net::{self, MachineNetwork};
 use crate::types::{Arch, Checksum, Host, HostId, ImageSource, Prefix, Time, Visibility};
 
-pub(super) const HOST: &str = "SELECT h.*, o.* FROM hosts h \
-                               LEFT JOIN host_observations o ON o.host_id = h.id";
+macro_rules! select_host {
+    ($rest:literal) => {
+        concat!(
+            "SELECT h.*, o.* FROM hosts h LEFT JOIN host_observations o ON o.host_id = h.id ",
+            $rest
+        )
+    };
+}
+
+pub(super) const HOSTS: &str = select_host!("ORDER BY h.id");
+pub(super) const HOST_BY_ID: &str = select_host!("WHERE h.id = ?");
+
+pub(super) fn prefix_of(conn: &Connection) -> Result<u8> {
+    Ok(conn.prepare_cached("SELECT runner_prefix FROM deployment")?.query_row([], first)?)
+}
 
 pub(super) fn address(row: &Row<'_>, column: &str) -> rusqlite::Result<Ipv4Addr> {
     let text: String = row.get(column)?;
@@ -25,21 +39,17 @@ pub(super) fn read_host(row: &Row<'_>) -> rusqlite::Result<Host> {
     let number = |column| row.get::<_, Option<u64>>(column).map(Option::unwrap_or_default);
     let network_error: Option<String> = row.get("network_error")?;
     let healthy = row.get::<_, Option<String>>("health")?.as_deref() == Some("ok");
-    Ok(Host {
-        id: row.get("id")?,
-        name: row.get("name")?,
-        machine_id: row.get("machine_id")?,
-        endpoint: row.get("endpoint")?,
+    Ok(from_row!(row => Host {
+        id, name, machine_id, endpoint, arch;
         underlay: row.get::<_, Option<String>>("underlay")?.and_then(|text| text.parse().ok()),
         active: row.get("enabled")? && row.get::<_, String>("placement")? == "active",
         healthy: healthy && network_error.is_none(),
-        arch: row.get("arch")?,
         cpu_count: number("cpu_count")?,
         memory_mib: number("memory_total_mib")?,
         storage_gib: number("storage_total_gib")?,
         storage_free_gib: number("storage_available_gib")?,
-        error: row.get::<_, Option<String>>("last_error")?.or(network_error),
-    })
+        error: row.get::<_, Option<String>>("last_error")?.or(network_error)
+    }))
 }
 
 /// What a machine says about itself.
@@ -78,11 +88,11 @@ pub struct Holder {
 
 impl Store {
     pub fn hosts(&self) -> Result<Vec<Host>> {
-        self.all(&format!("{HOST} ORDER BY h.id"), [], read_host)
+        self.all(HOSTS, [], read_host)
     }
 
     pub fn host(&self, id: HostId) -> Result<Host> {
-        self.with(|conn| Ok(conn.query_row(&format!("{HOST} WHERE h.id = ?"), [id], read_host)?))
+        self.read(|conn| Ok(conn.prepare_cached(HOST_BY_ID)?.query_row([id], read_host)?))
     }
 
     /// The row of the controller's own machine. The first machine of a
@@ -196,20 +206,14 @@ impl Store {
     }
 
     pub fn record_unreachable(&self, host: HostId, error: &str) -> Result<()> {
-        self.run(
-            "INSERT INTO host_observations (host_id, health, last_error) VALUES (?, 'unreachable', ?) \
-             ON CONFLICT DO UPDATE SET health = 'unreachable', last_error = excluded.last_error",
-            params![host, error],
-        )
-        .map(drop)
+        let sql = "INSERT INTO host_observations (host_id, health, last_error) VALUES (?, 'unreachable', ?) \
+                   ON CONFLICT DO UPDATE SET health = 'unreachable', last_error = excluded.last_error";
+        self.exec(sql, params![host, error])
     }
 
     pub fn record_network(&self, host: HostId, error: Option<&str>) -> Result<()> {
-        self.run(
-            "UPDATE host_observations SET network_error = ?, network_checked_at = ? WHERE host_id = ?",
-            params![error, Time::now(), host],
-        )
-        .map(drop)
+        let sql = "UPDATE host_observations SET network_error = ?, network_checked_at = ? WHERE host_id = ?";
+        self.exec(sql, params![error, Time::now(), host])
     }
 
     /// Stops or resumes placing new VMs on a machine.
@@ -224,7 +228,7 @@ impl Store {
     // ------------------------------------------------------------ slots
 
     pub fn runner_prefix(&self) -> Result<u8> {
-        self.with(|conn| Ok(conn.query_row("SELECT runner_prefix FROM deployment", [], first)?))
+        self.read(prefix_of)
     }
 
     /// `(slot, owner, VMs in it)`.
@@ -241,7 +245,7 @@ impl Store {
     /// address changes.
     pub fn split_slots(&self, prefix: u8) -> Result<()> {
         self.tx(|tx| {
-            let old: u8 = tx.query_row("SELECT runner_prefix FROM deployment", [], first)?;
+            let old = prefix_of(tx)?;
             if prefix < old || prefix > 27 {
                 bail!("the prefix is /{old}; it can grow up to /27 and never shrink");
             }
@@ -277,13 +281,13 @@ impl Store {
     pub fn give_slot(&self, slot: u32, machine: &str) -> Result<()> {
         self.tx(|tx| {
             let host = tx
-                .query_row(&format!("{HOST} WHERE h.name = ?"), [machine], read_host)
+                .query_row(select_host!("WHERE h.name = ?"), [machine], read_host)
                 .optional()?;
             let Some(host) = host else { bail!("no machine named {machine:?}") };
             if host.underlay.is_none() {
                 bail!("{machine} has no underlay address: add a [[runners]] entry for it and restart serve");
             }
-            let prefix: u8 = tx.query_row("SELECT runner_prefix FROM deployment", [], first)?;
+            let prefix = prefix_of(tx)?;
             if slot >= net::slot_count(prefix) {
                 bail!("slot {slot} does not exist: a /{prefix} prefix makes {}", net::slot_count(prefix));
             }
@@ -381,33 +385,68 @@ impl Store {
     }
 
     pub fn image_status(&self) -> Result<Vec<ImageStatus>> {
-        let names: Vec<String> = self.all("SELECT name FROM images ORDER BY name", [], first)?;
-        let mut status = Vec::with_capacity(names.len());
-        for name in names {
-            let sources = self.all(
-                "SELECT arch, url, pinned_checksum FROM image_sources WHERE image_name = ? ORDER BY arch",
-                [&name],
-                |row| Ok(ImageSource { arch: row.get(0)?, url: row.get(1)?, pinned: row.get(2)? }),
-            )?;
-            let mut arches = Vec::with_capacity(sources.len());
-            for source in sources {
-                let holders = self.all(
-                    "SELECT h.name, c.checksum FROM host_images c JOIN hosts h ON h.id = c.host_id \
-                     JOIN image_versions v ON v.checksum = c.checksum \
-                     WHERE c.current = 1 AND c.image_name = ? AND v.arch = ? ORDER BY h.name",
-                    params![name, source.arch],
-                    |row| Ok(Holder { host: row.get(0)?, checksum: row.get(1)? }),
-                )?;
-                let older = "SELECT COUNT(*) FROM instances i WHERE i.image_name = ? AND i.arch = ? \
-                             AND NOT EXISTS (SELECT 1 FROM host_images c WHERE c.host_id = i.host_id \
-                             AND c.checksum = i.base_checksum AND c.current = 1)";
-                let older_instances =
-                    self.one(older, params![name, source.arch], first)?.unwrap_or_default();
-                arches.push(ArchStatus { source, holders, older_instances });
+        self.read(|conn| {
+            // One snapshot for the three queries.
+            let tx = conn.unchecked_transaction()?;
+            let mut holders: HashMap<(String, Arch), Vec<Holder>> = HashMap::new();
+            for (image, holder) in all(
+                &tx,
+                "SELECT c.image_name, v.arch, h.name, c.checksum FROM host_images c \
+                 JOIN hosts h ON h.id = c.host_id \
+                 JOIN image_versions v ON v.checksum = c.checksum \
+                 WHERE c.current = 1 ORDER BY h.name",
+                [],
+                |row| {
+                    let holder = Holder { host: row.get(2)?, checksum: row.get(3)? };
+                    Ok(((row.get(0)?, row.get(1)?), holder))
+                },
+            )? {
+                holders.entry(image).or_default().push(holder);
             }
-            status.push(ImageStatus { retired: arches.is_empty(), name, arches });
-        }
-        Ok(status)
+            let older: HashMap<(String, Arch), u64> = all(
+                &tx,
+                "SELECT i.image_name, i.arch, COUNT(*) FROM instances i WHERE NOT EXISTS \
+                 (SELECT 1 FROM host_images c WHERE c.host_id = i.host_id \
+                 AND c.checksum = i.base_checksum AND c.current = 1) \
+                 GROUP BY i.image_name, i.arch",
+                [],
+                |row| Ok(((row.get(0)?, row.get(1)?), row.get(2)?)),
+            )?
+            .into_iter()
+            .collect();
+            // A retired image has one row, with no source.
+            let sources = all(
+                &tx,
+                "SELECT i.name, s.arch, s.url, s.pinned_checksum FROM images i \
+                 LEFT JOIN image_sources s ON s.image_name = i.name ORDER BY i.name, s.arch",
+                [],
+                |row| {
+                    let source = match row.get(1)? {
+                        Some(arch) => {
+                            Some(ImageSource { arch, url: row.get(2)?, pinned: row.get(3)? })
+                        }
+                        None => None,
+                    };
+                    Ok((row.get::<_, String>(0)?, source))
+                },
+            )?;
+            let mut status: Vec<ImageStatus> = Vec::new();
+            for (name, source) in sources {
+                if status.last().is_none_or(|image| image.name != name) {
+                    let image = ImageStatus { name: name.clone(), retired: true, arches: vec![] };
+                    status.push(image);
+                }
+                let (Some(source), Some(image)) = (source, status.last_mut()) else { continue };
+                let key = (name, source.arch);
+                image.retired = false;
+                image.arches.push(ArchStatus {
+                    holders: holders.remove(&key).unwrap_or_default(),
+                    older_instances: older.get(&key).copied().unwrap_or_default(),
+                    source,
+                });
+            }
+            Ok(status)
+        })
     }
 
     /// The images a machine should hold: name, source, and the version it
@@ -417,17 +456,12 @@ impl Store {
         host: HostId,
         arch: Arch,
     ) -> Result<Vec<(String, ImageSource, Option<Checksum>)>> {
-        self.with(|conn| {
-            let mut statement = conn.prepare_cached(
-                "SELECT s.image_name, s.url, s.pinned_checksum, h.checksum FROM image_sources s \
-                 LEFT JOIN host_images h ON h.host_id = ? AND h.image_name = s.image_name \
-                 AND h.current = 1 WHERE s.arch = ?",
-            )?;
-            let rows = statement.query_map(params![host, arch], |row| {
-                let source = ImageSource { arch, url: row.get(1)?, pinned: row.get(2)? };
-                Ok((row.get(0)?, source, row.get(3)?))
-            })?;
-            Ok(rows.collect::<rusqlite::Result<_>>()?)
+        let sql = "SELECT s.image_name, s.url, s.pinned_checksum, h.checksum FROM image_sources s \
+                   LEFT JOIN host_images h ON h.host_id = ? AND h.image_name = s.image_name \
+                   AND h.current = 1 WHERE s.arch = ?";
+        self.all(sql, params![host, arch], |row| {
+            let source = ImageSource { arch, url: row.get(1)?, pinned: row.get(2)? };
+            Ok((row.get(0)?, source, row.get(3)?))
         })
     }
 
@@ -446,6 +480,13 @@ impl Store {
         size: u64,
         virtual_size: u64,
     ) -> Result<()> {
+        // Machines report what they hold again and again. When it is current
+        // already, only `verified_at` would change, which nothing reads.
+        let current = "SELECT 1 FROM host_images \
+                       WHERE host_id = ? AND image_name = ? AND checksum = ? AND current = 1";
+        if self.one(current, params![host, name, checksum.hex()], first::<i64>)?.is_some() {
+            return Ok(());
+        }
         self.tx(|tx| {
             let now = Time::now();
             tx.execute(

@@ -15,7 +15,7 @@
 	setCrumbs({ label: 'Overview' });
 
 	let windowSeconds = $state(3600);
-	const machines = new Poll(() => api.machines(windowSeconds));
+	const machines = new Poll((signal) => api.machines(windowSeconds, signal));
 	$effect(machines.start);
 
 	const running = $derived(session.owned.filter((vm) => vm.state === 'running').length);
